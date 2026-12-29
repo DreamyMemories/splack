@@ -7,6 +7,18 @@ priv struct SwitchResults {
     messages: Map<u64, SearchHit> = Map.new()
 }
 
+/// Whether a part of `name`, which is lowercase, is one typo away from the word.
+priv fn switch_near(name: str, word: str) -> bool {
+    let bytes: [u8] = name
+    let start: u64 = 0
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && bytes[i] != '-' && bytes[i] != '_' && bytes[i] != '.' && bytes[i] != ' ' { continue }
+        if one_typo(name[start..i], word) { return true }
+        start = i + 1
+    }
+    false
+}
+
 /// Fuzzy matching already covers skipped letters. Also allow a transposition,
 /// insertion or substitution in one word of a conversation name.
 priv fn switch_typo(name: str, words: Vec<str>) -> bool {
@@ -14,20 +26,17 @@ priv fn switch_typo(name: str, words: Vec<str>) -> bool {
     for word in words {
         if search_at(name, word).is_some() { continue }
         if missed || word.len() < 4 { return false }
-        let near = for part in std.text.lower(name).replace("-", " ").replace("_", " ").replace(".", " ").split(" ") {
-            if one_typo(part, word) { break true }
-        } else { false }
-        if !near { return false }
+        if !switch_near(std.text.lower(name), word) { return false }
         missed = true
     }
     missed
 }
 
-priv fn switch_post(mut out: SwitchResults, i: u64, room: str, thread: str, post: Post, words: Vec<str>) -> bool {
+priv fn switch_post(mut out: SwitchResults, i: u64, room: str, thread: str, post: Post, words: Vec<str>, mut miss: u64) -> bool {
     if out.messages.get_view(i) is .Some(hit) {
         if post.date < hit.post.date || (post.date == hit.post.date && post.time <= hit.post.time) { return true }
     }
-    if !search_matches(post, words) { return false }
+    if !search_matches(post, words, mut miss) { return false }
     let found = post.clone()
     found.room = room.clone()
     if !thread.is_empty() { found.thread = thread.clone() }
@@ -40,21 +49,33 @@ priv fn switch_post(mut out: SwitchResults, i: u64, room: str, thread: str, post
 priv fn switch_messages(s: State, mut out: SwitchResults, words: Vec<str>) {
     let named: Set<u64> = Set.new()
     for i in out.rooms { let _ = named.insert(i) }
+    // Look every conversation up in one pass over the list, not one pass each.
+    let places: Map<str, u64> = Map.new()
+    for room in s.history.keys_view() { places.insert(room.clone(), s.rooms.len()) }
+    for t in s.threads.items { places.insert(t.room.clone(), s.rooms.len()) }
+    let left = places.len()
+    for i in 0..s.rooms.len() {
+        if left == 0 { break }
+        if places.get_view(s.rooms[i].id) is .Some(at) && at == s.rooms.len() { places.insert(s.rooms[i].id.clone(), i); left -= 1 }
+    }
+    let miss: u64 = 0
     for room in s.history.keys_view() {
-        let .Some(i) = nav_find(s, room) else { continue }
+        let i = places.lookup(room) ?? s.rooms.len()
+        if i == s.rooms.len() { continue }
         if named.contains(i) { continue }
         let .Some(posts) = s.history.get_view(room) else { continue }
         for j in 0..posts.len() {
-            if switch_post(mut out, i, room, "", posts[posts.len() - j - 1], words) { break }
+            if switch_post(mut out, i, room, "", posts[posts.len() - j - 1], words, mut miss) { break }
         }
     }
     for t in s.threads.items {
-        let .Some(i) = nav_find(s, t.room) else { continue }
+        let i = places.lookup(t.room) ?? s.rooms.len()
+        if i == s.rooms.len() { continue }
         if named.contains(i) { continue }
         let hit = for j in 0..t.replies.len() {
-            if switch_post(mut out, i, t.room, t.id, t.replies[t.replies.len() - j - 1], words) { break true }
+            if switch_post(mut out, i, t.room, t.id, t.replies[t.replies.len() - j - 1], words, mut miss) { break true }
         } else { false }
-        if !hit { let _ = switch_post(mut out, i, t.room, "", t.root, words) }
+        if !hit { let _ = switch_post(mut out, i, t.room, "", t.root, words, mut miss) }
     }
     let extras = out.messages.keys_view().to_vec()
     extras.sort_by { a, b =>
@@ -86,8 +107,9 @@ priv fn switch_results(s: State) -> SwitchResults {
     for hit in matcher.rank_lines(query, names, 0, .Fuzzy) { out.rooms.push(ids[hit.index]) }
     let words = search_words(std.text.lower(query), false)
     if out.rooms.len() < 6 && query.len() >= 4 && query.len() <= 200 {
+        let ranked = out.rooms.clone()
         for i in ids {
-            if !out.rooms.contains(i) && switch_typo(s.rooms[i].name, words) { out.rooms.push(i) }
+            if !ranked.contains(i) && switch_typo(s.rooms[i].name, words) { out.rooms.push(i) }
         }
     }
     if !people && !channels && query.len() >= 2 && !words.is_empty() {

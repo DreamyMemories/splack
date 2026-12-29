@@ -89,12 +89,18 @@ priv fn search_at(text: str, word: str) -> Option<u64> {
     .Some(at)
 }
 
-/// Every word must be in the text, the author's name or a file name.
-priv fn search_matches(post: Post, words: Vec<str>) -> bool {
-    for word in words {
-        let found = search_at(post.text, word).is_some() || search_at(post.author, word).is_some()
-        if !found { for file in post.files { if search_at(file.name, word).is_some() { found = true } } }
-        if !found { return false }
+priv fn search_has(post: Post, word: str) -> bool {
+    if search_at(post.text, word).is_some() || search_at(post.author, word).is_some() { return true }
+    for file in post.files { if search_at(file.name, word).is_some() { return true } }
+    false
+}
+
+/// Every word must be in the text, the author's name or a file name. `miss` is the word the last
+/// message lacked. The next one probably lacks it too, so it is tried first.
+priv fn search_matches(post: Post, words: Vec<str>, mut miss: u64) -> bool {
+    if miss < words.len() && !search_has(post, words[miss]) { return false }
+    for i in 0..words.len() {
+        if i != miss && !search_has(post, words[i]) { miss = i; return false }
     }
     !words.is_empty()
 }
@@ -134,50 +140,83 @@ priv fn search_hit(move post: Post, reply: bool, words: Vec<str>) -> SearchHit {
 }
 
 /// Messages without a server ID are told apart by their content.
-priv fn search_key(post: Post) -> str {
-    if post.ts.is_empty() { "${post.room}/${post.author}/${post.time}/${post.text}" } else { "${post.room}/${post.ts}" }
+priv fn search_key_in(room: str, post: Post) -> str {
+    if post.ts.is_empty() { "$room/${post.author}/${post.time}/${post.text}" } else { "$room/${post.ts}" }
+}
+
+priv fn search_key(post: Post) -> str { search_key_in(post.room, post) }
+
+/// Where a loaded message that matched is: in `State.threads`, with the root after the replies, or
+/// in `State.history`.
+@derive(Copy)
+priv struct SearchSpot { thread: bool, at: u64, post: u64 }
+
+priv fn search_post(s: State, spot: SearchSpot) -> view Post from { s } {
+    if spot.thread {
+        if spot.post < s.threads.items[spot.at].replies.len() { return s.threads.items[spot.at].replies[spot.post] }
+        return s.threads.items[spot.at].root
+    }
+    let rooms: [Vec<Post>] = s.history.values_view()
+    std.buf.get(rooms[spot.at].items, spot.post)
+}
+
+priv fn search_take(s: State, spot: SearchSpot, words: Vec<str>) -> SearchHit {
+    let one = search_post(s, spot).to_owned()
+    let reply = false
+    if spot.thread {
+        one.room = s.threads.items[spot.at].room.clone()
+        reply = spot.post < s.threads.items[spot.at].replies.len()
+        if reply { one.thread = s.threads.items[spot.at].id.clone() }
+    } else {
+        one.room = s.history.keys_view()[spot.at].clone()
+        // Google lists replies in the room, after the message that started the thread.
+        for i in 0..spot.post {
+            if one.thread.is_empty() || reply { break }
+            reply = search_post(s, SearchSpot { thread: false, at: spot.at, post: i }).thread == one.thread
+        }
+    }
+    search_hit(move one, reply, words)
+}
+
+/// The newest matches in every loaded room and thread, and how many there are. Only those kept are copied.
+priv fn search_loaded(s: State, words: Vec<str>) -> (Vec<SearchHit>, u64) {
+    let found: Vec<SearchSpot> = []
+    let seen: Set<str> = Set.new()
+    let miss: u64 = 0
+    if !words.is_empty() {
+        for at in 0..s.threads.items.len() {
+            let t = s.threads.items[at]
+            for i in 0..t.replies.len() {
+                if search_matches(t.replies[i], words, mut miss) && seen.insert(search_key_in(t.room, t.replies[i])) { found.push(SearchSpot { thread: true, at, post: i }) }
+            }
+            if search_matches(t.root, words, mut miss) && seen.insert(search_key_in(t.room, t.root)) { found.push(SearchSpot { thread: true, at, post: t.replies.len() }) }
+        }
+        for at in 0..s.history.len() {
+            let room = s.history.keys_view()[at]
+            let .Some(posts) = s.history.get_view(room) else { continue }
+            for i in 0..posts.len() {
+                if search_matches(posts[i], words, mut miss) && seen.insert(search_key_in(room, posts[i])) { found.push(SearchSpot { thread: false, at, post: i }) }
+            }
+        }
+    }
+    found.sort_by { a, b =>
+        let x = search_post(s, a)
+        let y = search_post(s, b)
+        if x.date == y.date { std.text.cmp(y.time, x.time) } else { std.text.cmp(y.date, x.date) }
+    }
+    let hits: Vec<SearchHit> = []
+    for spot in found {
+        if hits.len() == SEARCH_KEPT { break }
+        hits.push(search_take(s, spot, words))
+    }
+    (move hits, found.len())
 }
 
 /// Search every loaded room and thread of this account, newest first.
 priv fn search_local(mut s: State) {
-    let words = search_words(s.search.query, false)
-    let found: Vec<(Post, bool)> = []
-    let seen: Set<str> = Set.new()
-    if !words.is_empty() {
-        for t in s.threads.items {
-            for post in t.replies {
-                if !search_matches(post, words) { continue }
-                let one = post.clone()
-                one.room = t.room.clone()
-                one.thread = t.id.clone()
-                if seen.insert(search_key(one)) { found.push((move one, true)) }
-            }
-            if search_matches(t.root, words) {
-                let one = t.root.clone()
-                one.room = t.room.clone()
-                if seen.insert(search_key(one)) { found.push((move one, false)) }
-            }
-        }
-        for room in s.history.keys_view() {
-            let .Some(posts) = s.history.get_view(room) else { continue }
-            // Google lists replies in the room, after the message that started the thread.
-            let threads: Set<str> = Set.new()
-            for post in posts {
-                let first = post.thread.is_empty() || threads.insert(post.thread.clone())
-                if !search_matches(post, words) { continue }
-                let one = post.clone()
-                one.room = room.clone()
-                if seen.insert(search_key(one)) { found.push((move one, !first)) }
-            }
-        }
-    }
-    found.sort_by { a, b => std.text.cmp("${b.0.date} ${b.0.time}", "${a.0.date} ${a.0.time}") }
-    s.search.total = found.len()
-    s.search.hits = []
-    for (post, reply) in found {
-        if s.search.hits.len() == SEARCH_KEPT { break }
-        s.search.hits.push(search_hit(post.clone(), reply, words))
-    }
+    let (hits, total) = search_loaded(s, search_words(s.search.query, false))
+    s.search.hits = move hits
+    s.search.total = total
 }
 
 priv fn search_scroll(mut s: State, y: f32) {
