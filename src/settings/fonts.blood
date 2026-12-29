@@ -1,0 +1,174 @@
+namespace splack
+
+/// Only the chosen family and point size are persisted. Core Text resolves
+/// installed names, so the default path needs no font scan or registration.
+@derive(Eq, std.Json)
+priv struct Typeface { family: str = "SF Pro", size: u64 = 14 }
+
+priv struct Fonts {
+    current: Typeface = Typeface {}
+    pending: Option<Typeface> = .None
+    open: bool = false
+    query: str = ""
+    cursor: u64 = 0
+    error: str = ""
+}
+
+priv enum FontMsg { Show, Close, Filter(str), Step(bool), Hover(u64), Pick(str), Choose, Size(bool), Reset }
+
+priv fn message_font(s: State, size: f32, bold: bool) -> ui.Font {
+    let face = match s.fonts.current.family {
+        "SF Pro" => if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+        "SF Mono" => ui.FACE_MONO
+        _ => if bold { ui.FACE_USER + 1 } else { ui.FACE_USER }
+    }
+    ui.Font.sized(size, face)
+}
+
+priv fn message_size(s: State) -> f32 { s.fonts.current.size.to_f32() }
+
+priv fn message_style(s: State, mut v: ui.View<Msg>, size: f32, color: u32, bold: bool) -> ui.StyleId {
+    v.style(ui.Style { font: message_font(s, size, bold), color: .Some(ink(color)) })
+}
+
+priv fn font_bind(mut window: ui.Window, name: str) -> bool needs { ui.WindowHost } {
+    if name == "SF Pro" || name == "SF Mono" { return true }
+    // A slash tells Blood to open a file. This setting accepts family names only.
+    if name.trim().is_empty() || name.len() > 128 || name.contains("/") || ui.field_single_line(name) != name { return false }
+    window.font(ui.FACE_USER, name, ui.FACE_REGULAR) && window.font(ui.FACE_USER + 1, name, ui.FACE_SEMIBOLD)
+}
+
+priv fn font_restore(mut window: ui.Window, mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.prefs.is_empty() { return }
+    let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow("${s.prefs}.font", 1024)) else { return }
+    let .Ok(json) = (try data.to_str()) else { return }
+    let .Ok(face) = (try std.json.decode<Typeface>(json)) else { return }
+    if face.size < 12 || face.size > 20 { return }
+    if !font_bind(mut window, face.family) { face.family = "SF Pro" }
+    s.fonts.current = move face
+}
+
+priv fn font_apply(mut window: ui.Window, mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(next) = std.mem.replace(mut s.fonts.pending, .None) else { return }
+    if next.family != s.fonts.current.family && !font_bind(mut window, next.family) {
+        // A failed registration clears the slot. Keep the previous choice live.
+        let _ = font_bind(mut window, s.fonts.current.family)
+        s.fonts.error = "Font unavailable. Enter a family name from Font Book."
+        return
+    }
+    let changed = next != s.fonts.current
+    s.fonts = Fonts { current: move next }
+    if changed && !s.prefs.is_empty() {
+        std.sys.Fs.write_atomic("${s.prefs}.font", std.json.encode(s.fonts.current)) catch {
+            std.sys.IoError { .. } => s.error = "Couldn’t save the message font."
+        }
+    }
+}
+
+priv fn font_options(fonts: Fonts) -> Vec<str> {
+    let names: Vec<str> = ["SF Pro", "SF Mono", "Avenir Next", "Helvetica Neue", "Georgia", "Menlo"]
+    let query = std.text.lower(fonts.query.trim())
+    let options: Vec<str> = []
+    if !names.contains(fonts.current.family) { names.push(fonts.current.family.clone()) }
+    for name in names {
+        if std.text.lower(name).contains(query) { options.push(name.clone()) }
+    }
+    if options.is_empty() { options.push(fonts.query.trim()) }
+    move options
+}
+
+priv fn font_update(mut f: Fonts, move msg: FontMsg) {
+    match move msg {
+        .Show => {
+            f.open = true
+            f.query = ""
+            f.error = ""
+            f.cursor = font_options(f).find_index(|name| name == f.current.family) ?? 0
+        }
+        .Close => { f.open = false; f.query = ""; f.error = "" }
+        .Filter(text) => { f.query = move text; f.cursor = 0; f.error = "" }
+        .Step(down) => {
+            let n = font_options(f).len()
+            f.cursor = if down { (f.cursor + 1) % n } else { (f.cursor + n - 1) % n }
+        }
+        .Hover(i) => f.cursor = i
+        .Pick(name) => f.pending = .Some(Typeface { family: move name, size: f.current.size })
+        .Choose => {
+            let options = font_options(f)
+            if f.cursor < options.len() { f.pending = .Some(Typeface { family: options[f.cursor].clone(), size: f.current.size }) }
+        }
+        .Size(more) => {
+            let size = if more { std.num.min(20u64, f.current.size + 1) } else { std.num.max(12u64, f.current.size - 1) }
+            f.pending = .Some(Typeface { family: f.current.family.clone(), size })
+        }
+        .Reset => f.pending = .Some(Typeface {})
+    }
+}
+
+priv fn font_controls(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let face = s.fonts.current
+    let box = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), hover_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(12.0, 0.0) })
+    let label = type_style(mut v, 13.0, p.text, false)
+    v.row("font", ui.Box { gap: 10.0, h: .Fixed(38.0), align: .Center }) { mut v =>
+        v.text("label", "Message font", type_style(mut v, 12.0, p.muted, true))
+        v.row("choose", ui.Box { w: .Fixed(176.0), h: .Fixed(34.0), align: .Center, style: box }) { mut v =>
+            v.on_click(.Font(.Show))
+            v.describe_label("Message font: ${face.family}")
+            v.text("family", fit_line(mut v, face.family, 13.0, false, 130.0), label)
+            v.space()
+            v.icon("arrow", "chevron.down", ui.Size { w: 11.0, h: 11.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+        }
+        let stepper = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), pad: ui.Insets.xy(3.0, 3.0) })
+        v.row("stepper", ui.Box { w: .Hug, gap: 4.0, style: stepper, align: .Center }) { mut v =>
+            icon_button(mut v, p, "minus", "Smaller text", .Font(.Size(false)))
+            let value = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, .Center), color: .Some(ink(p.text)) })
+            v.text_box("size", "${face.size} pt", .Fixed(38.0), .Hug, value)
+            icon_button(mut v, p, "plus", "Larger text", .Font(.Size(true)))
+        }
+        v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+        let sample = if v.width() < 940.0 { "See you at 11:45." } else { "See you by the river at 11:45." }
+        v.text_box("preview", sample, .Fill, .Hug, message_style(s, mut v, message_size(s), p.text, false))
+        if face != (Typeface {}) { control(mut v, p, "Reset", false, .Font(.Reset)) }
+    }
+    v.rect("separator", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
+}
+
+priv fn font_focus() -> ui.Id { ui.key("window").child("fonts").child("place").child("menu").child("query") }
+
+priv fn font_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let f = s.fonts
+    let options = font_options(f)
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    let box = v.style(ui.Style {
+        overlay: true, blocks_input: true, radius: 12.0, bg: .Some(ink(p.bg)), pad: ui.Insets.all(6.0)
+        border: .Some(ink(p.border)), border_w: 1.0, shadow_blur: 22.0, shadow_dy: 6.0, shadow_alpha: 0.28
+    })
+    let field = v.style(ui.Style { bg: .Some(ink(p.sidebar)), color: .Some(ink(p.text)), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0), caret_ink: .Some(ink(p.accent)) })
+    v.stack("fonts", ui.Box { h: .Fill, style: overlay }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.Font(.Close))
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: 106.0, top: 108.0 } }) { mut v =>
+            v.col("menu", ui.Box { w: .Fixed(342.0), style: box, gap: 3.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .Font(.Close))
+                v.field("query", "Find or enter an installed font", f.query, ui.FieldSpec { h: .Fixed(34.0), style: field }, |move text| .Font(.Filter(move text)))
+                v.on_key(.Down, ui.Mods {}, .Font(.Step(true)))
+                v.on_key(.Up, ui.Mods {}, .Font(.Step(false)))
+                v.on_key(.Enter, ui.Mods {}, .Font(.Choose))
+                for i in 0..options.len() {
+                    let name = options[i]
+                    let row = v.style(ui.Style { bg: .Some(if i == f.cursor { ink(p.selected) } else { ui.Color.clear() }), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
+                    v.row_ix(i, ui.Box { style: row, h: .Fixed(31.0), align: .Center }) { mut v =>
+                        v.on_click(.Font(.Pick(name.clone())))
+                        v.describe_label(name)
+                        v.text("name", fit_line(mut v, name, 13.0, false, 280.0), type_style(mut v, 13.0, p.text, false))
+                        v.space()
+                        if name == f.current.family { v.text("selected", "✓", type_style(mut v, 14.0, p.accent, true)) }
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Move)) { move _e => if i == f.cursor { .Pass } else { .Send(.Font(.Hover(i))) } }
+                }
+                if !f.error.is_empty() { v.text_box("error", f.error, .Fill, .Hug, type_style(mut v, 12.0, p.emphasis ?? p.text, false)) }
+            }
+        }
+    }
+}
