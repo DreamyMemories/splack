@@ -52,7 +52,7 @@ def contrast(a, b):
     return (high + 0.05) / (low + 0.05)
 
 
-def v1(source, mode, fallback=None):
+def v1(source, mode, fallback=None, *, accent="primary"):
     defs, theme = source.get("defs", {}), source["theme"]
 
     def color(value, depth=0):
@@ -66,7 +66,7 @@ def v1(source, mode, fallback=None):
 
     raw = {field: color(theme[key]) for field, key in {
         "bg": "background", "sidebar": "backgroundPanel", "panel": "backgroundElement",
-        "text": "text", "muted": "textMuted", "accent": "primary", "border": "border",
+        "text": "text", "muted": "textMuted", "accent": accent, "border": "border",
         "green": "success"}.items()}
     if raw["bg"][3] == 0:
         # A window has no terminal behind it: borrow a page, then use the theme's own menu tint.
@@ -138,7 +138,10 @@ def main():
         if name in V2:
             modes = {m: v2(source, m) for m in ("dark", "light")}
         else:
-            modes = {m: v1(source, m, v1(orng, m)["bg"] if name == "lucent-orng" else None) for m in ("dark", "light")}
+            # Catppuccin's Mauve is the secondary colour in OpenCode's palettes.
+            accent = "secondary" if name.startswith("catppuccin") else "primary"
+            modes = {m: v1(source, m, v1(orng, m)["bg"] if name == "lucent-orng" else None,
+                           accent=accent) for m in ("dark", "light")}
         title = NAMES.get(name, name.replace("-", " ").title())
         dark = {m: luminance(p["text"][:3]) > luminance(p["bg"][:3]) for m, p in modes.items()}
         if modes["dark"]["bg"] == modes["light"]["bg"] and dark["dark"] == dark["light"]:

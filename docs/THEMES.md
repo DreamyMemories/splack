@@ -28,6 +28,9 @@ Macchiato, Night Owl), because OpenCode defines the same page color for both.
 
 Some values differ from the source:
 
+- The four Catppuccin flavours use [Mauve](https://catppuccin.com/palette/) (`secondary`) for
+  buttons, links, carets and selection tints. Mocha uses `#cba6f7`, Macchiato `#c6a0f6`,
+  Frappé `#ca9ee6` and Latte `#8839ef`.
 - `selected` is computed: the strongest accent tint, up to 28%, on which `text` keeps 4.5:1
   contrast. Solarized Light gets white, the best its text color allows (4.45:1).
 - Translucent colors are flattened onto `bg`.
