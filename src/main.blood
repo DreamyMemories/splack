@@ -91,6 +91,7 @@ priv struct State {
     vim_view: VimView = VimView {}
     account_menu: bool = false
     switching: bool = false
+    quick: SwitchResults = SwitchResults {}
     cursor: u64 = 0
     /// How far the switcher's results are scrolled.
     switch_scroll: f32 = 0.0
@@ -252,6 +253,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.paused = false
         s.active = 0
         s.switching = false
+        s.quick = SwitchResults {}
         s.filter = ""
         s.rooms = move reply.rooms
         if !s.destination.is_empty() {
@@ -288,24 +290,6 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         }
     }
     thread_sync(mut s)
-}
-
-priv fn matches(s: State) -> Vec<u64> {
-    let query = std.text.ascii_lower_str(s.filter.trim())
-    let result: Vec<u64> = []
-    let labels: Vec<str> = []
-    for i in 0..s.rooms.len() {
-        let room = s.rooms[i]
-        let prefix = if room.dm { "@" } else { "#" }
-        if query.is_empty() || query == "#" || query == "@" {
-            if query.is_empty() || prefix == query { result.push(i) }
-        } else { labels.push("$prefix${room.name}") }
-    }
-    if !labels.is_empty() {
-        let matcher = fuzzy.Matcher.new(.Insensitive)
-        for hit in matcher.rank_lines(query, labels, 0, .Fuzzy) { result.push(hit.index) }
-    }
-    move result
 }
 
 priv fn jump_to_message(mut s: State, move post: Post) {
@@ -369,6 +353,7 @@ priv fn open_room(mut s: State, i: u64) {
 
 priv fn update(mut s: State, move msg: Msg) {
     let id = current(s)
+    let switching = s.switching
     let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_))
     if !passive && !(msg is .Vim(_)) && !(msg is .Timeline(_)) && !s.vim.key.is_empty() { s.vim = Vim {} }
     // What was sent is the newest message, so Escape should not go back to an older one.
@@ -388,7 +373,11 @@ priv fn update(mut s: State, move msg: Msg) {
         .ThreadMore(i) => actions_thread(mut s, i)
         .Actions(action) => actions_update(mut s, move action)
         .Thread(action) => { s.settings = false; thread_update(mut s, move action) }
-        .Search(action) => search_update(mut s, move action)
+        .Search(action) => {
+            let carry = switching && action is .Open
+            search_update(mut s, move action)
+            if carry { search_update(mut s, .Edit(std.mem.take(mut s.filter))) }
+        }
         .ReactTo(i) => {
             let target = ""
             if s.history.get_view(id) is .Some(posts) && i < posts.len() {
@@ -437,9 +426,15 @@ priv fn update(mut s: State, move msg: Msg) {
             s.profile = .None
             s.found = .None
         }
-        .Switch => { s.search.open = false; s.switching = !s.switching; s.settings = false; if emoji_open(s) { emoji_close(mut s) }; s.filter = ""; s.cursor = 0; s.switch_scroll = 0.0 }
+        .Switch => {
+            s.search.open = false
+            s.switching = !s.switching
+            s.settings = false
+            if emoji_open(s) { emoji_close(mut s) }
+            switch_filter(mut s, "")
+        }
         .Step(down) => {
-            let n = matches(s).len()
+            let n = s.quick.rooms.len()
             if n > 0 {
                 s.cursor = if down { (s.cursor + 1) % n } else { (s.cursor + n - 1) % n }
                 // Scroll only when the highlight would leave the list.
@@ -448,9 +443,9 @@ priv fn update(mut s: State, move msg: Msg) {
                 s.switch_scroll = std.num.clamp(y, 0.0f32, switch_most(n))
             }
         }
-        .SwitchHover(i) => if i < matches(s).len() { s.cursor = i }
+        .SwitchHover(i) => if i < s.quick.rooms.len() { s.cursor = i }
         .SwitchScroll { dy, y } => {
-            let n = matches(s).len()
+            let n = s.quick.rooms.len()
             if n > 0 && std.f32.is_finite(dy) {
                 s.switch_scroll = std.num.clamp(s.switch_scroll + dy, 0.0f32, switch_most(n))
                 // The row that is now under the pointer, so Return never opens one out of sight.
@@ -459,8 +454,7 @@ priv fn update(mut s: State, move msg: Msg) {
             }
         }
         .Choose => {
-            let results = matches(s)
-            if s.cursor < results.len() { open_room(mut s, results[s.cursor]) }
+            if s.cursor < s.quick.rooms.len() { let i = s.quick.rooms[s.cursor]; switch_choose(mut s, i) }
         }
         .Settings => {
             let closing = s.settings || setup_visible(s)
@@ -513,13 +507,13 @@ priv fn update(mut s: State, move msg: Msg) {
                 }
             }
         }
-        .Filter(text) => { s.filter = move text; s.cursor = 0; s.switch_scroll = 0.0 }
+        .Filter(text) => switch_filter(mut s, move text)
         .Edit(text) => if !id.is_empty() {
             compose_forget(mut s, id)
             if text.is_empty() { let _ = s.drafts.remove(id) }
             else { s.drafts.insert(id, move text) }
         }
-        .Open(i) => open_room(mut s, i)
+        .Open(i) => switch_choose(mut s, i)
         .Refresh => {
             if s.live && s.pending.is_empty() {
                 if !s.context.is_empty() { leave_context(mut s); s.found = .None; timeline_update(mut s, .Latest) }
@@ -544,6 +538,7 @@ priv fn update(mut s: State, move msg: Msg) {
             }
         }
     }
+    if switching && !s.switching { s.quick = SwitchResults {} }
 }
 
 priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -847,7 +842,7 @@ priv fn fit_line(mut v: ui.View<Msg>, text: str, size: f32, bold: bool, width: f
 }
 
 priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let results = matches(s)
+    let results = s.quick.rooms
     let scroll = std.num.min(s.switch_scroll, switch_most(results.len()))
     let first = (scroll / SWITCH_ROW).to_u64()
     let end = std.num.min(results.len(), first + (SWITCH_VIEW / SWITCH_ROW).to_u64() + 1)
@@ -861,7 +856,7 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
         border: .Some(ink(p.border)), border_w: 1.0, shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.32
         pad: ui.Insets.all(10.0)
     })
-    let field = v.style(ui.Style { bg: .Some(ink(p.bg)), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)), font: ui.Font.sized(18.0, ui.FACE_REGULAR) })
+    let field = v.style(ui.Style { bg: .Some(ink(p.bg)), color: .Some(ink(if s.filter.is_empty() { p.soft } else { p.label })), caret_ink: .Some(ink(p.accent)), font: ui.Font.sized(18.0, ui.FACE_REGULAR) })
     let line = v.style(ui.Style { bg: .Some(ink(p.border)) })
     v.stack("switcher", ui.Box { style: dim, h: .Fill }) { mut v =>
         v.rect("backdrop", ui.Box.fill())
@@ -871,9 +866,10 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, .Close)
                 v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Close)
+                v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(.Open))
                 v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(42.0) }) { mut v =>
                     v.spacer("left", .Fixed(4.0), .Fixed(1.0))
-                    v.field("filter", "Search channels and people", s.filter, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move text| .Filter(move text))
+                    v.field("filter", "Search conversations and messages", s.filter, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move text| .Filter(move text))
                     v.on_key(.Down, ui.Mods {}, .Step(true))
                     v.on_key(.Up, ui.Mods {}, .Step(false))
                     v.on_key(.Enter, ui.Mods {}, .Choose)
@@ -893,13 +889,19 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
                                 v.on_click(.Open(i))
                                 v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
                                     if room.group { v.icon("group", "person.2", ui.Size { w: 20.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(p.accent)) }) }
-                                    else { v.text("mark", if room.dm { "@" } else { "#" }, mark) }
+                                    else { v.text_box("mark", if room.dm { "@" } else { "#" }, .Hug, .Hug, mark) }
                                 }
                                 let kind = room_kind(room, s.host)
                                 let width = SWITCH_LINE - v.measure_text(kind, ui.Font.sized(12.0, ui.FACE_REGULAR)) - 1.0
-                                v.text("name", fit_line(mut v, room.name, 15.0, false, width), label)
+                                if s.quick.messages.get_view(i) is .Some(hit) {
+                                    v.col("match", ui.Box { w: .Fixed(width), gap: 1.0, justify: .Center }) { mut v =>
+                                        v.text_box("name", fit_line(mut v, room.name, 14.0, true, width), .Hug, .Hug, type_style(mut v, 14.0, p.label, true))
+                                        let excerpt = if hit.found.is_empty() { "${hit.post.author}: ${hit.after}" } else { "${hit.before}${hit.found}${hit.after}" }
+                                        v.text_box("excerpt", fit_line(mut v, excerpt, 12.0, false, width), .Hug, .Hug, if j == s.cursor { type_style(mut v, 12.0, p.label, false) } else { muted })
+                                    }
+                                } else { v.text("name", fit_line(mut v, room.name, 15.0, false, width), label) }
                                 v.space()
-                                v.text("type", kind, muted)
+                                v.text("type", kind, if j == s.cursor { type_style(mut v, 12.0, p.label, false) } else { muted })
                             }
                             v.on_input_masked(ui.InputMask.of(.Move)) { move _event => if j == s.cursor { .Pass } else { .Send(.SwitchHover(j)) } }
                         }
@@ -916,6 +918,10 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.row("help", ui.Box { align: .Center, h: .Fixed(22.0), gap: 12.0 }) { mut v =>
                     v.spacer("left", .Fixed(1.0), .Fixed(1.0))
                     v.text("count", if results.is_empty() { "0 results" } else { "${s.cursor + 1} of ${results.len()}" }, muted)
+                    v.space()
+                    v.text("messages", "Search messages  ⌘F", muted)
+                    v.on_click(.Search(.Open))
+                    v.spacer("right", .Fixed(1.0), .Fixed(1.0))
                 }
             }
         }
@@ -1097,7 +1103,7 @@ pub fn main() -> u8 {
             }
             if args.contains("--inbox") { thread_update(mut state, .Inbox) }
             if args.contains("--light") { state.theme = 3 }
-            if args.contains("--switch") { update(mut state, .Switch); update(mut state, .Filter("Maya")) }
+            if args.contains("--switch") { update(mut state, .Switch) }
             if args.contains("--settings") { update(mut state, .Settings) }
             if args.contains("--shortcuts") { update(mut state, .Shortcuts(true)) }
             if args.contains("--vim") { state.layout.vim = true }
