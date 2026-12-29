@@ -1,0 +1,204 @@
+namespace splack
+
+priv const ROSTER_ME: str = "11112222333344445555666677778888"
+
+/// `queue_live`, with a list that may be refreshed right away.
+priv fn roster_live() -> State {
+    let s = queue_live()
+    s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
+    move s
+}
+
+priv fn roster_reply(ids: Vec<str>) -> Reply {
+    let rooms: Vec<Room> = []
+    for id in ids { rooms.push(Room { id: id.clone(), name: "new $id" }) }
+    Reply { account: ROSTER_ME, rooms: move rooms }
+}
+
+priv fn roster_ids(s: State) -> str {
+    let ids: Vec<str> = []
+    for room in s.rooms { ids.push(room.id.clone()) }
+    std.text.join(ids, " ")
+}
+
+priv fn roster_count(s: State) -> u64 {
+    let n: u64 = 0
+    for r in s.work { if r.verb == "roster" { n += 1 } }
+    n
+}
+
+test "a refreshed list adds, renames and removes rooms around the open one and unsent work" {
+    let s = roster_live()
+    for id in ["C4", "C5", "C6", "C7"] { s.rooms.push(Room { id: id.clone(), name: id.clone() }) }
+    s.active = 1
+    s.drafts.insert("C2", "unsent")
+    s.drafts.insert("C3", "also unsent")
+    s.failures.insert("C4", SendFailure { room: "C4", reply: false, reason: "offline" })
+    s.threads.drafts.insert("C5/9", "reply")
+    s.error = "earlier problem"
+    for id in ["C6", "C2"] { s.history.insert(id.clone(), [queue_post("1", id)]) }
+    let _ = thread_add(mut s, Thread { id: "1", room: "C6", root: queue_post("1", "gone") })
+    let at = thread_add(mut s, Thread { id: "1", room: "C2", root: queue_post("1", "open"), loaded: true })
+    s.threads.selected = .Some(at)
+    let generation = s.generation
+    queue_do(mut s, .Sync(3))
+    assert roster_count(s) == 1 && queue_serial(s, "history", "C2") != 0
+    let reply = roster_reply(["C9", "C1", "C9"])
+    reply.people = [Person { id: "U9", name: "Zoe" }]
+    s.error = "earlier problem"
+    queue_answer(mut s, "roster", "", move reply)
+    // C2 is open; C3, C4 and C5 hold unsent text or a failure. C6 and C7 are gone.
+    assert roster_ids(s) == "C9 C1 C2 C3 C4 C5" && s.rooms[1].name == "new C1"
+    assert current(s) == "C2" && s.generation == generation && s.error == "earlier problem"
+    assert s.drafts.lookup("C2") == .Some("unsent") && s.threads.drafts.len() == 1 && s.failures.len() == 1
+    assert !s.history.contains("C6") && s.history.contains("C2") && s.mentions.people[0].id == "U9"
+    assert s.threads.items.len() == 1 && s.threads.selected == .Some(0) && s.threads.items[0].room == "C2"
+    assert queue_serial(s, "history", "C2") != 0
+}
+
+test "a partial, empty or foreign list never removes a room or its name" {
+    let s = roster_live()
+    s.rooms[1] = Room { id: "C2", name: "Ana", dm: true, user: "U1", unread: true }
+    queue_do(mut s, .Refresh)
+    let reply = roster_reply(["C8", "C3"])
+    reply.rooms.push(Room { id: "C2", name: "U1", dm: true, user: "U1" })
+    reply.error = "rate limited by Slack (users.conversations); retry after 30s"
+    queue_answer(mut s, "roster", "", move reply)
+    assert roster_ids(s) == "C1 C2 C3 C8" && s.rooms[1].name == "Ana" && s.rooms[1].unread && s.error.is_empty()
+    assert s.rosters.get_cloned("slack") == .Some(RosterClock { hold: ROSTER_HOLD_FAILED, due: ROSTER_DUE_FAILED })
+    // A complete list can still lack a person's name.
+    s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
+    queue_do(mut s, .Refresh)
+    let unnamed = roster_reply(["C1"])
+    unnamed.rooms.push(Room { id: "C2", name: "U1", dm: true, user: "U1" })
+    queue_answer(mut s, "roster", "", move unnamed)
+    assert roster_ids(s) == "C1 C2" && s.rooms[1].name == "Ana"
+    for reply in [Reply { account: ROSTER_ME }, Reply { error: "offline" }, Reply { rooms: [Room { id: "X", name: "x" }] }] {
+        s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
+        queue_do(mut s, .Refresh)
+        queue_answer(mut s, "roster", "", reply.clone())
+        assert roster_ids(s) == "C1 C2" && s.error.is_empty()
+        assert s.rosters.get_cloned("slack") == .Some(RosterClock { hold: ROSTER_HOLD_FAILED, due: ROSTER_DUE_FAILED })
+    }
+    s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
+    queue_do(mut s, .Refresh)
+    let other = roster_reply(["C1", "X"])
+    other.account = "88887777666655554444333322221111"
+    queue_answer(mut s, "roster", "", move other)
+    assert roster_ids(s) == "C1 C2" && s.error.contains("account")
+    s.work = []
+    for _ in 0..200u64 { queue_do(mut s, .Sync(3)); queue_do(mut s, .Refresh) }
+    assert roster_count(s) == 0
+}
+
+test "the list is asked for slowly, once at a time, and never sooner by switching accounts" {
+    let s = roster_live()
+    roster_wait(mut s, true)
+    let asked: u64 = 0
+    for _ in 0..60u64 {
+        queue_do(mut s, .Sync(3))
+        asked += roster_count(s)
+        s.work = []
+    }
+    assert asked == 4
+    // A slow answer is waited for, however often someone refreshes.
+    s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
+    for _ in 0..200u64 { queue_do(mut s, .Refresh); queue_do(mut s, .Sync(3)) }
+    assert roster_count(s) == 1
+    queue_answer(mut s, "roster", "", Reply { error: "rate limited" })
+    s.work = []
+    for _ in 0..14u64 { queue_do(mut s, .Sync(3)); queue_do(mut s, .Refresh) }
+    assert roster_count(s) == 0
+    queue_do(mut s, .Sync(3))
+    queue_do(mut s, .Refresh)
+    assert roster_count(s) == 1
+    let late = queue_serial(s, "roster", "")
+    // Switching drops the request, and its late answer.
+    switch_provider(mut s, "google")
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account: ROSTER_ME, rooms: [Room { id: "G1", name: "space" }] })
+    receive(mut s, late, roster_reply(["X"]))
+    assert roster_ids(s) == "G1" && s.rosters.get_cloned("google") == .Some(RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE })
+    queue_do(mut s, .Provider("slack"))
+    queue_do(mut s, .Refresh)
+    assert roster_ids(s) == "C1 C2 C3" && roster_count(s) == 0
+}
+
+test "a list that arrives under a menu, drag, dialog or the switcher waits for it to close" {
+    for kind in 0..6u64 {
+        let s = roster_live()
+        s.history.insert("C1", [queue_post("1", "hello")])
+        queue_do(mut s, .Sync(3))
+        match kind {
+            0 => update(mut s, .Switch)
+            1 => update(mut s, .Nav(.Menu { room: "C2", view: 400.0 }))
+            2 => update(mut s, .Nav(.Press { room: "C2", top: 40.0, view: 400.0 }))
+            3 => update(mut s, .More(0))
+            4 => update(mut s, .Settings)
+            _ => update(mut s, .AccountMenu)
+        }
+        queue_answer(mut s, "roster", "", roster_reply(["C3", "C2", "C1"]))
+        assert roster_ids(s) == "C1 C2 C3" && s.roster.is_some() && !roster_apply(mut s)
+        // Nothing more is asked for while an answer waits.
+        s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
+        for _ in 0..3u64 { queue_do(mut s, .Sync(3)) }
+        assert roster_count(s) == 0
+        match kind {
+            // The row chosen in the switcher is still the one that was shown.
+            0 => update(mut s, .Open(1))
+            1 => update(mut s, .Nav(.CloseMenu))
+            2 => update(mut s, .Nav(.Cancel))
+            3 => update(mut s, .Actions(.Close))
+            4 => update(mut s, .Close)
+            _ => update(mut s, .AccountMenu)
+        }
+        capture_request(mut s)
+        assert roster_apply(mut s) && roster_ids(s) == "C3 C2 C1" && !roster_apply(mut s)
+        assert current(s) == (if kind == 0 { "C2" } else { "C1" })
+    }
+}
+
+test "a refreshed list keeps the scrolled rows in place and rebuilds them for the new order" {
+    let s = nav_many(60)
+    s.account = ROSTER_ME
+    s.nav.prefs.pins = ["C40", "C41"]
+    room_nav_update(mut s, .Scroll { dy: 0.0, view: 400.0 })
+    room_nav_update(mut s, .Scroll { dy: 800.0, view: 400.0 })
+    let room = "C30"
+    let .Some(old) = nav_find(s, room) else { assert false; return }
+    // Line up on the first row in view.
+    s.nav.offset = s.nav.tops[s.nav.spots[old]]
+    let reply = Reply { account: ROSTER_ME }
+    for i in 0..5u64 { reply.rooms.push(Room { id: "N$i", name: "new" }) }
+    for r in s.rooms { if r.id != "C31" { reply.rooms.push(r.clone()) } }
+    s.roster = .Some(move reply)
+    assert roster_apply(mut s)
+    let .Some(now) = nav_find(s, room) else { assert false; return }
+    assert now == old + 5 && current(s) == "C0" && s.nav.view == 400.0
+    assert s.nav.offset == s.nav.tops[s.nav.spots[now]] && s.nav.prefs.pins == ["C40", "C41"]
+    assert nav_order(s, .Pinned) == "C40 C41" && nav_settled(s, 400.0)
+}
+
+test "Google rooms read here stay read until something newer is posted" {
+    let s = queue_live()
+    s.host = "google"
+    s.rooms = [Room { id: "A", name: "a" }, Room { id: "B", name: "b", unread: true, active: "2026-01-02T09:00:00.000" }, Room { id: "C", name: "c" }]
+    queue_do(mut s, .Open(1))
+    assert !s.rooms[1].unread
+    // A message seen after the last list, then another room.
+    queue_answer(mut s, "history", "B", Reply { messages: [queue_post("1", "x")], active: "2026-01-02T09:05:00.000" })
+    queue_do(mut s, .Open(0))
+    for (active, unread) in [("2026-01-02T09:05:00.000", false), ("2026-01-02T09:05:00.001", true)] {
+        s.roster = .Some(Reply { account: ROSTER_ME, rooms: [
+            Room { id: "A", name: "a", unread: true, active: active.clone() }, Room { id: "B", name: "b", unread: true, active: active.clone() }
+            Room { id: "C", name: "Direct message", dm: true, unread: true, active: active.clone() }
+        ] })
+        assert roster_apply(mut s)
+        assert !s.rooms[0].unread && s.rooms[1].unread == unread && s.rooms[2].unread && s.rooms[2].name == "c"
+    }
+    // A late page for a room no longer open does not count as read.
+    queue_do(mut s, .Open(2))
+    queue_do(mut s, .Open(0))
+    queue_answer(mut s, "history", "C", Reply { active: "2026-01-03T00:00:00.000" })
+    assert s.rooms[2].seen == "2026-01-02T09:05:00.001"
+}

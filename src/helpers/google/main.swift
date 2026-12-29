@@ -17,6 +17,8 @@ enum Limit {
     static let memberLookups = 200  // unnamed conversations per run
     static let staleLookups = 10  // refreshes per run, so a cached list stays fast
     static let unreadLookups = 100  // most recently active conversations per run
+    static let refreshMemberLookups = 10  // the same for `list --refresh`, which runs often
+    static let refreshUnreadLookups = 30
     static let reactionLookups = 10  // per run; Google allows 15 reads a second in one space
     static let concurrentLookups = 16
     static let memberPages = 3
@@ -46,6 +48,7 @@ struct Room: Encodable, Sendable {
     var group: Bool  // a direct message with several people
     var user: String  // the other person in a one-to-one message, or empty
     var unread: Bool
+    var active: String?  // when something was last posted, comparable as text
 }
 
 struct Reaction: Encodable, Sendable {
@@ -84,6 +87,7 @@ struct Output: Encodable, Sendable {
     var account: String?
     var needsApproval: Bool?
     var accountChanged: Bool?
+    var active: String?  // only from `history`: when the newest message was posted, as in Room
 }
 
 // MARK: - Errors
@@ -839,7 +843,8 @@ func accountKey(_ me: String) -> String? {
     return SHA256.hash(data: Data(me.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
 }
 
-func list(me: String, unread: Bool = true, client: Client, cache: inout Cache) async -> Output {
+/// `refresh` is for an app that already shows the list: fewer lookups, those with new activity first.
+func list(me: String, unread: Bool = true, refresh: Bool = false, client: Client, cache: inout Cache) async -> Output {
     var output = Output(account: accountKey(me))
     var spaces: [Space] = []
     var token = ""
@@ -861,8 +866,9 @@ func list(me: String, unread: Bool = true, client: Client, cache: inout Cache) a
     spaces = Array(spaces.filter { isSpace($0.name) }.prefix(Limit.rooms))
 
     // Independent lookups, so run them side by side.
-    let nameless = roomsToName(spaces, cache: cache)
-    let active = unread ? roomsToCheck(spaces, cache: cache) : []
+    let nameless = roomsToName(spaces, cache: cache, limit: refresh ? Limit.refreshMemberLookups : Limit.memberLookups)
+    let active = unread
+        ? roomsToCheck(spaces, cache: cache, limit: refresh ? Limit.refreshUnreadLookups : Limit.unreadLookups) : []
     let known = cache.unread
     async let named = fanOut(nameless) { try await members(of: $0, pages: 1, client: client) }
     async let checked = fanOut(active) { try await checkUnread($0, known: known[$0.name], me: me, client: client) }
@@ -882,7 +888,8 @@ func list(me: String, unread: Bool = true, client: Client, cache: inout Cache) a
         return Room(
             id: space.name, name: clean(name, limit: Limit.nameCharacters), dm: direct || group, group: group,
             user: direct ? cache.rooms[space.name]?.user ?? "" : "",
-            unread: unread && cache.unread[space.name]?.unread ?? false)
+            unread: unread && cache.unread[space.name]?.unread ?? false,
+            active: firstNonEmpty(space.lastActiveTime).map(sortable))
     }
     output.rooms.sort { left, right in
         if left.dm != right.dm { return !left.dm }
@@ -893,11 +900,11 @@ func list(me: String, unread: Bool = true, client: Client, cache: inout Cache) a
 }
 
 /// Google does not name direct messages, so name them after their members and remember the result.
-func roomsToName(_ spaces: [Space], cache: Cache) -> [String] {
+func roomsToName(_ spaces: [Space], cache: Cache, limit: Int) -> [String] {
     let unnamed = spaces
         .filter { $0.spaceType == "DIRECT_MESSAGE" || $0.spaceType != "SPACE" && firstNonEmpty($0.displayName) == nil }
         .sorted { ($0.lastActiveTime ?? "") > ($1.lastActiveTime ?? "") }
-    let missing = unnamed.filter { cache.rooms[$0.name] == nil }.prefix(Limit.memberLookups)
+    let missing = unnamed.filter { cache.rooms[$0.name] == nil }.prefix(limit)
     let stale = unnamed.filter { space in
         cache.rooms[space.name].map { abs($0.at.timeIntervalSinceNow) > Limit.nameLifetime } ?? false
     }.prefix(Limit.staleLookups)
@@ -905,13 +912,19 @@ func roomsToName(_ spaces: [Space], cache: Cache) -> [String] {
 }
 
 /// A conversation needs a request only when something happened since it was last found read.
-func roomsToCheck(_ spaces: [Space], cache: Cache) -> [Space] {
-    let changed = spaces.filter { space in
-        guard let active = firstNonEmpty(space.lastActiveTime).map(sortable) else { return false }
-        guard let known = cache.unread[space.name] else { return true }
-        return known.unread || known.active != active && known.read < active
+/// New activity goes first, so conversations that stay unread cannot use up the limit.
+func roomsToCheck(_ spaces: [Space], cache: Cache, limit: Int) -> [Space] {
+    let changed = spaces.compactMap { space -> (space: Space, active: String, fresh: Bool)? in
+        guard let active = firstNonEmpty(space.lastActiveTime).map(sortable) else { return nil }
+        guard let known = cache.unread[space.name] else { return (space, active, true) }
+        let fresh = known.active != active
+        guard known.unread || fresh && known.read < active else { return nil }
+        return (space, active, fresh)
     }
-    return Array(changed.sorted { ($0.lastActiveTime ?? "") > ($1.lastActiveTime ?? "") }.prefix(Limit.unreadLookups))
+    return changed.sorted { left, right in
+        if left.fresh != right.fresh { return left.fresh }
+        return left.active > right.active
+    }.prefix(limit).map(\.space)
 }
 
 /// Activity after the read position is not enough: it may be your own message, or a reply in some thread.
@@ -999,6 +1012,7 @@ func history(room: String, me: String, client: Client, cache: inout Cache) async
                 if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
                 if message.threadReply != true { newestFirst.append(message) }
             }
+            if output.active == nil { output.active = firstNonEmpty(page.messages?.first?.createTime).map(sortable) }
             token = page.nextPageToken ?? ""
             if token.isEmpty || newestFirst.count >= Limit.messages { break }
         }
@@ -1852,7 +1866,7 @@ func parseEmoji(_ text: String) -> Emoji? {
 enum Command {
     case login
     case logout
-    case list
+    case list(refresh: Bool)
     case history(String)
     case replies(String, thread: String)
     // `mentions` is nil without the option, which leaves "@Full Name" to be resolved.
@@ -1866,7 +1880,7 @@ enum Command {
     case download(String)
 
     private static let usage = """
-        usage: google login | logout | list | history ROOM | replies ROOM THREAD | \
+        usage: google login | logout | list [--refresh] | history ROOM | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
         upload ROOM [THREAD] | download FILE_ID
         """
@@ -1919,7 +1933,8 @@ enum Command {
         switch (arguments.first, arguments.count) {
         case ("login", 1): self = .login
         case ("logout", 1): self = .logout
-        case ("list", 1): self = .list
+        case ("list", 1): self = .list(refresh: false)
+        case ("list", 2) where arguments[1] == "--refresh": self = .list(refresh: true)
         case ("history", 2): self = .history(try room())
         case ("send", 2), ("send", 3): self = .send(try room(), mentions: try mentions(at: 2))
         case ("replies", 3): self = .replies(try room(), thread: try thread())
@@ -2028,8 +2043,8 @@ func perform(
     switch command {
     case .login, .logout, .upload, .download:
         break  // handled by run
-    case .list:
-        return await list(me: me, unread: unread, client: client, cache: &cache)
+    case .list(let refresh):
+        return await list(me: me, unread: unread, refresh: refresh, client: client, cache: &cache)
     case .history(let room):
         return await history(room: room, me: me, client: client, cache: &cache)
     case .replies(let room, let thread):

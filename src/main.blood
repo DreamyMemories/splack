@@ -4,6 +4,8 @@ namespace splack
 priv struct Room {
     id: str, name: str, dm: bool = false, group: bool = false
     user: str = "", unread: bool = false
+    /// Comparable Google timestamps for the last activity and the last read in Splack.
+    active: str = "", seen: str = ""
 }
 @derive(std.Json)
 priv struct Reaction { name: str, count: u64, glyph: str = "", mine: bool = false }
@@ -29,6 +31,8 @@ priv struct Reply {
     people: Vec<Person> = []
     hasMore: bool = false
     needsApproval: bool = false
+    accountChanged: bool = false
+    active: str = ""
 }
 priv struct Request {
     helper: str, verb: str, id: str, body: str, argument: str = "", extra: str = ""
@@ -82,6 +86,9 @@ priv struct State {
     background_sync: bool = false
     paused: bool = false
     accounts: Map<str, Account> = Map.new()
+    rosters: Map<str, RosterClock> = Map.new()
+    /// A refreshed list waits for any menu or dialog referring to the old one.
+    roster: Option<Reply> = .None
     live: bool = false
     locked: bool = false
     /// The provider ended this session. Only a new sign-in brings it back.
@@ -258,6 +265,9 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.locked = false
         s.expired = false
         s.account = move reply.account
+        s.roster = .None
+        s.work.retain { r => r.verb != "roster" }
+        roster_wait(mut s, reply.error.is_empty())
         s.history = Map.new()
         s.drafts = Map.new()
         s.failures = Map.new()
@@ -352,7 +362,8 @@ priv fn open_room(mut s: State, i: u64) {
     if emoji_open(s) { emoji_close(mut s) }
     s.paused = false
     s.background_sync = false
-    s.rooms[i].unread = false
+    let latest = s.rooms[i].active.clone()
+    roster_seen(mut s, i, latest)
     s.found = .None
     s.active = i
     s.vim = Vim {}
@@ -404,6 +415,8 @@ priv fn update(mut s: State, move msg: Msg) {
         .Setup(action) => setup_update(mut s, move action)
         .Link(url) => if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { s.url = move url }
         .Sync(generation) => if s.generation == generation {
+            roster_tick(mut s)
+            roster_request(mut s, false)
             if s.live && !s.locked && !s.expired && !setup_visible(s) && !s.settings && !s.switching && !s.paused && s.pending.is_empty() && !id.is_empty() && s.context.is_empty() && !waiting(s, "history", id) && !waiting(s, "earlier", id) {
                 s.pending = "history"
                 s.background_sync = true
@@ -534,6 +547,7 @@ priv fn update(mut s: State, move msg: Msg) {
             if s.live && s.pending.is_empty() {
                 if !s.context.is_empty() { leave_context(mut s); s.found = .None; timeline_update(mut s, .Latest) }
                 s.paused = false
+                roster_request(mut s, true)
                 s.pending = if id.is_empty() { "list" } else { "history" }
             }
         }

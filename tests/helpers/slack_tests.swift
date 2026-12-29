@@ -320,6 +320,20 @@ check(Stub.calls.filter { $0.method == "users.info" }.compactMap { $0.fields["us
 check((object(output)["people"] as? [[String: String]])?.first == ["id": "U2", "name": "Name U2"], "people as JSON")
 check(Set(object(Output()).keys) == ["error", "rooms", "messages"], "optional fields are left out: \(object(Output()).keys)")
 
+// A refresh never pages the directory, and names only a few new people per run.
+check(!isRefused("list", "--refresh") && isRefused("list", "--all"), "refresh option")
+setenv("SLACK_TOKEN", "xoxp-refresh", 1)
+let crowd = (100..<180).map { #"{"id":"D\#($0)","user":"U\#($0)","is_im":true}"# }.joined(separator: ",")
+let crowded: (Stub.Call) -> Stub.Answer? = { $0.method == "users.conversations" ? ok(#"{"ok":true,"channels":[\#(crowd)]}"#) : workspace($0) }
+for round in 1...2 {
+    Stub.answer(crowded)
+    output = await slack("list", "--refresh")
+    let expected = (round == 1 ? ["auth.test"] : []) + ["users.conversations"] + Array(repeating: "users.info", count: Limit.refreshLookups)
+    check(output.error.isEmpty && output.rooms.count == 80 && Stub.methods == expected, "refresh cost: \(Stub.methods)")
+    check(output.rooms.filter { $0.name.hasPrefix("Name ") }.count == round * Limit.refreshLookups, "names add up")
+}
+setenv("SLACK_TOKEN", "xoxp-test", 1)
+
 Stub.answer { $0.method == "users.conversations" ? nil : workspace($0) }
 output = await slack("list")
 check(!output.error.isEmpty && output.people?.isEmpty == false, "known people survive a failed list")
@@ -382,6 +396,15 @@ output = await slack("--account=" + otherKey, "reply", "C1", ts, text: "wrong ac
 check(output.accountChanged == true && !output.error.isEmpty && Stub.calls.isEmpty, "a switched session cannot reply")
 output = await slack("--account=" + otherKey, "history", "C1")
 check(output.accountChanged == true && Stub.calls.isEmpty, "a switched session cannot supply history")
+output = await slack("--account=" + otherKey, "list", "--refresh")
+check(output.accountChanged == true && Stub.calls.isEmpty, "a switched session cannot supply the sidebar")
+Stub.answer { call in
+    if call.method == "users.conversations" { return ok(#"{"ok":true,"channels":[{"id":"D1","user":"UME","is_im":true}]}"#) }
+    return ok(#"{"ok":true,"user":{"id":"UME","name":"Sam"}}"#)
+}
+output = await slack("--account=" + expectedKey, "list", "--refresh")
+check(output.account == expectedKey && output.rooms.first?.name.hasSuffix(" (you)") == true, "identify the signed-in person's direct message")
+Stub.answer { _ in ok() }
 for bad in ["", "a", String(repeating: "g", count: 32), expectedKey + "x"] {
     output = await slack("--account=" + bad, "send", "C1", text: "malformed")
     check(output.accountChanged == true && Stub.calls.isEmpty, "malformed account key")

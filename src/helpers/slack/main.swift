@@ -22,6 +22,7 @@ enum Limit {
     static let directoryThreshold = 40  // above this, page users.list first
     static let directoryPages = 5
     static let userLookups = 60
+    static let refreshLookups = 10  // `list --refresh` runs often, so it only names a few new people
     static let concurrentLookups = 10
     static let editCharacters = 4_000
     static let mentions = 50
@@ -621,9 +622,9 @@ struct Names: Sendable {
 }
 
 /// Best effort: unresolved users are simply absent from `byID`. An expired name beats none.
-func resolveNames(_ ids: Set<String>, client: Client, cache: inout Cache, maxAge: TimeInterval) async -> Names {
+func resolveNames(_ ids: Set<String>, client: Client, cache: inout Cache, maxAge: TimeInterval, refresh: Bool = false) async -> Names {
     var missing = ids.filter { cache.name($0, maxAge: maxAge) == nil }
-    let error = missing.isEmpty ? nil : await fetchNames(&missing, client: client, cache: &cache)
+    let error = missing.isEmpty ? nil : await fetchNames(&missing, client: client, cache: &cache, refresh: refresh)
     var names = Names(error: error)
     for id in ids {
         if let text = cache.people.names[id]?.text, !text.isEmpty { names.byID[id] = text }
@@ -631,8 +632,8 @@ func resolveNames(_ ids: Set<String>, client: Client, cache: inout Cache, maxAge
     return names
 }
 
-private func fetchNames(_ missing: inout Set<String>, client: Client, cache: inout Cache) async -> SlackError? {
-    if missing.count > Limit.directoryThreshold {
+private func fetchNames(_ missing: inout Set<String>, client: Client, cache: inout Cache, refresh: Bool) async -> SlackError? {
+    if !refresh, missing.count > Limit.directoryThreshold {
         var cursor = ""
         for _ in 0..<Limit.directoryPages where !missing.isEmpty {
             do {
@@ -652,7 +653,7 @@ private func fetchNames(_ missing: inout Set<String>, client: Client, cache: ino
 
     // Bounded fan-out: start a few lookups, add one as each finishes, stop on a real failure.
     var failure: SlackError?
-    var queue = missing.sorted().prefix(Limit.userLookups)[...]
+    var queue = missing.sorted().prefix(refresh ? Limit.refreshLookups : Limit.userLookups)[...]
     await withTaskGroup(of: (String, Result<User?, SlackError>).self) { group in
         func startNext() {
             guard let id = queue.popFirst() else { return }
@@ -693,7 +694,8 @@ func accountKey(_ identity: Identity) -> String? {
     return SHA256.hash(data: Data("\(team):\(user)".utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
 }
 
-func list(client: Client, cache: Cache) async -> Output {
+/// `refresh` is for an app that already shows the list: known names are good for a week, few are looked up.
+func list(refresh: Bool = false, client: Client, cache: Cache) async -> Output {
     async let identity = identify(client: client, cached: cache.people.identity)
     var cache = cache
     var output = Output()
@@ -718,7 +720,8 @@ func list(client: Client, cache: Cache) async -> Output {
     conversations = Array(conversations.prefix(Limit.rooms))
 
     let people = Set(conversations.filter { $0.is_im == true }.compactMap(\.user))
-    let names = await resolveNames(people, client: client, cache: &cache, maxAge: Cache.day)
+    let names = await resolveNames(
+        people, client: client, cache: &cache, maxAge: refresh ? 7 * Cache.day : Cache.day, refresh: refresh)
     // The rooms are complete without an account key, so failing to get one is not reported.
     if case .success(let me) = await identity, let key = accountKey(me) {
         output.account = key
@@ -734,7 +737,12 @@ func list(client: Client, cache: Cache) async -> Output {
         let isDirect = conversation.is_im == true
         let name: String
         if isDirect {
-            name = conversation.user.map { names.byID[$0] ?? $0 } ?? conversation.id
+            let person = conversation.user.map { names.byID[$0] ?? $0 } ?? conversation.id
+            if let user = conversation.user, user == cache.people.identity?.user_id {
+                name = clean(person, limit: Limit.nameCharacters - 6) + " (you)"
+            } else {
+                name = person
+            }
         } else {
             let raw = firstNonEmpty(conversation.name) ?? conversation.id
             name = isGroup ? groupName(raw) : raw
@@ -2038,7 +2046,7 @@ enum Command {
     case setup
     case login(String?)
     case logout
-    case list
+    case list(refresh: Bool)
     case emoji
     case history(String, HistoryRange)
     case replies(String, thread: String)
@@ -2050,7 +2058,7 @@ enum Command {
     case huddle(String, browserOnly: Bool)
 
     private static let usage = """
-        usage: slack setup | login [CLIENT_ID] | logout | list | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
+        usage: slack setup | login [CLIENT_ID] | logout | list [--refresh] | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
         """
 
@@ -2064,7 +2072,8 @@ enum Command {
             }
             self = .login(arguments[1])
         case ("logout", 1): self = .logout
-        case ("list", 1): self = .list
+        case ("list", 1): self = .list(refresh: false)
+        case ("list", 2) where arguments[1] == "--refresh": self = .list(refresh: true)
         case ("emoji", 1): self = .emoji
         case ("history", 2), ("history", 3):
             self = .history(try Self.channel(arguments[1]), try Self.range(arguments.dropFirst(2).first))
@@ -2196,8 +2205,8 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
     switch command {
     case .setup, .login, .logout:
         return Output()  // handled by run
-    case .list:
-        return await list(client: client, cache: cache)
+    case .list(let refresh):
+        return await list(refresh: refresh, client: client, cache: cache)
     case .emoji:
         return await listEmoji(client: client, cache: cache)
     case .history(let channel, let range):

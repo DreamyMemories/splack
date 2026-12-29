@@ -17,7 +17,8 @@ struct AccountCommand {
         }
         let key = option.dropFirst(prefix.count)
         guard key.utf8.count == 32, key.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-              input.count >= 2, !["login", "logout", "unlock", "setup", "list"].contains(input[1]) else {
+              input.count >= 2, !["login", "logout", "unlock", "setup"].contains(input[1]),
+              input[1] != "list" || input.dropFirst().elementsEqual(["list", "--refresh"]) else {
             throw Changed()
         }
         account = key.lowercased()

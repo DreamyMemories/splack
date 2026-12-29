@@ -1,0 +1,181 @@
+namespace splack
+
+/// When the conversation list may be asked for again, counted in passes of `.Sync`.
+/// Kept per provider, so switching back and forth never asks sooner.
+@derive(Copy, Eq)
+priv struct RosterClock {
+    /// Passes before ⌘R may ask.
+    hold: u64
+    /// Passes before the list is refreshed by itself.
+    due: u64
+    /// Someone else signed in, so nothing is asked until the list is loaded afresh.
+    stopped: bool = false
+}
+
+// `.Sync` runs every 20 seconds: one and five minutes, or five and thirty after a problem.
+priv const ROSTER_HOLD: u64 = 3
+priv const ROSTER_DUE: u64 = 15
+priv const ROSTER_HOLD_FAILED: u64 = 15
+priv const ROSTER_DUE_FAILED: u64 = 90
+
+/// Start waiting again. A partial list counts as a failure: a quota may be the reason.
+priv fn roster_wait(mut s: State, ok: bool) {
+    s.rosters.insert(s.host.clone(), if ok { RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE } }
+        else { RosterClock { hold: ROSTER_HOLD_FAILED, due: ROSTER_DUE_FAILED } })
+}
+
+priv fn roster_tick(mut s: State) {
+    for host in ["slack", "google"] {
+        let .Some(clock) = s.rosters.get_cloned(host) else { continue }
+        clock.hold -= std.num.min(clock.hold, 1u64)
+        clock.due -= std.num.min(clock.due, 1u64)
+        s.rosters.insert(host.clone(), clock)
+    }
+}
+
+/// Whether something on screen refers to rooms by place, or would move under the pointer.
+priv fn roster_blocked(s: State) -> bool {
+    s.switching || s.search.open || s.settings || setup_visible(s) || s.account_menu || s.nav.drag.is_some() || s.nav.menu.is_some() ||
+        s.actions.stage != .Hidden || emoji_open(s) || s.profile.is_some() || !s.composer.rows.is_empty() || !s.pending.is_empty()
+}
+
+/// Ask for the list again without touching `pending`, so the conversation can load alongside it.
+priv fn roster_request(mut s: State, manual: bool) {
+    if !s.live || s.locked || s.expired || s.account.is_empty() || s.roster.is_some() || !s.pending.is_empty() { return }
+    if changing_account(s) || waiting(s, "roster", "") || s.work.len() >= 8 { return }
+    let .Some(clock) = s.rosters.get_cloned(s.host) else { return }
+    if clock.stopped || (if manual { clock.hold > 0 } else { clock.due > 0 || s.paused || roster_blocked(s) }) { return }
+    // Counted from here as well, in case the request is cancelled.
+    roster_wait(mut s, true)
+    s.serial += 1
+    s.work.push(Request { helper: helper_path(s), account: s.account.clone(), verb: "roster", id: "", body: "", serial: s.serial, background: true })
+}
+
+/// The answer never touches `error`, except when the account itself is no longer the same.
+priv fn roster_receive(mut s: State, move reply: Reply) {
+    roster_wait(mut s, reply.error.is_empty() && !reply.rooms.is_empty() && !reply.account.is_empty())
+    if reply.account.is_empty() { return }
+    if reply.account != s.account {
+        s.rosters.insert(s.host.clone(), RosterClock { hold: 0, due: 0, stopped: true })
+        if s.error.is_empty() { s.error = "Couldn’t confirm the signed-in account. Reopen Splack before trying again." }
+        return
+    }
+    // An empty list is more likely a provider problem than leaving every conversation.
+    if reply.rooms.is_empty() { return }
+    s.roster = .Some(move reply)
+    let _ = roster_apply(mut s)
+}
+
+/// Remember that a room was read here up to `active`. Providers do not know about it.
+priv fn roster_seen(mut s: State, i: u64, active: str) {
+    s.rooms[i].unread = false
+    if active > s.rooms[i].seen { s.rooms[i].seen = active.clone() }
+}
+
+/// The helpers fall back to an ID or a general name when a person's name is missing.
+priv fn roster_unnamed(room: Room) -> bool {
+    room.name.is_empty() || room.name == room.id || (room.dm && (room.name == room.user || room.name == "Direct message" || room.name == "Group chat"))
+}
+
+priv fn roster_merge(old: Room, new: Room, complete: bool) -> Room {
+    let room = new.clone()
+    if roster_unnamed(new) || (!complete && !roster_unnamed(old)) { room.name = old.name.clone() }
+    if room.user.is_empty() && room.dm && !room.group { room.user = old.user.clone() }
+    if room.active.is_empty() { room.active = old.active.clone() }
+    room.seen = old.seen.clone()
+    // The unread state may be what could not be read.
+    if !complete && old.unread { room.unread = true }
+    if !room.seen.is_empty() && room.active <= room.seen { room.unread = false }
+    move room
+}
+
+/// A room that is gone stays while it is open, or holds something unsent.
+priv fn roster_keeps(s: State, id: str) -> bool {
+    if id == current(s) || s.drafts.contains(id) { return true }
+    for r in s.work { if r.id == id { return true } }
+    for key in s.failures.keys_view() { if s.failures.get_view(key) is .Some(item) && item.room == id { return true } }
+    for key in s.threads.drafts.keys_view() { if key.starts_with("$id/") { return true } }
+    if s.actions.kept is .Some(edit) && edit.target.room == id { return true }
+    false
+}
+
+/// Take over a list that has arrived, once nothing on screen depends on the old one.
+/// Returns whether it did. Call it before a frame.
+priv fn roster_apply(mut s: State) -> bool {
+    if s.roster.is_none() || roster_blocked(s) { return false }
+    let .Some(reply) = std.mem.replace(mut s.roster, .None) else { return false }
+    let complete = reply.error.is_empty()
+    let here = current(s)
+    let known: Map<str, u64> = Map.new()
+    for i in 0..s.rooms.len() { known.insert(s.rooms[i].id.clone(), i) }
+    let listed: Map<str, u64> = Map.new()
+    for i in 0..reply.rooms.len() { if !listed.contains(reply.rooms[i].id) { listed.insert(reply.rooms[i].id.clone(), i) } }
+
+    let rooms: Vec<Room> = []
+    let gone: Map<str, bool> = Map.new()
+    if complete {
+        for i in 0..reply.rooms.len() {
+            let room = reply.rooms[i]
+            if listed.get_cloned(room.id) != .Some(i) { continue }
+            rooms.push(if known.get_cloned(room.id) is .Some(at) { roster_merge(s.rooms[at], room, true) } else { room.clone() })
+        }
+        for room in s.rooms {
+            if listed.contains(room.id) { continue }
+            if roster_keeps(s, room.id) { rooms.push(room.clone()) } else { gone.insert(room.id.clone(), true) }
+        }
+    } else {
+        // Part of the list says nothing about the rest, so nothing moves or goes away.
+        for room in s.rooms {
+            rooms.push(if listed.get_cloned(room.id) is .Some(at) { roster_merge(room, reply.rooms[at], false) } else { room.clone() })
+        }
+        for i in 0..reply.rooms.len() {
+            let room = reply.rooms[i]
+            if !known.contains(room.id) && listed.get_cloned(room.id) == .Some(i) { rooms.push(room.clone()) }
+        }
+    }
+
+    // The rows hold places in the old list. Find one to line the new rows up with.
+    let nav = std.mem.replace(mut s.nav, RoomNav {})
+    let anchor: Option<(str, f32)> = .None
+    if nav.offset > 0.0 && nav.built == .Some(nav_stamp(s, nav)) {
+        for r in nav_at(nav, nav.offset)..nav.rows.len() {
+            if nav.rows[r] is .Room(i) && !gone.contains(s.rooms[i].id) { anchor = .Some((s.rooms[i].id.clone(), nav.tops[r] - nav.offset)); break }
+        }
+    }
+    let shown = nav.shown.clone()
+    let offset = nav.offset
+
+    s.rooms = move rooms
+    s.active = nav_find(s, here) ?? 0
+    let latest = s.rooms[s.active].active.clone()
+    roster_seen(mut s, s.active, latest)
+    if !reply.people.is_empty() { s.mentions.people = std.mem.take(mut reply.people) }
+    roster_forget(mut s, gone)
+
+    nav.built = .None
+    nav_build(s, mut nav, "")
+    nav.shown = move shown
+    nav.offset = offset
+    if anchor is .Some((id, above)) && nav_find(s, id) is .Some(i) && nav.spots[i] != NAV_NONE { nav.offset = nav.tops[nav.spots[i]] - above }
+    nav.offset = std.num.clamp(nav.offset, 0.0f32, nav_most(nav, nav.view))
+    s.nav = move nav
+    true
+}
+
+/// Drop what was loaded of rooms that are gone. The open thread is in the open room, which stays.
+priv fn roster_forget(mut s: State, gone: Map<str, bool>) {
+    if gone.is_empty() { return }
+    for id in gone.keys_view() {
+        let _ = s.history.shift_remove(id)
+        let _ = s.more.remove(id)
+    }
+    let items: Vec<Thread> = []
+    let selected: Option<u64> = .None
+    for i in 0..s.threads.items.len() {
+        if gone.contains(s.threads.items[i].room) { continue }
+        if s.threads.selected == .Some(i) { selected = .Some(items.len()) }
+        items.push(s.threads.items[i].clone())
+    }
+    s.threads.items = move items
+    s.threads.selected = selected
+}

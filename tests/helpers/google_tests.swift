@@ -114,6 +114,8 @@ if let key = result.account {
     let request = try AccountCommand(["--account=" + key, "send", "spaces/A", "--mentions="])
     check(request.arguments == ["send", "spaces/A", "--mentions="], "account binding keeps the mention policy")
     try request.check(accountKey(me))
+    let refresh = try AccountCommand(["--account=" + key, "list", "--refresh"])
+    check(refresh.account == key && refresh.arguments == ["list", "--refresh"], "refresh stays tied to the open account")
     for other in ["users/2", "users/", "", "users/me"] {
         do {
             try request.check(accountKey(other))
@@ -185,6 +187,30 @@ Stub.answer(unreadServer)
 result = await list(me: me, unread: false, client: api, cache: &cache)
 check(Stub.calls.count == 1 && !result.rooms.contains(where: \.unread), "no lookups without the permission")
 
+// Refresh: few lookups, and rooms that stay unread never keep new activity waiting
+check((try? Command(["list", "--refresh"])) != nil && (try? Command(["list", "--all"])) == nil, "refresh option")
+do {
+    let old = (0..<150).map { (name: "O\($0)", active: "10:00:00") }, new = (0..<40).map { (name: "W\($0)", active: "09:30:00") }
+    let direct = (0..<25).map { #"{"name":"spaces/D\#($0)","spaceType":"DIRECT_MESSAGE"}"# }
+    var local = Cache(account: me)
+    for room in old {
+        local.unread["spaces/" + room.name] = Cache.Unread(active: "2026-01-02T10:00:00.000", read: "2026-01-02T09:00:00.000", unread: true)
+    }
+    Stub.answer { call in
+        if call.url.path == "/v1/spaces" { return (200, #"{"spaces":["# + ((old + new).map { space($0.name, $0.active) } + direct).joined(separator: ",") + "]}") }
+        if call.url.path.hasSuffix("/spaceReadState") { return (200, #"{"lastReadTime":"2026-01-02T09:00:00Z"}"#) }
+        return (200, "{}")
+    }
+    let output = await list(me: me, refresh: true, client: api, cache: &local)
+    let states = Stub.calls.filter { $0.url.path.hasSuffix("/spaceReadState") }.map(\.url.path)
+    check(states.count == Limit.refreshUnreadLookups && states.allSatisfy { $0.contains("/W") }, "new activity first: \(states.count)")
+    check(Stub.calls.count == 1 + Limit.refreshMemberLookups + 2 * Limit.refreshUnreadLookups, "refresh cost: \(Stub.calls.count)")
+    check(output.error.isEmpty && output.rooms.filter(\.unread).count == old.count, "unchecked rooms keep their state")
+    check(output.rooms.first { $0.id == "spaces/W0" }?.active == "2026-01-02T09:30:00.000", "activity is reported")
+    _ = await list(me: me, refresh: true, client: api, cache: &local)
+    check(new.allSatisfy { local.unread["spaces/" + $0.name] != nil }, "the rest follow next time")
+}
+
 // History: replies are folded into exact counts across pages
 let rich = #","annotations":[{"type":"USER_MENTION","userMention":{"user":{"name":"users/1"}}}],"emojiReactionSummaries":[{"emoji":{"unicode":"👍"},"reactionCount":2},{"emoji":{"unicode":"🥳"},"reactionCount":1},{"emoji":{"customEmoji":{"emojiName":":cat:"}},"reactionCount":3}],"attachment":[{"contentName":"a.pdf"}]"#
 let everyone = #","annotations":[{"userMention":{"user":{"name":"users/all"}}}]"#
@@ -214,7 +240,7 @@ check(first.text == "text 1\n[file: a.pdf]", "attachment text")
 check(Stub.calls[0].query("orderBy") == "createTime DESC" && Stub.calls[0].query("filter") == nil, "history query")
 check(cache.users["users/2"] == "User 2", "sender names are cached")
 let keys = try JSONSerialization.jsonObject(with: encode(result)) as! [String: Any]
-check(Set(keys.keys) == ["error", "rooms", "messages"], "envelope")
+check(Set(keys.keys) == ["error", "rooms", "messages", "active"] && result.active == "2026-01-02T09:05:06.123", "envelope")
 check(Set((keys["messages"] as! [[String: Any]])[0].keys)
     == ["ts", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files"], "message keys")
 
