@@ -2,9 +2,11 @@
 """Generate themes.blood from OpenCode's built-in TUI themes.
 
 usage: python3 -I scripts/gen_themes.py ASSETS_DIR > src/generated/themes.blood
+       python3 -I scripts/gen_themes.py --derive THEMES_BLOOD > NEW_THEMES_BLOOD
 
 ASSETS_DIR is packages/tui/src/theme/assets from an anomalyco/opencode checkout
-at COMMIT. See docs/THEMES.md for the token mapping.
+at COMMIT. See docs/THEMES.md for the token mapping. --derive keeps the colors of
+an already generated file and only recomputes the DERIVED ones, without a checkout.
 """
 import json
 import pathlib
@@ -24,6 +26,9 @@ NAMES = {"opencode": "OpenCode", "opencode-classic": "OpenCode Classic", "github
          "nightowl": "Night Owl", "rosepine": "Rose Pine", "synthwave84": "Synthwave '84",
          "tokyonight": "Tokyo Night", "catppuccin-frappe": "Catppuccin Frappe"}
 FIELDS = ["bg", "sidebar", "panel", "text", "muted", "accent", "border", "green", "selected"]
+# Readable variants for Settings and onboarding; the imported colors above stay as they are.
+DERIVED = ["label", "soft", "link", "ok", "on_accent", "accent_hover"]
+AUTHORS = ["Peach", "Sky", "Pink", "Teal", "Yellow", "Mauve", "Green", "Lavender"]
 
 
 def rgba(value):
@@ -42,14 +47,27 @@ def mix(under, over, amount):
     return tuple(round(u + (o - u) * amount) for u, o in zip(under, over))
 
 
+def linear(c):
+    return c / 255 / 12.92 if c / 255 <= 0.04045 else ((c / 255 + 0.055) / 1.055) ** 2.4
+
+
+def blend(under, over, alpha):
+    """The color the window shows for `over` at `alpha`."""
+    out = (linear(u) + (linear(o) - linear(u)) * alpha for u, o in zip(under, over))
+    return tuple(round(255 * (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055)) for c in out)
+
+
 def luminance(color):
-    r, g, b = (c / 255 / 12.92 if c / 255 <= 0.04045 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in color)
+    r, g, b = map(linear, color)
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
+def ratio(a, b):
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
 def contrast(a, b):
-    low, high = sorted((luminance(a), luminance(b)))
-    return (high + 0.05) / (low + 0.05)
+    return ratio(luminance(a), luminance(b))
 
 
 def v1(source, mode, fallback=None, *, accent="primary"):
@@ -68,6 +86,11 @@ def v1(source, mode, fallback=None, *, accent="primary"):
         "bg": "background", "sidebar": "backgroundPanel", "panel": "backgroundElement",
         "text": "text", "muted": "textMuted", "accent": accent, "border": "border",
         "green": "success"}.items()}
+    if accent == "secondary":
+        raw["emphasis"] = color(theme["markdownStrong"])
+        prefix = theme["secondary"][mode].removesuffix("Mauve")
+        for tone in AUTHORS:
+            raw[tone] = color(prefix + tone)
     if raw["bg"][3] == 0:
         # A window has no terminal behind it: borrow a page, then use the theme's own menu tint.
         raw["bg"] = fallback
@@ -117,19 +140,72 @@ def selected(p):
     return away  # Solarized Light: even white gives its text only 4.45:1.
 
 
+def readable(color, surfaces, end):
+    """`color` itself if it has 4.5:1 on every surface luminance, or the smallest move towards `end` that has."""
+    for percent in range(101):
+        out = mix(color, end, percent / 100)
+        if all(ratio(luminance(out), surface) >= 4.5 for surface in surfaces):
+            return out
+    raise ValueError(f"no readable variant of {color}")
+
+
+def tint(under, over, alpha):
+    """The luminance of a translucent layer, which Blood blends in linear light."""
+    return under + (over - under) * alpha
+
+
+def derive(p):
+    black, white = (0, 0, 0), (255, 255, 255)
+    end = white if luminance(p["text"]) > luminance(p["bg"]) else black
+    # The hovered account row, and the accent pill on it. Alphas match src/settings/welcome.blood.
+    light = {field: luminance(p[field]) for field in FIELDS}
+    row = tint(light["sidebar"], light["selected"], 0.30)
+    pills = [tint(under, light["accent"], 0.08) for under in (light["sidebar"], row)]
+    page = [light["bg"], light["sidebar"], row]
+    p["label"] = readable(p["text"], [*page, light["panel"], light["selected"]], end)
+    p["soft"] = readable(p["muted"], page, end)
+    p["link"] = readable(p["accent"], [*page, *pills], end)
+    p["ok"] = readable(p["green"], page, end)
+    best = max((black, white), key=lambda c: contrast(c, p["accent"]))
+    p["on_accent"] = next(c for c in (p["bg"], p["text"], best) if contrast(c, p["accent"]) >= 4.5)
+    # Hover fades towards the page, unless that would swallow the label.
+    fade = blend(p["bg"], p["accent"], 0.86)
+    away = white if luminance(p["on_accent"]) < luminance(p["accent"]) else black
+    p["accent_hover"] = fade if contrast(p["on_accent"], fade) >= 4.5 else mix(p["accent"], away, 0.14)
+
+
+def generated(path):
+    """The imported colors of a themes.blood file, in list order."""
+    out = {}
+    for name, colors in re.findall(r'Palette \{ name: "([^"]+)", (.*) \}', pathlib.Path(path).read_text()):
+        found = dict(re.findall(r"(\w+): (0x[0-9a-f]{6})\b", colors))
+        out[name] = {f: rgba("#" + found[f][2:])[:3] for f in FIELDS}
+        if emphasis := re.search(r"emphasis: \.Some\(0x([0-9a-f]{6})\)", colors):
+            out[name]["emphasis"] = rgba("#" + emphasis[1])[:3]
+            values = re.search(r"authors: \.Some\(\[([^\]]+)\]\)", colors)[1].split(", ")
+            for tone, value in zip(AUTHORS, values, strict=True):
+                out[name][tone] = rgba("#" + value[2:])[:3]
+    if not out:
+        raise ValueError(f"no palettes in {path}")
+    return out
+
+
 def flatten(raw):
     bg = raw["bg"][:3]
     if raw["bg"][3] != 1:
         raise ValueError("page must be opaque")
     p = {field: mix(bg, c[:3], c[3]) for field, c in raw.items()}
     p["selected"] = selected(p)
+    if "emphasis" in p:
+        # Darken bright pastels just enough for small text on Latte's light surfaces.
+        surfaces = [luminance(p[f]) for f in ("bg", "sidebar", "panel")]
+        p["emphasis"] = readable(p["emphasis"], surfaces, (0, 0, 0))
+        for tone in AUTHORS:
+            p[tone] = readable(p[tone], [luminance(bg)], (0, 0, 0))
     return p
 
 
-def main():
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    root = pathlib.Path(sys.argv[1])
+def imported(root):
     load = lambda name: json.loads((root / f"{name}.json").read_text())
     out = {}
     orng = load("orng")
@@ -151,18 +227,31 @@ def main():
             for mode, raw in modes.items():
                 label = {"dark": "Catppuccin Mocha", "light": "Catppuccin Latte"}[mode] if name == "catppuccin" else f"{title} {mode.title()}"
                 out[label] = flatten(raw)
+    return out
+
+
+def write(out):
+    for p in out.values():
+        derive(p)
     order = FIRST + sorted((n for n in out if n not in FIRST), key=str.lower)
     print("namespace splack\n")
     print("// Generated by scripts/gen_themes.py. Do not edit; see docs/THEMES.md for sources and licenses.")
     print(f"// Source: anomalyco/opencode@{COMMIT}\n")
     print("priv struct Palette {\n    name: str")
     print("\n".join(f"    {field}: u32" for field in FIELDS))
+    print("    // Computed for 4.5:1 text in Settings and onboarding.")
+    print("\n".join(f"    {field}: u32" for field in DERIVED))
+    print("    emphasis: Option<u32> = .None")
+    print("    authors: Option<[u32; 8]> = .None")
     print("}\n")
     print(f"priv const THEME_COUNT: u64 = {len(order)}\n")
     print("/// The theme at `i`; out-of-range indexes give Catppuccin Mocha.")
     print("priv fn palette(i: u64) -> Palette {\n    match i {")
     for i, name in enumerate(order[1:] + order[:1], 1):
-        colors = ", ".join("%s: 0x%02x%02x%02x" % (f, *out[name][f]) for f in FIELDS)
+        colors = ", ".join("%s: 0x%02x%02x%02x" % (f, *out[name][f]) for f in FIELDS + DERIVED)
+        if "emphasis" in out[name]:
+            colors += ", emphasis: .Some(0x%02x%02x%02x)" % out[name]["emphasis"]
+            colors += ", authors: .Some([" + ", ".join("0x%02x%02x%02x" % out[name][c] for c in AUTHORS) + "])"
         print(f'        {i if i < len(order) else "_"} => Palette {{ name: "{name}", {colors} }}')
     print("    }\n}")
     for name in order:
@@ -170,6 +259,15 @@ def main():
         low = [f"{f} {contrast(p['text'], p[f]):.1f}" for f in ("bg", "sidebar", "panel") if contrast(p["text"], p[f]) < 4.5]
         note = f"  text below 4.5 on: {', '.join(low)}" if low else ""
         print(f"{name}: selected {contrast(p['text'], p['selected']):.2f}{note}", file=sys.stderr)
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--derive":
+        write(generated(sys.argv[2]))
+        return
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    write(imported(pathlib.Path(sys.argv[1])))
 
 
 if __name__ == "__main__":

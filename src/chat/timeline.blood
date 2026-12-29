@@ -174,7 +174,7 @@ priv fn timeline_under(heights: Vec<f32>, lo: u64, spot: TimelineSpot, up: f32) 
 // ---- rich text: links, mentions and emoji, also for threads
 
 @derive(Copy, Eq)
-priv enum RichKind { Plain, Mention, Link, Image }
+priv enum RichKind { Plain, Mention, Link, Image, Code }
 
 /// Text of one kind within a line, after `space` points of blank. `target` is the address of a
 /// link, or the name of a workspace emoji that is drawn as a picture.
@@ -214,11 +214,13 @@ priv fn rich_index() -> [u32; 4096] {
     table
 }
 
-priv fn rich_slot(text: str, from: u64, to: u64) -> u64 {
+priv fn text_hash(text: str, from: u64, to: u64) -> u64 {
     let h: u64 = 7
     for i in from..to { h = (h * 131 + text.byte(i).to_u64()) % 1000003 }
-    h % RICH_SLOTS
+    h
 }
+
+priv fn rich_slot(text: str, from: u64, to: u64) -> u64 { text_hash(text, from, to) % RICH_SLOTS }
 
 /// The start of the `EMOJI_DATA` line that has `name`. Same as `emoji_locate`, but quick.
 priv fn rich_locate(name: str) -> Option<u64> {
@@ -301,17 +303,30 @@ priv fn rich_code(text: str) -> Vec<(u64, u64)> {
     move spans
 }
 
-priv fn rich_within(spans: Vec<(u64, u64)>, at: u64) -> bool {
-    for span in spans { if at >= span.0 && at < span.1 { return true } }
-    false
-}
-
 /// Split a word into plain text, emoji, a web address and what follows it, such as a closing
 /// bracket. The word starts at `at` in a text whose code is in `code`.
-priv fn rich_pieces(s: State, mut names: RichNames, word: str, at: u64, code: Vec<(u64, u64)>) -> Vec<RichRun> {
-    if thread_is_mention(word) { return [RichRun { text: word.clone(), kind: .Mention }] }
+priv fn rich_pieces(s: State, mut names: RichNames, word: str, at: u64, code: Vec<(u64, u64)>, first: u64 = 0) -> Vec<RichRun> {
+    // Keep code literal, including emoji names, links and @You inside it.
     let pieces: Vec<RichRun> = []
-    if !word.contains(":") { pieces.push(RichRun { text: word.clone() }); return move pieces }
+    let start: u64 = 0
+    for i in first..code.len() {
+        let span = code[i]
+        if span.1 <= at { continue }
+        if span.0 >= at + word.len() { break }
+        let from = std.num.max(at, span.0) - at
+        let to = std.num.min(at + word.len(), span.1) - at
+        if from > start { rich_word(s, mut names, mut pieces, word[start..from].clone()) }
+        pieces.push(RichRun { text: word[from..to].clone(), kind: .Code })
+        start = to
+    }
+    if start == 0 { rich_word(s, mut names, mut pieces, word) }
+    else if start < word.len() { rich_word(s, mut names, mut pieces, word[start..word.len()].clone()) }
+    move pieces
+}
+
+priv fn rich_word(s: State, mut names: RichNames, mut pieces: Vec<RichRun>, word: str) {
+    if thread_is_mention(word) { pieces.push(RichRun { text: word.clone(), kind: .Mention }); return }
+    if !word.contains(":") { pieces.push(RichRun { text: word.clone() }); return }
     let from = word.find("https://") catch { NotFound {} => word.find("http://") catch { NotFound {} => word.len() } }
     let end = word.len()
     let cut = false
@@ -327,16 +342,15 @@ priv fn rich_pieces(s: State, mut names: RichNames, word: str, at: u64, code: Ve
         else { cut = true }
     }
     // Only a scheme is not an address.
-    if end < from + 9 { rich_split(s, mut names, mut pieces, word, 0, word.len(), at, code); return move pieces }
-    rich_split(s, mut names, mut pieces, word, 0, from, at, code)
+    if end < from + 9 { rich_split(s, mut names, mut pieces, word, 0, word.len()); return }
+    rich_split(s, mut names, mut pieces, word, 0, from)
     let url: str = word[from..end].clone()
     pieces.push(RichRun { text: url.clone(), kind: .Link, target: url })
-    rich_split(s, mut names, mut pieces, word, end, word.len(), at, code)
-    move pieces
+    rich_split(s, mut names, mut pieces, word, end, word.len())
 }
 
 /// Add `word[from..to]`, with the emoji codes in it replaced. Names nobody knows stay as they are.
-priv fn rich_split(s: State, mut names: RichNames, mut pieces: Vec<RichRun>, word: str, from: u64, to: u64, at: u64, code: Vec<(u64, u64)>) {
+priv fn rich_split(s: State, mut names: RichNames, mut pieces: Vec<RichRun>, word: str, from: u64, to: u64) {
     let start = from
     let i = from
     // The end of the last code, known or not. Another may follow directly.
@@ -346,7 +360,7 @@ priv fn rich_split(s: State, mut names: RichNames, mut pieces: Vec<RichRun>, wor
             // Not in `a:b:c`, `10:30:45` or `std::heart::x`.
             let c: u8 = if i > after { word.byte(i - 1) } else { ' ' }
             let joined = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == ':'
-            if !joined && rich_code_end(word, i, to) is .Some(end) && !rich_within(code, at + i) {
+            if !joined && rich_code_end(word, i, to) is .Some(end) {
                 let found = rich_emoji(s, mut names, word[i + 1..end - 1].clone())
                 after = end
                 if found is .Unknown { i = end; continue }
@@ -428,6 +442,7 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
     if text.is_empty() { return move lines }
     if text.contains("\t") { return rich_lines(s, mut v, mut names, text.replace("\t", "    "), size, width, reserve, most) }
     let code = rich_code(text)
+    let span: u64 = 0
     // Widths of ASCII characters, once they are known.
     let ascii: [f32; 128] = [-1.0f32; 128]
     // Plain words on the last line that are not in `lines` yet: `text[from..to]`, after `lead` spaces.
@@ -458,6 +473,8 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
             at += 1
         }
         let word = text[place..at]
+        while span < code.len() && code[span].1 <= place { span += 1 }
+        if span < code.len() && code[span].0 < at { special = true }
         let room = if lines.len() == 1 { width - reserve } else { width }
         // Most words are only text that fits. One colon alone is no emoji and no address.
         if !special && colons < 2 && gaps <= 16 {
@@ -493,7 +510,7 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
         }
         if to > from { rich_put(mut lines, .Plain, text, from, to, "", lead, blank); from = to }
         let whole: str = word.clone()
-        let pieces = rich_pieces(s, mut names, whole, place, code)
+        let pieces = rich_pieces(s, mut names, whole, place, code, span)
         let widths: Vec<f32> = []
         let w: f32 = 0.0
         for piece in pieces {
@@ -548,7 +565,7 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
 priv fn rich_put(mut lines: Vec<Vec<RichRun>>, kind: RichKind, text: str, from: u64, to: u64, target: str, gaps: u64, blank: f32) {
     let row = lines.len() - 1
     let n = lines[row].len()
-    if n > 0 && kind == .Plain && lines[row][n - 1].kind == .Plain {
+    if n > 0 && (kind == .Plain || kind == .Code) && lines[row][n - 1].kind == kind {
         for _ in 0..gaps { lines[row][n - 1].text.push(" ") }
         lines[row][n - 1].text.push(text[from..to])
     } else { lines[row].push(RichRun { text: text[from..to].clone(), kind, target: target.clone(), space: gaps.to_f32() * blank }) }
@@ -557,8 +574,9 @@ priv fn rich_put(mut lines: Vec<Vec<RichRun>>, kind: RichKind, text: str, from: 
 priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRun>>, size: f32, rgb: u32, p: Palette) {
     let plain = type_style(mut v, size, rgb, false)
     let link = v.style(ui.Style { color: .Some(ink(p.accent)), font: ui.Font.sized(size, ui.FACE_REGULAR), hover_opacity: .Some(0.75) })
-    let ping = type_style(mut v, size, if thread_dark(p) { 0xf5c2e7 } else { 0x9d174d }, true)
-    let back = v.style(ui.Style { bg: .Some(ink(0xf38ba8).with_alpha(0.13)), radius: 4.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let ping = type_style(mut v, size, p.emphasis ?? (if thread_dark(p) { 0xf5c2e7 } else { 0x9d174d }), true)
+    let tint = if p.emphasis.is_some() { ink(p.panel) } else { ink(0xf38ba8).with_alpha(0.13) }
+    let back = v.style(ui.Style { bg: .Some(tint), radius: 4.0, pad: ui.Insets.xy(3.0, 0.0) })
     v.col(key, ui.Box {}) { mut v =>
         for i in 0..lines.len() {
             v.row_ix(i, ui.Box { h: .Fixed(rich_height(size)), align: .Center }) { mut v =>
@@ -567,6 +585,7 @@ priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRu
                     if run.space > 0.0 { v.spacer("space$j", .Fixed(run.space), .Fixed(1.0)) }
                     match run.kind {
                         .Plain => if j == 0 { v.text_box("run0", run.text, .Hug, .Hug, plain) } else { v.text_box("run$j", run.text, .Hug, .Hug, plain) }
+                        .Code => v.text_box("code$j", run.text, .Hug, .Hug, type_style(mut v, size, p.emphasis ?? rgb, false))
                         .Link => {
                             v.text_box("link$j", run.text, .Hug, .Hug, link)
                             v.on_click(.Link(run.target.clone()))
@@ -881,13 +900,13 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                 v.col("content", ui.Box {}) { mut v =>
                     if row.full {
                         v.row("meta", ui.Box { h: .Fixed(TIMELINE_META), gap: 7.0 }) { mut v =>
-                            let color = if s.theme == 0 { thread_hue(post.author) } else { p.text }
+                            let color = author_color(p, post.user, post.author)
                             let name = thread_fit(mut v, post.author, 13.0, true, width - TIMELINE_GUTTER - TIMELINE_TOOLS - 70.0)
                             v.text_box("name", name, .Hug, .Hug, type_style(mut v, 13.0, color, true))
                             if person { v.on_click(.Profile(post.user.clone())) }
                             v.row("when", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v => v.text_box("time", post.time, .Hug, .Hug, small) }
                             if post.mentioned && !post.mine && !post.text.contains("@You") {
-                                v.text_box("ping", "@", .Hug, .Hug, type_style(mut v, 12.0, p.accent, true))
+                                v.text_box("ping", "@", .Hug, .Hug, type_style(mut v, 12.0, p.emphasis ?? p.accent, true))
                             }
                         }
                     }
@@ -952,7 +971,7 @@ priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i
                 v.row_ix(chip.at, ui.Box { w: .Hug, h: .Fixed(TIMELINE_CHIP), gap: TIMELINE_GAP, align: .Center, style }) { mut v =>
                     v.on_click(.React(i, chip.at))
                     if !chip.art.is_empty() { let _ = art_emoji(s.art, mut v, "art", chip.art, TIMELINE_ART) }
-                    v.text_box("reaction", chip.label, .Hug, .Hug, type_style(mut v, 12.0, p.text, false))
+                    v.text_box("reaction", chip.label, .Hug, .Hug, type_style(mut v, 12.0, if mine { p.text } else { p.emphasis ?? p.text }, false))
                 }
             }
         }

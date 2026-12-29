@@ -39,7 +39,7 @@ priv struct Request {
 priv enum Msg {
     Open(u64), Edit(str), Filter(str), Send, Refresh, Compose(ComposeMsg), Vim(VimMsg), DismissFailure(str)
     Huddle(bool), Settings, Shortcuts(bool), ToggleSidebar, Focus, AccountMenu, Pick(u64)
-    Emoji, Picker(EmojiMsg), Channels, Switch, Step(bool), Choose, Close, Thread(ThreadMsg), Search(SearchMsg)
+    Emoji, Picker(EmojiMsg), Channels, Switch, Step(bool), SwitchHover(u64), SwitchScroll { dy: f32, y: f32 }, Choose, Close, Thread(ThreadMsg), Search(SearchMsg)
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg)
 }
@@ -91,6 +91,8 @@ priv struct State {
     account_menu: bool = false
     switching: bool = false
     cursor: u64 = 0
+    /// How far the switcher's results are scrolled.
+    switch_scroll: f32 = 0.0
     rooms: Vec<Room> = []
     active: u64 = 0
     drafts: Map<str, str> = Map.new()
@@ -430,10 +432,26 @@ priv fn update(mut s: State, move msg: Msg) {
             s.profile = .None
             s.found = .None
         }
-        .Switch => { s.search.open = false; s.switching = !s.switching; s.settings = false; if emoji_open(s) { emoji_close(mut s) }; s.filter = ""; s.cursor = 0 }
+        .Switch => { s.search.open = false; s.switching = !s.switching; s.settings = false; if emoji_open(s) { emoji_close(mut s) }; s.filter = ""; s.cursor = 0; s.switch_scroll = 0.0 }
         .Step(down) => {
             let n = matches(s).len()
-            if n > 0 { s.cursor = if down { (s.cursor + 1) % n } else { (s.cursor + n - 1) % n } }
+            if n > 0 {
+                s.cursor = if down { (s.cursor + 1) % n } else { (s.cursor + n - 1) % n }
+                // Scroll only when the highlight would leave the list.
+                let top = s.cursor.to_f32() * SWITCH_ROW
+                let y = std.num.clamp(s.switch_scroll, top + SWITCH_ROW - SWITCH_VIEW, top)
+                s.switch_scroll = std.num.clamp(y, 0.0f32, switch_most(n))
+            }
+        }
+        .SwitchHover(i) => if i < matches(s).len() { s.cursor = i }
+        .SwitchScroll { dy, y } => {
+            let n = matches(s).len()
+            if n > 0 && std.f32.is_finite(dy) {
+                s.switch_scroll = std.num.clamp(s.switch_scroll + dy, 0.0f32, switch_most(n))
+                // The row that is now under the pointer, so Return never opens one out of sight.
+                let at = std.num.clamp(y, 0.0f32, SWITCH_VIEW - 1.0) + s.switch_scroll
+                s.cursor = std.num.min(n - 1, (at / SWITCH_ROW).to_u64())
+            }
         }
         .Choose => {
             let results = matches(s)
@@ -490,7 +508,7 @@ priv fn update(mut s: State, move msg: Msg) {
                 }
             }
         }
-        .Filter(text) => { s.filter = move text; s.cursor = 0 }
+        .Filter(text) => { s.filter = move text; s.cursor = 0; s.switch_scroll = 0.0 }
         .Edit(text) => if !id.is_empty() {
             compose_forget(mut s, id)
             if text.is_empty() { let _ = s.drafts.remove(id) }
@@ -578,13 +596,22 @@ priv fn type_style(mut v: ui.View<Msg>, size: f32, rgb: u32, bold: bool) -> ui.S
     })
 }
 
+/// Settings and onboarding text keeps 4.5:1 in every theme. The colors are
+/// precomputed by scripts/gen_themes.py, so a frame only copies them.
+priv fn readable(move p: Palette) -> Palette {
+    p.text = p.label
+    p.muted = p.soft
+    p.green = p.ok
+    move p
+}
+
 priv fn control(mut v: ui.View<Msg>, p: Palette, label: str, primary: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         bg: .Some(ink(if primary { p.accent } else { p.panel }))
-        hover_bg: .Some(if primary { ink(p.accent).with_alpha(0.86) } else { ink(p.selected) }), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0)
+        hover_bg: .Some(ink(if primary { p.accent_hover } else { p.selected })), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0)
     })
     v.row(label, ui.Box { w: .Hug, style }) { mut v =>
-        v.text("label", label, type_style(mut v, 13.0, if primary { p.bg } else { p.text }, true))
+        v.text("label", label, type_style(mut v, 13.0, if primary { p.on_accent } else { p.text }, true))
     }
     v.on_click(move msg)
 }
@@ -614,7 +641,7 @@ priv fn rail(s: State, mut v: ui.View<Msg>, p: Palette) {
             v.col("workspace$host", ui.Box { style: tile, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
                 v.on_click(if selected { .Channels } else { .Provider(host.clone()) })
                 v.describe_label(provider_name(host))
-                v.text("initial", match host { "slack" => "S", "google" => "G", _ => "D" }, type_style(mut v, 18.0, if selected { p.bg } else { p.text }, true))
+                v.text("initial", match host { "slack" => "S", "google" => "G", _ => "D" }, type_style(mut v, 18.0, if selected { p.on_accent } else { p.text }, true))
             }
             v.spacer("gap$host", .Fill, .Fixed(12.0))
         }
@@ -662,25 +689,59 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
             v.space()
             search_button(mut v, p)
         }
-        if s.account_menu {
-            let menu = v.style(ui.Style { bg: .Some(ink(p.panel)), radius: 10.0, pad: ui.Insets.all(8.0) })
-            v.col("accountMenu", ui.Box { style: menu, gap: 4.0 }) { mut v =>
-                for host in ["slack", "google"] {
-                    if host != s.host && setup_connected(s, host) { control(mut v, p, provider_name(host), false, .Provider(host.clone())) }
-                }
-                control(mut v, p, if s.layout.expanded { "Hide workspaces" } else { "Show workspaces" }, false, .ToggleSidebar)
-                control(mut v, p, "Settings", false, .Settings)
-                control(mut v, p, "Focus mode", false, .Focus)
-            }
-        }
         room_nav(s, mut v, p)
-        if !s.live && !s.account_menu && s.pending.is_empty() && !changing_account(s) {
+        if !s.live && s.pending.is_empty() && !changing_account(s) {
             control(mut v, p, "Settings", false, .Settings)
         }
     }
 }
 
-priv fn settings_page(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.StyleId) {
+/// Whether the sidebar, and so the account button, is on screen.
+priv fn sidebar_shown(s: State, window: f32) -> bool {
+    !s.layout.focus && !s.settings && !setup_visible(s) && !(window < 1040.0 && thread_open(s))
+}
+
+/// The open account menu, under its button and over the whole window. Call it in the `window`
+/// stack after the workspace.
+priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if !s.account_menu || !sidebar_shown(s, v.width()) { return }
+    let items: Vec<(str, Msg)> = []
+    for host in ["slack", "google"] {
+        if host != s.host && setup_connected(s, host) { items.push((provider_name(host), .Provider(host.clone()))) }
+    }
+    items.push((if s.layout.expanded { "Hide workspaces" } else { "Show workspaces" }, .ToggleSidebar))
+    items.push(("Settings", .Settings))
+    items.push(("Focus mode", .Focus))
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: 1.0, radius: 10.0
+        shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.25, pad: ui.Insets.all(6.0)
+    })
+    v.stack("accountMenu", ui.Box { style: layer, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.AccountMenu)
+        v.on_right_click(.AccountMenu)
+        v.describe_label("Close menu")
+        // The button is in the same place in both sidebar widths.
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: 125.0, top: FRAME + HEADER + 2.0 } }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(212.0) }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .AccountMenu)
+                for (label, msg) in items {
+                    let item = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(10.0, 0.0) })
+                    v.row(label, ui.Box { style: item, h: .Fixed(30.0), align: .Center }) { mut v =>
+                        v.on_click(msg.clone())
+                        v.describe_label(label)
+                        v.text("label", label, type_style(mut v, 13.0, p.text, false))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_page(s: State, mut v: ui.View<Msg>, theme: Palette, surface: ui.StyleId) {
+    let p = readable(theme.clone())
     let normal = type_style(mut v, 14.0, p.text, false)
     let small = type_style(mut v, 13.0, p.muted, false)
     let field = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), color: .Some(ink(p.text)), pad: ui.Insets.xy(12.0, 8.0), caret_ink: .Some(ink(p.accent)) })
@@ -725,14 +786,14 @@ priv fn settings_page(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Sty
                     v.on_click(.Pick(i))
                     let preview = v.style(ui.Style { bg: .Some(ink(option.bg)), border: .Some(ink(option.border)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
                     v.row("colors", ui.Box { style: preview, w: .Hug, h: .Fixed(30.0), align: .Center, gap: 5.0 }) { mut v =>
-                        let colors = [option.text, option.muted, option.accent, option.green]
+                        let colors = [option.text, option.emphasis ?? option.muted, option.accent, option.green]
                         for j in 0..4u64 {
                             v.rect("color$j", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(ink(colors[j])), radius: 6.0 }) })
                         }
                     }
                     v.text("name", option.name, normal)
                     v.space()
-                    if i == s.theme { v.text("selected", "✓", type_style(mut v, 16.0, p.accent, true)) }
+                    if i == s.theme { v.text("selected", "✓", type_style(mut v, 16.0, p.text, true)) }
                 }
             }
         }
@@ -752,9 +813,40 @@ priv fn glyph(code: str) -> str {
     }
 }
 
+priv const SWITCH_ROW: f32 = 42.0
+/// Six whole rows.
+priv const SWITCH_VIEW: f32 = 252.0
+/// Room for a row's name and kind: the panel without its padding, the row's own, the mark and three gaps.
+priv const SWITCH_LINE: f32 = 560.0 - 20.0 - 24.0 - 22.0 - 36.0
+
+priv fn switch_most(n: u64) -> f32 { std.num.max(0.0f32, n.to_f32() * SWITCH_ROW - SWITCH_VIEW) }
+
+/// What a conversation is called in the switcher, in the provider's own words.
+priv fn room_kind(room: Room, host: str) -> str {
+    match room_group(room) { 0 => if host == "google" { "Space" } else { "Channel" }, 1 => "Group chat", _ => "Direct message" }
+}
+
+/// The longest start of `text` that fits `width` on one line. `thread_fit` estimates from the
+/// average letter, which is too wide when a name starts with its widest letters.
+priv fn fit_line(mut v: ui.View<Msg>, text: str, size: f32, bold: bool, width: f32) -> str {
+    let font = ui.Font.sized(size, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    if v.measure_text(text, font) <= width { return text.clone() }
+    let fits: u64 = 1
+    let over: u64 = 0
+    for _ in text.chars() { over += 1 }
+    while fits + 1 < over {
+        let mid = (fits + over) / 2
+        if v.measure_text(thread_cut(text, mid), font) <= width { fits = mid } else { over = mid }
+    }
+    thread_cut(text, fits)
+}
+
 priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
     let results = matches(s)
-    let start = if s.cursor < 6 { 0u64 } else { s.cursor - 5 }
+    let scroll = std.num.min(s.switch_scroll, switch_most(results.len()))
+    let first = (scroll / SWITCH_ROW).to_u64()
+    let end = std.num.min(results.len(), first + (SWITCH_VIEW / SWITCH_ROW).to_u64() + 1)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * SWITCH_ROW - scroll, sticky: .None, count: results.len() }
     let muted = type_style(mut v, 12.0, p.muted, false)
     let label = type_style(mut v, 15.0, p.text, false)
     let mark = type_style(mut v, 16.0, p.accent, true)
@@ -783,23 +875,36 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
                     control(mut v, p, "Close", false, .Close)
                 }
                 v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
-                v.col("results", ui.Box { gap: 2.0, h: .Fixed(250.0) }) { mut v =>
+                v.col("results", ui.Box { h: .Fixed(SWITCH_VIEW) }) { mut v =>
                     if results.is_empty() { v.text("none", "No matching conversations", muted) }
-                    for j in start..std.num.min(start + 6, results.len()) {
-                        let i = results[j]
-                        let room = s.rooms[i]
-                        let row = v.style(ui.Style {
-                            bg: .Some(if j == s.cursor { ink(p.selected) } else { ui.Color.clear() })
-                            hover_bg: .Some(ink(p.panel)), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0)
-                        })
-                        v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center, h: .Fixed(40.0) }) { mut v =>
-                            v.on_click(.Open(i))
-                            v.text("mark", if room.dm { "@" } else { "#" }, mark)
-                            let n = room.name.floor_char_boundary(std.num.min(40u64, room.name.len()))
-                            v.text("name", if n < room.name.len() { "${room.name[0..n]}…" } else { room.name.clone() }, label)
-                            v.space()
-                            v.text("type", if room.dm { "Direct message" } else { "Channel" }, muted)
+                    v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+                        for j in first..end {
+                            let i = results[j]
+                            let room = s.rooms[i]
+                            let row = v.style(ui.Style {
+                                bg: .Some(if j == s.cursor { ink(p.selected) } else { ui.Color.clear() }), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0)
+                            })
+                            v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center, h: .Fixed(SWITCH_ROW) }) { mut v =>
+                                v.on_click(.Open(i))
+                                v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
+                                    if room.group { v.icon("group", "person.2", ui.Size { w: 20.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(p.accent)) }) }
+                                    else { v.text("mark", if room.dm { "@" } else { "#" }, mark) }
+                                }
+                                let kind = room_kind(room, s.host)
+                                let width = SWITCH_LINE - v.measure_text(kind, ui.Font.sized(12.0, ui.FACE_REGULAR)) - 1.0
+                                v.text("name", fit_line(mut v, room.name, 15.0, false, width), label)
+                                v.space()
+                                v.text("type", kind, muted)
+                            }
+                            v.on_input_masked(ui.InputMask.of(.Move)) { move _event => if j == s.cursor { .Pass } else { .Send(.SwitchHover(j)) } }
                         }
+                    }
+                }
+                // `e.y` counts from the top of the list.
+                v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+                    match e.kind {
+                        .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.SwitchScroll { dy, y: e.y }) }
+                        _ => .Pass
                     }
                 }
                 v.rect("bottom", ui.Box { style: line, h: .Fixed(1.0) })
@@ -817,12 +922,30 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         workspace(s, mut v)
         if !s.settings && !setup_visible(s) && !s.composer.rows.is_empty() { mention_panel(s, mut v, palette(s.theme)) }
         if !s.settings && !setup_visible(s) && s.nav.menu.is_some() { room_menu(s, mut v, palette(s.theme)) }
+        account_menu(s, mut v, palette(s.theme))
         if s.switching { switcher(s, mut v, palette(s.theme)) }
         if s.search.open { search_panel(s, mut v, palette(s.theme)) }
         if emoji_open(s) { emoji_panel(s, mut v, palette(s.theme)) }
         if s.profile is .Some(person) { profile_panel(s, person, mut v, palette(s.theme)) }
         if actions_visible(s) { actions_panel(s, mut v, palette(s.theme)) }
     }
+}
+
+/// The room left for the conversation's name in the header `workspace` draws, next to its buttons.
+/// `focus` and `narrow` are the ones used there.
+priv fn title_width(s: State, mut v: ui.View<Msg>, focus: bool, narrow: bool) -> f32 {
+    let window = v.width()
+    let button: f32 = 28.0 + 4.0
+    // The pane's padding, and the gap after the space that pushes the buttons right.
+    let used: f32 = 32.0 + 4.0
+    if focus { used += 73.0 + 4.0 + (if narrow { 28.0 } else { 32.0 }) + 4.0 + 32.0 + 4.0 }
+    else { used += FRAME + (if s.layout.expanded { 80.0 + 1.0 + 224.0 } else { 260.0 }) }
+    if thread_open(s) { used += thread_width(window) + (if focus { 1.0 } else { FRAME }) }
+    if !s.rooms.is_empty() { used += button }
+    if s.live { used += if !current(s).is_empty() && s.host == "slack" { button * 3.0 } else { button } }
+    else if s.host == "demo" && !thread_open(s) { used += v.measure_text("Local demo", ui.Font.sized(11.0, ui.FACE_REGULAR)) + 4.0 }
+    if !current(s).is_empty() { used += button }
+    std.num.max(0.0f32, window - used - 1.0)
 }
 
 priv fn workspace(s: State, mut v: ui.View<Msg>) {
@@ -849,7 +972,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .Focus)
         v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
     }
-    v.key(.Escape, ui.Mods {}, if thread_open(s) && !settings && !s.account_menu { .Thread(.Back) } else { .Close })
+    v.key(.Escape, ui.Mods {}, if thread_open(s) && !settings && !(s.account_menu && !focus) { .Thread(.Back) } else { .Close })
     v.row("root", ui.Box { style: frame, h: .Fill }) { mut v =>
         if !focus && s.layout.expanded {
             rail(s, mut v, p)
@@ -869,7 +992,8 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
                     if narrow { icon_button(mut v, p, "sidebar.left", "Show conversations", .Thread(.Close)) }
                     else { sidebar_toggle(s, mut v, p) }
                 }
-                v.text("title", thread_cut(title, if thread_open(s) { 24 } else { 43 }), heading)
+                let room = title_width(s, mut v, focus, narrow)
+                v.text("title", fit_line(mut v, title, 13.0, true, room), heading)
                 v.space()
                 if focus { search_button(mut v, p) }
                 if !s.rooms.is_empty() { icon_button(mut v, p, "text.magnifyingglass", "Find messages", .Search(.Open)) }
@@ -926,7 +1050,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
                     v.col("send", ui.Box { style: send, w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v =>
                         v.on_click(.Send)
                         v.describe_label("Send message")
-                        v.icon("icon", "paperplane", ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec { tint: .Color(ink(p.bg)) })
+                        v.icon("icon", "paperplane", ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec { tint: .Color(ink(p.on_accent)) })
                     }
                 }
             }

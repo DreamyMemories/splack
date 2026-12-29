@@ -35,19 +35,125 @@ priv fn shortcuts() -> Vec<Shortcut> {
     ]
 }
 
+/// Lowercase words, split at spaces and at the "+" or "-" people type between keys.
+priv fn shortcut_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.ascii_lower_str(text).replace("+", " ").replace("-", " ").split(" ") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    move out
+}
+
+/// The way the directory writes a typed key. Every ⌃ combination people bring
+/// from other systems is a ⌘ one here.
+priv fn shortcut_key(word: str) -> str {
+    match word {
+        "command" | "cmd" | "control" | "ctrl" => "⌘"
+        "option" | "opt" | "alt" => "⌥"
+        "shift" => "⇧"
+        "enter" | "↵" => "return"
+        "escape" => "esc"
+        "comma" => ","
+        "period" | "dot" => "."
+        "slash" => "/"
+        "up" => "↑"
+        "down" => "↓"
+        _ => word.clone()
+    }
+}
+
+priv fn shortcut_modifier(key: str) -> bool {
+    key.starts_with("⌘") || key.starts_with("⌥") || key.starts_with("⇧")
+}
+
+/// One thing to look for: as typed, and as a key.
+priv struct ShortcutTerm { word: str, key: str }
+
+/// "command + k" and "cmd k" are one term, ⌘k; "option menu" stays two.
+priv fn shortcut_terms(query: str) -> Vec<ShortcutTerm> {
+    let terms: Vec<ShortcutTerm> = []
+    let held = false
+    for word in shortcut_words(query) {
+        let key = shortcut_key(word)
+        let modifier = key == "⌘" || key == "⌥" || key == "⇧"
+        let named = key.len() == 1 || key == "↑" || key == "↓" || key == "return" || key == "esc" || key == "f10"
+        if held && (modifier || named) {
+            let at = terms.len() - 1
+            terms[at].key.push(key)
+            terms[at].word = terms[at].key.clone()
+        } else { terms.push(ShortcutTerm { word: word.clone(), key: move key }) }
+        held = modifier
+    }
+    move terms
+}
+
+/// At most one letter added, dropped, changed or swapped with its neighbor.
+priv fn shortcut_typo(a: str, b: str) -> bool {
+    if a.len() > b.len() + 1 || b.len() > a.len() + 1 { return false }
+    let least = std.num.min(a.len(), b.len())
+    let head: u64 = 0
+    while head < least && a.byte(head) == b.byte(head) { head += 1 }
+    let tail: u64 = 0
+    while tail < least - head && a.byte(a.len() - 1 - tail) == b.byte(b.len() - 1 - tail) { tail += 1 }
+    let x = a.len() - head - tail
+    let y = b.len() - head - tail
+    (x <= 1 && y <= 1) || (x == 2 && y == 2 && a.byte(head) == b.byte(head + 1) && a.byte(head + 1) == b.byte(head))
+}
+
+priv fn shortcut_word_score(words: Vec<str>, term: ShortcutTerm, whole: u64, part: u64, typos: bool) -> u64 {
+    let best: u64 = 0
+    for word in words {
+        if word == term.word { return whole }
+        if part > best && word.starts_with(term.word) { best = part }
+        if typos && best == 0 && term.word.len() >= 5 && shortcut_typo(word, term.word) { best = 1 }
+    }
+    best
+}
+
+/// Every term has to match. A key beats the action's name, which beats its aliases.
+priv fn shortcut_score(entry: Shortcut, terms: Vec<ShortcutTerm>, typos: bool) -> u64 {
+    let keys = shortcut_words(entry.keys)
+    if keys.len() > 1 { keys.retain { key => key != "/" } }
+    let name = shortcut_words(entry.name)
+    let aliases = shortcut_words(entry.aliases)
+    let context = shortcut_words(entry.context)
+    let total: u64 = 0
+    for term in terms {
+        let best: u64 = 0
+        for key in keys {
+            if key == term.key || key == term.word { best = 100 }
+            else if best == 0 && shortcut_modifier(key) &&
+                (key.ends_with(term.key) || (shortcut_modifier(term.key) && key.starts_with(term.key))) { best = 70 }
+        }
+        // One letter is enough to start a name, but too little to search the aliases.
+        let more = term.word.len() > 1
+        best = std.num.max(best, shortcut_word_score(name, term, 80, 60, typos))
+        best = std.num.max(best, shortcut_word_score(aliases, term, 50, if more { 30 } else { 0 }, typos))
+        best = std.num.max(best, shortcut_word_score(context, term, 25, if more { 15 } else { 0 }, false))
+        if best == 0 { return 0 }
+        total += best
+    }
+    total
+}
+
+/// Best match first, then directory order. Typos count only when nothing else matches.
 priv fn shortcut_matches(query: str, entries: Vec<Shortcut>) -> Vec<u64> {
-    let q = std.text.ascii_lower_str(query.trim()).replace("command", "⌘").replace("cmd", "⌘").replace("+", " ").replace("⌘ ", "⌘")
     let indices: Vec<u64> = []
-    if q.is_empty() {
+    let terms = shortcut_terms(query)
+    if terms.is_empty() {
         for i in 0..entries.len() { indices.push(i) }
         return move indices
     }
-    let lines: Vec<str> = []
-    for entry in entries {
-        lines.push("${entry.name} ${entry.context} ${entry.aliases} ${entry.keys}")
+    for typos in [false, true] {
+        let scores: Vec<u64> = []
+        for i in 0..entries.len() {
+            let score = shortcut_score(entries[i], terms, typos)
+            scores.push(score)
+            if score > 0 { indices.push(i) }
+        }
+        indices.sort_by { a, b => scores[b].cmp(scores[a]) }
+        if !indices.is_empty() { break }
     }
-    let matcher = fuzzy.Matcher.new(.Insensitive)
-    for hit in matcher.rank_lines(q, lines, 0, .Fuzzy) { indices.push(hit.index) }
     move indices
 }
 

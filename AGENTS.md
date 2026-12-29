@@ -8,7 +8,7 @@ sh scripts/test-helpers.sh         # offline Slack and Google fixtures
 open -n Splack.app --args --demo   # fictional conversations, no sign-in
 ```
 
-For a quick change, run `blood test`. Run Blood commands one at a time in a checkout. Add `--welcome` to the demo command to check onboarding, or capture a private preview with `Splack.app/Contents/MacOS/Splack --headless-render .build/demo.png --thread`.
+For a quick change, run `blood test`. Run Blood commands one at a time in a checkout. Add `--welcome` to the demo command to check onboarding, or capture a private preview with `Splack.app/Contents/MacOS/Splack --headless-render .build/demo.png --thread --frames 3`.
 
 - Start at `src/main.blood`. Keep the UI in Blood under `src/chat/`, `src/sidebar/` and `src/settings/`. Add regression tests in `tests/`. Regenerate `src/generated/` with the scripts in `scripts/`.
 - `src/providers.blood` builds requests and `src/runtime.blood` manages background work. Keep each request tied to its original account, room and thread. Bound caches and keep network calls off the UI thread.
