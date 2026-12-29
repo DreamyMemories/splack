@@ -1,8 +1,10 @@
 # Next up
 
-- [ ] **First run.** Connect either account, reopen the last conversation and recover from a cancelled sign-in.
-- [ ] **Sidebar.** Drag to reorder, pin favourites, collapse groups and restore hidden conversations.
-- [ ] **Messaging.** Check the full send and reply flow on Google Workspace as well as Slack.
-- [ ] **Performance.** Publish reproducible macOS memory and navigation measurements.
-- [ ] **Agent access.** Offer one local MCP server for OpenCode, Claude Code, Agy and other compatible clients. Let the user choose which conversations an agent can read. Support thread context, drafting replies, and diagnostics that omit credentials and message bodies. Review the destination and exact text before every send.
-- [ ] **Optional event watches.** Use MCP Events (`io.modelcontextprotocol/events`) for clients with push support. Make mentions and replies opt-in per room, prevent duplicate delivery and ignore our own messages. Keep ordinary tools usable on clients without event support. Verify each client separately before advertising compatibility.
+- [x] **First run.** Connect Slack or Google Chat in Settings, restore the last conversation and handle cancelled sign-in.
+- [x] **Sidebar.** Drag to reorder, pin favourites, collapse groups and restore hidden conversations.
+- [x] **Keyboard.** Offer Vim navigation for conversations, messages and threads.
+- [x] **Performance.** Publish [reproducible macOS measurements](PERFORMANCE.md).
+- [ ] **Messaging.** Confirm a live Google Chat send and threaded reply with a consenting recipient. Verify Slack thread replies and file transfers in a test workspace.
+- [ ] **Distribution.** Sign with Developer ID and notarize the app.
+- [ ] **Agent access.** Check the [optional MCP prototype](../src/agent/AGENT.md) in each target client. Bind a reviewed send to the account inside the helper, including the interval after the final lookup.
+- [ ] **Event watches.** Check delivery after a restart and replies in older threads. Keep ordinary tools available without event support.

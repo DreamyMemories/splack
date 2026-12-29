@@ -9,11 +9,21 @@ Was a fun experiment to try out [Blood](https://github.com/anomalyco/blood). It 
 
 Jump between conversations with **⌘K**, follow a thread or send a reaction. **⌘.** hides both sidebars when you’d like a bit of peace.
 
-**Early preview · Apple silicon.** Slack messaging is working. Google Chat is still being tested. The preview uses fictional conversations.
+**Early preview · Apple silicon.** Slack messaging works. Google Chat sign-in and reading are verified; sending still needs a live test. The video uses fictional conversations.
 
 ## Try it
 
-On an Apple silicon Mac running macOS 15 or later, open **Settings → Accounts** to [connect Slack](docs/SLACK.md#setup), [set up Google Chat](docs/GOOGLE.md#setup) or try the local demo.
+On an Apple silicon Mac running macOS 15 or later, open **Settings → Accounts** to try the local demo or connect a service.
+
+Already using Splack at work? In the same Slack workspace, ask a teammate for the public [Slack Client ID](docs/SLACK.md#setup). For Google Chat, ask your Workspace admin to share the [Desktop OAuth JSON](docs/GOOGLE.md#setup) privately. Sign in with your own account. Tokens stay in your Mac’s Keychain.
+
+For Vim keys, turn on **Settings → Keyboard shortcuts → Vim navigation**. Press `Esc` to navigate, `h`/`l` to move between panes, `j`/`k` to select, `i` to type and `r` to reply in a thread.
+
+## How much RAM?
+
+![Splack used 80 MiB of memory at rest and 6.8 MiB on disk. Slack used 597 MiB and 273 MiB respectively.](docs/media/macos.svg)
+
+Both apps were connected to the same Slack workspace for this snapshot. [Measurements, limitations and benchmarks](docs/PERFORMANCE.md)
 
 ## Build from source
 

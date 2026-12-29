@@ -1,6 +1,6 @@
 # Google Chat
 
-The Mac app includes a helper for the official Google Chat API. The integration has offline test coverage. Live Google Workspace sign-in and messaging still need verification.
+The Mac app includes a helper for the official Google Chat API. We verified sign-in, the conversation list and message history on Google Workspace. Sending, editing, reactions and attachments have only been tested with fixtures.
 
 ## Setup
 
@@ -9,7 +9,7 @@ Use a Google Workspace account with Chat enabled. You may need help from a Works
 1. In [Google Cloud](https://console.cloud.google.com/projectcreate), create a project in your organization.
 2. [Enable the Google Chat API](https://console.cloud.google.com/flows/enableapi?apiid=chat.googleapis.com) for it.
 3. Set up the [consent screen](https://console.developers.google.com/auth/branding). For **Audience**, choose **Internal**.
-4. On the [Chat API Configuration page](https://console.developers.google.com/apis/api/chat.googleapis.com/hangouts-chat), enter an app name, avatar URL and description, turn **Interactive features** off, and save. Reading works without this step, but sending, editing, deleting and reacting do not.
+4. On the [Chat API Configuration page](https://console.developers.google.com/apis/api/chat.googleapis.com/hangouts-chat), enter an app name, avatar URL and description, set **Markup syntax** to **Chat**, turn **Interactive features** off, and save. Use a dedicated project: Google may ask you to make an irreversible choice about Workspace add-ons. Check with the project owner before accepting terms or changing that setting.
 5. Under [Clients](https://console.developers.google.com/auth/clients), create a client of type **Desktop app** and download its JSON file.
 6. In Splack, open **Settings → Accounts**, choose **Connect** next to Google Chat, then **Choose JSON file**. Pick the downloaded file and complete sign-in in your browser. Keep the file private.
 
@@ -81,7 +81,7 @@ printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
 
 - **`login`** signs you in, replacing any saved session.
 - **`unlock`** explicitly requests Keychain access. Background commands return `needsApproval: true` if you need to reconnect.
-- **`logout`** revokes access and removes the session and cache. If Google cannot be reached, the local copy is still removed and `error` says so. `google.json` stays. Google revokes access for the whole Cloud project, so other Macs using it are signed out too.
+- **`logout`** revokes access and removes the session and cache. If Google cannot be reached, the local copy is still removed and `error` says so. `google.json` stays. Revocation can sign your Google account out of other clients in the same Cloud project. Colleagues who signed in with their own Google accounts keep their access.
 - **`list`** returns named spaces first, with `dm` false, then group chats and direct messages, with `dm` true. Google leaves most direct messages unnamed, so they are named after their members.
 - **`history`** returns up to 40 of the latest top-level messages, oldest first. Times are local and 24-hour.
 - **`replies`** returns the first message of a thread and its replies, oldest first, up to the latest 200.
