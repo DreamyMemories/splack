@@ -1,0 +1,356 @@
+namespace splack
+
+priv fn actions_live() -> State {
+    let s = demo()
+    s.live = true
+    s.host = "slack"
+    s.generation = 3
+    s.rooms = [Room { id: "C1", name: "general" }, Room { id: "C2", name: "other" }]
+    s.threads = Threads { seeded: true }
+    s.history = Map.new()
+    s.history.insert("C1", [
+        Post { author: "Ana", time: "09:00", text: "hello", ts: "1.1", thread: "1.1" }
+        Post { author: "Me", time: "09:01", text: "first\n\n  third", ts: "2.1", thread: "2.1", mine: true }
+        Post { author: "Me", time: "09:02", text: "root", ts: "3.1", thread: "3.1", mine: true, replies: 2 }
+        Post { author: "Me", time: "09:03", text: "", ts: "4.1", thread: "4.1", mine: true, files: [FileInfo { id: "F", name: "plan.pdf" }] }
+    ])
+    let _ = thread_add(mut s, Thread { id: "3.1", room: "C1", count: 2, loaded: true, root: Post { author: "Me", time: "09:02", text: "root", ts: "3.1", thread: "3.1", mine: true, replies: 2 }, replies: [
+        Post { author: "Ana", time: "09:04", text: "theirs", ts: "3.2", thread: "3.1" }
+        Post { author: "Me", time: "09:05", text: "mine", ts: "3.3", thread: "3.1", mine: true }
+    ] })
+    move s
+}
+
+priv fn actions_posts(s: State) -> Vec<Post> { s.history.lookup(current(s)) ?? [] }
+
+/// Hand the pending request to the queue and answer it, as the runtime does.
+priv fn actions_answer(mut s: State, error: str) {
+    capture_request(mut s)
+    let serial: u64 = 0
+    for r in s.work { if r.verb == "edit" || r.verb == "delete" { serial = r.serial } }
+    receive(mut s, serial, Reply { error: error.clone() })
+}
+
+priv fn actions_open_thread(mut s: State) {
+    s.threads.selected = .Some(0)
+    s.threads.items[0].loaded = true
+}
+
+test "only your own messages offer edit and delete" {
+    let s = actions_live()
+    actions_open(mut s, 0)
+    assert actions_visible(s) && actions_choices(s) == ["copy"]
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Delete)
+    assert s.actions.stage == .Menu
+    actions_update(mut s, .Copy)
+    assert s.clipboard == "hello" && !actions_visible(s) && s.pending.is_empty()
+    actions_open(mut s, 1)
+    assert actions_choices(s) == ["copy", "edit", "delete"]
+    actions_open(mut s, 3)
+    assert actions_choices(s) == ["delete"]
+    let posts = actions_posts(s)
+    posts[1].ts = ""
+    posts[0].mine = true
+    posts[0].text = std.text.join(Vec.filled(2001, "long"), " ")
+    posts[0].text.push("…")
+    s.history.insert("C1", move posts)
+    actions_open(mut s, 1)
+    assert actions_choices(s) == ["copy"]
+    // Text the helper cut short must not be saved over the whole message.
+    actions_open(mut s, 0)
+    assert actions_choices(s) == ["copy", "delete"]
+    actions_update(mut s, .Close)
+    actions_open(mut s, 99)
+    assert !actions_visible(s)
+}
+
+test "an edit keeps its lines, is sent for the right message and reloads the room" {
+    let s = actions_live()
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    assert s.actions.lines == ["first", "", "  third"]
+    actions_update(mut s, .Type { line: 0, text: "FIRST" })
+    actions_update(mut s, .Break(0))
+    assert s.actions.lines == ["FIRST", "", "", "  third"] && s.actions.line == 1
+    actions_update(mut s, .Join(1))
+    actions_update(mut s, .Join(0))
+    assert s.actions.lines == ["FIRST", "", "  third"] && s.actions.line == 0
+    actions_update(mut s, .Save)
+    let r = request_for(s)
+    assert r.verb == "edit" && r.id == "C1" && r.argument == "2.1" && r.body == "FIRST\n\n  third"
+    assert actions_saving(s) && actions_visible(s)
+    actions_update(mut s, .Type { line: 0, text: "late" })
+    assert actions_text(s) == "FIRST\n\n  third"
+    actions_answer(mut s, "")
+    assert !actions_visible(s) && actions_posts(s)[1].text == "FIRST\n\n  third"
+    assert waiting(s, "history", "C1") && s.error.is_empty() && s.actions.kept.is_none()
+}
+
+test "a failed edit keeps the text, open or closed" {
+    let s = actions_live()
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Type { line: 0, text: "changed" })
+    actions_update(mut s, .Save)
+    actions_answer(mut s, "offline")
+    assert actions_visible(s) && s.actions.error == "offline" && s.error.is_empty() && s.actions.lines[0] == "changed"
+    assert actions_posts(s)[1].text == "first\n\n  third"
+    actions_update(mut s, .Save)
+    assert s.pending == "edit"
+    capture_request(mut s)
+    actions_update(mut s, .Close)
+    assert !actions_visible(s)
+    actions_open(mut s, 1)
+    assert actions_saving(s) && s.actions.stage == .Edit && s.actions.lines[0] == "changed"
+    actions_update(mut s, .Close)
+    actions_answer(mut s, "offline again")
+    assert !actions_visible(s) && s.error == "offline again"
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    assert s.actions.lines[0] == "changed"
+    // Escape keeps the text as well; Cancel gives it up.
+    actions_update(mut s, .Type { line: 0, text: "later" })
+    actions_update(mut s, .Close)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    assert s.actions.lines[0] == "later"
+    actions_update(mut s, .Cancel)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    assert s.actions.lines[0] == "first"
+}
+
+test "empty and unchanged edits send nothing" {
+    let s = actions_live()
+    actions_open(mut s, 2)
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Type { line: 0, text: "  " })
+    actions_update(mut s, .Save)
+    assert s.pending.is_empty() && !s.actions.error.is_empty()
+    actions_update(mut s, .Type { line: 0, text: "root" })
+    actions_update(mut s, .Save)
+    assert s.pending.is_empty() && !actions_visible(s)
+}
+
+test "deleting asks first and keeps a thread that has replies" {
+    let s = actions_live()
+    actions_open(mut s, 1)
+    actions_update(mut s, .Confirm)
+    assert s.pending.is_empty()
+    actions_update(mut s, .Delete)
+    assert s.pending.is_empty() && actions_focus(s) == ui.key("window").child("actions").child("center").child("panel").child("buttons").child("cancel")
+    actions_update(mut s, .Confirm)
+    assert s.pending == "delete" && request_for(s).argument == "2.1" && request_for(s).body.is_empty()
+    actions_answer(mut s, "")
+    assert actions_posts(s).len() == 3 && !actions_visible(s)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Delete)
+    actions_update(mut s, .Confirm)
+    actions_answer(mut s, "")
+    assert actions_posts(s).len() == 3 && actions_posts(s)[1].text == ACTIONS_GONE && !actions_posts(s)[1].mine
+    assert s.threads.items[0].replies.len() == 2 && s.threads.items[0].root.text == ACTIONS_GONE
+    actions_open(mut s, 1)
+    assert !actions_visible(s)
+}
+
+test "thread replies change in place and reload the thread" {
+    let s = actions_live()
+    actions_open_thread(mut s)
+    actions_thread(mut s, 1)
+    assert actions_choices(s) == ["copy"]
+    actions_thread(mut s, 2)
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Type { line: 0, text: "better" })
+    actions_update(mut s, .Save)
+    assert request_for(s).argument == "3.3" && request_for(s).id == "C1"
+    actions_answer(mut s, "")
+    assert s.threads.items[0].replies[1].text == "better" && waiting(s, "replies", "C1")
+    s.work = []
+    actions_thread(mut s, 2)
+    actions_update(mut s, .Delete)
+    actions_update(mut s, .Confirm)
+    actions_answer(mut s, "")
+    assert s.threads.items[0].replies.len() == 1 && s.threads.items[0].count == 1
+    assert s.threads.selected == .Some(0) && actions_posts(s)[2].replies == 1
+}
+
+test "a dialog never outlives its room, thread, account or message" {
+    let s = actions_live()
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Type { line: 0, text: "unsaved" })
+    s.active = 1
+    assert !actions_visible(s)
+    actions_update(mut s, .Save)
+    assert s.pending.is_empty()
+    s.active = 0
+    assert !actions_visible(s)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    assert s.actions.lines[0] == "unsaved"
+    // Gone from the room.
+    let posts = actions_posts(s)
+    let _ = posts.try_remove(1)
+    s.history.insert("C1", move posts)
+    actions_update(mut s, .Save)
+    assert s.pending.is_empty() && s.actions.error.contains("no longer loaded") && s.actions.lines[0] == "unsaved"
+    s.generation += 1
+    actions_sync(mut s)
+    assert s.actions.stage == .Hidden
+    // The thread was closed.
+    let t = actions_live()
+    actions_open_thread(mut t)
+    actions_thread(mut t, 2)
+    actions_update(mut t, .Delete)
+    t.threads.selected = .None
+    actions_update(mut t, .Confirm)
+    assert t.pending.is_empty() && !actions_visible(t)
+}
+
+test "the message is checked again before it changes" {
+    let s = actions_live()
+    actions_open(mut s, 1)
+    actions_update(mut s, .Delete)
+    // A refresh moves the message and brings an edit made elsewhere.
+    let posts = actions_posts(s)
+    let moved = posts[1].clone()
+    let _ = posts.try_remove(1)
+    moved.text = "edited elsewhere"
+    posts.push(move moved)
+    s.history.insert("C1", move posts)
+    actions_update(mut s, .Confirm)
+    assert s.pending.is_empty() && s.actions.error.contains("changed")
+    actions_update(mut s, .Confirm)
+    assert s.pending == "delete" && s.action_ts == "2.1"
+    capture_request(mut s)
+    // One change at a time, so an answer always belongs to the last one sent.
+    actions_update(mut s, .Close)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Delete)
+    actions_update(mut s, .Confirm)
+    assert s.pending.is_empty() && s.actions.error.contains("still being saved")
+}
+
+test "helper notes stay out of edits, and Google keeps messages with replies" {
+    let s = actions_live()
+    s.host = "google"
+    let posts = actions_posts(s)
+    posts[1].text = "see this\n[file: Notes https://drive.google.com/open?id=d1]"
+    s.history.insert("C1", move posts)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    assert s.actions.lines == ["see this"]
+    actions_update(mut s, .Type { line: 0, text: "see that" })
+    actions_update(mut s, .Save)
+    assert s.submitted == "see that"
+    actions_answer(mut s, "")
+    assert actions_posts(s)[1].text.starts_with("see that\n[file: Notes")
+    s.work = []
+    actions_open(mut s, 2)
+    actions_update(mut s, .Delete)
+    assert s.actions.stage == .Menu && s.actions.error.contains("has replies")
+    assert actions_split(s, "[card]").0.is_empty() && actions_split(s, "[forwarded] hi").0.is_empty()
+}
+
+test "demo changes are local and leave threads attached" {
+    let s = demo()
+    actions_open(mut s, 2)
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Type { line: 0, text: "Noon instead?" })
+    actions_update(mut s, .Save)
+    assert actions_posts(s)[2].text == "Noon instead?" && s.pending.is_empty() && s.work.is_empty()
+    let n = actions_posts(s).len()
+    let threads = s.threads.items.len()
+    actions_open(mut s, 2)
+    actions_update(mut s, .Delete)
+    actions_update(mut s, .Confirm)
+    assert actions_posts(s).len() == n - 1 && s.threads.items.len() == threads && s.pending.is_empty()
+
+    // Your own message with a reply keeps its thread through an edit and a deletion.
+    update(mut s, .Edit("Mine"))
+    update(mut s, .Send)
+    let last = actions_posts(s).len() - 1
+    thread_update(mut s, .Open(last))
+    thread_update(mut s, .Edit("a reply"))
+    thread_update(mut s, .Send)
+    let .Some(i) = s.threads.selected else { assert false; return }
+    let id = s.threads.items[i].id.clone()
+    actions_thread(mut s, 0)
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Type { line: 0, text: "Mine, edited" })
+    actions_update(mut s, .Save)
+    thread_sync(mut s)
+    assert actions_posts(s)[last].text == "Mine, edited" && thread_id(actions_posts(s)[last]) == id
+    actions_thread(mut s, 0)
+    actions_update(mut s, .Delete)
+    actions_update(mut s, .Confirm)
+    thread_sync(mut s)
+    assert s.threads.selected == .Some(i) && s.threads.items[i].replies.len() == 1
+    assert actions_posts(s)[last].text == ACTIONS_GONE && thread_id(actions_posts(s)[last]) == id
+    actions_thread(mut s, 1)
+    actions_update(mut s, .Delete)
+    actions_update(mut s, .Confirm)
+    assert s.threads.items[i].replies.is_empty() && s.threads.items[i].count == 0 && actions_posts(s).len() == last + 1
+}
+
+test "a preview stays short" {
+    assert actions_preview("a\nb") == "a\nb"
+    assert actions_preview("1\n2\n3\n4\n5\n6\n7") == "1\n2\n3\n4\n5\n6…"
+}
+
+priv fn actions_test_draw(s: State, mut v: ui.View<Msg>) {
+    v.stack("window", ui.Box.fill()) { mut v => if actions_visible(s) { actions_panel(s, mut v, palette(s.theme)) } }
+}
+
+priv fn actions_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let moves = s.actions.moves
+    match move msg { .Actions(action) => actions_update(mut s, move action), _ => {} }
+    if s.actions.moves != moves { cmds.focus(actions_focus(s)) }
+    move cmds
+}
+
+priv fn actions_press(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, key: ui.KeyIn, shift: bool) {
+    scene.input_with(mut s, .Key { key, mods: ui.Mods { shift } }, actions_test_draw, actions_test_on)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, actions_test_draw)
+}
+
+test "the whole dialog works from the keyboard and stays in the smallest window" {
+    let s = actions_live()
+    let long: Vec<str> = []
+    for i in 0..40u64 { long.push("line $i") }
+    let posts = actions_posts(s)
+    posts[1].text = std.text.join(long, "\n")
+    s.history.insert("C1", move posts)
+    actions_open(mut s, 1)
+    let scene = ui.Scene.open<Msg>(256, 820.0, 520.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, actions_test_draw)
+    let panel = ui.key("window").child("actions").child("center").child("panel")
+    scene.input_with(mut s, .Focus { id: actions_focus(s) }, actions_test_draw, actions_test_on)
+    assert scene.focused() == panel.child("menu").child("copy")
+    actions_press(mut scene, mut s, mut shell, .Down, false)
+    assert scene.focused() == panel.child("menu").child("edit")
+    actions_press(mut scene, mut s, mut shell, .Enter, false)
+    assert s.actions.stage == .Edit && scene.focused() == panel.child("lines").child("line0")
+    let .Some(box) = scene.rect_of(panel) else { assert false; return }
+    assert box.x + box.w / 2.0 == 410.0 && box.y >= 0.0 && box.y + box.h <= 520.0
+    let .Some(view) = scene.rect_of(panel.child("lines")) else { assert false; return }
+    for _ in 0..39u64 {
+        actions_press(mut scene, mut s, mut shell, .Down, false)
+        let .Some(row) = scene.rect_of(scene.focused()) else { assert false; return }
+        assert row.y + 0.5 >= view.y && row.y + row.h <= view.y + view.h + 0.5
+    }
+    assert scene.focused() == panel.child("lines").child("line39")
+    actions_press(mut scene, mut s, mut shell, .Enter, true)
+    assert s.actions.lines.len() == 41 && scene.focused() == panel.child("lines").child("line40")
+    scene.input_with(mut s, .Commit { text: "more" }, actions_test_draw, actions_test_on)
+    assert s.actions.lines[40] == "more"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, actions_test_draw)
+    actions_press(mut scene, mut s, mut shell, .Backspace, false)
+    assert s.actions.lines[40] == "mor" && s.actions.lines.len() == 41
+    actions_press(mut scene, mut s, mut shell, .Tab, false)
+    assert scene.focused() == panel.child("buttons").child("cancel")
+    actions_press(mut scene, mut s, mut shell, .Escape, false)
+    assert !actions_visible(s) && s.actions.kept.is_some()
+}

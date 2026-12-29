@@ -1,0 +1,146 @@
+namespace splack
+
+test "compact keeps conversations visible and focus returns to the previous layout" {
+    let s = demo()
+    update(mut s, .Edit("unsent"))
+    let scene = ui.Scene.open<Msg>(256, 1100.0, 760.0)
+    let shell = ui.FakeShell {}
+    let root = ui.key("window").child("root")
+    let button = root.child("side").child("brand").child("toggle")
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(before) = scene.rect_of(button) else { assert false; return }
+    assert scene.rect_of(root.child("rail")).is_none()
+    assert before.x >= 80.0
+    scene.input_with(mut s, .Key { key: .Char { ch: '/' }, mods: ui.Mods { cmd: true } }, draw, interact)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.layout.expanded && scene.rect_of(root.child("rail")).is_some()
+    assert scene.rect_of(button) == .Some(before)
+    scene.input_with(mut s, .Key { key: .Char { ch: '.' }, mods: ui.Mods { cmd: true } }, draw, interact)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.layout.focus && scene.rect_of(root.child("side")).is_none()
+    let restore = root.child("main").child("top").child("toggle")
+    let .Some(after) = scene.rect_of(restore) else { assert false; return }
+    assert before == after
+    scene.input_with(mut s, .Activate { id: restore }, draw, interact)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert !s.layout.focus && s.layout.expanded
+    scene.input_with(mut s, .Activate { id: root.child("rail").child("settings") }, draw, interact)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.settings && scene.rect_of(root.child("settings").child("filter")).is_some()
+    update(mut s, .Pick(2))
+    assert s.settings && s.theme == 2
+    update(mut s, .Close)
+    assert !s.settings && s.drafts.lookup(current(s)) == .Some("unsent")
+}
+
+test "the Mac window controls have a clear corner and the two headers align" {
+    for width in [820.0f32, 1100.0f32] {
+        let scene = ui.Scene.open<Msg>(256, width, 680.0)
+        let shell = ui.FakeShell {}
+        let s = demo()
+        update(mut s, .ToggleSidebar)
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let root = ui.key("window").child("root")
+        let .Some(tile) = scene.rect_of(root.child("rail").child("workspacedemo")) else { assert false; return }
+        assert scene.rect_of(root.child("rail").child("workspaceslack")).is_none()
+        let .Some(side) = scene.rect_of(root.child("side").child("brand")) else { assert false; return }
+        let .Some(top) = scene.rect_of(root.child("main").child("top")) else { assert false; return }
+        let .Some(pane) = scene.rect_of(root.child("main")) else { assert false; return }
+        assert tile.y >= 48.0 && side.x >= 80.0
+        assert side.y == top.y && side.h == top.h
+        assert top.y + top.h / 2.0 == 26.0
+        assert pane.y == FRAME && width - pane.x - pane.w == FRAME
+    }
+}
+
+test "command K moves focus to search and Return opens the highlighted DM" {
+    let s = demo()
+    let scene = ui.Scene.open<Msg>(256, 1100.0, 760.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, interact)
+    assert s.switching
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(panel) = scene.rect_of(ui.key("window").child("switcher").child("center").child("panel")) else { assert false; return }
+    assert panel.x + panel.w / 2.0 == 550.0
+    assert panel.y + panel.h / 2.0 == 380.0
+    scene.input_with(mut s, .Commit { text: "@" }, draw, interact)
+    assert s.filter == "@"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Down }, draw, interact)
+    assert s.cursor == 1
+    scene.input_with(mut s, .Key { key: .Enter }, draw, interact)
+    assert !s.switching && current(s) == "J"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Commit { text: "hey" }, draw, interact)
+    assert s.drafts.lookup("J") == .Some("hey")
+}
+
+test "drafts follow rooms and demo sends stay local and bounded" {
+    let s = demo()
+    update(mut s, .Edit("later"))
+    update(mut s, .Open(4))
+    update(mut s, .Edit("  "))
+    update(mut s, .Send)
+    assert (s.history.lookup("M") ?? []).len() == 1
+    for i in 0..45u64 {
+        update(mut s, .Edit("message $i"))
+        update(mut s, .Send)
+    }
+    let posts = s.history.lookup("M") ?? []
+    assert posts.len() == 40
+    assert posts[39].text == "message 44"
+    assert !s.drafts.contains("M")
+    assert s.drafts.lookup("G") == .Some("later")
+    assert s.pending.is_empty()
+}
+
+test "a failed send retains the draft and success preserves newer edits" {
+    let s = demo()
+    s.live = true
+    update(mut s, .Edit("hello"))
+    update(mut s, .Send)
+    update(mut s, .Open(1))
+    assert current(s) == "G"
+    apply_reply(mut s, Reply { error: "offline" })
+    assert s.drafts.lookup("G") == .Some("hello")
+    update(mut s, .Send)
+    update(mut s, .Edit("next"))
+    apply_reply(mut s, Reply {})
+    assert s.drafts.lookup("G") == .Some("next")
+    assert s.pending == "history"
+}
+
+test "connecting replaces demo rooms and sign out drops private data" {
+    let s = demo()
+    update(mut s, .Setup(.Show))
+    update(mut s, .Setup(.Connect("slack")))
+    let response = std.json.decode<Reply>(r#"{"rooms":[{"id":"D1","name":"Ana","dm":true}],"messages":[],"error":""}"#)?
+    apply_reply(mut s, move response)
+    assert s.setup.page == .Ready
+    update(mut s, .Setup(.Continue))
+    assert current(s) == "D1" && s.history.len() == 0
+    apply_reply(mut s, Reply { messages: [Post { author: "Ana", time: "13:52", text: "hello" }] })
+    update(mut s, .Edit("private"))
+    update(mut s, .Setup(.Show))
+    update(mut s, .Setup(.Disconnect("slack")))
+    assert s.pending.is_empty()
+    update(mut s, .Setup(.Confirm))
+    assert s.pending == "logout"
+    apply_reply(mut s, Reply {})
+    assert !s.live && !s.history.contains("D1") && s.drafts.len() == 0
+}
+
+test "compose places text only in the exact room and never posts it" {
+    let s = demo()
+    start_account(mut s, Place { host: "slack", room: "D2" }, "only here")
+    assert s.host == "slack" && s.rooms.is_empty() && !s.live
+    let rooms: Vec<Room> = [Room { id: "D1", name: "Sam", dm: true }, Room { id: "D2", name: "Sam", dm: true }]
+    apply_reply(mut s, Reply { rooms: rooms.clone() })
+    assert current(s) == "D2" && s.drafts.lookup("D2") == .Some("only here")
+    assert s.pending == "history" && s.prefill.is_empty()
+    let other = demo()
+    start_account(mut other, Place { host: "google", room: "D3" }, "sensitive")
+    apply_reply(mut other, Reply { rooms: move rooms })
+    assert other.drafts.len() == 0 && other.pending.is_empty() && !other.error.is_empty()
+}

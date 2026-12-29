@@ -1,0 +1,407 @@
+namespace splack
+
+@derive(Copy, Eq)
+priv enum SetupPage { Hidden, Welcome, Slack, Google, Waiting, Restoring, Ready, Problem, Disconnect, SigningOut, Keychain, Unlocking }
+
+priv struct Setup {
+    page: SetupPage = .Hidden
+    previous: str = ""
+    leaving: str = ""
+    client_id: str = ""
+    google_file: str = ""
+    choosing: bool = false
+    signed_in: bool = false
+}
+
+priv enum SetupMsg {
+    Show, Back, Connect(str), Demo, Continue, Find, Help, CreateSlack
+    Client(str), Authorize, ChooseGoogle, Retry, Disconnect(str), Confirm, Unlock
+}
+
+priv fn setup_visible(s: State) -> bool { s.setup.page != .Hidden }
+
+priv fn setup_connected(s: State, host: str) -> bool {
+    (s.live && s.host == host) || s.accounts.contains(host)
+}
+
+priv fn setup_connect(mut s: State, host: str) {
+    if (host != "slack" && host != "google") || changing_account(s) { return }
+    if writes_pending(s) { s.error = "Please wait for your changes to finish."; return }
+    let previous = if s.live { s.host.clone() } else { s.setup.previous.clone() }
+    if s.host != host { switch_provider(mut s, host) }
+    if s.locked {
+        s.pending = ""
+        s.settings = true
+        s.setup = Setup { page: .Keychain, previous }
+        return
+    }
+    if s.live {
+        s.setup = Setup {}
+        s.settings = false
+        if s.pending.is_empty() && !s.history.contains(current(s)) { s.pending = "history" }
+        return
+    }
+    s.setup = Setup { page: .Waiting, previous }
+    s.settings = true
+    // Look for a usable Keychain session first. A browser opens only when needed.
+    s.pending = "list"
+    s.error = ""
+}
+
+priv fn setup_back(mut s: State) {
+    if s.setup.page == .SigningOut { return }
+    let previous = s.setup.previous.clone()
+    s.work.retain { r => r.verb != "login" && r.verb != "list" && r.verb != "setup" && r.verb != "unlock" }
+    s.pending = ""
+    s.error = ""
+    if !s.live && !previous.is_empty() && s.accounts.contains(previous) {
+        switch_provider(mut s, previous)
+    } else if !s.live { reset_demo(mut s) }
+    s.setup = Setup { page: .Welcome, previous: if s.live { s.host.clone() } else { "" } }
+    s.settings = true
+}
+
+priv fn setup_leave(mut s: State) {
+    s.work.retain { r => r.verb != "unlock" }
+    if !s.live && s.host != "demo" { setup_back(mut s) }
+    s.setup = Setup {}
+    s.settings = false
+    if s.live && !s.locked && !s.rooms.is_empty() && !s.history.contains(current(s)) && s.pending.is_empty() {
+        s.pending = "history"
+    }
+}
+
+priv fn setup_sign_out(mut s: State) {
+    let host = s.setup.leaving.clone()
+    if s.setup.page != .Disconnect || !setup_connected(s, host) || changing_account(s) { return }
+    if writes_pending(s) || !s.pending.is_empty() {
+        s.error = "Wait for your changes to finish before signing out."
+        return
+    }
+    if host != s.host { switch_provider(mut s, host) }
+    if !s.live || s.host != host { return }
+    s.work = []
+    s.pending = "logout"
+    s.settings = true
+    s.setup = Setup { page: .SigningOut }
+}
+
+priv fn setup_logged_out(mut s: State, error: str) {
+    if !error.is_empty() && !error.starts_with("signed out on this Mac") {
+        s.setup.page = .Welcome
+        s.error = error.clone()
+        return
+    }
+    reset_demo(mut s)
+    if !s.accounts.keys_view().is_empty() {
+        let host = s.accounts.keys_view()[0].clone()
+        switch_provider(mut s, host)
+        s.pending = ""
+    }
+    s.setup = Setup { page: .Welcome }
+    s.settings = true
+    s.error = error.clone()
+}
+
+priv fn slack_client_id(text: str) -> bool {
+    let halves = text.trim().split(".")
+    if halves.len() != 2 { return false }
+    for part in halves {
+        if part.is_empty() || part.len() > 32 { return false }
+        for c in part.chars() { if c < '0' || c > '9' { return false } }
+    }
+    true
+}
+
+priv fn setup_update(mut s: State, move msg: SetupMsg) {
+    let find = msg is .Find
+    match move msg {
+        .Show => {
+            if setup_visible(s) { setup_back(mut s); return }
+            s.settings = true
+            s.switching = false
+            s.search.open = false
+            s.profile = .None
+            s.work.retain { r => r.verb != "profile" }
+            s.setup = Setup { page: .Welcome, previous: if s.live { s.host.clone() } else { "" } }
+            s.error = ""
+        }
+        .Connect(host) => if s.setup.page == .Welcome { setup_connect(mut s, host) }
+        .Unlock => if s.setup.page == .Keychain && s.locked && !changing_account(s) {
+            s.setup.page = .Unlocking
+            s.pending = "unlock"
+            s.error = ""
+        }
+        .Back => setup_back(mut s)
+        .Disconnect(host) => if setup_connected(s, host) && s.setup.page == .Welcome {
+            s.setup.page = .Disconnect
+            s.setup.leaving = move host
+        }
+        .Confirm => setup_sign_out(mut s)
+        .Demo => {
+            if !s.live && s.accounts.len() == 0 && s.setup.page == .Welcome { reset_demo(mut s) }
+        }
+        .Continue | .Find => {
+            if !s.live { return }
+            setup_leave(mut s)
+            if find { s.switching = true; s.cursor = 0; s.filter = "" }
+        }
+        .Help => s.url = if s.host == "google" { "https://github.com/DreamyMemories/splack/blob/main/GOOGLE.md#setup" } else { "https://github.com/DreamyMemories/splack/blob/main/SLACK.md#setup" }
+        .CreateSlack => if s.host == "slack" && s.setup.page == .Slack && !waiting(s, "setup", "") { s.pending = "setup" }
+        .Client(text) => {
+            s.setup.client_id = move text
+            s.error = ""
+        }
+        .Authorize => {
+            if changing_account(s) || !(s.setup.page == .Slack || s.setup.page == .Google) { return }
+            if s.host == "slack" && !slack_client_id(s.setup.client_id) && (!s.slack_config || !s.setup.client_id.is_empty()) {
+                s.error = "Enter the numeric Client ID from Basic Information."
+                return
+            }
+            if s.host == "google" && !s.google_config && s.setup.google_file.is_empty() {
+                s.setup.choosing = true
+                return
+            }
+            s.setup.page = .Waiting
+            s.pending = "login"
+            s.error = ""
+        }
+        .ChooseGoogle => if s.host == "google" && s.setup.page == .Google { s.setup.choosing = true }
+        .Retry => {
+            if changing_account(s) || s.setup.page != .Problem { return }
+            s.setup.page = .Waiting
+            s.setup.signed_in = false
+            s.pending = "list"
+            s.error = ""
+        }
+    }
+}
+
+/// A missing session and a network failure lead to different screens. A retry
+/// after a failed room list must never re-install the app or discard a session.
+priv fn setup_failure(mut s: State, verb: str, reason: str) {
+    if !setup_visible(s) { return }
+    let signed_out = reason.contains("not signed in") || reason.contains("invalid_auth") || reason.contains("token_revoked") || reason.contains("invalid_grant")
+    if verb == "list" && !signed_out {
+        s.setup.page = .Problem
+        return
+    }
+    if verb == "login" || (verb == "list" && signed_out) {
+        let saved = if s.host == "google" { s.google_config } else { s.slack_config }
+        if verb == "list" && saved && !s.setup.signed_in && s.setup.page == .Waiting {
+            s.pending = "login"
+            s.error = ""
+            return
+        }
+        s.setup.page = if s.host == "google" { .Google } else { .Slack }
+        if signed_out { s.error = "" }
+        if reason.contains("cancelled") || reason.contains("access_denied") { s.error = "Sign-in cancelled. You can try again whenever you’re ready." }
+    }
+}
+
+/// The file's contents never enter the UI state or process arguments.
+priv fn setup_choose(mut s: State) needs { ui.desktop.Host } {
+    s.setup.choosing = false
+    let picked = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Choose a Google Desktop OAuth client"), prompt: .Some("Continue")
+        allowed_extensions: ["json"]
+    })
+    match move picked {
+        .Err(_) => s.error = "Couldn’t open the file picker."
+        .Ok(files) => if files is .Some(paths) && paths.len() == 1 {
+            s.setup.google_file = paths[0].clone()
+            setup_update(mut s, .Authorize)
+        }
+    }
+}
+
+priv fn setup_button(mut v: ui.View<Msg>, p: Palette, key: str, title: str, primary: bool, move msg: SetupMsg) {
+    let face = v.style(ui.Style {
+        bg: .Some(ink(if primary { p.accent } else { p.panel }))
+        hover_bg: .Some(if primary { ink(p.accent).with_alpha(0.86) } else { ink(p.selected) })
+        pressed_opacity: .Some(0.77), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, justify: .Center, style: face }) { mut v =>
+        v.text("title", title, type_style(mut v, 14.0, if primary { p.bg } else { p.text }, true))
+    }
+    v.on_click(.Setup(move msg))
+}
+
+priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, host: str) {
+    let name = provider_name(host)
+    let connected = setup_connected(s, host)
+    let locked = if s.host == host { s.locked } else if s.accounts.get_view(host) is .Some(saved) { saved.locked } else { false }
+    let color = if host == "slack" { if thread_dark(p) { 0xd0b7fb } else { 0x78479d } } else { if thread_dark(p) { 0x89dfc2 } else { 0x1a745b } }
+    let bg = v.style(ui.Style { hover_bg: .Some(ink(p.selected).with_alpha(0.45)), radius: 11.0, pad: ui.Insets.xy(16.0, 0.0) })
+    let icon = v.style(ui.Style { bg: .Some(ink(color).with_alpha(0.13)), radius: 11.0 })
+    v.row(host, ui.Box { style: bg, align: .Center, h: .Fixed(74.0), gap: 14.0 }) { mut v =>
+        v.on_click(.Setup(.Connect(host.clone())))
+        v.describe_label(if locked { "Reconnect $name" } else if connected { "Open $name" } else { "Connect $name" })
+        v.col("icon", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: icon }) { mut v =>
+            v.icon("service", if host == "slack" { "number" } else { "bubble.left.and.bubble.right.fill" }, ui.Size { w: 21.0, h: 21.0 }, ui.IconSpec { tint: .Color(ink(color)) })
+        }
+        v.col("details", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            v.text_box("name", name, .Hug, .Hug, type_style(mut v, 15.0, p.text, true))
+            let line = if locked { "Sync paused" } else if connected { "Connected" } else if host == "slack" { "Channels and direct messages" } else { "Spaces and group chats" }
+            v.text_box("summary", line, .Hug, .Hug, type_style(mut v, 13.0, if connected && !locked { p.green } else { p.muted }, false))
+        }
+        v.space()
+        if connected {
+            let signout = v.style(ui.Style { hover_bg: .Some(ink(p.selected)), radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
+            v.row("signout", ui.Box { style: signout, w: .Hug, align: .Center }) { mut v =>
+                v.on_click(.Setup(.Disconnect(host.clone())))
+                v.describe_label("Sign out of $name")
+                v.text("label", "Sign out", type_style(mut v, 13.0, p.muted, false))
+            }
+        }
+        let right = v.style(ui.Style { bg: .Some(ink(p.accent).with_alpha(0.13)), radius: 8.0, pad: ui.Insets.xy(13.0, 7.0) })
+        v.row("go", ui.Box { style: right, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            v.text("label", if locked { "Reconnect" } else if connected { "Open" } else { "Connect" }, type_style(mut v, 13.0, p.accent, true))
+        }
+    }
+}
+
+priv fn setup_welcome(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let shell = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border_w: 1.0, border: .Some(ink(p.border)), radius: 15.0, pad: ui.Insets.all(4.0) })
+    v.col("providers", ui.Box { style: shell }) { mut v =>
+        setup_provider(s, mut v, p, "slack")
+        v.row("divider", ui.Box { pad: ui.Insets.xy(16.0, 0.0) }) { mut v => thread_rule(mut v, "line", p) }
+        setup_provider(s, mut v, p, "google")
+    }
+    if s.live { setup_button(mut v, p, "return", "Back to messages", false, .Continue) }
+    else { setup_button(mut v, p, "demo", "Try the local demo", false, .Demo) }
+}
+
+priv fn setup_slack(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let label = type_style(mut v, 13.0, p.muted, false)
+    let field = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 10.0, border: .Some(ink(p.border)), border_w: 1.0, pad: ui.Insets.xy(12.0, 9.0), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)) })
+    v.col("client", ui.Box { gap: 9.0 }) { mut v =>
+        v.text("label", "Client ID", type_style(mut v, 12.0, p.muted, true))
+        v.field("id", if s.slack_config { "Use saved client" } else { "1234567890.1234567890" }, s.setup.client_id, ui.FieldSpec { h: .Fixed(42.0), style: field }, |move text| .Setup(.Client(move text)))
+        v.on_key(.Enter, ui.Mods {}, .Setup(.Authorize))
+        v.text("hint", "Find it under Basic Information → App Credentials.", label)
+    }
+    v.row("options", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+        setup_button(mut v, p, "create", "Create Slack app", false, .CreateSlack)
+        setup_button(mut v, p, "authorize", "Continue in browser", true, .Authorize)
+    }
+}
+
+priv fn setup_google(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let file = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border: .Some(ink(p.border)), border_w: 1.0, hover_bg: .Some(ink(p.selected)), radius: 12.0, pad: ui.Insets.all(18.0) })
+    v.row("file", ui.Box { style: file, gap: 14.0, align: .Center }) { mut v =>
+        v.on_click(.Setup(.ChooseGoogle))
+        v.describe_label("Choose Google client JSON")
+        v.icon("icon", "doc.badge.plus", ui.Size { w: 24.0, h: 26.0 }, ui.IconSpec { tint: .Color(ink(p.accent)) })
+        v.col("details", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("title", "Desktop OAuth client", type_style(mut v, 15.0, p.text, true))
+            v.text("info", "Choose the JSON file from Google Cloud.", type_style(mut v, 13.0, p.muted, false))
+        }
+        v.icon("arrow", "chevron.right", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+    }
+    v.row("options", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+        setup_button(mut v, p, "help", "Setup guide", false, .Help)
+        if s.google_config || !s.setup.google_file.is_empty() { setup_button(mut v, p, "authorize", "Continue in browser", true, .Authorize) }
+        else { setup_button(mut v, p, "choose", "Choose JSON file", true, .ChooseGoogle) }
+    }
+}
+
+priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let page = s.setup.page
+    let name = provider_name(if page == .Disconnect { s.setup.leaving } else { s.host })
+    let small = v.height() < 620.0
+    let signing = waiting(s, "login", "") || s.pending == "login"
+    let title = match page {
+        .Welcome => if s.live { "Your accounts" } else { "Welcome to Splack" }
+        .Slack => "Connect Slack"
+        .Google => "Connect Google Chat"
+        .Restoring => "Opening $name"
+        .Waiting => if signing { "Finish signing in" } else { "Connecting to $name" }
+        .Problem => "Couldn’t open $name"
+        .Keychain => "Reconnect $name"
+        .Unlocking => "Waiting for Keychain"
+        .Disconnect => "Sign out of $name?"
+        .SigningOut => "Signing out of $name…"
+        .Ready => "$name is connected"
+        _ => ""
+    }
+    let detail = match page {
+        .Welcome => if s.live { "Switch accounts or connect another one." } else { "Bring Slack and Google Chat together on your Mac." }
+        .Slack => "Use your team’s Splack client or create a Slack app."
+        .Google => "Use a Google Workspace account with Chat enabled."
+        .Restoring => "Restoring your last conversation…"
+        .Waiting => if signing { "Approve Splack in your browser, then come back here." } else { "Checking your saved sign-in…" }
+        .Problem => "Try again or choose another account."
+        .Keychain => "macOS needs permission to use your saved sign-in."
+        .Unlocking => "Review the request from the ${s.host} helper on your Mac."
+        .Disconnect => "Unsent drafts for this account will be removed."
+        .SigningOut => "Removing the saved sign-in from Keychain."
+        .Ready => if s.rooms.len() == 1 { "Your conversation is ready." } else { "${s.rooms.len()} conversations are ready." }
+        _ => ""
+    }
+    let bg = v.style(ui.Style { bg: .Some(ink(p.bg)), pad: ui.Insets { bottom: if small { 0.0 } else { 12.0 } } })
+    let next = v.style(ui.Style { fade_enter: true, enter_dy: 6.0 })
+    v.col("onboarding", ui.Box { style: bg, h: .Fill, align: .Center }) { mut v =>
+        v.row("toolbar", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+            if page != .Welcome && page != .Ready && page != .SigningOut {
+                icon_button(mut v, p, "chevron.left", "Back to accounts", .Setup(.Back))
+                v.key(.Escape, ui.Mods {}, .Setup(.Back))
+            } else if s.live { v.key(.Escape, ui.Mods {}, .Setup(.Continue)) }
+            v.space()
+            if page == .Slack { control(mut v, p, "Setup guide", false, .Setup(.Help)) }
+        }
+        v.space()
+        let size: f32 = if small { 48.0 } else { 80.0 }
+        if !s.mark.is_none() { v.image("mark", ui.Size { w: size, h: size }, s.mark) }
+        else { v.icon("mark", "bubble.left.and.bubble.right.fill", ui.Size { w: size, h: size }, ui.IconSpec { tint: .Color(ink(p.accent)) }) }
+        v.spacer("belowMark", .Fixed(1.0), .Fixed(if small { 10.0 } else { 18.0 }))
+        v.col(title, ui.Box { style: next, w: .Fixed(452.0), align: .Center, gap: if small { 12.0 } else { 22.0 } }) { mut v =>
+            v.col("heading", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                v.text_box("title", title, .Hug, .Hug, type_style(mut v, 26.0, p.text, true))
+                v.describe_heading()
+                v.text_box("subtitle", detail, .Hug, .Hug, type_style(mut v, 15.0, p.muted, false))
+            }
+            match page {
+                .Welcome => setup_welcome(s, mut v, p)
+                .Slack => setup_slack(s, mut v, p)
+                .Google => setup_google(s, mut v, p)
+                .Ready => {
+                    v.key(.Enter, ui.Mods {}, .Setup(.Continue))
+                    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Setup(.Find))
+                    v.row("ready", ui.Box { gap: 12.0, justify: .Center }) { mut v =>
+                        setup_button(mut v, p, "more", "Manage accounts", false, .Show)
+                        setup_button(mut v, p, "open", "Open Splack", true, .Continue)
+                    }
+                    v.text_box("shortcut", "Press ⌘K to jump straight to a conversation.", .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
+                }
+                .Problem => setup_button(mut v, p, "retry", "Try again", true, .Retry)
+                .Keychain => {
+                    v.text_box("why", "After an update, macOS may ask again. Choose Always Allow only if you trust this build of Splack.", .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.text)) }))
+                    v.row("keychain", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+                        setup_button(mut v, p, "cancel", "Not now", false, .Back)
+                        setup_button(mut v, p, "unlock", "Review Keychain access", true, .Unlock)
+                    }
+                }
+                .Disconnect => {
+                    if s.setup.leaving == "google" {
+                        v.text_box("revoke", "Google also signs out other devices using this OAuth project.", .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.muted)) }))
+                    }
+                    v.row("confirm", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+                        setup_button(mut v, p, "cancel", "Cancel", false, .Back)
+                        setup_button(mut v, p, "disconnect", "Sign out", true, .Confirm)
+                    }
+                }
+                .Waiting | .Restoring | .Unlocking => setup_button(mut v, p, "cancel", "Cancel", false, .Back)
+                .Hidden | .SigningOut => {}
+            }
+            if !s.error.is_empty() {
+                v.text_box("error", thread_cut(s.error, 125), .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.accent)) }))
+            }
+        }
+        v.space()
+        v.row("privacy", ui.Box { justify: .Center, align: .Center, gap: 6.0, h: .Fixed(20.0) }) { mut v =>
+            v.icon("lock", "lock", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+            v.text_box("note", "Sign-in tokens stay in your Mac’s Keychain.", .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))
+        }
+    }
+}

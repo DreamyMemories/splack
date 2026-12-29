@@ -1,0 +1,495 @@
+namespace splack
+
+/// A headless window over the real `draw` and `interact`.
+priv struct NavBench { s: State, scene: ui.Scene<Msg>, shell: ui.FakeShell, now: u64 }
+
+priv fn nav_bench(move s: State, w: f32, h: f32) -> NavBench {
+    let b = NavBench { s: move s, scene: ui.Scene.open<Msg>(256, w, h), shell: ui.FakeShell {}, now: 1_000_000_000 }
+    b.scene.prefer(.Instant)
+    nav_frame(mut b)
+    move b
+}
+
+priv fn nav_frame(mut b: NavBench) {
+    b.scene.invalidate()
+    let _ = b.scene.step_with(b.s, mut b.shell, ui.OutlineText {}, draw)
+}
+
+priv fn nav_input(mut b: NavBench, ev: ui.Input) {
+    b.scene.input_with(mut b.s, ev, draw, interact)
+    nav_frame(mut b)
+}
+
+/// Let `n` frames of 16 ms pass.
+priv fn nav_wait(mut b: NavBench, n: u64) {
+    for _ in 0..n { b.now += 16_000_000; nav_input(mut b, .Tick { now_ns: b.now }) }
+}
+
+priv fn nav_right_click(mut b: NavBench, x: f32, y: f32) {
+    let meta = ui.engine.InputMeta { button: ui.Button.Right }
+    let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut b.scene, .Down { x, y }, 0u64, meta)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(b.s, mut b.scene.draft); pump = drv.after_draw(mut b.scene) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut b.scene)
+                let next = interact(mut b.s, move msg, move sink)
+                ui.dispatch_enqueue(mut b.scene, move next)
+                pump = drv.after_on(mut b.scene)
+            }
+        }
+    }
+    nav_frame(mut b)
+}
+
+priv fn nav_rect(b: NavBench, id: ui.Id) -> ui.Rect {
+    b.scene.rect_of(id) ?? ui.Rect { x: -1.0, y: -1.0, w: 0.0, h: 0.0 }
+}
+
+/// The text a node was drawn with.
+priv fn nav_text(b: NavBench, id: ui.Id) -> str {
+    let .Some(node) = b.scene.slab.v.decl.find(id) else { return "" }
+    let i = node.to_u64()
+    let at = b.scene.slab.v.decl.text_at[i].to_u64()
+    let bytes = b.scene.slab.v.decl.bytes.slice(at, at + b.scene.slab.v.decl.text_len[i].to_u64())
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => "not text" }
+}
+
+priv fn nav_drawn(b: NavBench, room: str) -> bool { b.scene.rect_of(nav_row_id(room)).is_some() }
+
+/// Whether the whole row is inside the list.
+priv fn nav_seen(b: NavBench, room: str) -> bool {
+    let list = nav_rect(b, nav_list_id())
+    let row = nav_rect(b, nav_row_id(room))
+    row.h > 0.0 && row.y >= list.y && row.y + row.h <= list.y + list.h
+}
+
+priv fn nav_middle(b: NavBench, room: str) -> (f32, f32) {
+    let r = nav_rect(b, nav_row_id(room))
+    (r.x + 60.0, r.y + r.h / 2.0)
+}
+
+/// `n` channels C0.., then two DMs and a group.
+priv fn nav_many(n: u64) -> State {
+    let s = State { live: true, host: "slack", generation: 7 }
+    for i in 0..n { s.rooms.push(Room { id: "C$i", name: "channel-$i", unread: i % 7 == 3 }) }
+    s.rooms.push(Room { id: "D0", name: "Maya Chen", dm: true, user: "U0" })
+    s.rooms.push(Room { id: "D1", name: "Wilhelmina Featherstonehaugh-Montgomery (you)", dm: true, unread: true })
+    s.rooms.push(Room { id: "P0", name: "Trip planning", group: true })
+    move s
+}
+
+priv fn nav_order(s: State, section: RoomSection) -> str {
+    let nav = s.nav.clone()
+    nav_build(s, mut nav, "")
+    let ids: Vec<str> = []
+    for i in nav.sections[nav_index(section)] { ids.push(s.rooms[i].id.clone()) }
+    std.text.join(ids, " ")
+}
+
+priv fn nav_drag(mut b: NavBench, room: str, dy: f32) {
+    let (x, y) = nav_middle(b, room)
+    nav_input(mut b, .Move { x, y })
+    nav_input(mut b, .Down { x, y })
+    nav_input(mut b, .Move { x, y: y + dy / 2.0 })
+    nav_input(mut b, .Move { x, y: y + dy })
+}
+
+test "a thousand rooms draw only the rows in view and every one can be reached" {
+    let b = nav_bench(nav_many(1000), 1100.0, 760.0)
+    let few = nav_bench(nav_many(30), 1100.0, 760.0)
+    let most = b.scene.slab.v.decl.len()
+    assert most <= few.scene.slab.v.decl.len() + 2
+    let list = nav_rect(b, nav_list_id())
+    assert list.h == nav_view(b.s, 760.0) && list.y == 50.0 && list.w == 236.0
+    assert nav_drawn(b, "C0") && !nav_drawn(b, "C500")
+    for _ in 0..400u64 {
+        nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 97.0, precise: true })
+        assert b.scene.slab.v.decl.len() <= most + 60
+    }
+    assert nav_seen(b, "D1") && b.s.nav.offset == nav_most(b.s.nav, b.s.nav.view)
+    let last = nav_rect(b, nav_row_id("D1"))
+    assert last.y + last.h == list.y + list.h - NAV_END
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: -1.0e9, precise: true })
+    assert b.s.nav.offset == 0.0 && nav_seen(b, "C0")
+}
+
+test "the wheel moves the list by exactly its distance and leaves the active room alone" {
+    let b = nav_bench(nav_many(1000), 1100.0, 760.0)
+    let before = nav_rect(b, nav_row_id("C4"))
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 13.5, precise: true })
+    assert nav_rect(b, nav_row_id("C4")).y == before.y - 13.5
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 9000.0, precise: true })
+    assert !nav_drawn(b, "C0") && current(b.s) == "C0"
+    // Typing must not pull the list back to the open room.
+    let offset = b.s.nav.offset
+    update(mut b.s, .Edit("hello"))
+    nav_frame(mut b)
+    assert b.s.nav.offset == offset && !nav_drawn(b, "C0")
+}
+
+test "typing does not rebuild the rows" {
+    let s = nav_many(1000)
+    nav_reveal(mut s)
+    nav_settle_now(mut s, 600.0)
+    update(mut s, .Edit("a"))
+    assert nav_settled(s, 600.0)
+    update(mut s, .Edit("ab"))
+    assert nav_settled(s, 600.0)
+}
+
+priv fn nav_settle_now(mut s: State, view: f32) { room_nav_update(mut s, .Scroll { dy: 0.0, view }) }
+
+test "a room opened from the switcher scrolls into view in both directions" {
+    let b = nav_bench(nav_many(1000), 820.0, 520.0)
+    for i in [900u64, 12, 999, 0, 500] {
+        update(mut b.s, .Open(i))
+        b.s.pending = ""
+        nav_frame(mut b)
+        assert nav_seen(b, "C$i")
+        nav_reveal(mut b.s)
+        nav_frame(mut b)
+        assert nav_seen(b, "C$i")
+    }
+}
+
+test "a click opens the room that was pressed, never one that scrolled under the pointer" {
+    let b = nav_bench(nav_many(1000), 1100.0, 760.0)
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 3200.0, precise: true })
+    let (x, y) = nav_middle(b, "C104")
+    nav_input(mut b, .Down { x, y })
+    nav_input(mut b, .Up { x, y })
+    assert current(b.s) == "C104" && b.s.nav.revision == 0
+    b.s.pending = ""
+    let (px, py) = nav_middle(b, "C107")
+    nav_input(mut b, .Down { x: px, y: py })
+    nav_input(mut b, .Wheel { x: px, y: py, dy: 64.0, precise: true })
+    nav_input(mut b, .Up { x: px, y: py })
+    assert current(b.s) == "C104"
+    // Pressed, then released somewhere else.
+    let (qx, qy) = nav_middle(b, "C110")
+    nav_input(mut b, .Down { x: qx, y: qy })
+    nav_input(mut b, .Up { x: 700.0, y: qy })
+    assert current(b.s) == "C104"
+}
+
+test "messages name rooms, so a list that changed order opens the right one" {
+    let s = nav_many(5)
+    s.rooms = [Room { id: "C3", name: "three" }, Room { id: "C1", name: "one" }]
+    room_nav_update(mut s, .Open("C1"))
+    assert current(s) == "C1"
+    s.pending = ""
+    room_nav_update(mut s, .Open("gone"))
+    assert current(s) == "C1" && s.pending.is_empty()
+    room_nav_update(mut s, .Pin("gone"))
+    room_nav_update(mut s, .Hide("gone"))
+    room_nav_update(mut s, .Move { room: "gone", down: true, view: 400.0 })
+    assert s.nav.revision == 0 && s.nav.prefs.pins.is_empty() && s.nav.prefs.hidden.is_empty()
+}
+
+test "sections close and open, and keep the open room and unread count in sight" {
+    let b = nav_bench(nav_many(40), 1100.0, 760.0)
+    let head = nav_list_id().child("headchannels")
+    let before = nav_rect(b, head)
+    nav_input(mut b, .Activate { id: head })
+    assert b.s.nav.prefs.collapsed.contains("channels") && b.s.nav.revision == 1
+    assert nav_seen(b, "C0") && !nav_drawn(b, "C1") && nav_seen(b, "D1") && nav_seen(b, "P0")
+    assert nav_rect(b, head) == before
+    assert b.scene.rect_of(head.child("line").child("unread")).is_some()
+    update(mut b.s, .Open(20))
+    b.s.pending = ""
+    nav_frame(mut b)
+    assert nav_seen(b, "C20") && !nav_drawn(b, "C0")
+    nav_input(mut b, .Activate { id: head })
+    assert !b.s.nav.prefs.collapsed.contains("channels") && b.s.nav.revision == 2
+    // Opening a section shows its start under the heading, which has not moved.
+    assert nav_rect(b, head) == before && nav_seen(b, "C0")
+}
+
+test "a drag follows the pointer, shows where the room lands and reorders on release" {
+    let b = nav_bench(nav_many(12), 1100.0, 760.0)
+    let start = nav_rect(b, nav_row_id("C2"))
+    let below = nav_rect(b, nav_row_id("C3"))
+    let landing = nav_rect(b, nav_row_id("C4"))
+    let after = nav_rect(b, nav_row_id("C5"))
+    nav_drag(mut b, "C2", 70.0)
+    let held = nav_rect(b, nav_row_id("C2"))
+    assert held.y == start.y + 70.0 && held.h == start.h
+    // C3 and C4 closed up, and the gap is where C4 was.
+    assert nav_rect(b, nav_row_id("C3")) == start
+    assert nav_rect(b, nav_row_id("C4")) == below
+    assert nav_rect(b, nav_list_id().child("gap")) == landing && nav_rect(b, nav_row_id("C5")) == after
+    let (x, _) = nav_middle(b, "C2")
+    nav_input(mut b, .Up { x, y: held.y + 16.0 })
+    assert nav_order(b.s, .Channels) == "C0 C1 C3 C4 C2 C5 C6 C7 C8 C9 C10 C11"
+    assert b.s.nav.revision == 1 && b.s.nav.drag.is_none()
+    assert current(b.s) == "C0" && nav_rect(b, nav_row_id("C2")) == landing
+}
+
+test "small movements stay clicks, and Escape or an unchanged place changes nothing" {
+    let b = nav_bench(nav_many(12), 1100.0, 760.0)
+    let (x, y) = nav_middle(b, "C5")
+    nav_input(mut b, .Down { x, y })
+    nav_input(mut b, .Move { x, y: y + 3.0 })
+    nav_input(mut b, .Up { x, y: y + 3.0 })
+    assert current(b.s) == "C5"
+    b.s.pending = ""
+    nav_drag(mut b, "C3", 80.0)
+    assert b.s.nav.drag.is_some()
+    nav_input(mut b, .Key { key: .Escape })
+    assert b.s.nav.drag.is_none()
+    nav_input(mut b, .Move { x, y: y + 40.0 })
+    nav_input(mut b, .Up { x, y: y + 40.0 })
+    assert b.s.nav.revision == 0 && current(b.s) == "C5"
+    nav_drag(mut b, "C3", 10.0)
+    let (hx, hy) = nav_middle(b, "C3")
+    nav_input(mut b, .Up { x: hx, y: hy })
+    assert b.s.nav.revision == 0 && b.s.nav.prefs.order.is_empty() && current(b.s) == "C5"
+}
+
+test "a drag stays inside its section" {
+    let b = nav_bench(nav_many(4), 1100.0, 760.0)
+    nav_drag(mut b, "C1", 600.0)
+    nav_input(mut b, .Up { x: 80.0, y: 740.0 })
+    assert nav_order(b.s, .Channels) == "C0 C2 C3 C1"
+    assert nav_order(b.s, .Direct) == "D0 D1"
+    nav_drag(mut b, "C1", -600.0)
+    nav_input(mut b, .Up { x: 80.0, y: 0.0 })
+    assert nav_order(b.s, .Channels) == "C1 C0 C2 C3"
+}
+
+test "resting a drag at the edge scrolls on, even after the room's own place is gone" {
+    let b = nav_bench(nav_many(1000), 1100.0, 760.0)
+    let list = nav_rect(b, nav_list_id())
+    nav_drag(mut b, "C1", list.h)
+    nav_wait(mut b, 200)
+    assert b.scene.is_dragging() && b.s.nav.offset > 1500.0
+    assert nav_drawn(b, "C1") && !nav_drawn(b, "C2")
+    let offset = b.s.nav.offset
+    nav_input(mut b, .Move { x: 80.0, y: list.y + 200.0 })
+    nav_wait(mut b, 5)
+    assert b.s.nav.offset <= offset + 14.0
+    let still = b.s.nav.offset
+    nav_wait(mut b, 5)
+    assert b.s.nav.offset == still
+    nav_input(mut b, .Up { x: 80.0, y: list.y + 200.0 })
+    assert b.s.nav.revision == 1 && nav_seen(b, "C1") && current(b.s) == "C0"
+    assert b.s.nav.prefs.order.len() == 1000
+}
+
+test "pinned rooms get their own section and order" {
+    let b = nav_bench(nav_many(8), 1100.0, 760.0)
+    for id in ["C5", "D0", "C2"] { update(mut b.s, .Nav(.Pin(id.clone()))) }
+    nav_frame(mut b)
+    assert nav_order(b.s, .Pinned) == "C5 D0 C2" && nav_order(b.s, .Direct) == "D1"
+    nav_drag(mut b, "C5", 40.0)
+    let (x, y) = nav_middle(b, "C5")
+    nav_input(mut b, .Up { x, y })
+    assert nav_order(b.s, .Pinned) == "D0 C5 C2" && b.s.nav.prefs.order.is_empty()
+    update(mut b.s, .Nav(.Pin("C5")))
+    assert nav_order(b.s, .Pinned) == "D0 C2" && nav_order(b.s, .Channels) == "C0 C1 C3 C4 C5 C6 C7"
+}
+
+test "hiding the open room keeps the composer on it and it can be shown again" {
+    let b = nav_bench(nav_many(8), 1100.0, 760.0)
+    update(mut b.s, .Open(3))
+    b.s.pending = ""
+    update(mut b.s, .Edit("for channel 3"))
+    update(mut b.s, .Nav(.Pin("C3")))
+    update(mut b.s, .Nav(.Hide("C3")))
+    nav_frame(mut b)
+    assert current(b.s) == "C3" && b.s.drafts.lookup("C3") == .Some("for channel 3")
+    assert nav_order(b.s, .Hidden) == "C3" && nav_seen(b, "C3")
+    update(mut b.s, .Send)
+    assert b.s.pending == "send" && request_for(b.s).id == "C3"
+    b.s.pending = ""
+    // Leaving puts it away in the closed section, which opens like any other.
+    update(mut b.s, .Open(0))
+    b.s.pending = ""
+    nav_frame(mut b)
+    assert !nav_drawn(b, "C3")
+    nav_input(mut b, .Activate { id: nav_list_id().child("headhidden") })
+    assert nav_seen(b, "C3")
+    update(mut b.s, .Nav(.Hide("C3")))
+    assert nav_order(b.s, .Pinned) == "C3" && nav_order(b.s, .Hidden) == ""
+}
+
+test "the menu opens from a right click, the dots and the keyboard, and stays in the window" {
+    for expanded in [false, true] {
+        let s = nav_many(60)
+        s.layout.expanded = expanded
+        let b = nav_bench(move s, 820.0, 520.0)
+        nav_input(mut b, .Wheel { x: 120.0, y: 300.0, dy: 200.0, precise: true })
+        let (x, y) = nav_middle(b, "C15")
+        nav_right_click(mut b, x, y)
+        assert b.s.nav.menu is .Some(_) && current(b.s) == "C0"
+        let panel = nav_rect(b, ui.key("window").child("roomMenu").child("place").child("panel"))
+        assert panel.h == 132.0 && panel.x >= 0.0 && panel.x + panel.w <= 820.0 && panel.y >= 8.0 && panel.y + panel.h <= 512.0
+        assert b.scene.focused() == nav_item_id(0)
+        nav_input(mut b, .Key { key: .Down })
+        nav_input(mut b, .Key { key: .Down })
+        assert b.scene.focused() == nav_item_id(2)
+        nav_input(mut b, .Key { key: .Enter })
+        assert b.s.nav.menu.is_none() && b.s.nav.revision == 1
+        assert nav_order(b.s, .Channels).contains("C14 C16 C15 C17") && b.scene.focused() == nav_row_id("C15")
+        nav_input(mut b, .Key { key: .F { n: 10 }, mods: ui.Mods { shift: true } })
+        assert b.s.nav.menu is .Some(_)
+        nav_input(mut b, .Key { key: .Escape })
+        assert b.s.nav.menu.is_none() && b.scene.focused() == nav_row_id("C15")
+        // The dots only appear under the pointer, but their place must take the click.
+        let dots = nav_rect(b, nav_row_id("C15").child("pill").child("tools").child("more"))
+        nav_input(mut b, .Move { x: dots.x + 14.0, y: dots.y + 12.0 })
+        nav_input(mut b, .Down { x: dots.x + 14.0, y: dots.y + 12.0 })
+        nav_input(mut b, .Up { x: dots.x + 14.0, y: dots.y + 12.0 })
+        assert b.s.nav.menu is .Some(_) && current(b.s) == "C0"
+        nav_input(mut b, .Down { x: 700.0, y: 500.0 })
+        nav_input(mut b, .Up { x: 700.0, y: 500.0 })
+        assert b.s.nav.menu.is_none()
+    }
+}
+
+test "arrow keys walk the rooms past the edge and Option moves a room" {
+    let b = nav_bench(nav_many(1000), 1100.0, 760.0)
+    nav_input(mut b, .Focus { id: nav_row_id("C0") })
+    for _ in 0..60u64 { nav_input(mut b, .Key { key: .Down }) }
+    assert b.scene.focused() == nav_row_id("C60") && nav_seen(b, "C60") && current(b.s) == "C0"
+    nav_input(mut b, .Key { key: .Up })
+    nav_input(mut b, .Key { key: .Down, mods: ui.Mods { opt: true } })
+    nav_input(mut b, .Key { key: .Down, mods: ui.Mods { opt: true } })
+    assert b.scene.focused() == nav_row_id("C59") && nav_seen(b, "C59") && b.s.nav.revision == 2
+    assert nav_order(b.s, .Channels).contains(" C58 C60 C61 C59 C62 ")
+    nav_input(mut b, .Key { key: .Enter })
+    assert current(b.s) == "C59"
+}
+
+test "names, badges and threads stay inside the list in both widths" {
+    for expanded in [false, true] {
+        let s = nav_many(3)
+        s.layout.expanded = expanded
+        s.rooms[1].name = "a-very-long-channel-name-that-goes-on-and-on-without-a-break"
+        s.rooms[1].unread = true
+        s.drafts.insert("C1", "draft")
+        s.drafts.insert("D1", "draft")
+        let b = nav_bench(move s, 820.0, 520.0)
+        for id in ["C1", "D0", "D1", "P0"] {
+            let pill = nav_rect(b, nav_row_id(id).child("pill"))
+            let content = nav_row_id(id).child("pill").child("content")
+            let name = nav_rect(b, content.child("name"))
+            assert name.w > 40.0 && name.x >= pill.x + 38.0
+            for badge in ["draft", "unread"] {
+                if b.scene.rect_of(content.child(badge)) is .Some(r) {
+                    assert name.x + name.w <= r.x && r.x + r.w <= pill.x + pill.w
+                }
+            }
+            assert name.x + name.w <= pill.x + pill.w
+        }
+        // The mark on your own conversation outlives the shortened name.
+        assert nav_text(b, nav_row_id("D1").child("pill").child("content").child("name")).ends_with("… (you)")
+    }
+    let d = nav_bench(demo(), 820.0, 520.0)
+    let threads = nav_rect(d, nav_list_id().child("threads"))
+    let active = nav_rect(d, nav_row_id("G"))
+    let nested = nav_rect(d, nav_list_id().child("threads").child("nested"))
+    assert threads.y == active.y + active.h && nested.h + 2.0 == threads.h
+    assert nav_rect(d, nav_row_id("B")).y == threads.y + threads.h
+}
+
+test "preferences survive a round trip, hold only IDs, and tolerate stale entries" {
+    let s = nav_many(6)
+    room_nav_update(mut s, .Pin("C4"))
+    room_nav_update(mut s, .Hide("C1"))
+    room_nav_update(mut s, .Move { room: "C0", down: true, view: 500.0 })
+    room_nav_update(mut s, .Toggle { section: .Direct, view: 500.0 })
+    let json = std.json.encode(s.nav.prefs)
+    assert !json.contains("channel-") && !json.contains("Maya")
+    let next = nav_many(6)
+    room_nav_load(mut next, std.json.decode<RoomPrefs>(json)?)
+    assert next.nav.revision == 0
+    for section in [RoomSection.Pinned, RoomSection.Channels, RoomSection.Direct, RoomSection.Hidden] {
+        assert nav_order(next, section) == nav_order(s, section)
+    }
+    assert next.nav.prefs.collapsed.contains("direct") && next.nav.prefs.collapsed.contains("hidden")
+    let fresh = std.json.decode<RoomPrefs>("{}")?
+    assert fresh.collapsed.contains("hidden") && fresh.pins.is_empty()
+    // Unknown and repeated IDs are kept out of the rows but not forgotten.
+    room_nav_load(mut next, RoomPrefs { order: ["gone", "C5", "C5"], pins: ["left", "C2", "C2"], hidden: ["old"] })
+    assert nav_order(next, .Pinned) == "C2" && nav_order(next, .Channels) == "C5 C0 C1 C3 C4" && nav_order(next, .Hidden) == ""
+    room_nav_update(mut next, .Move { room: "C5", down: true, view: 500.0 })
+    assert next.nav.prefs.order.contains("gone") && nav_order(next, .Channels) == "C0 C5 C1 C3 C4"
+}
+
+test "an empty account draws no rows and a new account starts at the top" {
+    let b = nav_bench(State { live: true, host: "google" }, 1100.0, 760.0)
+    assert b.scene.rect_of(nav_list_id().child("inbox")).is_none()
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 40.0, precise: true })
+    b.s = nav_many(300)
+    nav_frame(mut b)
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 900.0, precise: true })
+    assert b.s.nav.offset == 900.0
+    b.s.generation += 1
+    b.s.host = "google"
+    nav_frame(mut b)
+    assert nav_seen(b, "C0")
+}
+
+test "dragging the open room leaves its threads out until it lands" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    let threads = nav_list_id().child("threads")
+    let before = nav_rect(b, threads)
+    assert before.h > 30.0
+    nav_drag(mut b, "G", 40.0)
+    assert b.scene.rect_of(threads).is_none() && nav_seen(b, "G")
+    let (x, y) = nav_middle(b, "G")
+    nav_input(mut b, .Up { x, y })
+    assert nav_order(b.s, .Channels) == "B G D R" && current(b.s) == "G"
+    let row = nav_rect(b, nav_row_id("G"))
+    assert nav_rect(b, threads).y == row.y + row.h && nav_rect(b, threads).h == before.h
+    // A room dropped after the open one goes below its threads.
+    nav_drag(mut b, "B", 90.0)
+    let gap = nav_rect(b, nav_list_id().child("gap"))
+    let shown = nav_rect(b, threads)
+    assert gap.y == shown.y + shown.h
+    let (bx, by) = nav_middle(b, "B")
+    nav_input(mut b, .Up { x: bx, y: by })
+    assert nav_order(b.s, .Channels) == "G B D R"
+}
+
+test "rows slide aside for a drag and come to rest" {
+    let b = nav_bench(nav_many(12), 1100.0, 760.0)
+    b.scene.prefer(.Full)
+    nav_wait(mut b, 60)
+    assert !b.scene.wants_frame_now()
+    nav_drag(mut b, "C2", 40.0)
+    let node = b.scene.slab.v.decl.find(nav_row_id("C3")) ?? 0u32
+    let target = b.scene.slab.laid.target[node.to_u64()].y
+    assert b.scene.wants_frame_now()
+    nav_wait(mut b, 120)
+    b.now += 16_000_000
+    b.scene.input_with(mut b.s, .Tick { now_ns: b.now }, draw, interact)
+    let _ = b.scene.step_with(b.s, mut b.shell, ui.OutlineText {}, draw)
+    assert !b.scene.wants_frame_now()
+    let rest = nav_rect(b, nav_row_id("C3")).y
+    assert std.f32.abs(rest - target) < 0.5
+}
+
+test "the menu and headings agree with a list that has just jumped to another room" {
+    let b = nav_bench(nav_many(1000), 1100.0, 760.0)
+    update(mut b.s, .Open(700))
+    b.s.pending = ""
+    nav_frame(mut b)
+    let row = nav_rect(b, nav_row_id("C700"))
+    let (x, y) = nav_middle(b, "C700")
+    nav_right_click(mut b, x, y)
+    let panel = nav_rect(b, ui.key("window").child("roomMenu").child("place").child("panel"))
+    assert nav_rect(b, nav_row_id("C700")) == row
+    assert panel.y == row.y + row.h || panel.y + panel.h == row.y
+    nav_input(mut b, .Key { key: .Escape })
+    update(mut b.s, .Open(0))
+    b.s.pending = ""
+    nav_frame(mut b)
+    let head = nav_list_id().child("headchannels")
+    nav_input(mut b, .Activate { id: head })
+    // Everything fits now, so the list is back at its top.
+    assert b.s.nav.offset == 0.0 && nav_seen(b, "C0") && nav_seen(b, "D0")
+}

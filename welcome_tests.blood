@@ -1,0 +1,159 @@
+namespace splack
+
+priv fn setup_fixture(host: str) -> State {
+    let s = demo()
+    update(mut s, .Setup(.Show))
+    update(mut s, .Setup(.Connect(host.clone())))
+    capture_request(mut s)
+    move s
+}
+
+priv fn account_reply() -> Reply {
+    Reply {
+        account: "11112222333344445555666677778888"
+        rooms: [Room { id: "D1", name: "Sam", dm: true }, Room { id: "C2", name: "general" }]
+    }
+}
+
+test "first run lives in Settings and the demo does not request a login" {
+    for height in [520.0f32, 760.0f32] {
+        let s = demo()
+        s.setup.page = .Welcome
+        let b = nav_bench(move s, 820.0, height)
+        let root = ui.key("window").child("root")
+        let settings = root.child("settings")
+        let page = settings.child("onboarding").child("Welcome to Splack")
+        let .Some(pane) = b.scene.rect_of(page) else { assert false; return }
+        assert pane.y >= 54.0 && pane.y + pane.h <= height - 30.0
+        assert b.scene.rect_of(root.child("side")).is_none()
+        assert b.scene.rect_of(page.child("providers").child("slack")).is_some()
+        assert b.scene.rect_of(page.child("providers").child("google")).is_some()
+        nav_input(mut b, .Activate { id: page.child("demo") })
+        assert !setup_visible(b.s) && !b.s.live && !b.s.settings && b.s.work.is_empty()
+        assert b.scene.rect_of(root.child("side")).is_some()
+        nav_input(mut b, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } })
+        nav_input(mut b, .Activate { id: settings.child("header").child("Accounts") })
+        assert setup_visible(b.s) && b.s.setup.page == .Welcome
+        nav_input(mut b, .Activate { id: settings.child("header").child("Keyboard shortcuts") })
+        assert b.s.shortcuts && !setup_visible(b.s)
+        nav_input(mut b, .Activate { id: settings.child("header").child("Done") })
+        assert !b.s.settings && !setup_visible(b.s)
+    }
+}
+
+test "Slack setup validates only the public client ID and failure keeps it editable" {
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, Reply { error: "not signed in; run `slack login`" })
+    assert s.setup.page == .Slack && s.work.is_empty() && s.error.is_empty()
+    for bad in ["", "0", "1.2.3", "1.", ".2", "x.123", "1. 2", "111111111111111111111111111111111.2"] {
+        update(mut s, .Setup(.Client(bad.clone())))
+        update(mut s, .Setup(.Authorize))
+        assert s.pending.is_empty() && s.setup.page == .Slack && !s.error.is_empty()
+    }
+    update(mut s, .Setup(.CreateSlack))
+    assert request_for(s).verb == "setup"
+    apply_reply(mut s, Reply {})
+    update(mut s, .Setup(.Client("  12345.67890 ")))
+    update(mut s, .Setup(.Authorize))
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].verb == "login" && s.work[0].id == "12345.67890"
+    receive(mut s, s.serial, Reply { error: "Slack access_denied" })
+    assert s.setup.page == .Slack && s.error.contains("cancelled")
+    update(mut s, .Setup(.Authorize))
+    apply_reply(mut s, Reply {})
+    assert s.pending == "list" && s.setup.client_id.is_empty()
+    apply_reply(mut s, account_reply())
+    assert s.setup.page == .Ready && s.live
+    update(mut s, .Setup(.Find))
+    assert s.switching && !s.settings && !setup_visible(s)
+}
+
+test "Google setup uses stdin for the chosen path, and Back discards a late reply" {
+    let s = setup_fixture("google")
+    receive(mut s, s.serial, Reply { error: "not signed in" })
+    assert s.setup.page == .Google
+    update(mut s, .Setup(.Authorize))
+    assert s.setup.choosing && s.pending.is_empty()
+    s.setup.choosing = false
+    s.setup.google_file = "/example/Desktop client.json"
+    update(mut s, .Setup(.Authorize))
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].id == "--config-stdin" && s.work[0].body == s.setup.google_file
+    let old = s.serial
+    update(mut s, .Setup(.Back))
+    assert s.work.is_empty() && s.setup.page == .Welcome && s.setup.google_file.is_empty()
+    receive(mut s, old, account_reply())
+    assert s.host == "demo" && !s.live && s.work.is_empty()
+}
+
+test "launch and retries do not open a browser or a Keychain prompt" {
+    let s = demo()
+    s.slack_config = true
+    start_account(mut s, Place { host: "slack", room: "C2" }, "")
+    s.setup.page = .Restoring
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply { error: "offline" })
+    assert s.setup.page == .Problem && s.work.is_empty() && !s.live
+    update(mut s, .Setup(.Retry))
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].verb == "list"
+    receive(mut s, s.serial, Reply { error: "needs access", needsApproval: true })
+    assert s.setup.page == .Keychain && s.work.is_empty() && s.locked
+    update(mut s, .Sync(s.generation))
+    assert s.pending.is_empty()
+    update(mut s, .Setup(.Unlock))
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].verb == "unlock"
+    receive(mut s, s.serial, Reply { needsApproval: true })
+    assert s.work.is_empty() && s.setup.page == .Keychain && !s.error.is_empty()
+    update(mut s, .Setup(.Unlock))
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply {})
+    assert s.work.len() == 1 && s.work[0].verb == "list" && !s.locked
+    receive(mut s, s.serial, account_reply())
+    assert current(s) == "C2" && !setup_visible(s) && s.work[0].verb == "history"
+}
+
+test "blocked background read pauses sync and preserves the unsent draft" {
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, account_reply())
+    update(mut s, .Setup(.Continue))
+    capture_request(mut s)
+    update(mut s, .Edit("do not send"))
+    receive(mut s, s.serial, Reply { needsApproval: true })
+    assert s.locked && s.paused && !setup_visible(s)
+    for _ in 0..10u64 {
+        update(mut s, .Sync(s.generation))
+        capture_request(mut s)
+    }
+    update(mut s, .Send)
+    capture_request(mut s)
+    assert s.work.is_empty() && s.drafts.lookup("D1") == .Some("do not send")
+    update(mut s, .Setup(.Show))
+    update(mut s, .Setup(.Connect("slack")))
+    assert s.setup.page == .Keychain
+    update(mut s, .Setup(.Unlock))
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply {})
+    assert s.work.len() == 1 && s.work[0].verb == "history" && !s.paused
+    assert s.drafts.lookup("D1") == .Some("do not send") && !s.locked
+}
+
+test "cancelling a second account restores the first with its draft and selection" {
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, account_reply())
+    update(mut s, .Setup(.Continue))
+    capture_request(mut s)
+    update(mut s, .Open(1))
+    capture_request(mut s)
+    update(mut s, .Edit("work in progress"))
+    update(mut s, .Setup(.Show))
+    update(mut s, .Setup(.Connect("google")))
+    capture_request(mut s)
+    let login = s.serial
+    assert s.host == "google" && !s.live && s.accounts.contains("slack")
+    update(mut s, .Setup(.Back))
+    receive(mut s, login, account_reply())
+    assert s.host == "slack" && s.live && current(s) == "C2" && s.drafts.lookup("C2") == .Some("work in progress")
+    assert s.setup.page == .Welcome && s.settings
+}

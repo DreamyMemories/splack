@@ -1,0 +1,141 @@
+namespace splack
+
+/// Only the provider name and opaque room ID go to the preference file.
+@derive(std.Json)
+priv struct Place { host: str, room: str }
+
+/// The account must confirm that the room is accessible before we show a draft.
+priv fn start_account(mut s: State, place: Place, move draft: str) {
+    if place.host != "slack" && place.host != "google" { return }
+    switch_provider(mut s, place.host)
+    s.destination = place.room.clone()
+    s.prefill = move draft
+}
+
+/// A connected account owns its drafts, thread selection and bounded history.
+priv struct Account {
+    account: str
+    locked: bool
+    rooms: Vec<Room>
+    active: u64
+    drafts: Map<str, str>
+    history: Map<str, Vec<Post>>
+    more: Map<str, bool>
+    threads: Threads
+}
+
+priv fn provider_name(host: str) -> str {
+    match host {
+        "google" => "Google Chat"
+        "slack" => "Slack"
+        _ => "Demo"
+    }
+}
+
+priv fn room_group(room: Room) -> u64 {
+    if room.group { 1 } else if room.dm { 2 } else { 0 }
+}
+
+priv fn reset_demo(mut s: State) {
+    let next = demo()
+    next.helper = s.helper.clone()
+    next.prefs = s.prefs.clone()
+    next.theme = s.theme
+    next.layout = s.layout
+    next.mark = s.mark
+    next.google_config = s.google_config
+    next.slack_config = s.slack_config
+    art_clear(mut s.art)
+    next.art = std.mem.replace(mut s.art, ArtCache {})
+    next.generation = s.generation + 1
+    next.serial = s.serial
+    next.accounts = std.mem.take(mut s.accounts)
+    s = move next
+}
+
+priv fn switch_provider(mut s: State, host: str) {
+    if !s.pending.is_empty() || (host != "slack" && host != "google" && host != "demo") { return }
+    if host == s.host { return }
+    if writes_pending(s) {
+        s.error = "Wait for your changes to finish before switching accounts."
+        return
+    }
+    if s.live {
+        leave_context(mut s)
+        let previous = Account {
+            account: s.account.clone(), locked: s.locked
+            rooms: std.mem.take(mut s.rooms), active: s.active
+            drafts: std.mem.take(mut s.drafts), history: std.mem.take(mut s.history)
+            more: std.mem.take(mut s.more)
+            threads: std.mem.replace(mut s.threads, Threads {})
+        }
+        s.accounts.insert(s.host.clone(), move previous)
+    }
+    reset_demo(mut s)
+    if host == "demo" { return }
+    s.host = host.clone()
+    if s.accounts.remove(host) is .Some(account) {
+        let Account { rooms, active, drafts, history, threads, account: key, more, locked } = move account
+        s.locked = locked
+        s.more = move more
+        s.account = move key
+        s.rooms = move rooms
+        s.active = active
+        s.drafts = move drafts
+        s.history = move history
+        s.threads = move threads
+        s.live = true
+        s.background_sync = true
+        s.pending = if s.rooms.is_empty() { "list" } else { "history" }
+    } else {
+        s.rooms = []
+        s.history = Map.new()
+        s.threads = Threads {}
+        s.pending = "list"
+    }
+}
+
+priv fn cache_room(mut s: State, room: str, move posts: Vec<Post>) {
+    let _ = s.history.shift_remove(room)
+    if s.history.len() >= 12 {
+        let oldest = s.history.keys_view()[0].clone()
+        let _ = s.history.shift_remove(oldest)
+        let _ = s.more.remove(oldest)
+    }
+    s.history.insert(room.clone(), move posts)
+}
+
+priv fn request_for(s: State) -> Request {
+    let helper = if s.host == "google" {
+        std.path.join(std.path.parent(s.helper) ?? ".", "google")
+    } else { s.helper.clone() }
+    let req = Request { helper, verb: s.pending.clone(), id: "", body: "" }
+    match s.pending {
+        "login" => {
+            if s.host == "slack" { req.id = s.setup.client_id.trim() }
+            if s.host == "google" && !s.setup.google_file.is_empty() {
+                req.id = "--config-stdin"
+                req.body = s.setup.google_file.clone()
+            }
+        }
+        "send" => { req.id = current(s); req.body = s.submitted.clone() }
+        "earlier" => { req.id = current(s); req.argument = "--before=${s.before}" }
+        "around" => { req.id = current(s); req.argument = "--around=${s.context}" }
+        "search" => req.body = s.search.submitted.clone()
+        "history" | "huddle" | "web-huddle" | "upload" => req.id = current(s)
+        "download" | "profile" => req.id = s.action_ts.clone()
+        "replies" | "reply" => {
+            req.id = s.threads.target_room.clone()
+            req.argument = thread_arg(s)
+            if s.pending == "reply" { req.body = thread_body(s) }
+        }
+        "react" | "unreact" | "edit" | "delete" => {
+            req.id = current(s)
+            req.argument = s.action_ts.clone()
+            if s.pending == "edit" { req.body = s.submitted.clone() }
+            if s.pending == "react" || s.pending == "unreact" { req.extra = s.action_name.clone() }
+        }
+        _ => {}
+    }
+    move req
+}

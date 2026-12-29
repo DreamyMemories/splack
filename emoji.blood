@@ -1,0 +1,546 @@
+namespace splack
+
+/// A workspace emoji. `glyph` is its Unicode text, if it has one. `url` is its image, or
+/// `alias:NAME` when it is another name for an existing emoji.
+@derive(std.Json)
+priv struct Emoji { name: str, glyph: str, url: str = "" }
+
+/// Where an emoji lives: the start of its `EMOJI_DATA` line, or its index in `EmojiPicker.custom`.
+@derive(Copy, Eq)
+priv enum EmojiRef { Standard(u64), Custom(u64) }
+
+/// One grid row: a section title, or `count` emoji starting at `first` in `EmojiPicker.hits`.
+priv struct EmojiLine { title: str = "", first: u64 = 0, count: u64 = 0 }
+
+priv struct EmojiPicker {
+    shown: bool = false
+    target: str = ""
+    room: str = ""
+    thread: str = ""
+    query: str = ""
+    tone: u64 = 0
+    cursor: u64 = 0
+    scroll: f32 = 0.0
+    recent: Vec<str> = []
+    custom: Vec<Emoji> = []
+    hits: Vec<EmojiRef> = []
+    lines: Vec<EmojiLine> = []
+}
+
+@derive(Copy, Eq)
+priv enum EmojiMove { Left, Right, Up, Down, PageUp, PageDown }
+
+priv enum EmojiMsg { Search(str), Tone(u64), Move(EmojiMove), Hover(u64), Scroll(f32), Jump(u64), Pick(u64), Choose, Close }
+
+/// The variation selector that a skin tone replaces.
+priv const EMOJI_VS16: str = "️"
+priv const EMOJI_COLS: u64 = 10
+priv const EMOJI_CELL: f32 = 40.0
+priv const EMOJI_VIEW: f32 = 300.0
+priv const EMOJI_RECENT: u64 = 20
+
+priv fn emoji_open(s: State) -> bool { s.picker.shown }
+
+/// Opens the picker. `target` is the message to react to, or empty to insert into the draft.
+/// Focus `emoji_focus()` afterwards.
+priv fn emoji_show(mut s: State, target: str) {
+    s.picker.shown = true
+    s.picker.target = target.clone()
+    s.picker.room = current(s)
+    s.picker.thread = ""
+    s.picker.query = ""
+    emoji_refresh(mut s.picker)
+}
+
+priv fn emoji_close(mut s: State) {
+    s.picker.shown = false
+    s.picker.target = ""
+    s.picker.room = ""
+    s.picker.thread = ""
+    s.picker.query = ""
+    s.picker.hits = []
+    s.picker.lines = []
+}
+
+/// Replaces the workspace emoji. Names that could not be typed as `:name:` are dropped.
+priv fn emoji_set(mut s: State, move items: Vec<Emoji>) {
+    // Slack returns its entire catalogue, including thousands of names already
+    // present in the native picker. Keep workspace entries and new aliases only.
+    let kept: Vec<Emoji> = []
+    for item in items {
+        if item.name.is_empty() || item.name.contains(":") || item.name.contains(" ") || item.name.contains("\n") { continue }
+        if item.url.is_empty() && rich_locate(item.name).is_some() { continue }
+        kept.push(Emoji { name: item.name.clone(), glyph: emoji_resolve(items, item), url: item.url.clone() })
+    }
+    s.picker.custom = move kept
+    if s.picker.shown { emoji_refresh(mut s.picker) }
+}
+
+/// The glyph for `item`, following aliases. Empty for images and for aliases that loop.
+priv fn emoji_resolve(items: Vec<Emoji>, item: Emoji) -> str {
+    let glyph = item.glyph.clone()
+    let url = item.url.clone()
+    for _ in 0..8u64 {
+        if !glyph.is_empty() { return move glyph }
+        if !url.starts_with("alias:") { return "" }
+        let name = url[6..url.len()].clone()
+        if emoji_standard(name, 0) is .Some(found) { return move found }
+        let next = ""
+        for other in items {
+            if other.name == name {
+                glyph = other.glyph.clone()
+                next = other.url.clone()
+                break
+            }
+        }
+        url = move next
+    }
+    ""
+}
+
+/// The glyph for a shortcode such as `wave` or `wave::skin-tone-3`, without the outer colons.
+/// `.None` for unknown names and for workspace emoji that are only an image.
+priv fn emoji_find(s: State, code: str) -> Option<str> {
+    let name = code.clone()
+    let tone: u64 = 0
+    for i in 1..6u64 {
+        let suffix = "::skin-tone-${i + 1}"
+        if code.ends_with(suffix) {
+            name = code[0..code.len() - suffix.len()].clone()
+            tone = i
+        }
+    }
+    for item in s.picker.custom {
+        if item.name == name { return if item.glyph.is_empty() { .None } else { .Some(item.glyph.clone()) } }
+    }
+    emoji_standard(name, tone)
+}
+
+priv fn emoji_standard(name: str, tone: u64) -> Option<str> {
+    let .Some(at) = emoji_locate(name) else { return .None }
+    .Some(emoji_glyph(emoji_line(at), tone))
+}
+
+/// The start of the `EMOJI_DATA` line that has `name`.
+priv fn emoji_locate(name: str) -> Option<u64> {
+    if name.is_empty() || name.contains(" ") || name.contains("\n") { return .None }
+    let needle = " $name"
+    let from: u64 = 0
+    while true {
+        let hit = EMOJI_DATA.find_from(needle, from) catch { NotFound {} => return .None }
+        let end = hit + needle.len()
+        let after = EMOJI_DATA.byte(end)
+        if after == ' ' || after == '\n' {
+            let start = hit
+            while start > 0 && EMOJI_DATA.byte(start - 1) != '\n' { start -= 1 }
+            return .Some(start)
+        }
+        from = end
+    }
+    .None
+}
+
+priv fn emoji_line(at: u64) -> str {
+    let end = EMOJI_DATA.find_from("\n", at) ?? EMOJI_DATA.len()
+    EMOJI_DATA[at..end].clone()
+}
+
+/// The glyph on `line`, in skin tone `tone` (1 to 5) where it has one.
+priv fn emoji_glyph(line: str, tone: u64) -> str {
+    let end = line.find(" ") ?? line.len()
+    let glyph = line[1..end].clone()
+    if tone == 0 || tone > 5 || line.byte(0) == '0' { return move glyph }
+    let mark = ["🏻", "🏼", "🏽", "🏾", "🏿"][tone - 1].clone()
+    let first: u64 = 1
+    while !glyph.is_char_boundary(first) { first += 1 }
+    let rest = glyph[first..glyph.len()].clone()
+    if rest.starts_with(EMOJI_VS16) { rest = rest[3..rest.len()].clone() }
+    "${glyph[0..first]}$mark$rest"
+}
+
+/// All the names on `line`, separated by spaces.
+priv fn emoji_names(line: str) -> str {
+    let start = line.find(" ") ?? return ""
+    line[start + 1..line.len()].clone()
+}
+
+/// The shortcode and glyph of `item`. The glyph is empty for an image.
+priv fn emoji_entry(e: EmojiPicker, item: EmojiRef) -> (str, str) {
+    match item {
+        .Standard(at) => {
+            let line = emoji_line(at)
+            let names = emoji_names(line)
+            let name = names[0..names.find(" ") ?? names.len()].clone()
+            if e.tone > 0 && line.byte(0) != '0' { name = "$name::skin-tone-${e.tone + 1}" }
+            (name, emoji_glyph(line, e.tone))
+        }
+        .Custom(i) => (e.custom[i].name.clone(), e.custom[i].glyph.clone())
+    }
+}
+
+/// Rebuilds the grid for the current query and moves to its start.
+priv fn emoji_refresh(mut e: EmojiPicker) {
+    e.cursor = 0
+    e.scroll = 0.0
+    e.hits = []
+    e.lines = []
+    let query = emoji_query(e.query)
+    if query.is_empty() { emoji_browse(mut e) } else { emoji_search(mut e, query) }
+}
+
+priv fn emoji_query(text: str) -> str {
+    std.text.ascii_lower_str(text.replace(":", " ").trim())
+}
+
+priv fn emoji_browse(mut e: EmojiPicker) {
+    let recent: Vec<EmojiRef> = []
+    for name in e.recent {
+        if emoji_ref(e, name) is .Some(item) { recent.push(item) }
+    }
+    emoji_section(mut e, "Recent", recent)
+    let section: Vec<EmojiRef> = []
+    let title = ""
+    let at: u64 = 0
+    while at < EMOJI_DATA.len() {
+        let end = EMOJI_DATA.find_from("\n", at) ?? EMOJI_DATA.len()
+        if EMOJI_DATA.byte(at) == '#' {
+            emoji_section(mut e, title, section)
+            // Workspace emoji follow the popular ones.
+            if title == "Popular" { emoji_section(mut e, "Custom", emoji_customs(e)) }
+            section.clear()
+            title = EMOJI_DATA[at + 1..end].clone()
+        } else { section.push(.Standard(at)) }
+        at = end + 1
+    }
+    emoji_section(mut e, title, section)
+}
+
+priv fn emoji_customs(e: EmojiPicker) -> Vec<EmojiRef> {
+    let items: Vec<EmojiRef> = []
+    for i in 0..e.custom.len() { items.push(.Custom(i)) }
+    move items
+}
+
+priv fn emoji_ref(e: EmojiPicker, name: str) -> Option<EmojiRef> {
+    for i in 0..e.custom.len() {
+        if e.custom[i].name == name { return .Some(.Custom(i)) }
+    }
+    let .Some(at) = emoji_locate(name) else { return .None }
+    .Some(.Standard(at))
+}
+
+/// Adds `items` to the grid under `title`, or with no heading if it is empty.
+priv fn emoji_section(mut e: EmojiPicker, title: str, items: Vec<EmojiRef>) {
+    if items.is_empty() { return }
+    if !title.is_empty() { e.lines.push(EmojiLine { title: title.clone() }) }
+    let start = e.hits.len()
+    for item in items { e.hits.push(item) }
+    let first = start
+    while first < e.hits.len() {
+        let count = std.num.min(EMOJI_COLS, e.hits.len() - first)
+        e.lines.push(EmojiLine { first, count })
+        first += count
+    }
+}
+
+/// Best matches first: whole name, start of a name, start of a word, then anywhere. Falls back
+/// to fuzzy matching when nothing contains the query.
+priv fn emoji_search(mut e: EmojiPicker, query: str) {
+    let ranked: Vec<Vec<EmojiRef>> = [[], [], [], []]
+    // `-1` is a name, not a separator and a word.
+    let words: Vec<str> = if query.starts_with("-") { [query.clone()] } else { query.replace("_", " ").replace("-", " ").split(" ") }
+    let joined = query.replace(" ", "_")
+    for i in 0..e.custom.len() {
+        let rank = emoji_rank(std.text.ascii_lower_str(e.custom[i].name), words, joined)
+        if rank < 4 { ranked[rank].push(.Custom(i)) }
+    }
+    let at: u64 = 0
+    while at < EMOJI_DATA.len() {
+        let end = EMOJI_DATA.find_from("\n", at) ?? EMOJI_DATA.len()
+        if EMOJI_DATA.byte(at) != '#' {
+            let gap = EMOJI_DATA.find_from(" ", at) ?? end
+            let rank = if EMOJI_DATA[at + 1..gap] == query { 0u64 } else { emoji_rank(EMOJI_DATA[gap + 1..end], words, joined) }
+            if rank < 4 { ranked[rank].push(.Standard(at)) }
+        }
+        at = end + 1
+    }
+    let found: Vec<EmojiRef> = []
+    for group in ranked { for item in group { found.push(item) } }
+    if found.is_empty() { found = emoji_guess(e, joined) }
+    emoji_section(mut e, "", found)
+}
+
+/// 0 is best; 4 is no match.
+priv fn emoji_rank(names: str, words: Vec<str>, joined: str) -> u64 {
+    for word in words { if !names.contains(word) { return 4 } }
+    let best: u64 = 3
+    for name in names.split(" ") {
+        let plain = name.replace("-", "_")
+        if name == joined || plain == joined { return 0 }
+        if name.starts_with(joined) || plain.starts_with(joined) { best = 1 }
+        else if best == 3 && plain.contains("_$joined") { best = 2 }
+    }
+    best
+}
+
+priv fn emoji_guess(e: EmojiPicker, query: str) -> Vec<EmojiRef> {
+    let items = emoji_customs(e)
+    let names: Vec<str> = [item.name.clone() for item in e.custom]
+    let at: u64 = 0
+    while at < EMOJI_DATA.len() {
+        let end = EMOJI_DATA.find_from("\n", at) ?? EMOJI_DATA.len()
+        if EMOJI_DATA.byte(at) != '#' {
+            items.push(.Standard(at))
+            names.push(emoji_names(EMOJI_DATA[at..end]))
+        }
+        at = end + 1
+    }
+    let found: Vec<EmojiRef> = []
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    for hit in matcher.rank_lines(query, names, 30, .Fuzzy) { found.push(items[hit.index]) }
+    move found
+}
+
+priv fn emoji_line_of(e: EmojiPicker, hit: u64) -> u64 {
+    for i in 0..e.lines.len() {
+        let line = e.lines[i]
+        if hit >= line.first && hit < line.first + line.count { return i }
+    }
+    0
+}
+
+priv fn emoji_scroll(mut e: EmojiPicker, y: f32) {
+    let most = std.num.max(0.0f32, e.lines.len().to_f32() * EMOJI_CELL - EMOJI_VIEW)
+    e.scroll = std.num.clamp(y, 0.0f32, most)
+}
+
+/// Moves the cursor and scrolls just enough to show it, with its heading.
+priv fn emoji_step(mut e: EmojiPicker, step: EmojiMove) {
+    if e.hits.is_empty() { return }
+    let at = emoji_line_of(e, e.cursor)
+    let col = e.cursor - e.lines[at].first
+    let far: u64 = match step { .PageUp | .PageDown => 6, _ => 1 }
+    match step {
+        .Left => if e.cursor > 0 { e.cursor -= 1 }
+        .Right => if e.cursor + 1 < e.hits.len() { e.cursor += 1 }
+        .Up | .PageUp => {
+            let i = at
+            for _ in 0..far {
+                let next = i
+                while next > 0 {
+                    next -= 1
+                    if e.lines[next].count > 0 { i = next; break }
+                }
+            }
+            e.cursor = e.lines[i].first + std.num.min(col, e.lines[i].count - 1)
+        }
+        .Down | .PageDown => {
+            let i = at
+            for _ in 0..far {
+                let next = i + 1
+                while next < e.lines.len() && e.lines[next].count == 0 { next += 1 }
+                if next < e.lines.len() { i = next }
+            }
+            e.cursor = e.lines[i].first + std.num.min(col, e.lines[i].count - 1)
+        }
+    }
+    let row = emoji_line_of(e, e.cursor)
+    let top = if row > 0 && e.lines[row - 1].count == 0 { row - 1 } else { row }
+    let bottom = (row + 1).to_f32() * EMOJI_CELL
+    if top.to_f32() * EMOJI_CELL < e.scroll { emoji_scroll(mut e, top.to_f32() * EMOJI_CELL) }
+    else if bottom > e.scroll + EMOJI_VIEW { emoji_scroll(mut e, bottom - EMOJI_VIEW) }
+}
+
+/// Applies `action`. A pick closes the picker and returns its target, its shortcode without
+/// colons, and its glyph, or `:name:` for an image.
+priv fn emoji_update(mut s: State, move action: EmojiMsg) -> Option<(str, str, str)> {
+    if !s.picker.shown { return .None }
+    match move action {
+        .Search(text) => {
+            s.picker.query = move text
+            emoji_refresh(mut s.picker)
+        }
+        .Tone(tone) => if tone < 6 { s.picker.tone = tone }
+        .Move(step) => emoji_step(mut s.picker, step)
+        .Hover(i) => if i < s.picker.hits.len() { s.picker.cursor = i }
+        .Scroll(dy) => {
+            let y = s.picker.scroll + dy
+            emoji_scroll(mut s.picker, y)
+        }
+        .Jump(i) => if i + 1 < s.picker.lines.len() {
+            s.picker.cursor = s.picker.lines[i + 1].first
+            emoji_scroll(mut s.picker, i.to_f32() * EMOJI_CELL)
+        }
+        .Pick(i) => return emoji_pick(mut s, i)
+        .Choose => return emoji_pick(mut s, s.picker.cursor)
+        .Close => emoji_close(mut s)
+    }
+    .None
+}
+
+priv fn emoji_pick(mut s: State, i: u64) -> Option<(str, str, str)> {
+    if i >= s.picker.hits.len() { return .None }
+    let (code, glyph) = emoji_entry(s.picker, s.picker.hits[i])
+    let name = code[0..code.find("::") ?? code.len()].clone()
+    let recent: Vec<str> = [name.clone()]
+    for old in s.picker.recent {
+        if old != name && recent.len() < EMOJI_RECENT { recent.push(old.clone()) }
+    }
+    s.picker.recent = move recent
+    let target = s.picker.target.clone()
+    emoji_close(mut s)
+    let shown = if glyph.is_empty() { ":$code:" } else { move glyph }
+    .Some((target, code, shown))
+}
+
+priv fn emoji_focus() -> ui.Id {
+    ui.key("window").child("emoji").child("center").child("panel").child("search").child("filter")
+}
+
+/// The picker, over the whole window. Call it inside the `window` stack while `emoji_open`.
+priv fn emoji_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let e = s.picker
+    let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(0x090912).with_alpha(0.52)) })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), radius: 16.0
+        border: .Some(ink(p.border)), border_w: 1.0, shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.32
+        pad: ui.Insets.all(12.0)
+    })
+    let field = v.style(ui.Style { bg: .Some(ink(p.panel)), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    let line = v.style(ui.Style { bg: .Some(ink(p.border)) })
+    let muted = type_style(mut v, 13.0, p.muted, false)
+    v.stack("emoji", ui.Box { style: dim, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.Picker(.Close))
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(EMOJI_COLS.to_f32() * EMOJI_CELL + 26.0), gap: 8.0 }) { mut v =>
+                v.describe_dialog()
+                v.describe_label(if e.target.is_empty() { "Insert emoji" } else { "Add reaction" })
+                v.key(.Escape, ui.Mods {}, .Picker(.Close))
+                v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(40.0) }) { mut v =>
+                    v.field("filter", if e.target.is_empty() { "Search emoji" } else { "Search reactions" }, e.query, ui.FieldSpec { h: .Fixed(38.0), style: field }, |move text| .Picker(.Search(move text)))
+                    v.on_key(.Left, ui.Mods {}, .Picker(.Move(.Left)))
+                    v.on_key(.Right, ui.Mods {}, .Picker(.Move(.Right)))
+                    v.on_key(.Up, ui.Mods {}, .Picker(.Move(.Up)))
+                    v.on_key(.Down, ui.Mods {}, .Picker(.Move(.Down)))
+                    v.on_key(.PageUp, ui.Mods {}, .Picker(.Move(.PageUp)))
+                    v.on_key(.PageDown, ui.Mods {}, .Picker(.Move(.PageDown)))
+                    v.on_key(.Enter, ui.Mods {}, .Picker(.Choose))
+                }
+                if emoji_query(e.query).is_empty() { emoji_tabs(e, mut v, p) }
+                else {
+                    // As tall as the tabs, so the panel keeps its size.
+                    v.row("found", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+                        v.spacer("inset", .Fixed(8.0), .Fixed(1.0))
+                        v.text("count", if e.hits.len() == 1 { "1 result" } else { "${e.hits.len()} results" }, muted)
+                    }
+                }
+                if e.hits.is_empty() {
+                    v.col("none", ui.Box { h: .Fixed(EMOJI_VIEW), align: .Center, justify: .Center }) { mut v =>
+                        v.text("text", "No matching emoji", muted)
+                    }
+                } else { emoji_grid(e, s.art, mut v, p) }
+                v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
+                emoji_footer(e, s.art, mut v, p)
+            }
+        }
+    }
+}
+
+/// Jumps to each section, marking the one at the top of the grid.
+priv fn emoji_tabs(e: EmojiPicker, mut v: ui.View<Msg>, p: Palette) {
+    let top = (e.scroll / EMOJI_CELL).to_u64()
+    let current: u64 = 0
+    for i in 0..e.lines.len() { if i <= top && e.lines[i].count == 0 { current = i } }
+    let icon = type_style(mut v, 16.0, p.text, false)
+    v.row("tabs", ui.Box { justify: .SpaceBetween }) { mut v =>
+        for i in 0..e.lines.len() {
+            if e.lines[i].count > 0 { continue }
+            let tab = v.style(ui.Style {
+                bg: .Some(if i == current { ink(p.selected) } else { ui.Color.clear() })
+                hover_bg: .Some(ink(if i == current { p.selected } else { p.panel })), radius: 8.0
+            })
+            v.col_ix(i, ui.Box { style: tab, w: .Fixed(32.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Picker(.Jump(i)))
+                v.describe_label(e.lines[i].title)
+                v.text("icon", match e.lines[i].title {
+                    "Recent" => "🕘", "Popular" => "⭐", "Custom" => "✨", "Smileys" => "😀", "People" => "👋"
+                    "Nature" => "🌿", "Food" => "🍎", "Travel" => "✈️", "Activities" => "⚽", "Objects" => "💡"
+                    "Symbols" => "❤️", _ => "🏁"
+                }, icon)
+            }
+        }
+    }
+}
+
+/// Only the rows in view are declared, so the size of the table does not affect a frame.
+priv fn emoji_grid(e: EmojiPicker, art: ArtCache, mut v: ui.View<Msg>, p: Palette) {
+    let glyph_style = type_style(mut v, 25.0, p.text, false)
+    let image_style = type_style(mut v, 12.0, p.muted, true)
+    let title = type_style(mut v, 12.0, p.muted, true)
+    let plain = v.style(ui.Style { radius: 9.0 })
+    let chosen = v.style(ui.Style { radius: 9.0, bg: .Some(ink(p.selected)) })
+    let first = (e.scroll / EMOJI_CELL).to_u64()
+    let end = std.num.min(e.lines.len(), first + (EMOJI_VIEW / EMOJI_CELL).to_u64() + 2)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * EMOJI_CELL - e.scroll, sticky: .None, count: e.lines.len() }
+    v.col("grid", ui.Box { h: .Fixed(EMOJI_VIEW) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+            for i in first..end {
+                let line = e.lines[i]
+                v.row_ix(i, ui.Box { h: .Fixed(EMOJI_CELL), align: .Center }) { mut v =>
+                    if line.count == 0 {
+                        v.spacer("inset", .Fixed(8.0), .Fixed(1.0))
+                        v.text("title", line.title, title)
+                    }
+                    for hit in line.first..line.first + line.count {
+                        let (code, glyph) = emoji_entry(e, e.hits[hit])
+                        v.col_ix(hit, ui.Box { style: if hit == e.cursor { chosen } else { plain }, w: .Fixed(EMOJI_CELL), h: .Fixed(EMOJI_CELL), align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.Picker(.Pick(hit)))
+                            v.describe_label(code)
+                            if !glyph.is_empty() { v.text("glyph", glyph, glyph_style) }
+                            else if !art_emoji(art, mut v, "image", code, 28.0) {
+                                v.text("name", code[0..code.floor_char_boundary(std.num.min(3u64, code.len()))], image_style)
+                            }
+                        }
+                        v.on_input_masked(ui.InputMask.of(.Move)) { move _event => if hit == e.cursor { .Pass } else { .Send(.Picker(.Hover(hit))) } }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move event =>
+        match event.kind {
+            .Wheel { dy, .. } => .Send(.Picker(.Scroll(dy)))
+            _ => .Pass
+        }
+    }
+}
+
+/// The highlighted emoji's name, and the skin tones.
+priv fn emoji_footer(e: EmojiPicker, art: ArtCache, mut v: ui.View<Msg>, p: Palette) {
+    v.row("footer", ui.Box { align: .Center, gap: 8.0, h: .Fixed(36.0) }) { mut v =>
+        if e.cursor < e.hits.len() {
+            let (code, glyph) = emoji_entry(e, e.hits[e.cursor])
+            if !glyph.is_empty() { v.text("glyph", glyph, type_style(mut v, 24.0, p.text, false)) }
+            else { let _ = art_emoji(art, mut v, "image", code, 25.0) }
+            let name = code[0..code.find("::") ?? code.len()]
+            let n = name.floor_char_boundary(std.num.min(22u64, name.len()))
+            v.text("code", if n < name.len() { ":${name[0..n]}…" } else { ":$name:" }, type_style(mut v, 13.0, p.muted, false))
+        }
+        v.space()
+        v.row("tones", ui.Box { w: .Hug }) { mut v =>
+            for tone in 0..6u64 {
+                let style = v.style(ui.Style {
+                    bg: .Some(if tone == e.tone { ink(p.selected) } else { ui.Color.clear() })
+                    hover_bg: .Some(ink(if tone == e.tone { p.selected } else { p.panel })), radius: 7.0
+                })
+                v.col_ix(tone, ui.Box { style, w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Picker(.Tone(tone)))
+                    v.describe_radio(tone == e.tone)
+                    v.describe_label(match tone { 0 => "Default skin tone", 1 => "Light skin tone", 2 => "Medium-light skin tone", 3 => "Medium skin tone", 4 => "Medium-dark skin tone", _ => "Dark skin tone" })
+                    v.text("hand", ["✋", "✋🏻", "✋🏼", "✋🏽", "✋🏾", "✋🏿"][tone], type_style(mut v, 16.0, p.text, false))
+                }
+            }
+        }
+    }
+}

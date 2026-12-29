@@ -1,0 +1,204 @@
+namespace splack
+
+priv fn search_live() -> State {
+    let s = demo()
+    s.live = true
+    s.host = "slack"
+    s.rooms = [Room { id: "C1", name: "general" }, Room { id: "D1", name: "Ana", dm: true }]
+    s.threads = Threads { seeded: true }
+    s.history = Map.new()
+    s.history.insert("C1", [
+        Post { author: "Ana", date: "2026-12-28", time: "09:00", text: "Invoice draft", ts: "1.1", thread: "1.1" }
+        Post { author: "Ben", date: "2026-12-29", time: "08:00", text: "The invoice went out", ts: "2.1", thread: "2.1" }
+    ])
+    s.history.insert("D1", [Post { author: "Ana", date: "2026-12-29", time: "07:00", text: "lunch?", ts: "3.1", thread: "3.1", files: [FileInfo { id: "F1", name: "invoice.pdf" }] }])
+    search_update(mut s, .Open)
+    move s
+}
+
+priv fn search_found(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for hit in s.search.hits { out.push("${hit.post.room}/${hit.post.ts}") }
+    move out
+}
+
+priv fn search_answer() -> Reply {
+    Reply {
+        rooms: [Room { id: "C1", name: "general" }, Room { id: "C9", name: "finance" }]
+        messages: [
+            Post { author: "Cy", date: "2025-03-04", time: "10:00", text: "old invoice", ts: "0.9", thread: "0.9", room: "C9" }
+            Post { author: "Ben", date: "2024-01-02", time: "11:00", text: "older invoice", ts: "0.5", thread: "0.4", room: "C1" }
+        ]
+    }
+}
+
+test "loaded messages match while typing, newest first, without any request" {
+    let s = search_live()
+    search_update(mut s, .Edit("INVOICE"))
+    assert search_found(s) == ["C1/2.1", "D1/3.1", "C1/1.1"]
+    assert s.pending.is_empty() && !s.search.remote
+    assert search_coverage(s) == "Messages loaded in Splack" && search_count(s) == "3 matches"
+    assert search_where(s, s.search.hits[0].post) == "#general" && search_where(s, s.search.hits[1].post) == "Direct message"
+    assert search_where(s, Post { author: "Me", time: "", text: "", room: "D1" }) == "To Ana"
+    search_update(mut s, .Edit("ana invoice"))
+    assert search_found(s) == ["D1/3.1", "C1/1.1"]
+    search_update(mut s, .Edit("  "))
+    assert search_rows(s) == 0 && search_count(s).is_empty()
+}
+
+test "Enter asks Slack first, then opens the highlighted result" {
+    let s = search_live()
+    search_update(mut s, .Edit(" invoice "))
+    search_update(mut s, .Choose)
+    assert s.pending == "search" && s.search.submitted == "invoice" && s.search.open
+    s.pending = ""
+    search_reply(mut s, search_answer())
+    assert s.search.remote && search_found(s) == ["C9/0.9", "C1/0.5"]
+    assert search_coverage(s) == "All of Slack you can access" && search_rows(s) == 2
+    assert !s.search.hits[0].reply && s.search.hits[1].reply
+    // Not a conversation of ours, so it stays put and says why.
+    search_update(mut s, .Choose)
+    assert s.search.open && s.search.error.contains("#finance") && current(s) == "C1"
+    search_update(mut s, .Step(true))
+    search_update(mut s, .Choose)
+    assert !s.search.open && s.search.error.is_empty()
+    // Results are still there when the dialog opens again.
+    search_update(mut s, .Open)
+    assert s.search.remote && s.search.hits.len() == 2
+}
+
+test "a failed or outdated answer keeps the loaded matches" {
+    let s = search_live()
+    search_update(mut s, .Edit("invoice"))
+    search_update(mut s, .Choose)
+    s.pending = ""
+    search_reply(mut s, Reply { error: "offline" })
+    assert s.search.error == "offline" && s.search.hits.len() == 3 && search_offers(s)
+    search_update(mut s, .Choose)
+    assert s.pending == "search" && s.search.error.is_empty()
+    search_update(mut s, .Edit("lunch"))
+    s.pending = ""
+    search_reply(mut s, search_answer())
+    assert !s.search.remote && search_found(s) == ["D1/3.1"] && s.pending.is_empty()
+}
+
+test "the dialog keeps saying it is searching after the request leaves the queue" {
+    let s = search_live()
+    search_update(mut s, .Edit("invoice"))
+    search_update(mut s, .Choose)
+    capture_request(mut s)
+    assert s.pending.is_empty() && waiting(s, "search", "") && search_running(s)
+    // Loaded matches can be opened meanwhile, and the answer waits for the next opening.
+    search_update(mut s, .Pick(1))
+    assert !s.search.open
+    s.pending = ""
+    search_reply(mut s, search_answer())
+    assert !s.search.open && s.search.remote && !search_running(s)
+    search_update(mut s, .Edit("lunch"))
+    assert !s.search.remote && !search_running(s)
+}
+
+test "new messages do not move the highlight to another message" {
+    let s = search_live()
+    search_update(mut s, .Edit("invoice"))
+    search_update(mut s, .Step(true))
+    search_update(mut s, .Step(true))
+    assert s.search.hits[s.search.cursor - 1].post.ts == "3.1"
+    let posts = s.history.lookup("C1") ?? []
+    posts.push(Post { author: "Cy", date: "2026-12-29", time: "09:30", text: "invoice paid", ts: "4.1", thread: "4.1" })
+    s.history.insert("C1", move posts)
+    search_sync(mut s)
+    assert s.search.hits.len() == 4 && s.search.hits[s.search.cursor - 1].post.ts == "3.1"
+}
+
+test "results never cross accounts" {
+    let s = search_live()
+    search_update(mut s, .Edit("invoice"))
+    search_update(mut s, .Choose)
+    s.pending = ""
+    search_reply(mut s, search_answer())
+    s.generation += 1
+    s.history = Map.new()
+    search_update(mut s, .Choose)
+    assert s.search.open && s.search.error.is_empty() && s.pending.is_empty()
+    assert s.search.hits.is_empty() && s.search.rooms.is_empty() && !s.search.remote
+    let other = search_live()
+    search_update(mut other, .Edit("invoice"))
+    switch_provider(mut other, "google")
+    assert !other.search.open && other.search.query.is_empty() && other.search.hits.is_empty()
+}
+
+test "Google and the demo search loaded messages only and say so" {
+    let s = search_live()
+    s.host = "google"
+    s.history.insert("C1", [
+        Post { author: "Ana", date: "2026-12-29", time: "09:00", text: "plan", ts: "spaces/A/messages/1", thread: "spaces/A/threads/T" }
+        Post { author: "Ben", date: "2026-12-29", time: "09:05", text: "plan two", ts: "spaces/A/messages/2", thread: "spaces/A/threads/T" }
+    ])
+    search_update(mut s, .Edit("plan"))
+    assert !search_offers(s) && search_coverage(s).contains("isn’t searched")
+    assert s.search.hits[0].reply && !s.search.hits[1].reply
+    search_update(mut s, .Choose)
+    assert !s.search.open && s.pending != "search"
+    let d = demo()
+    search_update(mut d, .Open)
+    search_update(mut d, .Edit("spare lens"))
+    assert d.search.hits.len() == 2 && search_coverage(d) == "Demo messages"
+    for hit in d.search.hits { assert search_room(d, hit.post.room).is_some() }
+}
+
+test "a line of text keeps the match in view at any letter boundary" {
+    let long = "é"
+    for _ in 0..60u64 { long.push(" wörd é") }
+    let hit = search_hit(Post { author: "A", time: "", text: "$long\nNEEDLE ${long}" }, false, ["needle"])
+    assert hit.found == "NEEDLE" && hit.before.starts_with("…") && hit.before.len() < 60
+    assert hit.after.len() <= 400
+    let file = search_hit(Post { author: "A", time: "", text: "", files: [FileInfo { id: "F", name: "Plan.pdf" }] }, false, ["plan"])
+    assert file.found == "Plan" && file.after == ".pdf"
+    let both = search_hit(Post { author: "A", time: "", text: "lunch?", files: [FileInfo { id: "F", name: "Plan.pdf" }] }, false, ["plan"])
+    assert both.before == "lunch? · " && both.found == "Plan"
+    assert search_words("in:general \"big invoice\" -draft", true) == ["big", "invoice"]
+    assert search_when(Post { author: "", text: "", date: "2026-10-09", time: "14:02" }) == "9 Oct 2026, 14:02"
+    assert search_when(Post { author: "", text: "", date: "2026-12-30", time: "14:02" }) == "30 Dec 2026, 14:02"
+}
+
+priv fn search_test_draw(s: State, mut v: ui.View<Msg>) {
+    v.stack("window", ui.Box.fill()) { mut v => if s.search.open { search_panel(s, mut v, palette(s.theme)) } }
+}
+
+priv fn search_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg { .Search(action) => search_update(mut s, move action), _ => {} }
+    move cmds
+}
+
+test "the dialog stays centered and takes typing, arrows, the wheel and Escape" {
+    let s = search_live()
+    let posts: Vec<Post> = []
+    for i in 10..90u64 { posts.push(Post { author: "Ana", date: "2026-12-29", time: "09:$i", text: "note $i", ts: "$i.1", thread: "$i.1" }) }
+    s.history.insert("C1", move posts)
+    let scene = ui.Scene.open<Msg>(256, 820.0, 520.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, search_test_draw)
+    let panel = ui.key("window").child("message-search").child("center").child("panel")
+    let .Some(box) = scene.rect_of(panel) else { assert false; return }
+    assert box.x + box.w / 2.0 == 410.0 && box.y + box.h / 2.0 == 260.0 && box.y >= 0.0
+    scene.input_with(mut s, .Focus { id: search_focus() }, search_test_draw, search_test_on)
+    scene.input_with(mut s, .Commit { text: "note" }, search_test_draw, search_test_on)
+    assert s.search.query == "note" && s.search.hits.len() == SEARCH_KEPT && search_count(s) == "50 newest matches"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, search_test_draw)
+    assert scene.rect_of(panel) == .Some(box)
+    let rows = panel.child("results").child("rows")
+    assert scene.rect_of(rows.index(0)).is_some() && scene.rect_of(rows.index(20)).is_none()
+    for _ in 0..120u64 {
+        scene.input_with(mut s, .Key { key: .Down }, search_test_draw, search_test_on)
+        let y = s.search.cursor.to_f32() * SEARCH_ROW
+        assert y >= s.search.scroll && y + SEARCH_ROW <= s.search.scroll + SEARCH_VIEW
+    }
+    search_update(mut s, .Scroll(-99999.0))
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, search_test_draw)
+    scene.input_with(mut s, .Wheel { x: box.x + 100.0, y: box.y + 150.0, dy: 100.0 }, search_test_draw, search_test_on)
+    assert s.search.scroll == 100.0
+    scene.input_with(mut s, .Key { key: .Escape }, search_test_draw, search_test_on)
+    assert !s.search.open
+}

@@ -1,0 +1,539 @@
+// Offline tests for google.swift. HTTP is stubbed; only the sign-in callback uses a loopback socket.
+// They never touch the Keychain, the real cache, google.json, a browser or the network.
+//
+//   d=$(mktemp -d) && cat google.swift google_tests.swift > "$d/main.swift" \
+//     && swiftc -D GOOGLE_TESTS "$d/main.swift" -o "$d/tests" && "$d/tests"
+
+#if GOOGLE_TESTS
+final class Stub: URLProtocol {
+    struct Call {
+        var url: URLComponents; var method: String; var body: Data; var authorization: String?; var type: String?
+    }
+    typealias Answer = (status: Int, json: String)
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var recorded: [Call] = []
+    nonisolated(unsafe) private static var handler: (Call) -> Answer? = { _ in nil }
+
+    static var calls: [Call] { lock.withLock { recorded } }
+    /// For use inside a handler, where the lock is already held.
+    static var callNumber: Int { recorded.count }
+    /// Returning nil simulates a dropped connection.
+    static func answer(_ new: @escaping (Call) -> Answer?) { lock.withLock { recorded = []; handler = new } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        var body = Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { body.append(contentsOf: buffer[..<count]) }
+            stream.close()
+        }
+        let call = Call(
+            url: URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!, method: request.httpMethod!,
+            body: body, authorization: request.value(forHTTPHeaderField: "Authorization"),
+            type: request.value(forHTTPHeaderField: "Content-Type"))
+        let answer = Self.lock.withLock { Self.recorded.append(call); return Self.handler(call) }
+        guard let answer else {
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: answer.status, httpVersion: nil,
+            headerFields: ["Content-Type": answer.json.hasPrefix("<") ? "text/html" : "application/octet-stream"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(answer.json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+extension Stub.Call {
+    func query(_ name: String) -> String? { url.queryItems?.first { $0.name == name }?.value }
+    var json: NSDictionary { (try? JSONSerialization.jsonObject(with: body)) as? NSDictionary ?? [:] }
+}
+
+nonisolated(unsafe) var failures = 0
+func check(_ condition: Bool, _ what: String, line: Int = #line) {
+    if !condition { failures += 1; print("FAIL (test line \(line)): \(what)") }
+}
+func error(_ body: () throws -> Void) -> String {
+    do { try body(); return "" } catch { return describe(error) }
+}
+
+let me = "users/1"
+let api = Client(token: "secret-token", protocols: [Stub.self])
+func message(_ id: String, _ thread: String, from: String = "2", reply: Bool = false, extra: String = "") -> String {
+    """
+    {"name":"spaces/A/messages/\(id)","sender":{"name":"users/\(from)","displayName":"User \(from)","type":"HUMAN"},
+    "createTime":"2026-01-02T09:05:06.123456Z","text":"text \(id)","thread":{"name":"spaces/A/threads/\(thread)"}
+    \(reply ? ",\"threadReply\":true" : "")\(extra)}
+    """
+}
+
+// Arguments
+for good in [["reply", "spaces/A", "spaces/A/threads/T.1"], ["replies", "spaces/A", "spaces/A/threads/T"],
+             ["edit", "spaces/A", "spaces/A/messages/M.M"], ["delete", "spaces/A", "spaces/A/messages/M.M"],
+             ["upload", "spaces/A"], ["upload", "spaces/A", "spaces/A/threads/T"],
+             ["download", "spaces/A/messages/M.M/attachments/AAT=="],
+             ["react", "spaces/A", "spaces/A/messages/M", "👍🏽"], ["unreact", "spaces/A", "spaces/A/messages/M", ":cat-jam:"]] {
+    check((try? Command(good)) != nil, "accepts \(good)")
+}
+for bad in [["history", "spaces/A/../B"], ["history", "spaces/A?x"], ["replies", "spaces/A", "spaces/B/threads/T"],
+            ["reply", "spaces/A"], ["replies", "spaces/A", "spaces/A/threads/T OR x"], ["huddle", "spaces/A"], [],
+            ["upload", "spaces/A", "spaces/B/threads/T"], ["download", "spaces/A/messages/M"], ["download", "/etc/passwd"],
+            ["download", "spaces/A/messages/../attachments/F"], ["download", "spaces/A/messages/M/attachments/a/b"],
+            ["edit", "spaces/A", "spaces/B/messages/M"], ["delete", "spaces/A", "spaces/A/messages/M/../N"],
+            ["delete", "spaces/A", "spaces/A/threads/T"], ["react", "spaces/A", "spaces/A/messages/M", "a b"],
+            ["react", "spaces/A", "spaces/A/messages/M", "👍👎"], ["react", "spaces/A", "spaces/A/messages/M", ""]] {
+    check((try? Command(bad)) == nil, "rejects \(bad)")
+}
+check(parseEmoji("thumbsup")?.unicode == "👍" && parseEmoji(":+1:")?.unicode == "👍", "shortcodes")
+check(parseEmoji("❤")?.key == parseEmoji("heart")?.key, "variation selectors do not matter")
+for emoji in ["👩‍👩‍👧", "🇬🇧", "1️⃣", "🥳"] { check(parseEmoji(emoji)?.unicode == emoji, "emoji \(emoji)") }
+check(parseEmoji("cat")?.customEmoji?.emojiName == "cat" && parseEmoji("é") == nil && parseEmoji("7") == nil, "names")
+
+// List: names, ordering, group chats, pagination, cache
+var cache = Cache(account: me)
+Stub.answer { call in
+    switch call.url.path {
+    case "/v1/spaces" where call.query("pageToken") == nil:
+        return (200, #"{"spaces":[{"name":"spaces/Z","spaceType":"SPACE","displayName":"zoo"},{"name":"spaces/D","spaceType":"DIRECT_MESSAGE"},{"name":"spaces/X","spaceType":"DIRECT_MESSAGE"}],"nextPageToken":"p+2"}"#)
+    case "/v1/spaces":
+        return (200, #"{"spaces":[{"name":"spaces/G","spaceType":"GROUP_CHAT"},{"name":"spaces/N","spaceType":"GROUP_CHAT","displayName":"Lunch"},{"name":"spaces/S","spaceType":"SPACE","displayName":"alpha"}]}"#)
+    case "/v1/spaces/D/members":
+        return (200, #"{"memberships":[{"member":{"name":"users/1","displayName":"Me","type":"HUMAN"}},{"member":{"name":"users/2","displayName":"Bea","type":"HUMAN"}}]}"#)
+    case "/v1/spaces/G/members":
+        return (200, #"{"memberships":[{"member":{"name":"users/3","displayName":"Cy"}},{"member":{"name":"users/1"}},{"member":{"name":"users/2","displayName":"Bea"}},{"member":{"name":"users/9","type":"HUMAN"}}]}"#)
+    default:
+        return (403, #"{"error":{"code":403,"message":"private detail","status":"PERMISSION_DENIED"}}"#)
+    }
+}
+var result = await list(me: me, unread: false, client: api, cache: &cache)
+check(result.account?.count == 32 && result.account?.allSatisfy(\.isHexDigit) == true, "stable account preference key")
+check(result.error.isEmpty, "list error: \(result.error)")
+check(result.rooms.map(\.name) == ["alpha", "zoo", "Bea", "Bea, Cy, +1", "Direct message", "Lunch"], "names \(result.rooms.map(\.name))")
+check(result.rooms.map(\.dm) == [false, false, true, true, true, true], "spaces are not dm, group chats are")
+check(result.rooms.map(\.group) == [false, false, false, true, false, true], "group chats")
+check(result.rooms.map(\.user) == ["", "", "users/2", "", "", ""], "the other person, only in one-to-one messages")
+check(otherPerson([User(name: me), User(name: "users/8", type: "BOT")], me: me).isEmpty, "Chat apps are not people")
+check(Stub.calls.contains { $0.query("pageToken") == "p+2" }, "page token survives encoding")
+check(Stub.calls.allSatisfy { $0.authorization == "Bearer secret-token" }, "bearer token")
+check(Stub.calls.count == 5, "one lookup per unnamed conversation")
+_ = await list(me: me, unread: false, client: api, cache: &cache)
+check(Stub.calls.count == 5 + 3, "cached names are not looked up again")  // two pages, and spaces/X
+cache.rooms["spaces/D"]!.at = .distantPast
+Stub.answer { $0.url.path == "/v1/spaces" ? (200, #"{"spaces":[{"name":"spaces/D","spaceType":"DIRECT_MESSAGE"}]}"#) : nil }
+result = await list(me: me, unread: false, client: api, cache: &cache)
+check(result.rooms.first?.name == "Bea" && result.error.contains("connection lost"), "stale name kept on failure")
+check(roomName([User(name: me, displayName: "Me")], me: me, cache: cache) == "Me (you)", "notes to self")
+
+// Unread
+func space(_ id: String, _ active: String) -> String {
+    #"{"name":"spaces/\#(id)","spaceType":"SPACE","displayName":"\#(id)","lastActiveTime":"2026-01-02T\#(active)Z"}"#
+}
+var activity = ["R": "09:00:00.5", "N": "09:00:00.5", "O": "09:00:01", "T": "09:00:01", "M": "09:00:01", "V": "09:00:01"]
+var lastRead = "09:00:00.500123"
+let unreadServer: (Stub.Call) -> Stub.Answer? = { call in
+    let path = call.url.path
+    if path == "/v1/spaces" { return (200, #"{"spaces":["# + activity.map { space($0.key, $0.value) }.joined(separator: ",") + "]}") }
+    if path == "/v1/users/me/spaces/N/spaceReadState" { return (200, "{}") }
+    if path == "/v1/users/me/spaces/V/spaceReadState" { return (403, #"{"error":{"status":"PERMISSION_DENIED"}}"#) }
+    if path.hasSuffix("/spaceReadState") { return (200, #"{"lastReadTime":"2026-01-02T\#(lastRead)Z"}"#) }
+    let toMe = #","annotations":[{"userMention":{"user":{"name":"users/1"}}}]"#
+    switch path {
+    case "/v1/spaces/N/messages": return (200, #"{"messages":[{"sender":{"name":"users/2"}}]}"#)
+    case "/v1/spaces/O/messages": return (200, #"{"messages":[{"sender":{"name":"users/1"}}]}"#)
+    case "/v1/spaces/T/messages": return (200, #"{"messages":[{"sender":{"name":"users/2"},"threadReply":true}]}"#)
+    default: return (200, #"{"messages":[{"sender":{"name":"users/2"},"threadReply":true\#(toMe)}]}"#)
+    }
+}
+@MainActor func unreadRooms() async -> Set<String> {
+    var local = cache
+    let output = await list(me: me, client: api, cache: &local)
+    cache = local
+    check(output.error.isEmpty, "unread error: \(output.error)")
+    return Set(output.rooms.filter(\.unread).map(\.name))
+}
+Stub.answer(unreadServer)
+var unreadNames = await unreadRooms()
+check(unreadNames == ["N", "M"], "unread: never read, and mentioned in a thread; not read, own, thread or unavailable: \(unreadNames)")
+check(Stub.calls.count == 1 + 6 + 4, "read state for each, messages only past the read position")
+check(Stub.calls.contains { $0.query("filter") == #"createTime > "2026-01-02T09:00:00.500123Z""# }, "unread filter")
+Stub.answer(unreadServer)
+unreadNames = await unreadRooms()
+check(unreadNames == ["N", "M"] && Stub.calls.count == 1 + 2, "only unread conversations are checked again")
+lastRead = "09:00:01"
+activity["R"] = "09:00:02"
+Stub.answer(unreadServer)
+unreadNames = await unreadRooms()
+check(unreadNames == ["N", "R"], "reading clears unread, activity sets it: \(unreadNames)")
+Stub.answer(unreadServer)
+result = await list(me: me, unread: false, client: api, cache: &cache)
+check(Stub.calls.count == 1 && !result.rooms.contains(where: \.unread), "no lookups without the permission")
+
+// History: replies are folded into exact counts across pages
+let rich = #","annotations":[{"type":"USER_MENTION","userMention":{"user":{"name":"users/1"}}}],"emojiReactionSummaries":[{"emoji":{"unicode":"👍"},"reactionCount":2},{"emoji":{"unicode":"🥳"},"reactionCount":1},{"emoji":{"customEmoji":{"emojiName":":cat:"}},"reactionCount":3}],"attachment":[{"contentName":"a.pdf"}]"#
+let everyone = #","annotations":[{"userMention":{"user":{"name":"users/all"}}}]"#
+let historyServer: (Stub.Call) -> Stub.Answer? = { call in
+    if call.url.path == "/v1/spaces/A/messages/1/reactions" {
+        return (200, #"{"reactions":[{"name":"spaces/A/messages/1/reactions/r","emoji":{"unicode":"👍"}},{"emoji":{"customEmoji":{"emojiName":":cat:"}}}]}"#)
+    }
+    return call.query("pageToken") == nil
+        ? (200, #"{"messages":["# + [message("4", "T", reply: true), message("3", "U", from: "1", extra: everyone), message("2", "T", reply: true)].joined(separator: ",") + #"],"nextPageToken":"n"}"#)
+        : (200, #"{"messages":["# + message("1", "T", extra: rich) + "]}")
+}
+Stub.answer(historyServer)
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(result.messages.map(\.ts) == ["spaces/A/messages/1", "spaces/A/messages/3"], "top level only, oldest first")
+let first = result.messages[0]
+check(first.replies == 2 && result.messages[1].replies == 0, "reply counts")
+check(first.thread == "spaces/A/threads/T" && first.author == "User 2" && !first.mine && first.mentioned, "message fields")
+check(result.messages[1].mine && !result.messages[1].mentioned, "own messages never mention me")
+check(first.reactions.map(\.name) == ["thumbsup", "🥳", "cat"] && first.reactions.map(\.count) == [2, 1, 3], "reactions")
+check(first.reactions.map(\.glyph) == ["👍", "🥳", ""] && first.reactions.map(\.mine) == [true, false, true], "own reactions")
+check(Stub.calls.last?.query("filter") == #"user.name = "users/1""#, "reaction filter")
+check(first.user == "users/2" && first.participating && result.messages[1].participating, "user and participation")
+Stub.answer(historyServer)
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(Stub.calls.count == 2 && result.messages[0].reactions[0].mine, "own reactions are cached until they change")
+check(first.text == "text 1\n[file: a.pdf]", "attachment text")
+check(Stub.calls[0].query("orderBy") == "createTime DESC" && Stub.calls[0].query("filter") == nil, "history query")
+check(cache.users["users/2"] == "User 2", "sender names are cached")
+let keys = try JSONSerialization.jsonObject(with: encode(result)) as! [String: Any]
+check(Set(keys.keys) == ["error", "rooms", "messages"], "envelope")
+check(Set((keys["messages"] as! [[String: Any]])[0].keys)
+    == ["ts", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files"], "message keys")
+
+@MainActor func participation(_ replyFrom: String, _ extra: String = "") async -> [Bool] {
+    Stub.answer { _ in (200, #"{"messages":["# + [message("2", "T", from: replyFrom, reply: true, extra: extra), message("1", "T", from: "3")].joined(separator: ",") + "]}") }
+    var local = cache
+    let output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    cache = local
+    return output.messages.map(\.participating)
+}
+var took = await participation("1"); check(took == [true], "my reply")
+took = await participation("2"); check(took == [false], "someone else's reply")
+took = await participation("2", rich); check(took == [true], "mentioned in a reply")
+took = await participation("2", everyone); check(took == [false], "@all does not make a thread mine")
+let encoded = try encode(result)
+check(encoded.firstIndex(of: 0x0A) == encoded.count - 1, "one line of output")
+
+Stub.answer { _ in (200, "{}") }
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(result.error.isEmpty && result.messages.isEmpty, "empty space")
+Stub.answer { $0.query("pageToken") == nil ? (200, #"{"messages":["# + message("1", "T") + #"],"nextPageToken":"n"}"#) : nil }
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(result.messages.count == 1 && result.error == "network error (messages.list): connection lost", "partial data with error")
+
+// Replies
+Stub.answer { _ in (200, #"{"messages":["# + [message("2", "T", reply: true), message("1", "T")].joined(separator: ",") + "]}") }
+result = await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, client: api, cache: &cache)
+check(result.messages.map(\.replies) == [1, 0] && result.messages[0].ts.hasSuffix("/1"), "root first")
+check(Stub.calls[0].query("filter") == "thread.name = spaces/A/threads/T", "thread filter")
+
+// Send and reply
+let thread = "spaces/A/threads/T"
+Stub.answer { _ in (200, #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"}}"#) }
+result = await send(room: "spaces/A", text: "a & <b>", client: api)
+check(result.error.isEmpty && Stub.calls[0].json == ["text": "a & <b>"], "send body")
+check(Stub.calls[0].method == "POST" && Stub.calls[0].query("messageReplyOption") == nil, "send starts a thread")
+result = await send(room: "spaces/A", thread: thread, text: "hi", client: api)
+check(result.error.isEmpty && Stub.calls[1].json == ["text": "hi", "thread": ["name": thread]], "reply body")
+check(Stub.calls[1].query("messageReplyOption") == "REPLY_MESSAGE_OR_FAIL", "reply never falls back")
+result = await send(room: "spaces/A", thread: "spaces/A/threads/Other", text: "hi", client: api)
+check(result.error.contains("do not resend"), "misplaced reply is reported")
+Stub.answer { _ in Stub.callNumber == 1 ? nil : (200, #"{"name":"spaces/A/messages/9"}"#) }
+result = await send(room: "spaces/A", text: "hi", client: api)
+check(result.error.isEmpty && Stub.calls.count == 2, "one retry")
+check(Stub.calls[0].query("requestId") == Stub.calls[1].query("requestId"), "retry reuses the request ID")
+Stub.answer { _ in Stub.callNumber == 1 ? nil : (429, "{}") }
+result = await send(room: "spaces/A", text: "hi", client: api)
+check(result.error.contains("rate limited") && result.error.contains("may have been sent"), "ambiguity survives the retry")
+Stub.answer { _ in (403, #"{"error":{"status":"PERMISSION_DENIED","message":"private detail","details":[{"reason":"SERVICE_DISABLED"}]}}"#) }
+result = await send(room: "spaces/A", text: "hi", client: api)
+check(Stub.calls.count == 1 && result.error.contains("enable the Google Chat API"), "no retry after a refusal")
+check(!result.error.contains("private"), "server prose is not repeated")
+
+@MainActor func attempt(_ command: [String], _ text: String = "") async -> String {
+    var local = cache
+    defer { cache = local }
+    do {
+        return try await perform(Command(command), text: text, me: me, unread: true, client: api, cache: &local).error
+    } catch { return describe(error) }
+}
+let target = "spaces/A/messages/M.M"
+Stub.answer { _ in (200, "{}") }
+var failure = await attempt(["edit", "spaces/A", target], "new :tada:")
+check(failure.isEmpty && Stub.calls.count == 1 && Stub.calls[0].method == "PATCH", "edit \(failure)")
+check(Stub.calls[0].query("updateMask") == "text" && Stub.calls[0].json == ["text": "new 🎉"], "edit changes only the text")
+Stub.answer { _ in (200, "{}") }
+failure = await attempt(["delete", "spaces/A", target])
+check(failure.isEmpty && Stub.calls[0].method == "DELETE" && Stub.calls[0].query("force") == "false", "delete spares replies")
+check(Stub.calls[0].url.path == "/v1/" + target && Stub.calls.count == 1, "delete path")
+Stub.answer { _ in (400, #"{"error":{"status":"FAILED_PRECONDITION"}}"#) }
+failure = await attempt(["delete", "spaces/A", target])
+check(failure.contains("replies cannot be deleted"), "delete hint")
+
+Stub.answer { _ in (409, #"{"error":{"status":"ALREADY_EXISTS"}}"#) }
+failure = await attempt(["react", "spaces/A", target, "thumbsup"])
+check(failure.isEmpty && Stub.calls[0].json == ["emoji": ["unicode": "👍"]], "reacting twice succeeds")
+Stub.answer { $0.method == "GET" ? (200, #"{"emojiReactionSummaries":[{"emoji":{"customEmoji":{"emojiName":":cat:","uid":"u1"}}}]}"#) : (200, "{}") }
+failure = await attempt(["react", "spaces/A", target, "cat"])
+check(failure.isEmpty && Stub.calls[1].json == ["emoji": ["customEmoji": ["uid": "u1"]]], "custom emoji by ID")
+failure = await attempt(["react", "spaces/A", target, "dog"])
+check(failure.contains("already on the message"), "unknown custom emoji")
+let mineOnTarget = #"{"reactions":[{"name":"\#(target)/reactions/a","emoji":{"unicode":"❤"}},{"name":"\#(target)/reactions/b","emoji":{"unicode":"👍"}}]}"#
+Stub.answer { $0.method == "GET" ? (200, mineOnTarget) : (200, "{}") }
+failure = await attempt(["unreact", "spaces/A", target, "heart"])
+check(failure.isEmpty && Stub.calls.map(\.method) == ["GET", "DELETE"], "unreact")
+check(Stub.calls.last?.url.path == "/v1/\(target)/reactions/a", "removes only that reaction")
+Stub.answer { _ in (200, "{}") }
+failure = await attempt(["unreact", "spaces/A", target, "🥳"])
+check(failure.isEmpty && Stub.calls.count == 1, "removing a missing reaction succeeds")
+
+// Mentions
+let people = [User(name: "users/2", displayName: "Bea Li"), User(name: "users/3", displayName: "Bea"),
+              User(name: "users/4", displayName: "Sam"), User(name: "users/5", displayName: "sam")]
+for (typed, sent) in [
+    ("@Bea Li, hi", "<users/2>, hi"), ("(@bea)", "(<users/3>)"), ("@Beatrix", "@Beatrix"), ("@Sam", "@Sam"),
+    ("x@Bea @Bea", "x@Bea <users/3>"), ("@all @allan", "<users/all> @allan"), ("`@all` @Bea", "`@all` <users/3>"),
+    ("```\n@all\n``` it`s @Bea", "```\n@all\n``` it`s <users/3>"), ("@Bea@Bea Li", "<users/3>@Bea Li"), ("@", "@"),
+] { check(resolveMentions(in: typed, members: people).text == sent, "mention \(typed) -> \(resolveMentions(in: typed, members: people).text)") }
+let directory = #"{"memberships":[{"member":{"name":"users/2","displayName":"Bea Li"}}]}"#
+Stub.answer { $0.method == "GET" ? (200, directory) : (200, #"{"name":"spaces/A/messages/9"}"#) }
+failure = await attempt(["send", "spaces/A"], "hi @Bea Li")
+check(failure.isEmpty && Stub.calls.last?.json == ["text": "hi <users/2>"], "mention is sent")
+_ = await attempt(["send", "spaces/A"], "again @Bea Li")
+_ = await attempt(["send", "spaces/A"], "mail a@b.com")
+check(Stub.calls.filter { $0.method == "GET" }.count == 1, "members are looked up once")
+Stub.answer { $0.method == "GET" ? nil : (200, "{}") }
+failure = await attempt(["send", "spaces/A"], "hi @Nobody")
+check(failure.contains("nothing was sent") && Stub.calls.allSatisfy { $0.method == "GET" }, "no silent loss of a mention")
+failure = await attempt(["send", "spaces/A"], String(repeating: "🎉", count: 8_001))
+check(failure == "message too long", "limit applies after expansion")
+
+// Message input
+func input(_ data: Data) throws -> String {
+    let pipe = Pipe()
+    DispatchQueue.global().async { try? pipe.fileHandleForWriting.write(contentsOf: data); try? pipe.fileHandleForWriting.close() }
+    return try readMessage(from: pipe.fileHandleForReading)
+}
+check(try input(Data("hé :tada: :nope:\n".utf8)) == "hé :tada: :nope:\n", "stdin text")
+check(expandShortcodes("hé :tada: :nope:") == "hé 🎉 :nope:", "shortcodes become emoji")
+check(sortable("2026-01-02T09:05:06Z") < sortable("2026-01-02T09:05:06.1Z")
+    && sortable("2026-01-02T09:05:06.123Z") == sortable("2026-01-02T09:05:06.123999Z"), "timestamps compare")
+check(error { _ = try input(Data(" \n".utf8)) } == "message is empty", "empty message")
+check(error { _ = try input(Data([0xFF, 0xFE])) }.contains("UTF-8"), "invalid UTF-8")
+check(try input(Data(repeating: 97, count: 32_000)).count == 32_000, "largest message")
+check(error { _ = try input(Data(repeating: 97, count: 32_001)) } == "message too long", "too long")
+
+// Text helpers
+let clock = Clock(zone: TimeZone(identifier: "UTC")!)
+for stamp in ["2026-01-02T09:05:06Z", "2026-01-02T09:05:06.1Z", "2026-01-02T09:05:06.123456789Z", "2026-01-02T10:05:06.12+01:00"] {
+    check(clock.read(stamp) == ("2026-01-02", "09:05"), "time \(stamp)")
+}
+check(Clock(zone: TimeZone(identifier: "Asia/Tokyo")!).read("2026-12-31T15:00:00Z") == ("2027-01-01", "00:00"), "local day")
+check(clock.read(nil) == ("", "") && clock.read("nonsense") == ("", ""), "no time")
+check(clean("a\u{1B}[31mb\nc", limit: 9) == "a[31mbc", "control characters")
+
+// Client file
+let folder = URL.temporaryDirectory.appending(path: "splack-google-tests-\(getpid())")
+try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+let file = folder.appending(path: "google.json")
+func load(_ json: String) throws -> Installed { try Data(json.utf8).write(to: file); return try Installed.load(from: file) }
+let installed = try load(#"{"installed":{"client_id":"12-ab.apps.googleusercontent.com","client_secret":"x","token_uri":"https://evil.example"}}"#)
+check(installed == Installed(client_id: "12-ab.apps.googleusercontent.com", client_secret: "x"), "client file")
+check(error { _ = try load(#"{"web":{"client_id":"1.apps.googleusercontent.com"}}"#) }.contains("Desktop app"), "web client")
+check(error { _ = try load(#"{"installed":{"client_id":"nope"}}"#) }.contains("client ID"), "bad client ID")
+check(error { _ = try load("[]") }.contains("not an OAuth client file"), "not a client file")
+check(error { _ = try Installed.load(from: folder.appending(path: "none")) }.contains("GOOGLE.md"), "missing client file")
+
+// Files on messages
+let fileID = "spaces/A/messages/1/attachments/AAT=="
+let stored = #"{"name":"\#(fileID)","contentName":"../pl\u202Ean.pdf","contentType":"application/pdf","source":"UPLOADED_CONTENT","attachmentDataRef":{"resourceName":"Ab+/c d?x=1#y"}}"#
+let onDrive = #"{"name":"spaces/A/messages/1/attachments/D","contentName":"Notes","source":"DRIVE_FILE","driveDataRef":{"driveFileId":"d-1"}}"#
+Stub.answer { _ in (200, #"{"messages":["# + message("1", "T", extra: #","attachment":[\#(stored),\#(onDrive)]"#) + "]}") }
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(result.messages[0].files.map(\.id) == [fileID], "only files that download can fetch")
+check(result.messages[0].files[0].name == "-plan.pdf" && result.messages[0].files[0].size == 0, "file name and size")
+check(result.messages[0].text == "text 1\n[file: Notes https://drive.google.com/open?id=d-1]", "Drive files stay in the text")
+Stub.answer { _ in (200, #"{"messages":[{"name":"spaces/A/messages/1","attachment":[\#(stored)]}]}"#) }
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(result.messages[0].text.isEmpty && result.messages[0].files.count == 1, "a file alone has no text")
+check(safeFileName(String(repeating: "a", count: 300) + ".pdf").count == 120 && safeFileName("...") == "Untitled", "file names")
+
+// Download
+let saved = folder.appending(path: "saved.pdf")
+try Data("old".utf8).write(to: saved)
+func fetch(_ id: String = fileID) async -> String {
+    do {
+        return try await download(id, client: { api }, choose: { name in
+            check(name == "-plan.pdf", "suggested name")
+            return saved
+        }).error
+    } catch { return describe(error) }
+}
+func content(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+func downloadServer(_ status: Int, _ body: String, _ file: String = stored) -> (Stub.Call) -> Stub.Answer? {
+    { $0.url.path.hasPrefix("/v1/media/") ? (status, body) : (200, #"{"attachment":[\#(file)]}"#) }
+}
+Stub.answer(downloadServer(403, #"{"error":{"status":"PERMISSION_DENIED","message":"private detail"}}"#))
+failure = await fetch()
+check(failure == "Google error (media.download): PERMISSION_DENIED" && content(saved) == "old", "a failed download keeps the old file")
+Stub.answer(downloadServer(200, "<html>sign in</html>"))
+failure = await fetch()
+check(failure.contains("web page") && content(saved) == "old", "a sign-in page is not saved")
+Stub.answer(downloadServer(302, ""))
+failure = await fetch()
+check(failure.contains("HTTP 302") && content(saved) == "old", "redirects are refused")
+Stub.answer(downloadServer(200, "new bytes"))
+failure = await fetch()
+check(failure.isEmpty && content(saved) == "new bytes", "download \(failure)")
+check(Stub.calls[0].url.path == "/v1/spaces/A/messages/1", "looks up the message")
+check(Stub.calls[1].url.percentEncodedPath == "/v1/media/Ab%2B/c%20d%3Fx%3D1%23y" && Stub.calls[1].query("alt") == "media", "media name is encoded")
+check(Stub.calls[1].url.host == "chat.googleapis.com" && Stub.calls[1].authorization == "Bearer secret-token", "media host")
+let quarantine = try saved.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties
+check(quarantine?[kLSQuarantineAgentNameKey as String] as? String == "Splack", "marked as downloaded")
+Stub.answer(downloadServer(200, "x", onDrive))
+failure = await fetch("spaces/A/messages/1/attachments/D")
+check(failure.contains("Google Drive") && Stub.calls.count == 1, "Drive files are refused")
+failure = await fetch()
+check(failure.contains("no longer available"), "missing file")
+for bad in ["", "a//b", "../x", "a/./b", String(repeating: "a", count: 5_000)] {
+    check(Client.mediaPath(bad) == nil, "rejects media name \(bad.prefix(9))")
+}
+
+// Upload
+let picture = folder.appending(path: "pic.png")
+try Data([0, 1, 2, 13, 10, 255]).write(to: picture)
+func share(_ url: URL, thread: String? = nil) async -> String {
+    do { return try await upload(url, room: "spaces/A", thread: thread, client: { api }).error } catch { return describe(error) }
+}
+func leftovers() -> Int {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? []
+    return names.count { $0.hasPrefix("splack-") && !$0.hasPrefix("splack-google-tests") }
+}
+let before = leftovers()
+let uploadServer: (Stub.Call) -> Stub.Answer? = { call in
+    call.url.path.hasPrefix("/upload/")
+        ? (200, #"{"attachmentDataRef":{"attachmentUploadToken":"tok"}}"#)
+        : (200, #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"}}"#)
+}
+Stub.answer(uploadServer)
+failure = await share(picture, thread: "spaces/A/threads/T")
+check(failure.isEmpty && Stub.calls.count == 2, "upload \(failure)")
+let sentFile = Stub.calls[0]
+check(sentFile.url.path == "/upload/v1/spaces/A/attachments:upload" && sentFile.query("uploadType") == "multipart", "upload URL")
+let mark = sentFile.type?.components(separatedBy: "boundary=").last ?? ""
+let expected = Data("--\(mark)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"filename\":\"pic.png\"}\r\n--\(mark)\r\nContent-Type: image/png\r\n\r\n".utf8)
+    + Data([0, 1, 2, 13, 10, 255]) + Data("\r\n--\(mark)--\r\n".utf8)
+check(sentFile.type?.hasPrefix("multipart/related; ") == true && sentFile.body == expected, "upload body")
+check(Stub.calls[1].json == ["thread": ["name": "spaces/A/threads/T"], "attachment": [["attachmentDataRef": ["attachmentUploadToken": "tok"]]]], "message with a file")
+Stub.answer { _ in (400, #"{"error":{"status":"INVALID_ARGUMENT"}}"#) }
+failure = await share(picture)
+check(failure == "Google error (media.upload): INVALID_ARGUMENT" && Stub.calls.count == 1, "nothing is posted after a failed upload")
+Stub.answer { _ in (200, #"{"attachmentDataRef":{}}"#) }
+failure = await share(picture)
+check(failure.contains("unexpected response") && Stub.calls.count == 1, "an upload needs a reference")
+let odd = folder.appending(path: "empty.txt")
+try Data().write(to: odd)
+Stub.answer(uploadServer)
+failure = await share(odd); check(failure.contains("empty"), "empty file")
+failure = await share(folder); check(failure.contains("not folders"), "folder")
+let huge = folder.appending(path: "huge.bin")  // sparse, so it takes no space
+FileManager.default.createFile(atPath: huge.path, contents: nil)
+try FileHandle(forWritingTo: huge).truncate(atOffset: UInt64(Limit.uploadBytes) + 1)
+failure = await share(huge); check(failure.contains("200 MB"), "file too large")
+check(Stub.calls.isEmpty, "refused files are never sent")
+var usage = rusage()
+getrusage(RUSAGE_SELF, &usage)
+check(usage.ru_maxrss < 150 * 1024 * 1024, "copying 200 MB stays in bounded memory: \(usage.ru_maxrss >> 20) MB")
+check(leftovers() == before, "temporary files are removed")
+
+// Cache file
+let cacheFile = folder.appending(path: "new/names.json")
+cache.save(to: cacheFile)
+check(Cache.load(account: me, from: cacheFile).users == cache.users, "cache round trip")
+check(Cache.load(account: "users/5", from: cacheFile).users.isEmpty, "another account's cache is ignored")
+let mode = try FileManager.default.attributesOfItem(atPath: cacheFile.path)[.posixPermissions] as? Int
+check(mode == 0o600, "cache is private")
+
+// OAuth
+let authorize = URLComponents(url: OAuth.authorizeURL(
+    clientID: "id", redirect: "http://127.0.0.1:5", state: "s", verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")!,
+    resolvingAgainstBaseURL: false)!
+func parameter(_ name: String) -> String? { authorize.queryItems?.first { $0.name == name }?.value }
+check(parameter("code_challenge") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "RFC 7636 example challenge")
+check(parameter("scope") == (OAuth.scopes + [OAuth.readStateScope]).joined(separator: " ") && parameter("redirect_uri") == "http://127.0.0.1:5", "authorize URL")
+func grant(scope: String, aud: String = installed.client_id) throws -> Session {
+    let claims = OAuth.base64URL(Data(#"{"sub":"77","aud":"\#(aud)"}"#.utf8))
+    return try JSONDecoder().decode(TokenReply.self, from: Data(
+        #"{"access_token":"a","refresh_token":"r","expires_in":3600,"scope":"\#(scope)","id_token":"h.\#(claims).s"}"#.utf8))
+        .session(client: installed)
+}
+let session = try grant(scope: OAuth.scopes.joined(separator: " "))
+check(session.me == "users/77" && !session.needsRefresh && !session.readState, "session without read state")
+let full = try grant(scope: (OAuth.scopes + [OAuth.readStateScope]).joined(separator: " "))
+check(full.readState, "session with read state")
+check(error { _ = try grant(scope: "openid") }.contains("chat.messages"), "missing permissions")
+check(error { _ = try grant(scope: OAuth.scopes.joined(separator: " "), aud: "other") }.contains("identify"), "wrong audience")
+
+let anonymous = Client(token: nil, protocols: [Stub.self])
+Stub.answer { _ in (200, #"{"access_token":"new","expires_in":3600}"#) }
+let refreshed = try await refresh(session, client: anonymous)
+check(refreshed.accessToken == "new" && refreshed.refreshToken == "r" && refreshed.me == "users/77", "refresh")
+check(Stub.calls[0].url.host == "oauth2.googleapis.com" && Stub.calls[0].authorization == nil, "token endpoint")
+check(String(decoding: Stub.calls[0].body, as: UTF8.self).contains("grant_type=refresh_token&refresh_token=r"), "refresh body")
+Stub.answer { _ in (400, #"{"error":"invalid_grant","error_description":"private detail"}"#) }
+do { _ = try await refresh(session, client: anonymous); check(false, "expired grant") }
+catch { check(describe(error) == "Google error (token): invalid_grant; run `google login`", describe(error)) }
+
+// Loopback callback: stray and forged requests are ignored, the real one wins
+let server = try CallbackServer()
+let base = server.redirect
+let visits = Task.detached { () -> [Int] in
+    var statuses: [Int] = []
+    for path in ["/favicon.ico", "/start", "/?state=forged&code=bad", "/?state=good&code=4%2Fabc&scope=x"] {
+        let (_, response) = try await URLSession.shared.data(from: URL(string: base + path)!)
+        statuses.append((response as! HTTPURLResponse).statusCode)
+    }
+    return statuses
+}
+let code = try server.waitForCode(state: "good", timeout: 10)
+check(code == "4/abc", "authorization code")
+let statuses = try await visits.value
+check(statuses == [404, 404, 400, 200], "callback statuses \(statuses)")
+
+// Manual sign-in: the same handler, plus /start
+final class Stay: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+check(!OAuth.isManual, "manual sign-in is off by default")
+setenv("SPLACK_MANUAL_OAUTH", "1", 1)
+check(OAuth.isManual, "manual sign-in is on")
+for round in 1...2 {  // the second round reuses the fixed port at once
+    let manual = try CallbackServer(port: OAuth.manualPort)
+    check(manual.redirect == "http://127.0.0.1:47825", "fixed address")
+    check(error { _ = try CallbackServer(port: OAuth.manualPort) }.contains("in use"), "one manual sign-in at a time")
+    let link = OAuth.authorizeURL(clientID: "id", redirect: manual.redirect, state: "st", verifier: "very-secret-verifier")!
+    manual.start = link
+    let visit = Task.detached { () -> (Int, String?) in
+        let (_, first) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:47825/start")!, delegate: Stay())
+        _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:47825/?state=st&code=c")!)
+        let response = first as! HTTPURLResponse
+        return (response.statusCode, response.value(forHTTPHeaderField: "Location"))
+    }
+    let received = try manual.waitForCode(state: "st", timeout: 10)
+    let (status, location) = try await visit.value
+    check(received == "c" && status == 302 && location == link.absoluteString, "manual round \(round): \(status)")
+    check(location?.contains("very-secret-verifier") == false && location?.contains("client_secret") == false, "nothing secret in the link")
+}
+
+try? FileManager.default.removeItem(at: folder)
+print(failures == 0 ? "all tests passed" : "\(failures) failed")
+exit(failures == 0 ? 0 : 1)
+#endif

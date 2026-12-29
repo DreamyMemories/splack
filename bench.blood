@@ -1,0 +1,312 @@
+/// Headless UI benchmark on synthetic data. It opens no window, reads no preferences and
+/// starts no helper. The app's own entry never reaches this file, so it isn't linked there.
+///
+///   blood build splack.bench.main -o "$TMPDIR/splack-bench" && "$TMPDIR/splack-bench" [--iters N]
+///
+/// A sample is one input routed through the app's handler plus the frame it causes: sidebar
+/// upkeep as in `run_window`, draw, layout and projection. Text uses fixed advances, so font shaping and the GPU are not covered.
+/// On a busy machine compare min and allocs/op, and rerun if p95 is far above the median.
+/// Every frame is checked outside the timed region; a failed check prints no timings and exits 1.
+namespace splack
+
+priv const BENCH_WIDTH: f32 = 1100.0
+priv const BENCH_HEIGHT: f32 = 760.0
+priv const BENCH_POSTS: u64 = 40
+/// As many rooms as `cache_room` keeps.
+priv const BENCH_CACHED: u64 = 12
+priv const BENCH_THREADS: u64 = 6
+priv const BENCH_WARMUP: u64 = 40
+priv const BENCH_QUERY: str = "design-4"
+
+priv struct BenchFault { why: str }
+
+priv struct BenchRig {
+    state: State
+    scene: ui.Scene<Msg>
+    shell: ui.FakeShell = ui.FakeShell {}
+}
+
+priv struct BenchRow {
+    name: str
+    rooms: u64
+    nanos: Vec<u64> = []
+    allocs: u64 = 0
+    bytes: u64 = 0
+    nodes: u64 = 0
+}
+
+priv fn bench_check(ok: bool, why: str) fails { BenchFault } {
+    if !ok { fail BenchFault { why: why.clone() } }
+}
+
+priv fn bench_name(i: u64) -> str {
+    let areas = ["design", "platform", "release", "support", "research", "mobile", "growth"]
+    "${areas[i % areas.len()]}-$i"
+}
+
+/// Channels first, then group chats and direct messages, in the order the sidebar shows them.
+priv fn bench_rooms(n: u64) -> Vec<Room> {
+    let rooms: Vec<Room> = []
+    for i in 0..n {
+        let group = i >= n * 6 / 10 && i < n * 7 / 10
+        rooms.push(Room { id: "C$i", name: bench_name(i), group, dm: i >= n * 7 / 10, unread: i % 7 == 3 })
+    }
+    move rooms
+}
+
+/// The tag makes every message recognizable on screen.
+priv fn bench_post(tag: str, i: u64, stamp: str) -> Post {
+    let texts = [
+        "Looks good to me."
+        "The new build is up. Can somebody try the import again with a large file before we ship it?"
+        "I went through the notes from this morning and grouped them by area. Most of them are small, but the last two need a decision, so let’s talk about those first and leave the rest for later in the week."
+        "@You could you take a look when you have a minute?"
+    ]
+    let authors = ["Ana Reyes", "Tom Okafor", "Mika Sato", "You"]
+    let post = Post {
+        author: authors[i % 4].clone(), time: "09:${10 + i % 50}", date: "2026-01-05", ts: stamp.clone()
+        text: "$tag ${texts[i % 4]}", mine: i % 4 == 3, mentioned: i % 11 == 5
+    }
+    if i % 3 == 0 { post.reactions = [Reaction { name: "eyes", count: 2 }, Reaction { name: "tada", count: 5, mine: true }] }
+    move post
+}
+
+priv fn bench_history(room: u64) -> Vec<Post> {
+    let posts: Vec<Post> = []
+    for i in 0..BENCH_POSTS {
+        let post = bench_post("m$room.$i", i, "${1000 + room}.${100 + i}")
+        if i + BENCH_THREADS >= BENCH_POSTS { post.replies = REPLIES_RESTING }
+        posts.push(move post)
+    }
+    move posts
+}
+
+/// A connected account, filled through the same calls that apply server replies.
+priv fn bench_open(n: u64) -> BenchRig fails { BenchFault } {
+    let s = State { host: "slack", pending: "list" }
+    apply_reply(mut s, Reply { rooms: bench_rooms(n) })
+    s.pending = ""
+    for k in 0..BENCH_CACHED {
+        s.active = BENCH_CACHED - 1 - k
+        s.pending = "history"
+        apply_reply(mut s, Reply { messages: bench_history(s.active) })
+    }
+    for i in BENCH_POSTS - BENCH_THREADS..BENCH_POSTS {
+        thread_update(mut s, .Open(i))
+        bench_check(s.pending == "replies", "opening a thread did not ask for its replies")?
+        let posts = s.history.lookup(current(s)) ?? []
+        let messages: Vec<Post> = [posts[i].clone()]
+        for j in 0..REPLIES_RESTING { messages.push(bench_post("t$i.$j", j, "2000.${i * 100 + j}")) }
+        apply_reply(mut s, Reply { messages: move messages })
+        thread_update(mut s, .Close)
+    }
+    bench_check(s.live && s.rooms.len() == n && s.history.len() == BENCH_CACHED && s.pending.is_empty() && s.error.is_empty(), "the fixture is incomplete")?
+    let rig = BenchRig { state: move s, scene: ui.Scene.open<Msg>(256, BENCH_WIDTH, BENCH_HEIGHT) }
+    let _ = bench_step(mut rig)
+    bench_check(bench_shows(rig.scene, bench_pane("main"), "m0."), "the first frame shows no messages")?
+    move rig
+}
+
+priv fn bench_pane(name: str) -> ui.Id { ui.key("window").child("root").child(name) }
+
+/// Whether some of the node is inside the window and every box around it.
+priv fn bench_visible(scene: ui.Scene<Msg>, node: u64) -> bool {
+    let decl = scene.slab.v.decl
+    let .Some(r) = scene.rect_of(decl.id[node]) else { return false }
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    if r.x >= BENCH_WIDTH || r.y >= BENCH_HEIGHT || r.x + r.w <= 0.0 || r.y + r.h <= 0.0 { return false }
+    let at = decl.parent[node].to_u64()
+    while at < decl.len() {
+        if scene.rect_of(decl.id[at]) is .Some(o) {
+            if r.x >= o.x + o.w || r.y >= o.y + o.h || r.x + r.w <= o.x || r.y + r.h <= o.y { return false }
+        }
+        at = decl.parent[at].to_u64()
+    }
+    true
+}
+
+priv fn bench_seen(scene: ui.Scene<Msg>, id: ui.Id) -> bool {
+    if scene.slab.v.decl.find(id) is .Some(node) { bench_visible(scene, node.to_u64()) } else { false }
+}
+
+/// Whether visible text inside `pane` contains the needle. The sidebar repeats some message
+/// text as thread titles, so the pane matters.
+priv fn bench_shows(scene: ui.Scene<Msg>, pane: ui.Id, needle: str) -> bool {
+    let decl = scene.slab.v.decl
+    let .Some(top) = decl.find(pane) else { return false }
+    for i in top.to_u64()..decl.end[top.to_u64()].to_u64() {
+        let len = decl.text_len[i].to_u64()
+        if len < needle.len() { continue }
+        let at = decl.text_at[i].to_u64()
+        let text = std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
+        if text.contains(needle) && bench_visible(scene, i) { return true }
+    }
+    false
+}
+
+/// The visible control that sends this message, found by meaning so layout changes don't matter.
+priv fn bench_control(scene: ui.Scene<Msg>, wanted: |Msg| -> bool) -> Option<ui.Id> {
+    let decl = scene.slab.v.decl
+    let .Some(block) = scene.routing.current else { return .None }
+    for i in 0..decl.len() {
+        if decl.msg[i] is .Some(at) && wanted(scene.bindings[block].msgs[at.to_u64()]) && bench_visible(scene, i) { return .Some(decl.id[i]) }
+    }
+    .None
+}
+
+/// What `run_window` does between handling input and presenting.
+priv fn bench_step(mut rig: BenchRig) -> ui.engine.FrameKind {
+    nav_reveal(mut rig.state)
+    rig.scene.step_with(rig.state, mut rig.shell, ui.OutlineText {}, draw)
+}
+
+/// An input that only prepares or cleans up after a sample.
+priv fn bench_send(mut rig: BenchRig, input: ui.Input) {
+    rig.scene.input_with(mut rig.state, input, draw, on)
+    let _ = bench_step(mut rig)
+}
+
+/// Route one input and build its frame. Only this is timed.
+priv fn bench_frame(mut rig: BenchRig, input: ui.Input, mut row: BenchRow) fails { BenchFault } {
+    let presented = rig.shell.presented
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    rig.scene.input_with(mut rig.state, input, draw, on)
+    let kind = bench_step(mut rig)
+    let end = std.perf.now_ns()
+    row.allocs += std.perf.heap_allocs() - allocs
+    row.bytes += std.perf.heap_bytes() - bytes
+    row.nanos.push(end - start)
+    row.nodes = rig.scene.slab.v.decl.len()
+    bench_check(kind is ui.engine.FrameKind.Rebuild { cause: _ } && rig.shell.presented == presented + 1, "${row.name}: the input did not rebuild one frame")?
+    bench_check(rig.shell.quads > 0 && rig.shell.runs > 0 && end > start, "${row.name}: the frame is empty")?
+    bench_check(rig.state.error.is_empty(), "${row.name}: ${rig.state.error}")?
+}
+
+/// Requests are only queued here. Drop them so that every sample starts from the same state.
+priv fn bench_settle(mut rig: BenchRig) { rig.state.work = [] }
+
+priv fn bench_switch(mut rig: BenchRig, k: u64, mut row: BenchRow) fails { BenchFault } {
+    let from = rig.state.active
+    // Steps of five visit all twelve cached rooms.
+    let to = (from + 5) % BENCH_CACHED
+    let room = rig.state.rooms[to].id.clone()
+    let .Some(id) = bench_control(rig.scene, |m| m is .Nav(.Open(at)) && at == room) else { fail BenchFault { why: "switch: room $to is not on screen" } }
+    let .Some(r) = rig.scene.rect_of(id) else { return }
+    // A click: the press tells the sidebar its height, and the release opens the room.
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    bench_send(mut rig, .Move { x, y })
+    bench_send(mut rig, .Down { x, y })
+    bench_check(rig.state.active == from && rig.state.nav.view > 0.0, "switch $k: the press missed the sidebar")?
+    bench_frame(mut rig, .Up { x, y }, mut row)?
+    bench_check(rig.state.active == to && rig.state.work.len() == 1, "switch $k: the room did not change")?
+    bench_check(bench_shows(rig.scene, bench_pane("main"), "m$to.") && !bench_shows(rig.scene, bench_pane("main"), "m$from."), "switch $k: the frame shows the wrong room")?
+    bench_check(nav_settled(rig.state, rig.state.nav.view) && bench_seen(rig.scene, nav_row_id(room)), "switch $k: the sidebar does not show the open room")?
+    bench_settle(mut rig)
+}
+
+priv fn bench_search(mut rig: BenchRig, mut opened: BenchRow, mut typed: BenchRow) fails { BenchFault } {
+    let n = rig.state.rooms.len()
+    bench_frame(mut rig, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, mut opened)?
+    bench_check(rig.state.switching && bench_shows(rig.scene, ui.key("window").child("switcher"), "1 of $n"), "switcher: it did not open with every room")?
+    for at in 0..BENCH_QUERY.len() {
+        bench_frame(mut rig, .Commit { text: BENCH_QUERY[at..at + 1].clone() }, mut typed)?
+        let query = BENCH_QUERY[0..at + 1]
+        let hits = matches(rig.state)
+        bench_check(rig.state.filter == query && !hits.is_empty() && hits.len() < n, "switcher: “$query” did not narrow the list")?
+        let best = rig.state.rooms[hits[0]].name
+        let panel = ui.key("window").child("switcher")
+        bench_check(best.contains(query) && bench_shows(rig.scene, panel, best) && bench_shows(rig.scene, panel, "1 of ${hits.len()}"), "switcher: wrong results for “$query”")?
+    }
+    bench_send(mut rig, .Key { key: .Escape })
+    bench_check(!rig.state.switching && rig.state.filter.is_empty(), "switcher: it did not close")?
+}
+
+/// Open threads whose replies are already loaded, going around the posts on screen.
+priv fn bench_thread(mut rig: BenchRig, k: u64, mut row: BenchRow) fails { BenchFault } {
+    let posts: Vec<u64> = []
+    for i in BENCH_POSTS - BENCH_THREADS..BENCH_POSTS {
+        if bench_control(rig.scene, |m| m is .Thread(.Open(at)) && at == i).is_some() { posts.push(i) }
+    }
+    bench_check(posts.len() >= 2, "thread: fewer than two posts are on screen")?
+    let post = posts[k % posts.len()]
+    let .Some(id) = bench_control(rig.scene, |m| m is .Thread(.Open(at)) && at == post) else { return }
+    bench_check(!bench_shows(rig.scene, bench_pane("thread"), "t$post."), "thread: it was already open")?
+    bench_frame(mut rig, .Activate { id }, mut row)?
+    bench_check(rig.state.threads.selected.is_some() && bench_shows(rig.scene, bench_pane("thread"), "t$post.0 "), "thread $k: its replies are not on screen")?
+    bench_settle(mut rig)
+    let .Some(close) = bench_control(rig.scene, |m| m is .Thread(.Close)) else { fail BenchFault { why: "thread: no close button" } }
+    bench_send(mut rig, .Activate { id: close })
+    bench_check(!thread_open(rig.state), "thread: it did not close")?
+    bench_settle(mut rig)
+}
+
+/// One pass over every workload, in the room the threads were loaded for.
+priv fn bench_pass(mut rig: BenchRig, rounds: u64) -> Vec<BenchRow> fails { BenchFault } {
+    let rooms = rig.state.rooms.len()
+    let switched = BenchRow { name: "room switch", rooms }
+    let opened = BenchRow { name: "switcher open", rooms }
+    let typed = BenchRow { name: "switcher key", rooms }
+    let thread = BenchRow { name: "thread open", rooms }
+    for k in 0..rounds { bench_switch(mut rig, k, mut switched)? }
+    for _ in 0..rounds { bench_search(mut rig, mut opened, mut typed)? }
+    update(mut rig.state, .Open(0))
+    rig.state.pending = ""
+    rig.scene.invalidate()
+    let _ = bench_step(mut rig)
+    for k in 0..rounds { bench_thread(mut rig, k, mut thread)? }
+    [move switched, move opened, move typed, move thread]
+}
+
+/// Nearest-rank percentile of sorted samples.
+priv fn bench_rank(sorted: Vec<u64>, percent: u64) -> u64 { sorted[(sorted.len() * percent + 99) / 100 - 1] }
+
+priv fn bench_cell(mut line: str, text: str, width: u64) { line.push_pad_start(text, width, std.text.Char(32u32)) }
+
+priv fn bench_line(move row: BenchRow) -> str {
+    let n = row.nanos.len()
+    row.nanos.sort()
+    let line = ""
+    line.push_pad_end(row.name, 15, std.text.Char(32u32))
+    for value in [row.rooms, n, row.nanos[0] / 1000, bench_rank(row.nanos, 50) / 1000, bench_rank(row.nanos, 95) / 1000, row.allocs / n, row.bytes / n / 1024, row.nodes] {
+        bench_cell(mut line, "$value", 11)
+    }
+    line.push("\n")
+    move line
+}
+
+priv fn bench_report(iters: u64) -> str fails { BenchFault } {
+    let out = ""
+    out.push_pad_end("workload", 15, std.text.Char(32u32))
+    for title in ["rooms", "samples", "min us", "median us", "p95 us", "allocs/op", "KiB/op", "nodes"] { bench_cell(mut out, title, 11) }
+    out.push("\n")
+    for rooms in [100u64, 300u64, 1000u64] {
+        let rig = bench_open(rooms)?
+        let _ = bench_pass(mut rig, BENCH_WARMUP)?
+        for row in bench_pass(mut rig, iters)? { out.push(bench_line(row.clone())) }
+    }
+    move out
+}
+
+namespace splack.bench
+
+/// Exits 1 when a check fails and 2 for bad arguments.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let iters: u64 = 300
+        if !args.is_empty() {
+            let given: Option<u64> = if args.len() == 2 && args[0] == "--iters" { try std.num.parse_u64(args[1]) } else { .None }
+            if given is .Some(n) && n >= 20 && n <= 100_000 { iters = n }
+            else { std.sys.Stdio.eprintln("usage: splack-bench [--iters 20..100000]"); return 2 }
+        }
+        let report = splack.bench_report(iters) catch { splack.BenchFault { why } => {
+            std.sys.Stdio.eprintln("benchmark invalid: $why")
+            return 1
+        } }
+        std.sys.Stdio.write_out(report) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

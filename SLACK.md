@@ -1,0 +1,187 @@
+# Slack
+
+Splack uses the official Slack Web API to read and send messages as you. The Mac app includes the `slack` helper.
+
+## Setup
+
+You need a browser and permission to install an app in your workspace. Some teams require an admin to approve it. If a colleague already set up Splack, ask them for the public Client ID and skip steps 2 and 3.
+
+1. In Splack, open **Settings → Accounts** and choose **Connect** next to Slack.
+2. Choose **Create Slack app**. Slack opens with the settings from [`manifest.json`](manifest.json). Pick your workspace, review the permissions and confirm.
+3. In **Basic Information → App Credentials**, copy the **Client ID**. Splack never needs the Client Secret.
+4. Paste the Client ID into Splack, choose **Continue in browser** and approve access. Return to Splack and choose **Open Splack**.
+
+If the link does not fill in the app, create it at <https://api.slack.com/apps> with **From a manifest** and paste in `manifest.json`.
+
+### Updating an existing app
+
+Reactions and emoji need scopes that earlier versions did not request:
+
+1. At <https://api.slack.com/apps>, open the app, choose **App Manifest**, paste in the current `manifest.json` and save. Your workspace may need an admin to approve the change.
+2. Sign out and reconnect in **Settings → Accounts**. A saved token does not gain scopes by itself.
+
+Until then, reading and sending still work, and commands that lack a scope say which one they need.
+
+### How sign-in works
+
+`login` uses Slack's [PKCE flow](https://docs.slack.dev/authentication/using-pkce) for desktop apps. Slack returns to `http://localhost:47823/slack/callback`, where the helper listens only while you sign in, for up to five minutes. No server, client secret or browser cookies are involved.
+
+Enabling PKCE marks the Slack app as a public client. Slack does not let you turn that off without contacting support.
+
+### Where the token is kept
+
+The token and Client ID are saved together in your login Keychain, under the service name `splack.slack-cli`. The token can read your private messages and post as you.
+
+An ad-hoc rebuild can change the helper’s identity. If access needs approval, Splack pauses sync. Choose **Settings → Accounts → Reconnect → Review Keychain access**. Only grant ongoing access if you trust the build. Background refreshes cannot open the approval dialog.
+
+The manifest leaves token rotation off, so you stay signed in. If you turn it on, the helper refreshes the token itself, but you must sign in again after 30 days without use.
+
+### What is cached
+
+`~/Library/Caches/splack.slack-cli` holds people's names, your user and workspace IDs, the emoji list, and small copies of workspace emoji and profile photos, so opening a conversation normally takes one request. It never holds tokens or messages. Only your account can read it, `login` and `logout` delete all of it. It is safe to delete at any time.
+
+Names refresh after a day in `list` and after a week elsewhere, so a renamed person may show their old name until then. Images are limited to 2,000 files and 24 MB; the least recently used go first. An image that cannot be used is not requested again for a day, or for two minutes if the server or network was at fault.
+
+### Environment variables
+
+Both are optional.
+
+- **`SLACK_TOKEN`** is a user token (`xoxp-`). When set, it is used instead of the saved session. Bot and browser session tokens are rejected.
+- **`SLACK_CLIENT_ID`** skips the Client ID window, for example to switch to another Slack app. `login CLIENT_ID` takes priority over it.
+
+### Scopes
+
+All are user scopes, and the manifest already includes them.
+
+| Scopes | Used for |
+| --- | --- |
+| `channels:read` `groups:read` `im:read` `mpim:read` | `list` |
+| `channels:history` `groups:history` `im:history` `mpim:history` | `history` `replies` |
+| `users:read` | names in `list`, `history` and `replies`, and photos in `art` |
+| `chat:write` | `send` `reply` `edit` `delete` |
+| `reactions:write` | `react` `unreact` |
+| `emoji:read` | `emoji`, and workspace emoji in `art` |
+| `search:read` | `search` |
+| `files:read` | `download` |
+| `files:write` | `upload` |
+| `users.profile:read` | `profile`, together with `users:read` for presence |
+| `reactions:read` | not used yet; requested now so that later features need no new sign-in |
+| none | `huddle` |
+
+## Commands
+
+For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These examples use placeholder IDs. Write commands act on the real workspace immediately.
+
+```sh
+./slack login [CLIENT_ID]
+./slack unlock
+./slack logout
+./slack list
+./slack emoji
+./slack history C0123456789
+./slack history C0123456789 --before=1712345678.123456
+./slack history C0123456789 --around=1712345678.123456
+./slack replies C0123456789 1712345678.123456
+printf 'Hello' | ./slack send C0123456789
+printf 'Hello' | ./slack reply C0123456789 1712345678.123456
+printf 'Fixed' | ./slack edit C0123456789 1712345678.123456
+./slack delete C0123456789 1712345678.123456
+./slack react C0123456789 1712345678.123456 thumbsup
+./slack unreact C0123456789 1712345678.123456 👍
+printf 'invoice from:<@U0123456789>' | ./slack search
+./slack upload C0123456789 [1712345678.123456]
+./slack download F0123456789
+./slack profile U0123456789
+printf '{"emoji":["party-parrot"],"users":["U0123456789"]}' | ./slack art
+./slack huddle C0123456789
+```
+
+`ROOM` is an ID from `list`, not a channel name. `TS` and `THREAD` are the `ts` and `thread` values of a message. Pass them back exactly as text; converting them to numbers loses digits.
+
+- **`login`** signs you in, replacing any saved session. It waits until you finish in the browser.
+- **`unlock`** explicitly asks macOS for access to your saved session. `needsApproval: true` on other commands means you need to reconnect.
+- **`logout`** revokes the token and removes the session and Client ID from the Keychain. If Slack cannot be reached, the local copy is still removed and `error` says so. The Slack app itself stays in your workspace. `SLACK_TOKEN` is not affected.
+- **`list`** returns the unarchived conversations you belong to: channels first, then direct messages. `dm` is true for both one-to-one and group messages. `people` contains known names and IDs for mentions. When available, `account` identifies the local sidebar preferences for this sign-in.
+- **`history`** returns up to 40 top-level messages, oldest first, with local dates and times. `--before=TS` fetches earlier messages, `--around=TS` opens context for a top-level post, and `hasMore` reports whether earlier messages remain. Use the parent’s `thread` for a reply.
+- **`replies ROOM THREAD`** returns the thread's first message, then up to 199 of its newest replies, oldest first. Threads over about 1,000 messages are cut short, and `error` says so.
+- **`send`** posts UTF-8 text from stdin, up to 40,000 characters after escaping. Mentions are plain text by default. With `--mentions=U123,U456`, exact `<@U123>` and `<@U456>` tokens notify the chosen people. Both `send` and `reply` accept up to 50 IDs. Slack still applies formatting such as `*bold*`, and may split text over 4,000 characters into several messages.
+- **`reply ROOM THREAD`** is `send` into a thread.
+- **`edit ROOM TS`** replaces one of your messages with text from stdin, up to 4,000 characters. As with `send`, mentions become plain text, so editing a message that contains one removes it.
+- **`delete ROOM TS`** deletes one of your messages, without asking for confirmation.
+- **`react` and `unreact ROOM TS EMOJI`** accept an emoji, `thumbsup` or `:thumbsup:`, including skin tones and workspace emoji names. Adding a reaction twice, or removing one that is not there, succeeds.
+- **`emoji`** returns standard and workspace emoji, saved for an hour. If Slack cannot be reached or `emoji:read` is missing, it returns the last saved list, or a built-in standard one, along with `error`.
+- **`search`** reads a query from stdin and returns up to 50 matching messages, newest first. Slack's search syntax works, such as `in:general` or `from:<@U0123456789>`. `rooms` names the conversations found, which may include channels you have not joined. Results have no reactions or reply counts.
+- **`upload ROOM [THREAD]`** opens a file chooser and shares one file, in a thread if you give one. Nothing appears in Slack until the whole file has been sent. Folders, apps and empty files are refused.
+- **`download FILE_ID`** opens a save dialog and downloads the file. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
+- **`profile USER_ID`** returns a person's name, title, pronouns, status, presence and photo.
+- **`art`** reads JSON from stdin and returns local images for workspace emoji and people's photos. Ask only for what is visible: up to 64 names in total. Either list may be left out.
+- **`huddle ROOM`** asks Slack for Mac to open the Huddle. If Slack is missing or macOS rejects the request, Splack opens the Huddle in your default browser. **`web-huddle ROOM`** goes straight to the browser. Both destinations need their own Slack sign-in. The link formats are undocumented; macOS can confirm that it opened the link, but cannot tell whether you joined. Use the browser button if Slack opens the wrong screen.
+
+## Output
+
+Every run prints one line of JSON to stdout, always with these three fields. Key order is not significant.
+
+```json
+{"error":"","messages":[{"author":"Name","files":[],"mentioned":false,"mine":true,"participating":false,"reactions":[{"count":2,"glyph":"👍","mine":false,"name":"thumbsup"}],"replies":3,"room":"","text":"...","thread":"1712345678.123456","time":"14:02","ts":"1712345678.123456","user":"U0123456789"}],"rooms":[{"dm":false,"group":false,"id":"C0123456789","name":"general","user":""}]}
+```
+
+In each message, `reactions` lists Slack shortcodes without colons, and may include a skin tone, as in `thumbsup::skin-tone-2`. `replies` is the number of thread replies. They are `[]` and `0` when there are none.
+
+- **`ts`** identifies the message in its conversation.
+- **`thread`** is the `ts` of the thread's first message, or the message's own `ts` when it is not a reply.
+- **`mine`** is true when you wrote the message. On a reaction, it is true when you added it; Slack may leave you out of the list on messages with very many reactions.
+- **`mentioned`** is true when the text mentions you, `@here`, `@channel` or `@everyone`. User groups are not checked.
+- **`glyph`** is the reaction as Unicode, or empty for workspace images. Workspace aliases of standard emoji resolve only after `emoji` has run.
+- **`user`** is the author's user ID, for `profile`. It is empty for some apps.
+- **`room`** is the conversation ID in `search` results, and empty elsewhere.
+- **`files`** lists files that `download` can fetch, as `{"id":"F0123456789","name":"plan.pdf","size":5120}`. Deleted files, and files stored outside Slack, are left out, and appear in `text` as `[file: name]` instead.
+- **`participating`** is true when you have replied in the message's thread. Slack lists only some of the people who replied, so it can be false in busy threads.
+
+In each room, `group` is true for group messages, and `user` is the other person's user ID in a one-to-one message.
+
+`profile` adds a `profile` field:
+
+```json
+{"id":"U0123456789","name":"Name","title":"Engineer","pronouns":"they/them","status":"On a break","emoji":"coffee","glyph":"☕","presence":"active","photo":"/Users/you/Library/Caches/splack.slack-cli/photos/0123.png"}
+```
+
+`presence` is `active`, `away`, or empty if it could not be read. `photo` is a local PNG up to 144 pixels wide, or empty when there is no photo on Slack's own servers; show initials instead. Expired statuses are left out.
+
+`art` adds an `art` field:
+
+```json
+[{"key":"emoji:party-parrot","path":"/Users/you/Library/Caches/splack.slack-cli/art/0123.png"},{"key":"user:U0123456789","path":""}]
+```
+
+`path` is a square PNG up to 72 pixels wide, with the first frame of an animation. Small emoji are not enlarged. An empty `path` means there is no image: show the glyph, name or initials. A key that is left out could not be settled this time, because Slack was busy or too many unknown people were asked for at once, so ask for it again later. An image may be removed once it has not been used for a while; if a path stops working, run `art` again.
+
+`emoji` adds an `emoji` field, a list of `{"glyph":"👍","name":"thumbsup","url":""}`. Standard emoji have a `glyph`, and workspace images have a `url`. Both are empty for a standard emoji newer than the built-in table.
+
+Every other successful command that changes something returns an empty `error` and two empty arrays. The exit status is 0 when `error` is empty and 1 otherwise. The program writes no logs, and errors never contain the token or message text.
+
+**`error` can come with data.** If a later page or a name lookup fails, the results so far are still returned, with user IDs in place of missing names.
+
+## Troubleshooting sign-in
+
+- **Slack shows an error page about the app or redirect URL:** check that the app was created from `manifest.json` and that the Client ID is correct. The command times out by itself.
+- **Wrong Slack app saved:** run `./slack logout`, then `./slack login`, or go straight to `./slack login CLIENT_ID`.
+- **`localhost:47823 is in use`:** another sign-in is still waiting. Finish it, or wait five minutes.
+
+## Limits
+
+- **Rate limits** are reported, not retried: `rate limited by Slack (users.info); retry after 30s`. Wait that long before running the command again.
+- **Uncertain changes:** if the connection fails during `send`, `reply`, `upload`, `edit`, `delete`, `react` or `unreact`, the error says the change may have happened. Check Slack before retrying.
+- **Unlisted distributed apps** get at most 15 messages per `conversations.history` or `conversations.replies` request and one request per minute, so `history` and `replies` may return partial data with a rate limit error. Internal apps, created in your own workspace as above, are not affected.
+- **File transfers** time out after an hour. File contents go only to and from `files.slack.com`, redirects are refused, and your token is never sent anywhere else. Files that an app keeps outside Slack must be opened in Slack.
+- **Images** come only from `emoji.slack-edge.com`, `avatars.slack-edge.com` and `a.slack-edge.com`, without your token and without following redirects. Photos hosted elsewhere, such as Gravatar, are left out. Each may be up to 2 MB as PNG, JPEG, GIF or WebP.
+- **Cancelling** a file dialog reports `upload cancelled` or `download cancelled` in `error`.
+- **Memory caps:** 8 MB per response, 1,000 rooms, 8,000 characters per message and 200 per name. Shortened text ends in `…`; a shortened room list is reported in `error`.
+- **Names:** lookups are capped per run, so a very large set of direct messages may show some user IDs. Channel mentions without a label show the channel ID.
+
+## Tests
+
+From the repository root, run the offline suites with fake HTTP, session and cache data:
+
+```sh
+sh test-helpers.sh
+```

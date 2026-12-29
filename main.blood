@@ -1,0 +1,961 @@
+namespace splack
+
+@derive(std.Json)
+priv struct Room {
+    id: str, name: str, dm: bool = false, group: bool = false
+    user: str = "", unread: bool = false
+}
+@derive(std.Json)
+priv struct Reaction { name: str, count: u64, glyph: str = "", mine: bool = false }
+@derive(std.Json)
+priv struct FileInfo { id: str, name: str, size: u64 = 0 }
+@derive(std.Json)
+priv struct Post {
+    author: str, time: str, text: str, reactions: Vec<Reaction> = [], replies: u64 = 0
+    ts: str = "", thread: str = "", date: str = "", mine: bool = false, mentioned: bool = false
+    user: str = "", room: str = "", files: Vec<FileInfo> = [], participating: bool = false
+}
+@derive(std.Json)
+priv struct Profile {
+    id: str, name: str, title: str, pronouns: str, status: str, emoji: str
+    glyph: str, presence: str, photo: str
+}
+@derive(std.Json)
+priv struct Reply {
+    error: str = "", rooms: Vec<Room> = [], messages: Vec<Post> = []
+    profile: Option<Profile> = .None, emoji: Vec<Emoji> = []
+    art: Vec<Art> = []
+    account: str = ""
+    hasMore: bool = false
+    needsApproval: bool = false
+}
+priv struct Request {
+    helper: str, verb: str, id: str, body: str, argument: str = "", extra: str = ""
+    serial: u64 = 0, started: bool = false, background: bool = false, thread: str = ""
+}
+priv enum Msg {
+    Open(u64), Edit(str), Filter(str), Send, Refresh
+    Huddle(bool), Settings, Shortcuts(bool), ToggleSidebar, Focus, AccountMenu, Pick(u64)
+    Emoji, Picker(EmojiMsg), Channels, Switch, Step(bool), Choose, Close, Thread(ThreadMsg), Search(SearchMsg)
+    Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str), ReactTo(u64)
+    Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg)
+}
+@derive(Copy, Eq, std.Json)
+priv struct Layout { expanded: bool = false, focus: bool = false }
+priv struct State {
+    helper: str = ""
+    host: str = "demo"
+    destination: str = ""
+    prefill: str = ""
+    setup: Setup = Setup {}
+    slack_config: bool = false
+    google_config: bool = false
+    mark: ui.ImageId = ui.ImageId.none()
+    url: str = ""
+    clipboard: str = ""
+    art: ArtCache = ArtCache {}
+    account: str = ""
+    timeline: Timeline = Timeline {}
+    nav: RoomNav = RoomNav {}
+    nav_file: str = ""
+    nav_saved: u64 = 0
+    more: Map<str, bool> = Map.new()
+    context: str = ""
+    before: str = ""
+    actions: Actions = Actions {}
+    threads: Threads = Threads {}
+    search: Search = Search {}
+    found: Option<Post> = .None
+    picker: EmojiPicker = EmojiPicker {}
+    profile: Option<Profile> = .None
+    emoji_loaded: bool = false
+    action_ts: str = ""
+    action_name: str = ""
+    generation: u64 = 0
+    serial: u64 = 0
+    work: Vec<Request> = []
+    background_sync: bool = false
+    paused: bool = false
+    accounts: Map<str, Account> = Map.new()
+    live: bool = false
+    locked: bool = false
+    theme: u64 = 0
+    prefs: str = ""
+    settings: bool = false
+    shortcuts: bool = false
+    layout: Layout = Layout {}
+    account_menu: bool = false
+    switching: bool = false
+    cursor: u64 = 0
+    rooms: Vec<Room> = []
+    active: u64 = 0
+    drafts: Map<str, str> = Map.new()
+    history: Map<str, Vec<Post>> = Map.new()
+    filter: str = ""
+    error: str = ""
+    pending: str = ""
+    submitted: str = ""
+}
+
+priv fn demo() -> State {
+    let s = State { rooms: [
+        Room { id: "G", name: "general" }, Room { id: "B", name: "builds" },
+        Room { id: "D", name: "design" }, Room { id: "R", name: "random" },
+        Room { id: "M", name: "Maya Chen", dm: true }, Room { id: "J", name: "Jon Bell", dm: true }
+    ] }
+    s.history.insert("G", [
+        Post { author: "Maya Chen", time: "09:12", text: "Morning! Anyone up for a walk by the river before lunch?", reactions: [Reaction { name: "raised_hands", count: 4 }, Reaction { name: "heart", count: 2 }], replies: 3 },
+        Post { author: "Jon Bell", time: "09:15", text: "Count me in. I can bring the camera this time." },
+        Post { author: "You", time: "09:18", text: "How about 11:45 at the south entrance?", mine: true },
+        Post { author: "Maya Chen", time: "09:22", text: "Perfect. The coffee cart should still be there.", reactions: [Reaction { name: "coffee", count: 3 }] },
+        Post { author: "Jon Bell", time: "09:24", text: "I’ll put it on the calendar." }
+    ])
+    s.history.insert("M", [Post { author: "Maya Chen", time: "09:32", text: "Can you bring the spare lens?" }])
+    s.history.insert("J", [Post { author: "Jon Bell", time: "09:28", text: "Sent you the invite!" }])
+    s.history.insert("B", [Post { author: "Jon Bell", time: "08:56", text: "The Mac build is ready for a spin." }])
+    s.history.insert("D", [Post { author: "Maya Chen", time: "08:42", text: "I’ve updated the icon set. Let me know how it looks at 16px." }])
+    thread_sync(mut s)
+    move s
+}
+
+priv fn demo_post(s: State, target: str) -> Option<u64> {
+    if s.history.get_view(current(s)) is .Some(posts) {
+        for i in 0..posts.len() {
+            if thread_id(posts[i]) == target { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn current(s: State) -> str {
+    if s.rooms.is_empty() { "" } else { s.rooms[s.active].id.clone() }
+}
+
+priv fn apply_reply(mut s: State, move reply: Reply) {
+    if reply.needsApproval {
+        let verb = std.mem.take(mut s.pending)
+        s.paused = true
+        s.locked = true
+        s.background_sync = false
+        if verb == "edit" || verb == "delete" { actions_reply(mut s, verb, move reply) }
+        if verb == "search" { s.search.submitted = ""; s.search.error = "Open Settings → Accounts to reconnect." }
+        s.threads.target = ""
+        s.threads.target_room = ""
+        s.threads.submitted = ""
+        if setup_visible(s) || !s.live {
+            s.setup.page = .Keychain
+            s.settings = true
+            s.error = if verb == "unlock" { "Access wasn’t granted. Your saved sign-in is unchanged." } else { "" }
+        }
+        return
+    }
+    if s.pending == "unlock" {
+        s.pending = ""
+        if !reply.error.is_empty() {
+            s.error = reply.error.clone()
+            if reply.error.contains("not signed in") {
+                s.setup.page = if s.host == "google" { .Google } else { .Slack }
+                s.error = ""
+            } else { s.setup.page = .Keychain }
+            return
+        }
+        s.locked = false
+        s.paused = false
+        s.error = ""
+        if s.live {
+            setup_leave(mut s)
+            s.pending = "history"
+        } else {
+            s.setup.page = .Restoring
+            s.pending = "list"
+        }
+        return
+    }
+    if s.pending == "list" && !reply.rooms.is_empty() { art_clear(mut s.art) }
+    art_queue(mut s.art, std.mem.take(mut reply.art))
+    if s.pending == "art" { s.pending = ""; s.background_sync = false; return }
+    if s.pending == "reply" || s.pending == "replies" {
+        thread_reply(mut s, reply)
+        return
+    }
+    let verb = std.mem.take(mut s.pending)
+    s.background_sync = false
+    if verb == "edit" || verb == "delete" {
+        actions_reply(mut s, verb, move reply)
+        return
+    }
+    if verb == "search" {
+        search_reply(mut s, move reply)
+        return
+    }
+    s.error = reply.error.clone()
+    if verb == "setup" { return }
+    if verb == "emoji" {
+        s.emoji_loaded = true
+        emoji_set(mut s, move reply.emoji)
+        return
+    }
+    if verb == "profile" {
+        if reply.profile is .Some(person) && !person.photo.is_empty() {
+            art_queue(mut s.art, [Art { key: "user:${person.id}", path: person.photo.clone() }])
+        }
+        s.profile = move reply.profile
+        return
+    }
+    if s.error == "upload cancelled" || s.error == "download cancelled" { s.error = ""; return }
+    if verb != "logout" && !s.error.is_empty() && reply.rooms.is_empty() && reply.messages.is_empty() {
+        setup_failure(mut s, verb, reply.error)
+        if verb == "history" { s.paused = true }
+        if verb == "react" || verb == "unreact" {
+            s.threads.target = ""
+            s.threads.target_room = ""
+        }
+        return
+    }
+    if verb.ends_with("huddle") || verb == "download" { return }
+    if verb == "react" || verb == "unreact" {
+        thread_reacted(mut s)
+        if s.pending.is_empty() { s.pending = "history" }
+        return
+    }
+    if verb == "upload" { s.pending = "history"; return }
+    if verb == "logout" {
+        setup_logged_out(mut s, reply.error)
+    } else if verb == "login" {
+        s.locked = false
+        s.setup.signed_in = true
+        s.setup.google_file = ""
+        s.setup.client_id = ""
+        s.pending = "list"
+    } else if verb == "list" {
+        s.live = !reply.rooms.is_empty()
+        s.locked = false
+        s.account = move reply.account
+        s.history = Map.new()
+        s.drafts = Map.new()
+        s.threads = Threads {}
+        s.generation += 1
+        s.paused = false
+        s.active = 0
+        s.switching = false
+        s.filter = ""
+        s.rooms = move reply.rooms
+        if !s.destination.is_empty() {
+            let target = std.mem.take(mut s.destination)
+            let draft = std.mem.take(mut s.prefill)
+            if s.rooms.find_index(|r| r.id == target) is .Some(i) {
+                s.active = i
+                if !draft.is_empty() { s.drafts.insert(target, move draft) }
+            } else if !draft.is_empty() {
+                s.error = "That conversation isn’t in this account. The draft wasn’t opened."
+                return
+            }
+        }
+        if s.rooms.is_empty() {
+            s.error = "No conversations found. Check your account permissions."
+            if setup_visible(s) { s.setup.page = .Problem }
+        } else if s.setup.page == .Waiting {
+            s.setup.page = .Ready
+        } else {
+            s.setup = Setup {}
+            s.settings = false
+            s.pending = "history"
+        }
+    } else {
+        let id = current(s)
+        if verb == "send" {
+            if (s.drafts.lookup(id) ?? "") == s.submitted { let _ = s.drafts.remove(id) }
+            timeline_update(mut s, .Latest)
+            s.pending = "history"
+        } else {
+            history_page(mut s, id, move reply.messages, reply.hasMore)
+            reveal_match(mut s)
+            s.paused = !s.error.is_empty()
+        }
+    }
+    thread_sync(mut s)
+}
+
+priv fn matches(s: State) -> Vec<u64> {
+    let query = std.text.ascii_lower_str(s.filter.trim())
+    let result: Vec<u64> = []
+    let labels: Vec<str> = []
+    for i in 0..s.rooms.len() {
+        let room = s.rooms[i]
+        let prefix = if room.dm { "@" } else { "#" }
+        if query.is_empty() || query == "#" || query == "@" {
+            if query.is_empty() || prefix == query { result.push(i) }
+        } else { labels.push("$prefix${room.name}") }
+    }
+    if !labels.is_empty() {
+        let matcher = fuzzy.Matcher.new(.Insensitive)
+        for hit in matcher.rank_lines(query, labels, 0, .Fuzzy) { result.push(hit.index) }
+    }
+    move result
+}
+
+priv fn jump_to_message(mut s: State, move post: Post) {
+    let .Some(room) = s.rooms.find_index(|r| r.id == post.room) else { return }
+    open_room(mut s, room)
+    if current(s) != post.room { return }
+    let root = thread_id(post)
+    if thread_find(s, post.room, root) is .Some(i) {
+        thread_select(mut s, i)
+    } else if s.live && !post.thread.is_empty() && post.thread != post.ts {
+        let parent = Post { author: post.author.clone(), time: post.time.clone(), text: "Loading original message…", ts: root.clone(), thread: root.clone() }
+        let at = thread_add(mut s, Thread { id: root, room: post.room.clone(), root: parent })
+        thread_select(mut s, at)
+    }
+    s.found = .Some(move post)
+    reveal_match(mut s)
+    if s.live && s.host == "slack" && s.found is .Some(hit) && !hit.ts.is_empty() {
+        s.context = if hit.thread.is_empty() { hit.ts.clone() } else { hit.thread.clone() }
+        let here = current(s)
+        s.work.retain { r => r.id != here || r.verb != "history" }
+        s.pending = "around"
+    }
+}
+
+priv fn reveal_match(mut s: State) {
+    let .Some(hit) = s.found else { return }
+    let id = current(s)
+    if hit.room != id { return }
+    let found: Option<u64> = .None
+    if s.history.get_view(id) is .Some(posts) {
+        for i in 0..posts.len() {
+            if (!hit.ts.is_empty() && posts[i].ts == hit.ts) || (hit.ts.is_empty() && thread_id(posts[i]) == thread_id(hit)) {
+                found = .Some(i)
+                break
+            }
+        }
+    }
+    if found is .Some(i) { timeline_update(mut s, .Show(i)); s.found = .None }
+}
+
+priv fn open_room(mut s: State, i: u64) {
+    if (!s.pending.is_empty() && s.pending != "history") || i >= s.rooms.len() { return }
+    leave_context(mut s)
+    if thread_open(s) { thread_update(mut s, .Close) }
+    if emoji_open(s) { emoji_close(mut s) }
+    s.paused = false
+    s.background_sync = false
+    s.rooms[i].unread = false
+    s.found = .None
+    s.active = i
+    s.settings = false
+    s.switching = false
+    s.filter = ""
+    timeline_update(mut s, .Latest)
+    s.timeline.hover = .None
+    s.work.retain { r => r.verb != "profile" }
+    if s.live { s.pending = "history" }
+}
+
+priv fn update(mut s: State, move msg: Msg) {
+    let id = current(s)
+    if !(msg is .AccountMenu) && !(msg is .Sync(_)) { s.account_menu = false }
+    match move msg {
+        .Nav(action) => room_nav_update(mut s, move action)
+        .Earlier => request_earlier(mut s)
+        .Timeline(action) => timeline_update(mut s, move action)
+        .More(i) => actions_open(mut s, i)
+        .ThreadMore(i) => actions_thread(mut s, i)
+        .Actions(action) => actions_update(mut s, move action)
+        .Thread(action) => { s.settings = false; thread_update(mut s, move action) }
+        .Search(action) => search_update(mut s, move action)
+        .ReactTo(i) => {
+            let target = ""
+            if s.history.get_view(id) is .Some(posts) && i < posts.len() {
+                target = if s.live { posts[i].ts.clone() } else { thread_id(posts[i]) }
+            }
+            if !target.is_empty() { emoji_show(mut s, target) }
+        }
+        .Provider(host) => if setup_connected(s, host) { setup_connect(mut s, host) }
+        .Setup(action) => setup_update(mut s, move action)
+        .Link(url) => if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { s.url = move url }
+        .Sync(generation) => if s.generation == generation {
+            if s.live && !s.locked && !setup_visible(s) && !s.settings && !s.switching && !s.paused && s.pending.is_empty() && !id.is_empty() && s.context.is_empty() && !waiting(s, "history", id) && !waiting(s, "earlier", id) {
+                s.pending = "history"
+                s.background_sync = true
+            }
+        }
+        .Upload => if s.live && s.pending.is_empty() { s.pending = "upload" }
+        .Download(file) => if s.live && s.pending.is_empty() { s.pending = "download"; s.action_ts = move file }
+        .Profile(user) => if s.live && s.pending.is_empty() { s.pending = "profile"; s.action_ts = move user }
+        .React(i, j) => if s.pending.is_empty() {
+            if s.history.get_view(id) is .Some(posts) && i < posts.len() && j < posts[i].reactions.len() {
+                let reaction = posts[i].reactions[j]
+                if s.live {
+                    s.action_ts = posts[i].ts.clone()
+                    s.action_name = reaction.name.clone()
+                    s.pending = if reaction.mine { "unreact" } else { "react" }
+                } else {
+                    let code = reaction.name.clone()
+                    thread_update(mut s, .Open(i))
+                    thread_update(mut s, .React { post: 0, name: code })
+                    thread_update(mut s, .Close)
+                }
+            }
+        }
+        .Channels | .Close => {
+            if setup_visible(s) { setup_leave(mut s) }
+            s.switching = false
+            s.settings = false
+            if emoji_open(s) { emoji_close(mut s) }
+            s.filter = ""
+            s.profile = .None
+            s.found = .None
+        }
+        .Switch => { s.search.open = false; s.switching = !s.switching; s.settings = false; if emoji_open(s) { emoji_close(mut s) }; s.filter = ""; s.cursor = 0 }
+        .Step(down) => {
+            let n = matches(s).len()
+            if n > 0 { s.cursor = if down { (s.cursor + 1) % n } else { (s.cursor + n - 1) % n } }
+        }
+        .Choose => {
+            let results = matches(s)
+            if s.cursor < results.len() { open_room(mut s, results[s.cursor]) }
+        }
+        .Settings => {
+            let closing = s.settings || setup_visible(s)
+            if setup_visible(s) { setup_leave(mut s) }
+            s.switching = false
+            s.search.open = false
+            s.profile = .None
+            s.settings = !closing
+            if emoji_open(s) { emoji_close(mut s) }
+            s.filter = ""
+        }
+        .Shortcuts(show) => {
+            if setup_visible(s) { setup_leave(mut s) }
+            s.settings = true
+            s.shortcuts = show
+            s.filter = ""
+        }
+        .ToggleSidebar => {
+            if s.layout.focus { s.layout.focus = false }
+            else { s.layout.expanded = !s.layout.expanded }
+        }
+        .Focus => s.layout.focus = !s.layout.focus
+        .AccountMenu => s.account_menu = !s.account_menu
+        .Pick(i) => s.theme = i
+        .Huddle(web) => if s.live && !id.is_empty() && s.pending.is_empty() { s.pending = if web { "web-huddle" } else { "huddle" } }
+        .Emoji => emoji_show(mut s, "")
+        .Picker(action) => {
+            let room = s.picker.room.clone()
+            let key = s.picker.thread.clone()
+            if emoji_update(mut s, move action) is .Some(result) {
+                let (target, shortcode, picked) = move result
+                if room != id { return }
+                if !key.is_empty() {
+                    thread_picked(mut s, key, target, if s.host == "google" || target.is_empty() { picked } else { shortcode })
+                } else if target.is_empty() {
+                    let draft = s.drafts.lookup(id) ?? ""
+                    draft.push(picked)
+                    s.drafts.insert(id, move draft)
+                } else if s.live && s.pending.is_empty() {
+                    s.action_ts = target
+                    s.action_name = if s.host == "google" { picked.clone() } else { shortcode.clone() }
+                    s.pending = "react"
+                } else if !s.live {
+                    let at = demo_post(s, target)
+                    if at is .Some(i) {
+                        thread_update(mut s, .Open(i))
+                        thread_update(mut s, .React { post: 0, name: shortcode })
+                        thread_update(mut s, .Close)
+                    }
+                }
+            }
+        }
+        .Filter(text) => { s.filter = move text; s.cursor = 0 }
+        .Edit(text) => if !id.is_empty() {
+            if text.is_empty() { let _ = s.drafts.remove(id) }
+            else { s.drafts.insert(id, move text) }
+        }
+        .Open(i) => open_room(mut s, i)
+        .Refresh => {
+            if s.live && s.pending.is_empty() {
+                if !s.context.is_empty() { leave_context(mut s); s.found = .None; timeline_update(mut s, .Latest) }
+                s.paused = false
+                s.pending = if id.is_empty() { "list" } else { "history" }
+            }
+        }
+        .Send => {
+            let body = s.drafts.lookup(id) ?? ""
+            if id.is_empty() || !s.pending.is_empty() || body.trim().is_empty() || waiting(s, "send", id) { return }
+            if !s.live {
+                let posts = s.history.remove(id) ?? []
+                posts.push(Post { author: "You", time: "Now", text: body, mine: true })
+                if posts.len() > 40 { posts = posts.slice(1, posts.len()) }
+                s.history.insert(id.clone(), move posts)
+                let _ = s.drafts.remove(id)
+                timeline_update(mut s, .Latest)
+            } else {
+                s.submitted = body
+                s.pending = "send"
+            }
+        }
+    }
+}
+
+priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let moves = s.actions.moves
+    let was_switching = s.switching
+    let previous_thread = s.threads.selected
+    let was_picker = emoji_open(s)
+    let in_thread = !s.picker.thread.is_empty()
+    let searching = s.search.open
+    let search_shortcuts = msg is .Shortcuts(true)
+    update(mut s, move msg)
+    actions_sync(mut s)
+    if moves != s.actions.moves {
+        cmds.focus(actions_focus(s))
+    } else if !searching && s.search.open {
+        cmds.focus(search_focus())
+    } else if !was_picker && emoji_open(s) {
+        cmds.focus(emoji_focus())
+        if s.host == "slack" && s.live && !s.emoji_loaded && s.pending.is_empty() { s.pending = "emoji" }
+    } else if was_picker && !emoji_open(s) {
+        if in_thread && s.threads.selected.is_some() { cmds.focus(thread_focus(s)) }
+        else { cmds.focus(ui.key("window").child("root").child("main").child("compose").child("input${current(s)}")) }
+    } else if previous_thread != s.threads.selected && s.threads.selected.is_some() {
+        cmds.focus(thread_focus(s))
+    } else if search_shortcuts {
+        cmds.focus(ui.key("window").child("root").child("settings").child("shortcut-filter"))
+    } else if s.switching && !was_switching {
+        cmds.focus(ui.key("window").child("switcher").child("center").child("panel").child("search").child("filter"))
+    } else if ((!s.switching && was_switching) || (searching && !s.search.open)) && !s.settings {
+        cmds.focus(ui.key("window").child("root").child("main").child("compose").child("input${current(s)}"))
+    }
+    room_nav_cmds(mut s, mut cmds)
+    move cmds
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if waiting(s, "logout", "") { return move cmds }
+    cmds = interact(mut s, move msg, move cmds)
+    capture_request(mut s)
+    move cmds
+}
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn type_style(mut v: ui.View<Msg>, size: f32, rgb: u32, bold: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(ink(rgb))
+        font: ui.Font.sized(size, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    })
+}
+
+priv fn control(mut v: ui.View<Msg>, p: Palette, label: str, primary: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if primary { p.accent } else { p.panel }))
+        hover_bg: .Some(if primary { ink(p.accent).with_alpha(0.86) } else { ink(p.selected) }), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0)
+    })
+    v.row(label, ui.Box { w: .Hug, style }) { mut v =>
+        v.text("label", label, type_style(mut v, 13.0, if primary { p.bg } else { p.text }, true))
+    }
+    v.on_click(move msg)
+}
+
+priv const HEADER: f32 = 32.0
+priv const FRAME: f32 = 10.0
+
+priv fn icon_button(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)) })
+    v.col(label, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.icon("symbol", symbol, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+    }
+    v.on_click(move msg)
+    v.describe_label(label)
+}
+
+priv fn rail(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let rail_style = v.style(ui.Style { pad: ui.Insets { top: 44.0, bottom: 16.0, left: 12.0, right: 12.0 } })
+    v.col("rail", ui.Box { w: .Fixed(80.0), h: .Fill, style: rail_style, align: .Center }) { mut v =>
+        for host in ["slack", "google", "demo"] {
+            if s.host != host && !setup_connected(s, host) { continue }
+            let selected = host == s.host
+            let tile = v.style(ui.Style {
+                bg: .Some(ink(if selected { p.accent } else { p.bg })), radius: 14.0
+                hover_bg: .Some(ink(if selected { p.accent } else { p.selected }))
+            })
+            v.col("workspace$host", ui.Box { style: tile, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(if selected { .Channels } else { .Provider(host.clone()) })
+                v.describe_label(provider_name(host))
+                v.text("initial", match host { "slack" => "S", "google" => "G", _ => "D" }, type_style(mut v, 18.0, if selected { p.bg } else { p.text }, true))
+            }
+            v.spacer("gap$host", .Fill, .Fixed(12.0))
+        }
+        v.space()
+        let gear = v.style(ui.Style { radius: 10.0, pad: ui.Insets.xy(0.0, 6.0), hover_bg: .Some(ink(p.panel)), bg: .Some(if s.settings { ink(p.selected) } else { ui.Color.clear() }) })
+        v.col("settings", ui.Box { style: gear, align: .Center, gap: 4.0 }) { mut v =>
+            v.on_click(.Settings)
+            v.icon("icon", "gearshape", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(if s.settings { p.accent } else { p.muted })) })
+            v.text("name", "Settings", type_style(mut v, 11.0, p.text, true))
+        }
+    }
+}
+
+priv fn sidebar_toggle(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let style = v.style(ui.Style { radius: 16.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)) })
+    v.col("toggle", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(.ToggleSidebar)
+        v.describe_label(if s.layout.focus { "Show conversations" } else if s.layout.expanded { "Hide workspaces" } else { "Show workspaces" })
+        v.icon("icon", "sidebar.left", ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+    }
+}
+
+priv fn search_button(mut v: ui.View<Msg>, p: Palette) {
+    let style = v.style(ui.Style { radius: 16.0, hover_bg: .Some(ink(p.selected)) })
+    v.col("search", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(.Switch)
+        v.describe_label("Search conversations")
+        v.icon("icon", "magnifyingglass", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+    }
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let surface = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 12.0 } })
+    let title = type_style(mut v, 13.0, p.text, true)
+    v.col("side", ui.Box { style: surface, w: .Fixed(if s.layout.expanded { 224.0 } else { 260.0 }), h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("brand", ui.Box { h: .Fixed(HEADER), align: .Center }) { mut v =>
+            if !s.layout.expanded { v.spacer("traffic", .Fixed(81.0), .Fixed(1.0)) }
+            sidebar_toggle(s, mut v, p)
+            let menu = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(6.0, 5.0), hover_bg: .Some(ink(p.selected)) })
+            v.row("account", ui.Box { w: .Hug, align: .Center, style: menu, gap: 4.0 }) { mut v =>
+                v.on_click(.AccountMenu)
+                v.text("name", if s.host == "google" { "Chat" } else { provider_name(s.host) }, title)
+                v.icon("menu", "chevron.down", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+            }
+            v.space()
+            search_button(mut v, p)
+        }
+        if s.account_menu {
+            let menu = v.style(ui.Style { bg: .Some(ink(p.panel)), radius: 10.0, pad: ui.Insets.all(8.0) })
+            v.col("accountMenu", ui.Box { style: menu, gap: 4.0 }) { mut v =>
+                for host in ["slack", "google"] {
+                    if host != s.host && setup_connected(s, host) { control(mut v, p, provider_name(host), false, .Provider(host.clone())) }
+                }
+                control(mut v, p, if s.layout.expanded { "Hide workspaces" } else { "Show workspaces" }, false, .ToggleSidebar)
+                control(mut v, p, "Settings", false, .Settings)
+                control(mut v, p, "Focus mode", false, .Focus)
+            }
+        }
+        room_nav(s, mut v, p)
+        if !s.live && !s.account_menu && s.pending.is_empty() && !changing_account(s) {
+            control(mut v, p, "Settings", false, .Settings)
+        }
+    }
+}
+
+priv fn settings_page(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.StyleId) {
+    let normal = type_style(mut v, 14.0, p.text, false)
+    let small = type_style(mut v, 13.0, p.muted, false)
+    let field = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), color: .Some(ink(p.text)), pad: ui.Insets.xy(12.0, 8.0), caret_ink: .Some(ink(p.accent)) })
+    v.col("settings", ui.Box { style: surface, h: .Fill, gap: 12.0 }) { mut v =>
+        v.row("header", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 8.0 }) { mut v =>
+            v.spacer("controls", .Fixed(76.0), .Fixed(1.0))
+            v.text("title", "Settings", type_style(mut v, 13.0, p.text, true))
+            v.space()
+            control(mut v, p, "Accounts", setup_visible(s), .Setup(.Show))
+            control(mut v, p, "Appearance", !s.shortcuts && !setup_visible(s), .Shortcuts(false))
+            control(mut v, p, "Keyboard shortcuts", s.shortcuts && !setup_visible(s), .Shortcuts(true))
+            v.space()
+            v.spacer("balance", .Fixed(72.0), .Fixed(1.0))
+            control(mut v, p, "Done", false, .Close)
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
+        if setup_visible(s) {
+            setup_view(s, mut v, p)
+        } else if s.shortcuts {
+            shortcut_list(s, mut v, p, field)
+        } else {
+        v.row("active", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("heading", "Theme", type_style(mut v, 12.0, p.muted, true))
+            v.space()
+            v.text("current", p.name, small)
+        }
+        v.field("filter", "Find a theme", s.filter, ui.FieldSpec { style: field, h: .Fixed(38.0) }, |move text| .Filter(move text))
+        let query = std.text.ascii_lower_str(s.filter.trim())
+        let options: Vec<u64> = []
+        for i in 0..THEME_COUNT {
+            if std.text.ascii_lower_str(palette(i).name).contains(query) { options.push(i) }
+        }
+        if options.is_empty() { v.text("empty", "No matching themes", small) }
+        v.scroll("themes$query", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            for i in options {
+                let option = palette(i)
+                let row = v.style(ui.Style {
+                    radius: 9.0, pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(ink(p.sidebar))
+                    bg: .Some(if i == s.theme { ink(p.selected) } else { ui.Color.clear() })
+                })
+                v.row_ix(i, ui.Box { style: row, align: .Center, gap: 12.0, h: .Fixed(48.0) }) { mut v =>
+                    v.on_click(.Pick(i))
+                    let preview = v.style(ui.Style { bg: .Some(ink(option.bg)), border: .Some(ink(option.border)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
+                    v.row("colors", ui.Box { style: preview, w: .Hug, h: .Fixed(30.0), align: .Center, gap: 5.0 }) { mut v =>
+                        let colors = [option.text, option.muted, option.accent, option.green]
+                        for j in 0..4u64 {
+                            v.rect("color$j", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(ink(colors[j])), radius: 6.0 }) })
+                        }
+                    }
+                    v.text("name", option.name, normal)
+                    v.space()
+                    if i == s.theme { v.text("selected", "✓", type_style(mut v, 16.0, p.accent, true)) }
+                }
+            }
+        }
+        }
+        if !setup_visible(s) && !s.error.is_empty() { v.text("error", s.error, small) }
+    }
+}
+
+priv fn glyph(code: str) -> str {
+    if !code.is_empty() && code.byte(0) >= 128 { return code.clone() }
+    match code {
+        "+1" | "thumbsup" => "👍", "-1" | "thumbsdown" => "👎", "heart" => "❤️",
+        "raised_hands" => "🙌", "tada" => "🎉", "eyes" => "👀", "fire" => "🔥",
+        "joy" => "😂", "coffee" => "☕", "white_check_mark" => "✅", "rocket" => "🚀",
+        "wave" => "👋", "clap" => "👏", "pray" => "🙏", "smile" => "😄", "thinking_face" => "🤔",
+        _ => ":$code:"
+    }
+}
+
+priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let results = matches(s)
+    let start = if s.cursor < 6 { 0u64 } else { s.cursor - 5 }
+    let muted = type_style(mut v, 12.0, p.muted, false)
+    let label = type_style(mut v, 15.0, p.text, false)
+    let mark = type_style(mut v, 16.0, p.accent, true)
+    let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(0x090912).with_alpha(0.52)) })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), radius: 16.0
+        border: .Some(ink(p.border)), border_w: 1.0, shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.32
+        pad: ui.Insets.all(10.0)
+    })
+    let field = v.style(ui.Style { bg: .Some(ink(p.bg)), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)), font: ui.Font.sized(18.0, ui.FACE_REGULAR) })
+    let line = v.style(ui.Style { bg: .Some(ink(p.border)) })
+    v.stack("switcher", ui.Box { style: dim, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.Close)
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(560.0), gap: 8.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .Close)
+                v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Close)
+                v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(42.0) }) { mut v =>
+                    v.spacer("left", .Fixed(4.0), .Fixed(1.0))
+                    v.field("filter", "Search channels and people", s.filter, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move text| .Filter(move text))
+                    v.on_key(.Down, ui.Mods {}, .Step(true))
+                    v.on_key(.Up, ui.Mods {}, .Step(false))
+                    v.on_key(.Enter, ui.Mods {}, .Choose)
+                    control(mut v, p, "Close", false, .Close)
+                }
+                v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
+                v.col("results", ui.Box { gap: 2.0, h: .Fixed(250.0) }) { mut v =>
+                    if results.is_empty() { v.text("none", "No matching conversations", muted) }
+                    for j in start..std.num.min(start + 6, results.len()) {
+                        let i = results[j]
+                        let room = s.rooms[i]
+                        let row = v.style(ui.Style {
+                            bg: .Some(if j == s.cursor { ink(p.selected) } else { ui.Color.clear() })
+                            hover_bg: .Some(ink(p.panel)), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0)
+                        })
+                        v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center, h: .Fixed(40.0) }) { mut v =>
+                            v.on_click(.Open(i))
+                            v.text("mark", if room.dm { "@" } else { "#" }, mark)
+                            let n = room.name.floor_char_boundary(std.num.min(40u64, room.name.len()))
+                            v.text("name", if n < room.name.len() { "${room.name[0..n]}…" } else { room.name.clone() }, label)
+                            v.space()
+                            v.text("type", if room.dm { "Direct message" } else { "Channel" }, muted)
+                        }
+                    }
+                }
+                v.rect("bottom", ui.Box { style: line, h: .Fixed(1.0) })
+                v.row("help", ui.Box { align: .Center, h: .Fixed(22.0), gap: 12.0 }) { mut v =>
+                    v.spacer("left", .Fixed(1.0), .Fixed(1.0))
+                    v.text("count", if results.is_empty() { "0 results" } else { "${s.cursor + 1} of ${results.len()}" }, muted)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    v.stack("window", ui.Box.fill()) { mut v =>
+        workspace(s, mut v)
+        if !s.settings && !setup_visible(s) && s.nav.menu.is_some() { room_menu(s, mut v, palette(s.theme)) }
+        if s.switching { switcher(s, mut v, palette(s.theme)) }
+        if s.search.open { search_panel(s, mut v, palette(s.theme)) }
+        if emoji_open(s) { emoji_panel(s, mut v, palette(s.theme)) }
+        if s.profile is .Some(person) { profile_panel(s, person, mut v, palette(s.theme)) }
+        if actions_visible(s) { actions_panel(s, mut v, palette(s.theme)) }
+    }
+}
+
+priv fn workspace(s: State, mut v: ui.View<Msg>) {
+    let id = current(s)
+    let title = if id.is_empty() { provider_name(s.host) } else if s.rooms[s.active].dm || s.host == "google" { s.rooms[s.active].name.clone() } else { "# ${s.rooms[s.active].name}" }
+    let p = palette(s.theme)
+    let heading = type_style(mut v, 13.0, p.text, true)
+    let hint = type_style(mut v, 13.0, p.accent, false)
+    let narrow = v.width() < 1040.0 && thread_open(s) && !s.settings
+    let settings = s.settings || setup_visible(s)
+    let focus = s.layout.focus || narrow || settings
+    let frame = v.style(ui.Style { bg: .Some(ink(if focus { p.bg } else { p.sidebar })), pad: ui.Insets { top: FRAME, right: if focus { 0.0 } else { FRAME }, bottom: if focus { 0.0 } else { FRAME }, left: 0.0 } })
+    let surface = v.style(ui.Style {
+        bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: if focus { 0.0 } else { 1.0 }, radius: if focus { 0.0 } else { 12.0 }, clip_children: true
+        pad: ui.Insets { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 }
+    })
+    let field = v.style(ui.Style { bg: .Some(ink(p.panel)), color: .Some(ink(p.text)), radius: 10.0, pad: ui.Insets.xy(6.0, 10.0), caret_ink: .Some(ink(p.accent)) })
+    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Settings)
+    if !settings {
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Switch)
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(.Open))
+        v.key(.Char { ch: '/' }, ui.Mods { cmd: true }, .ToggleSidebar)
+        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .Focus)
+        v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+    }
+    v.key(.Escape, ui.Mods {}, if thread_open(s) && !settings && !s.account_menu { .Thread(.Back) } else { .Close })
+    v.row("root", ui.Box { style: frame, h: .Fill }) { mut v =>
+        if !focus && s.layout.expanded {
+            rail(s, mut v, p)
+            v.col("divider", ui.Box { w: .Fixed(1.0), h: .Fill }) { mut v =>
+                v.spacer("toolbar", .Fixed(1.0), .Fixed(44.0))
+                v.rect("rule", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
+            }
+        }
+        if !focus { sidebar(s, mut v, p) }
+        if settings {
+            settings_page(s, mut v, p, surface)
+        } else {
+        v.col("main", ui.Box { style: surface, h: .Fill, gap: 10.0 }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
+                if focus {
+                    v.spacer("controls", .Fixed(73.0), .Fixed(1.0))
+                    if narrow { icon_button(mut v, p, "sidebar.left", "Show conversations", .Thread(.Close)) }
+                    else { sidebar_toggle(s, mut v, p) }
+                }
+                v.text("title", thread_cut(title, if thread_open(s) { 24 } else { 43 }), heading)
+                v.space()
+                if focus { search_button(mut v, p) }
+                if !s.rooms.is_empty() { icon_button(mut v, p, "text.magnifyingglass", "Find messages", .Search(.Open)) }
+                if s.live {
+                    if !id.is_empty() && s.host == "slack" {
+                        icon_button(mut v, p, "headphones", "Open Huddle", .Huddle(false))
+                        icon_button(mut v, p, "safari", "Open Huddle in browser", .Huddle(true))
+                    }
+                    icon_button(mut v, p, "arrow.clockwise", "Refresh messages", .Refresh)
+                } else if s.host == "demo" && !thread_open(s) { v.text("mode", "Local demo", type_style(mut v, 11.0, p.muted, false)) }
+                if !id.is_empty() { icon_button(mut v, p, "bubble.left.and.bubble.right", "Browse threads", .Thread(.Inbox)) }
+            }
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
+            if !s.context.is_empty() {
+                v.row("context", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.text("status", if waiting(s, "around", id) { "Finding message…" } else { "Viewing earlier messages" }, hint)
+                    v.space()
+                    control(mut v, p, "Back to latest", false, .Refresh)
+                }
+            } else if s.found is .Some(hit) {
+                let hit_style = v.style(ui.Style { bg: .Some(ink(p.selected)), pad: ui.Insets.xy(12.0, 10.0), radius: 9.0 })
+                v.row("found", ui.Box { style: hit_style, gap: 10.0, align: .Center }) { mut v =>
+                    v.col("result", ui.Box { gap: 5.0 }) { mut v =>
+                        v.text("author", "${hit.author}  ${hit.date} ${hit.time}", type_style(mut v, 12.0, p.muted, true))
+                        v.text("body", thread_cut(hit.text, 210), type_style(mut v, 14.0, p.text, false))
+                    }
+                    icon_button(mut v, p, "xmark", "Dismiss match", .Close)
+                }
+            }
+            conversation(s, mut v, id, p)
+            if s.locked {
+                v.row("paused", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("note", "Sync paused. Keychain access is needed.", hint)
+                    v.space()
+                    control(mut v, p, "Settings", false, .Setup(.Show))
+                }
+            } else if !s.error.is_empty() { v.text("error", s.error, hint) }
+            let busy = activity(s, id)
+            if !busy.is_empty() {
+                v.text("pending", busy, hint)
+            }
+            if !id.is_empty() {
+                let box = v.style(ui.Style { bg: .Some(ink(p.panel)), border_w: 1.0, border: .Some(ink(p.border)), radius: 12.0, pad: ui.Insets.all(7.0) })
+                v.row("compose", ui.Box { style: box, gap: 6.0, align: .Center }) { mut v =>
+                    if s.live { icon_button(mut v, p, "paperclip", "Attach file", .Upload) }
+                    icon_button(mut v, p, "face.smiling", "Insert emoji", .Emoji)
+                    v.field("input$id", "Message $title", s.drafts.lookup(id) ?? "", ui.FieldSpec { h: .Fixed(36.0), style: field }, |move text| .Edit(move text))
+                    v.on_key(.Enter, ui.Mods {}, .Send)
+                    let send = v.style(ui.Style { bg: .Some(ink(p.accent)), radius: 10.0 })
+                    v.col("send", ui.Box { style: send, w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(.Send)
+                        v.describe_label("Send message")
+                        v.icon("icon", "paperplane", ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec { tint: .Color(ink(p.bg)) })
+                    }
+                }
+            }
+        }
+        thread_panel(s, mut v, p)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let s = provide { std.sys.Host } {
+        let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return 2 }
+        let state = demo()
+        if std.sys.Env.var("HOME") is .Some(home) {
+            state.prefs = std.path.join(home, "Library/Preferences/local.splack.theme")
+            let local = std.path.join(home, "Library/Application Support/Splack")
+            state.slack_config = std.sys.Fs.exists("$local/slack-client-id") ?? false
+            state.google_config = std.sys.Fs.exists("$local/google.json") ?? false
+            let stored: Option<str> = try std.sys.Fs.read_text("${state.prefs}.layout")
+            if stored is .Some(json) {
+                if (try std.json.decode<Layout>(json)) is .Ok(layout) { state.layout = layout }
+            }
+            let pref: Option<str> = try std.sys.Fs.read_text(state.prefs)
+            if pref is .Some(saved) {
+                let index: Option<u64> = try std.num.parse_u64(saved)
+                if index is .Some(i) && i < THEME_COUNT { state.theme = i }
+            }
+        }
+        state.helper = std.path.join(std.path.parent(exe) ?? ".", "slack")
+        let args = std.os.args()
+        if args.contains("--headless-render") || args.contains("--demo") {
+            state.prefs = ""
+            state.layout = Layout { expanded: args.contains("--expanded") }
+            state.theme = 0
+            if args.contains("--thread") { thread_update(mut state, .Open(0)) }
+            if args.contains("--inbox") { thread_update(mut state, .Inbox) }
+            if args.contains("--light") { state.theme = 3 }
+            if args.contains("--switch") { update(mut state, .Switch); update(mut state, .Filter("Maya")) }
+            if args.contains("--settings") { update(mut state, .Settings) }
+            if args.contains("--emoji") { emoji_show(mut state, "") }
+            if args.contains("--welcome") { state.setup.page = .Welcome }
+            if args.contains("--setup-slack") { state.setup.page = .Slack; state.host = "slack"; state.slack_config = false }
+            if args.contains("--setup-google") { state.setup.page = .Google; state.host = "google"; state.google_config = false }
+            if args.contains("--locked") { state.setup.page = .Keychain; state.host = "slack"; state.locked = true }
+        } else if args.len() >= 1 && args[0] == "--compose" {
+            if args.len() != 3 || (args[1] != "slack" && args[1] != "google") || args[2].is_empty() || std.sys.Stdio.is_tty(0) { return 2 }
+            let bytes = std.sys.Stdio.read_all_bytes(32000) catch { std.sys.IoError { .. } => return 2 }
+            let body = bytes.to_str() catch { std.Malformed { .. } => return 2 }
+            start_account(mut state, Place { host: args[1].clone(), room: args[2].clone() }, move body)
+        } else {
+            state.setup.page = .Welcome
+            if !state.prefs.is_empty() && !args.contains("--welcome") {
+                let data: Option<str> = try std.sys.Fs.read_text("${state.prefs}.place")
+                if data is .Some(json) && (try std.json.decode<Place>(json)) is .Ok(place) {
+                    start_account(mut state, place, "")
+                    if state.pending == "list" { state.setup.page = .Restoring }
+                }
+            }
+        }
+        move state
+    }
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        let window = ui.Window.open(1100.0, 760.0, "Splack", .Dark, .Standard { unified_toolbar: true, min_w_pt: 820.0, min_h_pt: 520.0 })
+        if window.is_open() {
+            defer window.close()
+            run_window(mut window, mut s)
+            0u8
+        } else { 2u8 }
+    }
+}

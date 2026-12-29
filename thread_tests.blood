@@ -1,0 +1,369 @@
+namespace splack
+
+priv fn live_threads() -> State {
+    let s = State { live: true, host: "google", rooms: [Room { id: "A", name: "ops" }, Room { id: "B", name: "sales" }] }
+    s.history.insert("A", [
+        Post { author: "Ana", time: "09:00", ts: "1", thread: "t1", text: "Receipt?", replies: 2, participating: true }
+        Post { author: "Ben", time: "09:05", ts: "2", thread: "t2", text: "Lunch?" }
+    ])
+    move s
+}
+
+priv fn thread_page() -> Reply {
+    Reply { messages: [
+        Post { author: "Ana", time: "09:00", ts: "1", thread: "t1", text: "Receipt?" }
+        Post { author: "Ben", time: "09:01", ts: "3", thread: "t1", text: "Checking" }
+        Post { author: "Ana", time: "09:02", ts: "4", thread: "t1", text: "Can you look?", mentioned: true }
+    ] }
+}
+
+test "my threads puts unread mentions first and filters by state" {
+    let s = demo()
+    thread_sync(mut s)
+    assert thread_mentions(s) == 2 && !thread_open(s)
+    thread_update(mut s, .Inbox)
+    let rows = thread_rows(s)
+    assert thread_open(s) && rows.len() == 4
+    assert s.threads.items[rows[0]].room == "B" && s.threads.items[rows[1]].room == "G"
+    assert s.threads.items[rows[2]].fresh
+    thread_update(mut s, .Filter(.Mentions))
+    assert thread_rows(s).len() == 2
+    thread_update(mut s, .Filter(.Following))
+    assert thread_rows(s).len() == 1
+    thread_update(mut s, .Filter(.Unread))
+    assert thread_rows(s).len() == 3
+    thread_update(mut s, .Jump(rows[0]))
+    assert current(s) == "B" && thread_mentions(s) == 1 && !s.threads.inbox
+    thread_update(mut s, .Back)
+    assert s.threads.inbox && thread_rows(s).len() == 2
+    thread_update(mut s, .Back)
+    assert !thread_open(s) && s.pending.is_empty()
+}
+
+test "a demo reply follows the thread and updates the timeline count" {
+    let s = demo()
+    thread_update(mut s, .Open(1))
+    let .Some(i) = s.threads.selected else { assert false; return }
+    assert s.threads.items[i].replies.is_empty() && thread_rows(s).len() == 4
+    thread_update(mut s, .Edit("   "))
+    thread_update(mut s, .Send)
+    assert s.threads.items[i].count == 0
+    thread_update(mut s, .Edit("Bring film"))
+    thread_update(mut s, .Send)
+    assert s.threads.items[i].following && s.threads.drafts.len() == 0
+    assert (s.history.lookup("G") ?? [])[1].replies == 1
+    assert thread_rows(s).len() == 5 && s.pending.is_empty()
+    thread_update(mut s, .Follow)
+    assert !s.threads.items[i].following
+    thread_update(mut s, .Open(1))
+    assert s.threads.selected == .Some(i) && s.threads.items[i].replies.len() == 1
+    thread_update(mut s, .Open(99))
+    assert s.threads.selected == .Some(i)
+}
+
+test "demo reactions toggle and show on the timeline" {
+    let s = demo()
+    thread_update(mut s, .Open(0))
+    thread_update(mut s, .React { post: 0, name: "heart" })
+    let heart = (s.history.lookup("G") ?? [])[0].reactions[1].clone()
+    assert heart.count == 3 && heart.mine
+    thread_update(mut s, .React { post: 0, name: "heart" })
+    thread_update(mut s, .React { post: 1, name: "eyes" })
+    thread_update(mut s, .React { post: 9, name: "eyes" })
+    let .Some(i) = s.threads.selected else { assert false; return }
+    assert s.threads.items[i].root.reactions[1].count == 2 && s.threads.items[i].replies[0].reactions.len() == 1
+    thread_update(mut s, .React { post: 1, name: "eyes" })
+    assert s.threads.items[i].replies[0].reactions.is_empty() && s.pending.is_empty()
+}
+
+test "a live reaction names its message and then reloads the thread" {
+    let s = live_threads()
+    s.host = "slack"
+    thread_update(mut s, .Open(0))
+    thread_reply(mut s, thread_page())
+    thread_update(mut s, .React { post: 1, name: "eyes" })
+    assert s.pending == "react" && s.action_ts == "3" && s.action_name == "eyes" && s.threads.target == "t1"
+    thread_update(mut s, .React { post: 2, name: "tada" })
+    assert s.action_ts == "3"
+    thread_reacted(mut s)
+    assert s.pending == "replies" && thread_arg(s) == "t1"
+    let page = thread_page()
+    page.messages[1].reactions.push(Reaction { name: "eyes", count: 1, mine: true, glyph: "👀" })
+    thread_reply(mut s, page)
+    thread_update(mut s, .React { post: 1, name: "eyes" })
+    assert s.pending == "unreact"
+    // The command failed: main clears it, and nothing reloads by itself.
+    s.pending = ""
+    thread_sync(mut s)
+    assert s.pending.is_empty()
+    // A timeline reaction outside any thread is left to main.
+    s.action_ts = "2"
+    thread_reacted(mut s)
+    assert s.pending.is_empty()
+    // One on the open thread's parent reloads that thread.
+    s.action_ts = "1"
+    thread_reacted(mut s)
+    assert s.pending == "replies" && thread_arg(s) == "t1"
+}
+
+test "a Google emoji matches the reaction it is shown as" {
+    let s = live_threads()
+    thread_update(mut s, .Open(0))
+    let page = thread_page()
+    page.messages[1].reactions.push(Reaction { name: "eyes", count: 2, mine: true, glyph: "👀" })
+    thread_reply(mut s, page)
+    thread_update(mut s, .React { post: 1, name: "👀" })
+    assert s.pending == "unreact" && s.action_name == "eyes"
+    s.pending = ""
+    thread_update(mut s, .React { post: 1, name: "🎉" })
+    assert s.pending == "react" && s.action_name == "🎉"
+}
+
+test "opening a live thread loads it without the parent repeated" {
+    let s = live_threads()
+    thread_update(mut s, .Open(0))
+    assert s.pending == "replies" && thread_arg(s) == "t1"
+    // The selection may move while the request runs, but its target may not.
+    thread_update(mut s, .Open(1))
+    assert thread_arg(s) == "t1"
+    thread_reply(mut s, thread_page())
+    assert s.threads.items[0].loaded && s.threads.items[0].replies.len() == 2
+    assert s.pending == "replies" && thread_arg(s) == "t2"
+    thread_reply(mut s, Reply { messages: [Post { author: "Ben", time: "09:05", ts: "2", thread: "t2", text: "Lunch?" }] })
+    assert s.pending.is_empty() && s.threads.items[1].replies.is_empty()
+    thread_sync(mut s)
+    assert s.pending.is_empty()
+}
+
+test "a failed reply keeps its draft and a sent one keeps newer edits" {
+    let s = live_threads()
+    thread_update(mut s, .Open(0))
+    thread_reply(mut s, thread_page())
+    thread_update(mut s, .Edit("done"))
+    thread_update(mut s, .Send)
+    assert s.pending == "reply" && thread_arg(s) == "t1" && thread_body(s) == "done"
+    thread_reply(mut s, Reply { error: "offline" })
+    assert s.pending.is_empty() && s.error == "offline" && !s.threads.items[0].following
+    assert s.threads.drafts.lookup("A/t1") == .Some("done")
+    thread_update(mut s, .Send)
+    thread_update(mut s, .Edit("and more"))
+    thread_reply(mut s, Reply {})
+    assert s.threads.drafts.lookup("A/t1") == .Some("and more")
+    assert s.pending == "replies" && thread_arg(s) == "t1"
+}
+
+test "a failed load waits for the person instead of retrying" {
+    let s = live_threads()
+    thread_update(mut s, .Open(0))
+    // main clears the request itself when a command fails.
+    s.pending = ""
+    thread_sync(mut s)
+    assert s.pending.is_empty()
+    thread_update(mut s, .Load)
+    assert s.pending == "replies"
+}
+
+test "threads outlive a room change and new activity marks them unread" {
+    let s = live_threads()
+    thread_update(mut s, .Open(0))
+    thread_reply(mut s, thread_page())
+    thread_update(mut s, .Close)
+    s.active = 1
+    s.history = Map.new()
+    thread_update(mut s, .Inbox)
+    assert thread_rows(s).len() == 1 && !s.threads.items[0].fresh
+    s.active = 0
+    s.history.insert("A", [Post { author: "Ana", time: "09:00", ts: "1", thread: "t1", text: "Receipt?", replies: 3 }])
+    thread_sync(mut s)
+    assert s.threads.items[0].fresh
+    s.active = 1
+    s.history = Map.new()
+    s.pending = "send"
+    thread_update(mut s, .Jump(0))
+    assert current(s) == "B" && s.threads.inbox
+    // Room history is filed by room, so it does not hold up a jump.
+    s.pending = "history"
+    thread_update(mut s, .Jump(0))
+    assert current(s) == "A" && s.pending == "history"
+    s.pending = ""
+    thread_sync(mut s)
+    assert s.pending == "replies"
+    thread_reply(mut s, thread_page())
+    assert s.pending == "history"
+}
+
+test "threads you replied to are yours before they load" {
+    let s = live_threads()
+    s.host = "slack"
+    thread_update(mut s, .Inbox)
+    assert thread_rows(s).len() == 1 && s.threads.items[0].replies.is_empty()
+}
+
+test "remembered threads and replies are limited" {
+    let s = live_threads()
+    thread_update(mut s, .Open(0))
+    let long = thread_page()
+    for i in 0..300u64 { long.messages.push(Post { author: "Ben", time: "10:00", ts: "5$i", thread: "t1", text: "line $i" }) }
+    thread_reply(mut s, long)
+    let .Some(open) = s.threads.selected else { assert false; return }
+    assert s.threads.items[open].replies.len() == REPLIES_KEPT && s.threads.items[open].count == 302
+    thread_update(mut s, .Edit("draft"))
+    let posts: Vec<Post> = []
+    for i in 0..150u64 { posts.push(Post { author: "Ana", time: "09:00", ts: "9$i", thread: "x$i", text: "n$i", replies: 1, participating: true }) }
+    s.history.insert("A", move posts)
+    thread_sync(mut s)
+    assert s.threads.items.len() == THREADS_KEPT && s.threads.items[open].id == "t1"
+    thread_update(mut s, .Close)
+    let .Some(i) = thread_find(s, "A", "t1") else { assert false; return }
+    assert s.threads.items[i].replies.len() == REPLIES_RESTING && s.threads.items[i].named
+    assert s.threads.drafts.lookup("A/t1") == .Some("draft")
+}
+
+test "nested threads stay few and keep the open one" {
+    let s = live_threads()
+    let posts: Vec<Post> = []
+    for i in 0..9u64 { posts.push(Post { author: "Ana", time: "09:0$i", ts: "$i", thread: "x$i", text: "n$i", replies: 1, participating: true }) }
+    s.history.insert("A", move posts)
+    thread_sync(mut s)
+    thread_update(mut s, .Open(0))
+    let (rows, hidden) = thread_nearby(s)
+    assert rows.len() == 5 && hidden == 4
+    assert s.threads.items[rows[0]].id == "x0" && s.threads.items[rows[4]].id == "x8"
+    s.active = 1
+    thread_update(mut s, .Close)
+    let (none, zero) = thread_nearby(s)
+    assert none.is_empty() && zero == 0
+}
+
+test "Google replies in the room history join their parent" {
+    let s = live_threads()
+    s.history.insert("A", thread_page().messages.clone())
+    thread_sync(mut s)
+    assert s.threads.items.len() == 1 && s.threads.items[0].count == 2 && s.threads.items[0].ping
+    thread_update(mut s, .Open(2))
+    assert s.threads.items[0].root.ts == "1" && thread_arg(s) == "t1"
+}
+
+test "titles are cut between characters" {
+    assert thread_cut("ééééé", 3) == "éé…" && thread_cut("ééé", 3) == "ééé" && thread_cut("", 3) == ""
+    assert thread_is_mention("@You,") && !thread_is_mention("@Young")
+}
+
+priv fn thread_worst() -> State {
+    let s = demo()
+    thread_sync(mut s)
+    s.rooms[0].name = "a-very-long-channel-name-that-nobody-shortened-in-time-for-the-launch"
+    let posts = s.history.lookup("G") ?? []
+    let chips: Vec<Reaction> = []
+    for i in 0..7u64 { chips.push(Reaction { name: "a_custom_emoji_with_a_really_long_name_$i", count: 12345 }) }
+    posts[1] = Post {
+        author: "Wilhelmina Featherstonehaugh-Cholmondeley of Marketing", time: "09:15", mentioned: true, replies: 1
+        text: "@You https://example.com/an/extremely/long/path/without/any/breaks/at/all/that/keeps/going/and/going then 文字"
+        reactions: move chips
+    }
+    s.history.insert("G", move posts)
+    for i in 1..5u64 {
+        thread_update(mut s, .Open(i))
+        thread_update(mut s, .Edit("ok"))
+        thread_update(mut s, .Send)
+    }
+    thread_update(mut s, .Inbox)
+    move s
+}
+
+/// Layout faults that start inside `area`.
+priv fn thread_faults(scene: ui.Scene<Msg>, area: ui.Rect) -> str {
+    let out = ""
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig { check_text_below_6pt: true }) {
+        let inside = f.rect.x >= area.x - 1.0 && f.rect.x < area.x + area.w && f.rect.y >= area.y && f.rect.y < area.y + area.h
+        if inside && (f.rule is .ContentOverflow | .SiblingOverlap | .DuplicateSiblingKey | .TinyHitTarget | .ClipSlice | .TextBelow6pt) {
+            out.push("${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}; ")
+        }
+    }
+    move out
+}
+
+test "the pane keeps its spacing at every width and layout" {
+    for width in [820.0f32, 1100.0f32, 1700.0f32] {
+        for expanded in [false, true] {
+            let s = demo()
+            s.layout.expanded = expanded
+            thread_update(mut s, .Inbox)
+            let scene = ui.Scene.open<Msg>(256, width, 760.0)
+            let shell = ui.FakeShell {}
+            scene.invalidate()
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+            let pane = ui.key("window").child("root").child("thread")
+            let .Some(list) = scene.rect_of(pane) else { assert false; return }
+            assert list.x + list.w == (if width < 1040.0 { width } else { width - FRAME }) && list.w >= 322.0 && list.w <= 480.0
+            let .Some(head) = scene.rect_of(pane.child("header")) else { assert false; return }
+            let .Some(line) = scene.rect_of(pane.child("lineInset").child("line")) else { assert false; return }
+            let .Some(filters) = scene.rect_of(pane.child("filters").child("All")) else { assert false; return }
+            assert head.y == 10.0 && head.y + head.h / 2.0 == 26.0
+            assert line.y == head.y + head.h + 10.0 && filters.y == line.y + line.h + 18.0
+            assert line.x == list.x + 16.0 && line.x + line.w == list.x + list.w - 16.0 && filters.x == line.x
+            let (near, _) = thread_nearby(s)
+            thread_update(mut s, .Jump(near[0]))
+            scene.invalidate()
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+            let .Some(back) = scene.rect_of(pane.child("header").child("back").child("icon")) else { assert false; return }
+            let .Some(box) = scene.rect_of(pane.child("composeInset").child("compose")) else { assert false; return }
+            let .Some(input) = scene.rect_of(thread_focus(s)) else { assert false; return }
+            assert back.x == list.x + 16.0 && back.y + back.h / 2.0 == 26.0
+            assert box.h == 50.0 && box.y + box.h == list.y + list.h - 16.0 && box.x == line.x && box.w == line.w
+            assert input.h == 36.0 && input.y == box.y + 7.0
+            thread_update(mut s, .Edit("On my way"))
+            thread_update(mut s, .Picker(.Compose))
+            assert emoji_open(s) && !s.picker.thread.is_empty()
+            update(mut s, .Picker(.Close))
+            scene.invalidate()
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+            assert thread_faults(scene, list) == ""
+            scene.input_with(mut s, .Activate { id: pane.child("composeInset").child("compose").child("send") }, draw, interact)
+            assert s.threads.drafts.len() == 0
+            scene.invalidate()
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+            scene.input_with(mut s, .Activate { id: pane.child("header").child("close") }, draw, interact)
+            scene.invalidate()
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+            assert scene.rect_of(pane).is_none()
+        }
+    }
+}
+
+priv struct NestedProbe { state: State, width: f32 }
+
+priv fn nested_draw(probe: NestedProbe, mut v: ui.View<Msg>) {
+    v.col("side", ui.Box { w: .Fixed(probe.width), h: .Fill }) { mut v => thread_nested(probe.state, mut v, palette(0)) }
+}
+
+test "long names, links and reactions do not overflow" {
+    for expanded in [false, true] {
+        let s = thread_worst()
+        s.layout.expanded = expanded
+        let scene = ui.Scene.open<Msg>(256, 820.0, 760.0)
+        let shell = ui.FakeShell {}
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let .Some(pane) = scene.rect_of(ui.key("window").child("root").child("thread")) else { assert false; return }
+        assert thread_faults(scene, pane) == ""
+        thread_update(mut s, .Open(1))
+        thread_update(mut s, .Picker(.Post(0)))
+        assert emoji_open(s)
+        update(mut s, .Picker(.Close))
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        assert thread_faults(scene, pane) == ""
+        // The nested rows alone, at the width each sidebar layout leaves them.
+        let probe = NestedProbe { state: move s, width: if expanded { 200.0 } else { 236.0 } }
+        let side = ui.Scene.open<Msg>(256, probe.width, 760.0)
+        let _ = side.step_with(probe, mut shell, ui.OutlineText {}, nested_draw)
+        let nested = ui.key("side").child("nested")
+        let .Some(area) = side.rect_of(nested) else { assert false; return }
+        let (rows, _) = thread_nearby(probe.state)
+        assert rows.len() == 5 && area.w == probe.width
+        assert thread_faults(side, area) == ""
+        let .Some(last) = side.rect_of(nested.child("rows").index(rows[4])) else { assert false; return }
+        assert last.y + last.h <= area.y + area.h
+    }
+}

@@ -1,0 +1,1964 @@
+// google: minimal Google Chat helper with the same interface as slack. See GOOGLE.md.
+// Build: swiftc -O google.swift -o google
+// Test:  see google_tests.swift
+import AppKit
+import CryptoKit
+import Foundation
+import Security
+import UniformTypeIdentifiers
+
+// MARK: - Limits
+
+enum Limit {
+    static let messages = 40
+    static let threadMessages = 200
+    static let messagePageSize = 100
+    static let messagePages = 6
+    static let rooms = 1_000
+    static let roomPages = 10
+    static let memberLookups = 200  // unnamed conversations per run
+    static let staleLookups = 10  // refreshes per run, so a cached list stays fast
+    static let unreadLookups = 100  // most recently active conversations per run
+    static let reactionLookups = 10  // per run; Google allows 15 reads a second in one space
+    static let concurrentLookups = 16
+    static let memberPages = 3
+    static let rosterLifetime: TimeInterval = 24 * 3600
+    static let cachedRosters = 100
+    static let cachedReactions = 500
+    static let nameLifetime: TimeInterval = 7 * 24 * 3600
+    static let cachedUsers = 10_000
+    static let responseBytes = 8 * 1024 * 1024
+    static let sendBytes = 32_000  // Google Chat's maximum message size
+    static let textCharacters = 8_000
+    static let nameCharacters = 200
+    static let fileNameCharacters = 120
+    static let uploadBytes = 200 * 1024 * 1024  // Google Chat's maximum
+    static let copyBytes = 1024 * 1024  // held in memory at a time
+    static let transferSeconds: TimeInterval = 3_600
+}
+
+// MARK: - Output
+
+struct Room: Encodable, Sendable {
+    var id: String
+    var name: String
+    var dm: Bool
+    var group: Bool  // a direct message with several people
+    var user: String  // the other person in a one-to-one message, or empty
+    var unread: Bool
+}
+
+struct Reaction: Encodable, Sendable {
+    var name: String
+    var count: UInt
+    var glyph: String  // empty for custom emoji
+    var mine: Bool
+}
+
+struct Message: Encodable, Sendable {
+    var ts: String
+    var thread: String
+    var user: String
+    var author: String
+    var date: String  // local, yyyy-MM-dd
+    var time: String
+    var text: String
+    var files: [FileInfo]
+    var reactions: [Reaction]
+    var replies: UInt
+    var mine: Bool
+    var mentioned: Bool
+    var participating: Bool
+}
+
+struct FileInfo: Encodable, Sendable {
+    var id: String
+    var name: String
+    var size: UInt  // always 0: Google does not report sizes
+}
+
+struct Output: Encodable, Sendable {
+    var error = ""
+    var rooms: [Room] = []
+    var messages: [Message] = []
+    var account: String?
+    var needsApproval: Bool?
+}
+
+// MARK: - Errors
+
+/// Descriptions never include tokens, message bodies or request URLs.
+enum GoogleError: Error {
+    case usage(String)
+    case rateLimited(method: String, retryAfter: Int?)
+    case api(method: String, code: String, reason: String?)
+    case http(method: String, status: Int)
+    case network(method: String, reason: String)
+    case tooLarge(method: String)
+    case badResponse(method: String)
+
+    var text: String {
+        switch self {
+        case .usage(let message):
+            return message
+        case .rateLimited(let method, let seconds):
+            let wait = seconds.map { "retry after \($0)s" } ?? "retry in a minute"
+            return "rate limited by Google (\(method)); \(wait)"
+        case .api(let method, let code, let reason):
+            return "Google error (\(method)): \(code)" + (reason.map { " \($0)" } ?? "") + hint
+        case .http(let method, let status):
+            return "Google returned HTTP \(status) (\(method))"
+        case .network(let method, let reason):
+            return "network error (\(method)): \(reason)"
+        case .tooLarge(let method):
+            return "Google response too large (\(method))"
+        case .badResponse(let method):
+            return "unexpected response from Google (\(method))"
+        }
+    }
+
+    private var hint: String {
+        guard case .api(let method, let code, let reason) = self else { return "" }
+        if reason == "SERVICE_DISABLED" { return "; enable the Google Chat API in your Google Cloud project" }
+        if isSignedOut || reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" { return "; run `google login`" }
+        if method == "messages.delete", ["FAILED_PRECONDITION", "INVALID_ARGUMENT"].contains(code) {
+            return "; a message with thread replies cannot be deleted from here"
+        }
+        if code == "NOT_FOUND", method == "messages.create" {
+            return "; the conversation or thread is gone, or the Chat app is not configured (see GOOGLE.md)"
+        }
+        return ""
+    }
+
+    /// Google no longer accepts the token.
+    var isSignedOut: Bool {
+        guard case .api(_, let code, _) = self else { return false }
+        return ["UNAUTHENTICATED", "invalid_grant", "invalid_token"].contains(code)
+    }
+
+    /// The server may have acted on the request even though we saw no valid reply.
+    var isAmbiguous: Bool {
+        switch self {
+        case .network, .tooLarge, .badResponse: return true
+        case .http(_, let status): return status >= 500
+        case .api(_, let code, _): return ["INTERNAL", "UNAVAILABLE", "DEADLINE_EXCEEDED", "UNKNOWN"].contains(code)
+        case .usage, .rateLimited: return false
+        }
+    }
+}
+
+func describe(_ error: any Error) -> String {
+    (error as? GoogleError)?.text ?? "internal error"
+}
+
+// MARK: - Google payloads
+
+/// The Chat API nests `error` in an object; the OAuth endpoints send a plain string.
+struct Failure: Decodable {
+    struct Detail: Decodable { var reason: String? }
+    struct Body: Decodable {
+        var status: String?
+        var details: [Detail]?
+    }
+
+    var code: String?
+    var reason: String?
+
+    private enum Key: String, CodingKey { case error }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: Key.self)
+        if let text = try? container.decode(String.self, forKey: .error) {
+            code = text
+        } else {
+            let body = try container.decode(Body.self, forKey: .error)
+            code = body.status
+            reason = body.details?.compactMap(\.reason).first
+        }
+    }
+}
+
+struct Space: Decodable, Sendable {
+    var name: String
+    var spaceType: String?
+    var displayName: String?
+    var lastActiveTime: String?
+}
+
+struct SpacePage: Decodable {
+    static let fields = "nextPageToken,spaces(name,spaceType,displayName,lastActiveTime)"
+    var spaces: [Space]?
+    var nextPageToken: String?
+}
+
+struct User: Decodable, Sendable {
+    var name: String?
+    var displayName: String?
+    var type: String?
+}
+
+struct MemberPage: Decodable, Sendable {
+    struct Membership: Decodable, Sendable { var member: User? }
+    static let fields = "nextPageToken,memberships(member(name,displayName,type))"
+    var memberships: [Membership]?
+    var nextPageToken: String?
+}
+
+struct Emoji: Codable, Sendable {
+    struct Custom: Codable, Sendable { var emojiName: String?; var uid: String? }
+    var unicode: String?
+    var customEmoji: Custom?
+
+    /// Identifies the emoji: Unicode without variation selectors, so "❤" equals "❤️", or a custom name.
+    var key: String? {
+        if let unicode = firstNonEmpty(unicode) { return withoutVariation(unicode) }
+        return firstNonEmpty(customEmoji?.emojiName?.trimmingCharacters(in: [":"]))
+    }
+
+    /// The shortcode where Splack knows one, else the emoji or custom name itself.
+    var name: String? {
+        guard firstNonEmpty(unicode) != nil else { return key }
+        return shortcodes.first { withoutVariation($0.value) == key }?.key ?? unicode
+    }
+}
+
+struct RawReaction: Codable, Sendable {
+    var name: String?
+    var emoji: Emoji?
+}
+
+struct ReactionPage: Decodable, Sendable {
+    static let fields = "reactions(name,emoji(unicode,customEmoji/emojiName))"
+    var reactions: [RawReaction]?
+}
+
+struct ReadState: Decodable, Sendable {
+    var lastReadTime: String?
+}
+
+struct RawMessage: Decodable {
+    struct Thread: Codable { var name: String? }
+    struct Mention: Decodable { var user: User? }
+    struct Annotation: Decodable { var userMention: Mention? }
+    struct Attachment: Decodable {
+        struct Media: Codable { var resourceName: String?; var attachmentUploadToken: String? }
+        struct Drive: Decodable { var driveFileId: String? }
+        static let fields = "attachment(name,contentName,contentType,source,attachmentDataRef/resourceName,"
+            + "driveDataRef/driveFileId)"
+
+        var name: String?
+        var contentName: String?
+        var contentType: String?
+        var source: String?
+        var attachmentDataRef: Media?
+        var driveDataRef: Drive?
+    }
+    struct Gif: Decodable { var uri: String? }
+    struct Summary: Decodable { var emoji: Emoji?; var reactionCount: Int? }
+    struct Snapshot: Decodable { var text: String? }
+    struct Quote: Decodable { var quotedMessageSnapshot: Snapshot? }
+
+    static let fields = "name,sender(name,displayName,type),createTime,text,fallbackText,thread/name,threadReply,"
+        + "annotations/userMention/user/name,\(Attachment.fields),attachedGifs/uri,"
+        + "emojiReactionSummaries(reactionCount,emoji(unicode,customEmoji/emojiName)),"
+        + "quotedMessageMetadata/quotedMessageSnapshot/text"
+
+    var name: String?
+    var sender: User?
+    var createTime: String?
+    var text: String?
+    var fallbackText: String?
+    var thread: Thread?
+    var threadReply: Bool?
+    var annotations: [Annotation]?
+    var attachment: [Attachment]?
+    var attachedGifs: [Gif]?
+    var emojiReactionSummaries: [Summary]?
+    var quotedMessageMetadata: Quote?
+
+    /// Nil when there are no reactions.
+    var reactionSummary: String? {
+        firstNonEmpty((emojiReactionSummaries ?? []).map { "\($0.emoji?.key ?? "")=\($0.reactionCount ?? 0)" }
+            .joined(separator: " "))
+    }
+
+    var mentions: [String] { (annotations ?? []).compactMap(\.userMention?.user?.name) }
+}
+
+/// What the replies to one message add up to.
+struct ThreadSummary {
+    var replies: UInt = 0
+    var involvesMe = false
+
+    /// "@all" is not personal, so it does not make a thread yours.
+    mutating func add(_ message: RawMessage, me: String) {
+        if message.threadReply == true { replies += 1 }
+        if message.sender?.name == me || message.mentions.contains(me) { involvesMe = true }
+    }
+}
+
+struct MessagePage: Decodable {
+    static let fields = "nextPageToken,messages(\(RawMessage.fields))"
+    static let unreadFields = "messages(sender/name,threadReply,annotations/userMention/user/name)"
+    var messages: [RawMessage]?
+    var nextPageToken: String?
+}
+
+/// The reply to an upload, passed back unchanged to attach the file to a message.
+struct Uploaded: Codable { var attachmentDataRef: RawMessage.Attachment.Media }
+
+struct PostBody: Encodable {
+    var text: String?
+    var thread: RawMessage.Thread?
+    var attachment: [Uploaded]?
+}
+
+struct Posted: Decodable {
+    var name: String
+    var thread: RawMessage.Thread?
+}
+
+struct EditBody: Encodable { var text: String }
+
+struct Ignored: Decodable {}
+
+// MARK: - Text
+
+func firstNonEmpty(_ candidates: String?...) -> String? {
+    for case let value? in candidates where !value.isEmpty { return value }
+    return nil
+}
+
+/// Drops control characters (terminal escapes and the like) and caps the length.
+func clean(_ text: String, limit: Int, keepLines: Bool = false) -> String {
+    var scalars = String.UnicodeScalarView()
+    for scalar in text.unicodeScalars {
+        if scalar.properties.generalCategory != .control || (keepLines && (scalar == "\n" || scalar == "\t")) {
+            scalars.append(scalar)
+        }
+    }
+    let result = String(scalars)
+    guard let end = result.index(result.startIndex, offsetBy: limit, limitedBy: result.endIndex),
+          end < result.endIndex else { return result }
+    return result[..<end] + "…"
+}
+
+func body(of message: RawMessage) -> String {
+    var parts: [String] = []
+    if let text = firstNonEmpty(message.text, message.fallbackText) {
+        parts.append(text)
+    } else if let quoted = firstNonEmpty(message.quotedMessageMetadata?.quotedMessageSnapshot?.text) {
+        parts.append("[forwarded] " + quoted)
+    }
+    for file in message.attachment ?? [] where fileInfo(file) == nil {
+        let link = firstNonEmpty(file.driveDataRef?.driveFileId)
+            .flatMap { $0.wholeMatch(of: #/[A-Za-z0-9_\-]{1,200}/#) == nil ? nil : $0 }
+            .map { " https://drive.google.com/open?id=\($0)" }
+        parts.append("[file: \(safeFileName(file.contentName))\(link ?? "")]")
+    }
+    for gif in message.attachedGifs ?? [] {
+        parts.append(firstNonEmpty(gif.uri).map { "[GIF: \($0)]" } ?? "[GIF]")
+    }
+    if parts.isEmpty && (message.attachment ?? []).isEmpty { parts.append("[card]") }
+    return clean(parts.joined(separator: "\n"), limit: Limit.textCharacters, keepLines: true)
+}
+
+/// A file that `download` can fetch. Drive files need Drive permission, so they are left out.
+func fileInfo(_ file: RawMessage.Attachment) -> FileInfo? {
+    guard let id = file.name, messageID(ofFile: id) != nil, file.source != "DRIVE_FILE",
+          firstNonEmpty(file.attachmentDataRef?.resourceName) != nil else { return nil }
+    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0)
+}
+
+/// One path component without control characters, hidden-file dots, or marks that disguise an extension.
+func safeFileName(_ candidate: String?) -> String {
+    let visible = String(String.UnicodeScalarView((candidate ?? "").unicodeScalars.filter { scalar in
+        !scalar.properties.isBidiControl && scalar != "\u{2028}" && scalar != "\u{2029}"
+    }))
+    let name = clean(visible, limit: Limit.textCharacters)
+        .replacingOccurrences(of: "/", with: "-")
+        .replacingOccurrences(of: ":", with: "-")
+        .trimmingCharacters(in: .whitespaces)
+        .drop { $0 == "." }
+    guard !name.isEmpty else { return "Untitled" }
+    guard name.count > Limit.fileNameCharacters else { return String(name) }
+    // Shorten the stem, so the extension still tells the truth.
+    let suffix = (String(name) as NSString).pathExtension
+    guard !suffix.isEmpty, suffix.count <= 16 else { return String(name.prefix(Limit.fileNameCharacters)) }
+    return name.prefix(Limit.fileNameCharacters - suffix.count - 1) + "." + suffix
+}
+
+/// The shortcodes Splack draws and inserts. Google Chat itself uses Unicode emoji.
+let shortcodes: KeyValuePairs<String, String> = [
+    "thumbsup": "👍", "thumbsdown": "👎", "heart": "❤️", "raised_hands": "🙌", "tada": "🎉",
+    "eyes": "👀", "fire": "🔥", "joy": "😂", "coffee": "☕", "white_check_mark": "✅", "rocket": "🚀",
+    "wave": "👋", "clap": "👏", "pray": "🙏", "smile": "😄", "thinking_face": "🤔",
+]
+
+func withoutVariation(_ text: String) -> String { text.replacingOccurrences(of: "\u{FE0F}", with: "") }
+
+func expandShortcodes(_ text: String) -> String {
+    guard text.contains(":") else { return text }
+    return shortcodes.reduce(text) { $0.replacingOccurrences(of: ":\($1.key):", with: $1.value) }
+}
+
+/// Finds each "@" that could start a mention: not inside a word or address, and not in `code`.
+func mentionStarts(in text: String) -> [String.Index] {
+    var starts: [String.Index] = []
+    var index = text.startIndex
+    var previous: Character = " "
+    while index < text.endIndex {
+        let character = text[index]
+        let next = text.index(after: index)
+        if character == "`", let close = text[next...].firstIndex(where: { $0 != "`" }) {
+            // Skip to the matching run of backquotes, if there is one.
+            let fence = text[index..<close]
+            if let end = text.range(of: fence, range: close..<text.endIndex) {
+                index = end.upperBound
+                previous = "`"
+                continue
+            }
+        }
+        if character == "@", !previous.isLetter, !previous.isNumber, next < text.endIndex, !text[next].isWhitespace {
+            starts.append(index)
+        }
+        previous = character
+        index = next
+    }
+    return starts
+}
+
+/// Turns "@Full Name" into Google's mention markup. `unresolved` is true if any "@" matched nobody.
+/// A name that several members share is left as text rather than notifying the wrong person.
+func resolveMentions(in text: String, members: [User]) -> (text: String, unresolved: Bool) {
+    var ids: [String: Set<String>] = ["all": ["users/all"]]
+    for member in members {
+        guard let id = member.name, let name = firstNonEmpty(member.displayName) else { continue }
+        ids[name.lowercased(), default: []].insert(id)
+    }
+    let names = ids.keys.sorted { $0.count > $1.count }
+    var result = ""
+    var rest = text.startIndex
+    var unresolved = false
+    for start in mentionStarts(in: text) where start >= rest {
+        let after = text.index(after: start)
+        let match = names.lazy.compactMap { name -> (String, String.Index)? in
+            guard let range = text.range(of: name, options: [.anchored, .caseInsensitive], range: after..<text.endIndex),
+                  range.upperBound == text.endIndex
+                    || !(text[range.upperBound].isLetter || text[range.upperBound].isNumber) else { return nil }
+            return (name, range.upperBound)
+        }.first
+        guard let (name, end) = match, let found = ids[name], found.count == 1, let id = found.first else {
+            unresolved = true
+            continue
+        }
+        result += text[rest..<start] + "<\(id)>"
+        rest = end
+    }
+    return (result + text[rest...], unresolved)
+}
+
+/// Makes Google's timestamps comparable as text, to the millisecond.
+func sortable(_ timestamp: String) -> String {
+    let parts = timestamp.dropLast(timestamp.hasSuffix("Z") ? 1 : 0).split(separator: ".", maxSplits: 1)
+    let fraction = parts.count > 1 ? parts[1] : ""
+    return (parts.first ?? "") + "." + fraction.padding(toLength: 3, withPad: "0", startingAt: 0)
+}
+
+struct Clock {
+    private let parser = ISO8601DateFormatter()
+    private let printer = DateFormatter()
+    private let dayPrinter = DateFormatter()
+
+    init(zone: TimeZone = .current) {
+        for (formatter, format) in [(printer, "HH:mm"), (dayPrinter, "yyyy-MM-dd")] {
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = format
+            formatter.timeZone = zone
+        }
+    }
+
+    /// Google sends zero to nine fractional digits, which the parser does not accept uniformly.
+    func read(_ timestamp: String?) -> (date: String, time: String) {
+        guard let timestamp else { return ("", "") }
+        let whole = timestamp.replacingOccurrences(of: #"\.[0-9]+"#, with: "", options: .regularExpression)
+        return parser.date(from: whole).map { (dayPrinter.string(from: $0), printer.string(from: $0)) } ?? ("", "")
+    }
+}
+
+func formEncode(_ fields: [(String, String)]) -> String {
+    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    return fields.map { key, value in
+        "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+    }.joined(separator: "&")
+}
+
+// MARK: - Client
+
+/// Refuses redirects so credentials can only ever reach the hosts below.
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+struct Client: Sendable {
+    private static let chat = "https://chat.googleapis.com/v1/"
+    private static let upload = "https://chat.googleapis.com/upload/v1/"
+    private static let oauth = "https://oauth2.googleapis.com/"
+    private let token: String?
+    private let session: URLSession
+    private let transfers: URLSession  // for file contents, which take longer
+
+    /// Pass nil only for the OAuth endpoints, which take no bearer token.
+    /// `protocols` lets the offline tests answer requests.
+    init(token: String?, protocols: [AnyClass]? = nil) {
+        self.token = token
+        session = Self.session(idle: 15, total: 30, protocols)
+        transfers = Self.session(idle: 60, total: Limit.transferSeconds, protocols)
+    }
+
+    private static func session(idle: TimeInterval, total: TimeInterval, _ protocols: [AnyClass]?) -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.timeoutIntervalForRequest = idle
+        configuration.timeoutIntervalForResource = total
+        configuration.httpMaximumConnectionsPerHost = Limit.concurrentLookups
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+        if let protocols { configuration.protocolClasses = protocols }
+        return URLSession(configuration: configuration)
+    }
+
+    /// `method` is only a label for errors. `path` must be a validated resource name.
+    func get<Reply: Decodable>(_ method: String, _ path: String, _ query: [(String, String)]) async throws -> Reply {
+        try await perform(method, try request(method, Self.chat + path + "?" + formEncode(query)))
+    }
+
+    func write<Reply: Decodable>(
+        _ method: String, _ verb: String, _ path: String, _ query: [(String, String)], _ body: some Encodable
+    ) async throws -> Reply {
+        var request = try request(method, Self.chat + path + "?" + formEncode(query))
+        request.httpMethod = verb
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        return try await perform(method, request)
+    }
+
+    func delete(_ method: String, _ path: String, _ query: [(String, String)] = []) async throws {
+        var request = try request(method, Self.chat + path + "?" + formEncode(query))
+        request.httpMethod = "DELETE"
+        let _: Ignored = try await perform(method, request)
+    }
+
+    func postOAuth<Reply: Decodable>(_ endpoint: String, _ fields: [(String, String)]) async throws -> Reply {
+        var request = try request(endpoint, Self.oauth + endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(formEncode(fields).utf8)
+        return try await perform(endpoint, request)
+    }
+
+    private func request(_ method: String, _ address: String) throws -> URLRequest {
+        guard let url = URL(string: address) else { throw GoogleError.badResponse(method: method) }
+        return URLRequest(url: url)
+    }
+
+    private func perform<Reply: Decodable>(_ method: String, _ original: URLRequest) async throws -> Reply {
+        var request = original
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+
+        var data = Data()
+        let http: HTTPURLResponse
+        do {
+            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
+            guard let response = response as? HTTPURLResponse else { throw GoogleError.badResponse(method: method) }
+            http = response
+            for try await byte in bytes {
+                guard data.count < Limit.responseBytes else {
+                    bytes.task.cancel()
+                    throw GoogleError.tooLarge(method: method)
+                }
+                data.append(byte)
+            }
+        } catch let error as GoogleError {
+            throw error
+        } catch {
+            throw GoogleError.network(method: method, reason: Self.reason(error))
+        }
+
+        return try Self.decode(method, http, data)
+    }
+
+    /// Sends a file from disk, so its contents are never held in memory.
+    func upload<Reply: Decodable>(_ method: String, _ path: String, file: URL, type: String) async throws -> Reply {
+        var request = try authorized(method, Self.upload + path + "?uploadType=multipart")
+        request.httpMethod = "POST"
+        request.setValue(type, forHTTPHeaderField: "Content-Type")
+        let (data, http) = try await transfer(method) {
+            try await transfers.upload(for: request, fromFile: file, delegate: NoRedirects())
+        }
+        return try Self.decode(method, http, data)
+    }
+
+    /// Saves a file to a temporary place on disk, which the caller must remove.
+    func download(_ method: String, media: String) async throws -> (file: URL, type: String?) {
+        guard let path = Self.mediaPath(media) else { throw GoogleError.badResponse(method: method) }
+        let request = try authorized(method, Self.chat + "media/" + path + "?alt=media")
+        let (file, http) = try await transfer(method) {
+            try await transfers.download(for: request, delegate: NoRedirects())
+        }
+        guard http.statusCode == 200 else {
+            defer { try? FileManager.default.removeItem(at: file) }
+            let start = (try? FileHandle(forReadingFrom: file).read(upToCount: 65_536)) ?? Data()
+            throw Self.failure(method, http, start)
+        }
+        return (file, http.mimeType)
+    }
+
+    /// The media name is opaque. Encoding everything but "/" keeps it inside the path of the fixed host.
+    static func mediaPath(_ name: String) -> String? {
+        let parts = name.split(separator: "/", omittingEmptySubsequences: false)
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard name.utf8.count <= 4_096, !parts.contains(where: { ["", ".", ".."].contains($0) }) else { return nil }
+        let encoded = parts.compactMap { $0.addingPercentEncoding(withAllowedCharacters: allowed) }
+        return encoded.count == parts.count ? encoded.joined(separator: "/") : nil
+    }
+
+    private func authorized(_ method: String, _ address: String) throws -> URLRequest {
+        var request = try request(method, address)
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        return request
+    }
+
+    private func transfer<Value>(
+        _ method: String, _ start: () async throws -> (Value, URLResponse)
+    ) async throws -> (Value, HTTPURLResponse) {
+        let value: Value, response: URLResponse
+        do {
+            (value, response) = try await start()
+        } catch {
+            throw GoogleError.network(method: method, reason: Self.reason(error))
+        }
+        guard let http = response as? HTTPURLResponse else { throw GoogleError.badResponse(method: method) }
+        return (value, http)
+    }
+
+    private static func decode<Reply: Decodable>(_ method: String, _ http: HTTPURLResponse, _ data: Data) throws -> Reply {
+        guard http.statusCode == 200 else { throw failure(method, http, data) }
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else {
+            throw GoogleError.badResponse(method: method)
+        }
+        return reply
+    }
+
+    private static func failure(_ method: String, _ http: HTTPURLResponse, _ data: Data) -> GoogleError {
+        if http.statusCode == 429 {
+            let seconds = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
+            return .rateLimited(method: method, retryAfter: seconds)
+        }
+        if let failure = try? JSONDecoder().decode(Failure.self, from: data), let code = identifier(failure.code) {
+            return .api(method: method, code: code, reason: identifier(failure.reason))
+        }
+        return .http(method: method, status: http.statusCode)
+    }
+
+    /// Accepts only identifier-like server strings, so a reply cannot smuggle data into `error`.
+    private static func identifier(_ text: String?) -> String? {
+        guard let text, text.wholeMatch(of: #/[A-Za-z0-9_.-]{1,120}/#) != nil else { return nil }
+        return text
+    }
+
+    /// Fixed strings only: URLError descriptions can include the request URL.
+    private static func reason(_ error: any Error) -> String {
+        guard let code = (error as? URLError)?.code else { return "request failed" }
+        switch code {
+        case .timedOut: return "timed out"
+        case .notConnectedToInternet: return "offline"
+        case .cannotFindHost, .dnsLookupFailed: return "cannot resolve googleapis.com"
+        case .cannotConnectToHost: return "cannot connect"
+        case .networkConnectionLost: return "connection lost"
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot: return "TLS failure"
+        default: return "code \(code.rawValue)"
+        }
+    }
+}
+
+// MARK: - Cache
+
+/// Names, read positions and which reactions are yours. Never message text or tokens.
+/// Losing the file costs nothing but time.
+struct Cache: Codable, Equatable {
+    struct Entry: Codable, Equatable {
+        var name: String
+        var user: String  // the other person in a one-to-one message, or empty
+        var at: Date
+    }
+    /// The answer for a conversation as of its last activity. Times are `sortable`.
+    struct Unread: Codable, Equatable {
+        var active: String
+        var read: String
+        var unread: Bool
+    }
+    struct Roster: Codable, Equatable {
+        var users: [String]
+        var at: Date
+    }
+    struct Reactions: Codable, Equatable {
+        var summary: String  // emoji and counts; any change means looking again
+        var mine: [String]
+        var at: Date
+    }
+
+    var account: String
+    var users: [String: String] = [:]
+    var rooms: [String: Entry] = [:]
+    var unread: [String: Unread] = [:]
+    var rosters: [String: Roster] = [:]
+    var reactions: [String: Reactions] = [:]
+
+    init(account: String) { self.account = account }
+
+    static let file = URL.cachesDirectory.appending(path: "Splack/google-cache.json")
+
+    /// Another account's names are never used.
+    static func load(account: String, from file: URL = file) -> Cache {
+        guard let data = try? Data(contentsOf: file),
+              let cache = try? JSONDecoder().decode(Cache.self, from: data),
+              cache.account == account else { return Cache(account: account) }
+        return cache
+    }
+
+    /// Best effort. The rename is atomic, so parallel runs cannot corrupt the file.
+    func save(to file: URL = file) {
+        let files = FileManager.default
+        try? files.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let temporary = file.appendingPathExtension("\(getpid())")
+        guard let data = try? JSONEncoder().encode(self),
+              files.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600])
+        else { return }
+        if rename(temporary.path, file.path) != 0 { try? files.removeItem(at: temporary) }
+    }
+
+    mutating func prune() {
+        func trim<Value>(_ values: inout [String: Value], to limit: Int, _ date: (Value) -> Date) {
+            for (key, _) in values.sorted(by: { date($0.value) > date($1.value) }).dropFirst(limit) { values[key] = nil }
+        }
+        trim(&rosters, to: Limit.cachedRosters, \.at)
+        trim(&reactions, to: Limit.cachedReactions, \.at)
+    }
+
+    static func delete(_ file: URL = file) { try? FileManager.default.removeItem(at: file) }
+
+    mutating func learn(_ user: User?) {
+        guard let id = user?.name, let name = firstNonEmpty(user?.displayName) else { return }
+        guard users[id] != nil || users.count < Limit.cachedUsers else { return }
+        users[id] = clean(name, limit: Limit.nameCharacters)
+    }
+
+    func label(_ user: User?) -> String {
+        if let name = firstNonEmpty(user?.displayName, user?.name.flatMap { users[$0] }) {
+            return clean(name, limit: Limit.nameCharacters)
+        }
+        if user?.type == "BOT" { return "Chat app" }
+        return user?.name.map { clean($0, limit: Limit.nameCharacters) } ?? "unknown"
+    }
+}
+
+// MARK: - Commands
+
+/// Runs `work` for each item, a few at a time, and stops starting more after the first failure.
+func fanOut<Item: Sendable, Value: Sendable>(
+    _ items: [Item], _ work: @escaping @Sendable (Item) async throws -> Value
+) async -> (values: [(Item, Value)], error: GoogleError?) {
+    var queue = items[...]
+    var values: [(Item, Value)] = []
+    var failure: GoogleError?
+    await withTaskGroup(of: (Item, Result<Value, GoogleError>).self) { group in
+        func startNext() {
+            guard let item = queue.popFirst() else { return }
+            group.addTask {
+                do { return (item, .success(try await work(item))) }
+                catch { return (item, .failure(error as? GoogleError ?? .usage("internal error"))) }
+            }
+        }
+        for _ in 0..<Limit.concurrentLookups { startNext() }
+        while let (item, result) = await group.next() {
+            switch result {
+            case .success(let value):
+                values.append((item, value))
+                if failure == nil { startNext() }
+            case .failure(let error):
+                if failure == nil { failure = error }
+            }
+        }
+    }
+    return (values, failure)
+}
+
+func list(me: String, unread: Bool = true, client: Client, cache: inout Cache) async -> Output {
+    var output = Output()
+    if me.hasPrefix("users/"), !me.dropFirst(6).isEmpty, me.dropFirst(6).allSatisfy({ $0.isASCII && $0.isNumber }) {
+        output.account = SHA256.hash(data: Data(me.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+    var spaces: [Space] = []
+    var token = ""
+    do {
+        for _ in 0..<Limit.roomPages {
+            var query = [("pageSize", "1000"), ("fields", SpacePage.fields)]
+            if !token.isEmpty { query.append(("pageToken", token)) }
+            let page: SpacePage = try await client.get("spaces.list", "spaces", query)
+            spaces += page.spaces ?? []
+            token = page.nextPageToken ?? ""
+            if token.isEmpty || spaces.count >= Limit.rooms { break }
+        }
+        if !token.isEmpty || spaces.count > Limit.rooms {
+            output.error = "room list truncated at \(min(spaces.count, Limit.rooms))"
+        }
+    } catch {
+        output.error = describe(error)
+    }
+    spaces = Array(spaces.filter { isSpace($0.name) }.prefix(Limit.rooms))
+
+    // Independent lookups, so run them side by side.
+    let nameless = roomsToName(spaces, cache: cache)
+    let active = unread ? roomsToCheck(spaces, cache: cache) : []
+    let known = cache.unread
+    async let named = fanOut(nameless) { try await members(of: $0, pages: 1, client: client) }
+    async let checked = fanOut(active) { try await checkUnread($0, known: known[$0.name], me: me, client: client) }
+    let (names, states) = await (named, checked)
+    for (id, users) in names.values {
+        users.forEach { cache.learn($0) }
+        if let name = roomName(users, me: me, cache: cache) { cache.rooms[id] = Cache.Entry(name: name, user: otherPerson(users, me: me), at: Date()) }
+    }
+    for (space, state) in states.values { cache.unread[space.name] = state }
+    if output.error.isEmpty, let error = names.error ?? states.error { output.error = error.text }
+
+    output.rooms = spaces.map { space in
+        let direct = space.spaceType == "DIRECT_MESSAGE"
+        let group = space.spaceType == "GROUP_CHAT"
+        let name = firstNonEmpty(space.displayName, cache.rooms[space.name]?.name)
+            ?? (direct ? "Direct message" : group ? "Group chat" : space.name)
+        return Room(
+            id: space.name, name: clean(name, limit: Limit.nameCharacters), dm: direct || group, group: group,
+            user: direct ? cache.rooms[space.name]?.user ?? "" : "",
+            unread: unread && cache.unread[space.name]?.unread ?? false)
+    }
+    output.rooms.sort { left, right in
+        if left.dm != right.dm { return !left.dm }
+        let order = left.name.localizedStandardCompare(right.name)
+        return order == .orderedSame ? left.id < right.id : order == .orderedAscending
+    }
+    return output
+}
+
+/// Google does not name direct messages, so name them after their members and remember the result.
+func roomsToName(_ spaces: [Space], cache: Cache) -> [String] {
+    let unnamed = spaces
+        .filter { $0.spaceType == "DIRECT_MESSAGE" || $0.spaceType != "SPACE" && firstNonEmpty($0.displayName) == nil }
+        .sorted { ($0.lastActiveTime ?? "") > ($1.lastActiveTime ?? "") }
+    let missing = unnamed.filter { cache.rooms[$0.name] == nil }.prefix(Limit.memberLookups)
+    let stale = unnamed.filter { space in
+        cache.rooms[space.name].map { abs($0.at.timeIntervalSinceNow) > Limit.nameLifetime } ?? false
+    }.prefix(Limit.staleLookups)
+    return (missing + stale).map(\.name)
+}
+
+/// A conversation needs a request only when something happened since it was last found read.
+func roomsToCheck(_ spaces: [Space], cache: Cache) -> [Space] {
+    let changed = spaces.filter { space in
+        guard let active = firstNonEmpty(space.lastActiveTime).map(sortable) else { return false }
+        guard let known = cache.unread[space.name] else { return true }
+        return known.unread || known.active != active && known.read < active
+    }
+    return Array(changed.sorted { ($0.lastActiveTime ?? "") > ($1.lastActiveTime ?? "") }.prefix(Limit.unreadLookups))
+}
+
+/// Activity after the read position is not enough: it may be your own message, or a reply in some thread.
+func checkUnread(_ space: Space, known: Cache.Unread?, me: String, client: Client) async throws -> Cache.Unread {
+    let active = sortable(space.lastActiveTime ?? "")
+    let state: ReadState
+    do {
+        state = try await client.get(
+            "getSpaceReadState", "users/me/\(space.name)/spaceReadState", [("fields", "lastReadTime")])
+    } catch GoogleError.api(_, let code, let reason) where reason == nil && isUnavailable(code) {
+        return Cache.Unread(active: active, read: "", unread: false)
+    }
+    let read = firstNonEmpty(state.lastReadTime).map(sortable) ?? ""
+    if read >= active { return Cache.Unread(active: active, read: read, unread: false) }
+    if let known, known.active == active, known.read == read { return known }
+
+    let filter = firstNonEmpty(state.lastReadTime).map { "createTime > \"\($0)\"" }
+    let page = try await messagePage(space.name, filter: filter, token: "", fields: MessagePage.unreadFields, client: client)
+    let unread = (page.messages ?? []).contains { message in
+        message.sender?.name != me && (message.threadReply != true || message.mentions.contains(me))
+    }
+    return Cache.Unread(active: active, read: read, unread: unread)
+}
+
+/// Only this conversation is affected, so carry on with the others.
+func isUnavailable(_ code: String) -> Bool { ["NOT_FOUND", "PERMISSION_DENIED"].contains(code) }
+
+func members(of space: String, pages: Int, client: Client) async throws -> [User] {
+    var users: [User] = []
+    var token = ""
+    do {
+        for _ in 0..<pages {
+            var query = [
+                ("pageSize", pages == 1 ? "100" : "1000"), ("showInvited", "true"), ("fields", MemberPage.fields),
+            ]
+            if !token.isEmpty { query.append(("pageToken", token)) }
+            let page: MemberPage = try await client.get("members.list", space + "/members", query)
+            users += (page.memberships ?? []).compactMap(\.member)
+            token = page.nextPageToken ?? ""
+            if token.isEmpty { break }
+        }
+    } catch GoogleError.api(_, let code, let reason) where reason == nil && isUnavailable(code) {}
+    return users
+}
+
+/// Empty for groups, Chat apps and notes to yourself.
+func otherPerson(_ users: [User], me: String) -> String {
+    let others = users.filter { $0.name != me }
+    return others.count == 1 && others[0].type != "BOT" ? others[0].name ?? "" : ""
+}
+
+/// Nil when nobody can be named, so the lookup is tried again next time.
+func roomName(_ users: [User], me: String, cache: Cache) -> String? {
+    let others = users.filter { $0.name != me }
+    if others.isEmpty { return users.isEmpty ? nil : cache.label(users[0]) + " (you)" }
+    let known = others.filter { firstNonEmpty($0.displayName) != nil || $0.type == "BOT" || cache.users[$0.name ?? ""] != nil }
+    guard !known.isEmpty else { return nil }
+    var names = known.map(cache.label).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    if known.count < others.count { names.append("+\(others.count - known.count)") }
+    return clean(names.joined(separator: ", "), limit: Limit.nameCharacters)
+}
+
+func messagePage(
+    _ room: String, filter: String?, token: String, fields: String = MessagePage.fields, client: Client
+) async throws -> MessagePage {
+    var query = [
+        ("pageSize", String(Limit.messagePageSize)), ("orderBy", "createTime DESC"), ("fields", fields),
+    ]
+    if let filter { query.append(("filter", filter)) }
+    if !token.isEmpty { query.append(("pageToken", token)) }
+    return try await client.get("messages.list", room + "/messages", query)
+}
+
+/// Google lists thread replies among the top-level messages. Reading backwards from now, every reply
+/// to a message arrives before the message itself, so the reply counts are complete.
+func history(room: String, me: String, client: Client, cache: inout Cache) async -> Output {
+    var output = Output()
+    var newestFirst: [RawMessage] = []
+    var threads: [String: ThreadSummary] = [:]
+    var token = ""
+    do {
+        for _ in 0..<Limit.messagePages {
+            let page = try await messagePage(room, filter: nil, token: token, client: client)
+            for message in page.messages ?? [] {
+                if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
+                if message.threadReply != true { newestFirst.append(message) }
+            }
+            token = page.nextPageToken ?? ""
+            if token.isEmpty || newestFirst.count >= Limit.messages { break }
+        }
+        if newestFirst.isEmpty && !token.isEmpty {
+            output.error = "only thread replies in the latest messages"
+        }
+    } catch {
+        output.error = describe(error)
+    }
+    let shown = Array(newestFirst.prefix(Limit.messages))
+    await findMyReactions(shown, me: me, client: client, cache: &cache)
+    output.messages = render(shown.reversed(), threads: threads, me: me, cache: &cache)
+    return output
+}
+
+/// The first message of the thread, then its replies, oldest first.
+func replies(room: String, thread: String, me: String, client: Client, cache: inout Cache) async -> Output {
+    var output = Output()
+    var newestFirst: [RawMessage] = []
+    var token = ""
+    do {
+        for _ in 0..<Limit.messagePages {
+            let page = try await messagePage(room, filter: "thread.name = \(thread)", token: token, client: client)
+            newestFirst += page.messages ?? []
+            token = page.nextPageToken ?? ""
+            if token.isEmpty || newestFirst.count >= Limit.threadMessages { break }
+        }
+        if !token.isEmpty || newestFirst.count > Limit.threadMessages {
+            output.error = "thread truncated to the latest \(min(newestFirst.count, Limit.threadMessages)) messages"
+        }
+    } catch {
+        output.error = describe(error)
+    }
+    var summary = ThreadSummary()
+    newestFirst.forEach { summary.add($0, me: me) }
+    let shown = Array(newestFirst.prefix(Limit.threadMessages))
+    await findMyReactions(shown, me: me, client: client, cache: &cache)
+    output.messages = render(shown.reversed(), threads: [thread: summary], me: me, cache: &cache)
+    return output
+}
+
+/// Summaries do not say whose the reactions are, so ask once per change, newest messages first.
+/// Best effort: the rest are looked up on later runs.
+func findMyReactions(_ newestFirst: [RawMessage], me: String, client: Client, cache: inout Cache) async {
+    let changed = newestFirst.compactMap { message -> (id: String, summary: String)? in
+        guard let id = message.name, let summary = message.reactionSummary,
+              cache.reactions[id]?.summary != summary else { return nil }
+        return (id, summary)
+    }.prefix(Limit.reactionLookups)
+    let found = await fanOut(Array(changed)) { try await myReactions(on: $0.id, me: me, client: client) }
+    for (message, reactions) in found.values {
+        cache.reactions[message.id] = Cache.Reactions(
+            summary: message.summary, mine: reactions.compactMap { $0.emoji?.key }, at: Date())
+    }
+}
+
+func myReactions(on message: String, me: String, client: Client) async throws -> [RawReaction] {
+    let page: ReactionPage = try await client.get("reactions.list", message + "/reactions", [
+        ("pageSize", "200"), ("filter", "user.name = \"\(me)\""), ("fields", ReactionPage.fields),
+    ])
+    return page.reactions ?? []
+}
+
+func render(
+    _ messages: some Sequence<RawMessage>, threads: [String: ThreadSummary], me: String, cache: inout Cache
+) -> [Message] {
+    let clock = Clock()
+    return messages.map { message in
+        cache.learn(message.sender)
+        let thread = message.thread?.name ?? ""
+        let summary = message.threadReply == true ? ThreadSummary() : threads[thread] ?? ThreadSummary()
+        let mine = message.sender?.name == me
+        let sent = clock.read(message.createTime)
+        let known = message.name.flatMap { cache.reactions[$0] }
+        let myReactions = known.map { $0.summary == message.reactionSummary ? $0.mine : [] } ?? []
+        return Message(
+            ts: message.name ?? "", thread: thread, user: message.sender?.name ?? "",
+            author: cache.label(message.sender), date: sent.date, time: sent.time, text: body(of: message),
+            files: (message.attachment ?? []).compactMap(fileInfo),
+            reactions: (message.emojiReactionSummaries ?? []).compactMap { reaction in
+                guard let emoji = reaction.emoji, let key = emoji.key, let name = emoji.name else { return nil }
+                return Reaction(
+                    name: clean(name, limit: Limit.nameCharacters), count: UInt(max(0, reaction.reactionCount ?? 0)),
+                    glyph: clean(emoji.unicode ?? "", limit: Limit.nameCharacters), mine: myReactions.contains(key))
+            },
+            replies: summary.replies, mine: mine,
+            mentioned: !mine && message.mentions.contains { $0 == me || $0 == "users/all" },
+            participating: summary.involvesMe)
+    }
+}
+
+/// Finishes text for sending. Members are fetched only when an "@" matches nobody already known.
+func compose(_ raw: String, room: String, client: Client, cache: inout Cache) async throws -> String {
+    var text = raw
+    if !mentionStarts(in: raw).isEmpty {
+        var resolved: (text: String, unresolved: Bool) = (raw, true)
+        if let roster = cache.rosters[room], abs(roster.at.timeIntervalSinceNow) < Limit.rosterLifetime {
+            resolved = resolveMentions(
+                in: raw, members: roster.users.map { User(name: $0, displayName: cache.users[$0]) })
+        }
+        if resolved.unresolved {
+            let users: [User]
+            do {
+                users = try await members(of: room, pages: Limit.memberPages, client: client)
+            } catch {
+                throw GoogleError.usage("cannot look up mentions, so nothing was sent: \(describe(error))")
+            }
+            users.forEach { cache.learn($0) }
+            cache.rosters[room] = Cache.Roster(users: users.compactMap(\.name), at: Date())
+            resolved = resolveMentions(in: raw, members: users)
+        }
+        text = resolved.text
+    }
+    text = expandShortcodes(text)
+    guard text.utf8.count <= Limit.sendBytes else { throw GoogleError.usage("message too long") }
+    return text
+}
+
+func edit(message: String, text: String, client: Client) async throws {
+    let _: Ignored = try await client.write(
+        "messages.patch", "PATCH", message, [("updateMask", "text"), ("fields", "name")], EditBody(text: text))
+}
+
+/// Without `force`, Google refuses to delete a message that has replies, which would delete them too.
+func delete(message: String, client: Client) async throws {
+    try await client.delete("messages.delete", message, [("force", "false")])
+}
+
+/// Adding a reaction twice succeeds.
+func react(message: String, emoji: Emoji, client: Client) async throws {
+    var emoji = emoji
+    if emoji.unicode == nil {
+        // Creating one needs the custom emoji's ID, which the message has if somebody already used it.
+        let raw: RawMessage = try await client.get(
+            "messages.get", message, [("fields", "emojiReactionSummaries/emoji/customEmoji(uid,emojiName)")])
+        let used = (raw.emojiReactionSummaries ?? []).compactMap(\.emoji).first { $0.key == emoji.key }
+        guard let uid = used?.customEmoji?.uid else {
+            throw GoogleError.usage("a custom emoji can be added only if it is already on the message")
+        }
+        emoji = Emoji(customEmoji: Emoji.Custom(uid: uid))
+    }
+    do {
+        let _: Ignored = try await client.write(
+            "reactions.create", "POST", message + "/reactions", [("fields", "name")], RawReaction(emoji: emoji))
+    } catch GoogleError.api(_, "ALREADY_EXISTS", _) {}
+}
+
+/// Removing a reaction that is not there succeeds.
+func unreact(message: String, emoji: Emoji, me: String, client: Client) async throws {
+    for reaction in try await myReactions(on: message, me: me, client: client) where reaction.emoji?.key == emoji.key {
+        guard let name = reaction.name, isChild(name, "reactions", of: message) else {
+            throw GoogleError.badResponse(method: "reactions.list")
+        }
+        do { try await client.delete("reactions.delete", name) } catch GoogleError.api(_, "NOT_FOUND", _) {}
+    }
+}
+
+/// Posts to `thread`, or at the top level when it is nil.
+func send(
+    room: String, thread: String? = nil, text: String?, file: Uploaded? = nil, client: Client
+) async -> Output {
+    // Google ignores a repeated request ID, so one retry cannot post the message twice.
+    var query = [("requestId", UUID().uuidString.lowercased()), ("fields", "name,thread/name")]
+    if thread != nil { query.append(("messageReplyOption", "REPLY_MESSAGE_OR_FAIL")) }
+    let body = PostBody(text: text, thread: thread.map { RawMessage.Thread(name: $0) }, attachment: file.map { [$0] })
+    var ambiguous = false
+    do {
+        let posted: Posted
+        do {
+            posted = try await client.write("messages.create", "POST", room + "/messages", query, body)
+        } catch let error as GoogleError where error.isAmbiguous {
+            ambiguous = true
+            posted = try await client.write("messages.create", "POST", room + "/messages", query, body)
+        }
+        if let thread, posted.thread?.name != thread {
+            return Output(error: "message sent, but Google did not put it in the thread; do not resend")
+        }
+        return Output()
+    } catch {
+        // Once an attempt is ambiguous it may have worked, whatever the retry says.
+        return Output(error: describe(error) + (ambiguous ? "; message may have been sent, check before retrying" : ""))
+    }
+}
+
+func readMessage(from input: FileHandle = .standardInput) throws -> String {
+    var data = Data()
+    do {
+        while data.count <= Limit.sendBytes,
+              let chunk = try input.read(upToCount: 65_536), !chunk.isEmpty {
+            data.append(chunk)
+        }
+    } catch {
+        throw GoogleError.usage("cannot read message from stdin")
+    }
+    guard data.count <= Limit.sendBytes else { throw GoogleError.usage("message too long") }
+    guard let text = String(data: data, encoding: .utf8) else { throw GoogleError.usage("message is not valid UTF-8") }
+    guard text.contains(where: { !$0.isWhitespace }) else { throw GoogleError.usage("message is empty") }
+    return text
+}
+
+// MARK: - Files
+
+/// Google takes a file in two steps. Nobody sees it until the message is posted.
+/// `client` is asked for again after the transfer, which can outlast an access token.
+func upload(_ file: URL, room: String, thread: String?, client: () async throws -> Client) async throws -> Output {
+    let boundary = "splack-" + UUID().uuidString
+    let package = try multipart(file, boundary: boundary)
+    defer { try? FileManager.default.removeItem(at: package) }
+    let uploaded: Uploaded = try await client().upload(
+        "media.upload", room + "/attachments:upload", file: package, type: "multipart/related; boundary=\(boundary)")
+    let reference = uploaded.attachmentDataRef
+    guard firstNonEmpty(reference.attachmentUploadToken, reference.resourceName) != nil else {
+        throw GoogleError.badResponse(method: "media.upload")
+    }
+    return await send(room: room, thread: thread, text: nil, file: uploaded, client: try await client())
+}
+
+/// Writes the request body to a private temporary file, copying a little at a time.
+func multipart(_ file: URL, boundary: String) throws -> URL {
+    let values = try? file.resourceValues(forKeys: [.isRegularFileKey])
+    guard values?.isRegularFile == true, let input = try? FileHandle(forReadingFrom: file) else {
+        throw GoogleError.usage("only ordinary files can be uploaded, not folders or apps")
+    }
+    defer { try? input.close() }
+    let name = safeFileName(file.lastPathComponent.precomposedStringWithCanonicalMapping)
+    let type = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+    let head = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
+        + (try JSONEncoder().encode(["filename": name]))
+        + Data("\r\n--\(boundary)\r\nContent-Type: \(type)\r\n\r\n".utf8)
+
+    let files = FileManager.default
+    let package = files.temporaryDirectory.appending(path: boundary)
+    var finished = false
+    defer { if !finished { try? files.removeItem(at: package) } }
+    var size = 0
+    do {
+        guard files.createFile(atPath: package.path, contents: head, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let output = try FileHandle(forWritingTo: package)
+        defer { try? output.close() }
+        try output.seekToEnd()
+        while size <= Limit.uploadBytes {
+            // Without the pool, every chunk would stay in memory until the end.
+            let count = try autoreleasepool {
+                let chunk = try input.read(upToCount: Limit.copyBytes) ?? Data()
+                try output.write(contentsOf: chunk)
+                return chunk.count
+            }
+            if count == 0 { break }
+            size += count
+        }
+        try output.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
+    } catch {
+        throw GoogleError.usage("cannot read the file, or there is not enough disk space")
+    }
+    guard size > 0 else { throw GoogleError.usage("empty files cannot be uploaded") }
+    guard size <= Limit.uploadBytes else { throw GoogleError.usage("Google Chat accepts files up to 200 MB") }
+    finished = true
+    return package
+}
+
+func download(
+    _ id: String, client: () async throws -> Client, choose: (String) async throws -> URL
+) async throws -> Output {
+    guard let message = messageID(ofFile: id) else { throw GoogleError.badResponse(method: "messages.get") }
+    let raw: RawMessage = try await client().get(
+        "messages.get", message, [("fields", RawMessage.Attachment.fields)])
+    guard let file = raw.attachment?.first(where: { $0.name == id }) else {
+        throw GoogleError.usage("this file is no longer available in Google Chat")
+    }
+    guard fileInfo(file) != nil, let media = file.attachmentDataRef?.resourceName else {
+        throw GoogleError.usage("this file is stored in Google Drive; open it there instead")
+    }
+
+    let destination = try await choose(safeFileName(file.contentName))
+    let (temporary, type) = try await client().download("media.download", media: media)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    if type == "text/html", let expected = file.contentType, !expected.hasPrefix("text/html") {
+        throw GoogleError.usage("Google sent a web page instead of the file")
+    }
+    try place(temporary, at: destination)
+    return Output()
+}
+
+/// Marks the file as downloaded, so Gatekeeper checks it, then swaps it in whole.
+func place(_ temporary: URL, at destination: URL) throws {
+    let files = FileManager.default
+    do {
+        let staging = try files.url(
+            for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true)
+        defer { try? files.removeItem(at: staging) }
+        var staged = staging.appending(path: "download")
+        try files.moveItem(at: temporary, to: staged)
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: "Splack",
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
+        ]
+        try? staged.setResourceValues(values)  // some network volumes cannot store it
+        guard rename(staged.path, destination.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    } catch {
+        throw GoogleError.usage("cannot save the file there")
+    }
+}
+
+@MainActor
+func show(_ panel: NSSavePanel, cancelled: String) throws -> URL {
+    guard CGSessionCopyCurrentDictionary() != nil else {
+        throw GoogleError.usage("choosing a file needs a desktop session")
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.mainMenu = editMenu()
+    app.activate(ignoringOtherApps: true)
+    panel.level = .floating
+    guard panel.runModal() == .OK, let url = panel.url else { throw GoogleError.usage(cancelled) }
+    panel.orderOut(nil)
+    return url
+}
+
+@MainActor
+func chooseUpload() throws -> URL {
+    let panel = NSOpenPanel()
+    panel.message = "Choose a file to share in Google Chat"
+    panel.prompt = "Upload"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    return try show(panel, cancelled: "upload cancelled")
+}
+
+/// The panel itself asks before replacing an existing file.
+@MainActor
+func chooseDestination(name: String) throws -> URL {
+    let panel = NSSavePanel()
+    panel.nameFieldStringValue = name
+    panel.canCreateDirectories = true
+    panel.isExtensionHidden = false
+    return try show(panel, cancelled: "download cancelled")
+}
+
+/// Command-V and friends only work in the panel's text fields when menu items provide them.
+@MainActor
+func editMenu() -> NSMenu {
+    let edit = NSMenu(title: "Edit")
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let main = NSMenu()
+    main.addItem(NSMenuItem())  // the first item is the application menu
+    let holder = NSMenuItem()
+    holder.submenu = edit
+    main.addItem(holder)
+    return main
+}
+
+// MARK: - Client configuration
+
+/// The Desktop app OAuth client that the user downloads from Google Cloud.
+struct Installed: Codable, Equatable, Sendable {
+    var client_id: String
+    var client_secret: String?
+
+    static let file = URL.applicationSupportDirectory.appending(path: "Splack/google.json")
+
+    /// Only the ID and secret are used. Endpoints in the file are ignored, so it cannot redirect tokens.
+    static func load(from file: URL = file) throws -> Installed {
+        struct File: Decodable { var installed: Installed?; var web: Ignored? }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: file)
+        } catch {
+            throw GoogleError.usage(
+                "cannot read ~/Library/Application Support/Splack/google.json; see GOOGLE.md for setup")
+        }
+        guard let data = try? handle.read(upToCount: 65_536),
+              let content = try? JSONDecoder().decode(File.self, from: data) else {
+            throw GoogleError.usage("google.json is not an OAuth client file from Google Cloud")
+        }
+        guard let installed = content.installed else {
+            throw GoogleError.usage(
+                content.web == nil ? "google.json has no \"installed\" client"
+                    : "google.json is for a web application; create a Desktop app client instead")
+        }
+        guard installed.client_id.wholeMatch(of: #/[A-Za-z0-9_.\-]{1,200}\.apps\.googleusercontent\.com/#) != nil else {
+            throw GoogleError.usage("google.json does not contain a valid client ID")
+        }
+        return installed
+    }
+
+    var fields: [(String, String)] {
+        [("client_id", client_id)] + (firstNonEmpty(client_secret).map { [("client_secret", $0)] } ?? [])
+    }
+}
+
+// MARK: - Stored session
+
+struct Session: Codable, Sendable {
+    var client: Installed  // the client that owns the refresh token
+    var me: String  // users/{id}
+    var accessToken: String
+    var refreshToken: String
+    var expiresAt: Date
+    var readState: Bool  // whether the optional permission was granted
+
+    var needsRefresh: Bool { expiresAt.timeIntervalSinceNow < 300 }
+}
+
+/// One generic password in the login keychain holds the whole session.
+enum Keychain {
+    private static let service = "splack.google-cli"
+    private static var item: [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: "session"]
+    }
+
+    static func load() throws -> Session? {
+        var query = item
+        query[kSecReturnData] = true
+        query.merge(KeychainPolicy.readOptions(Array(CommandLine.arguments.dropFirst()))) { _, option in option }
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        guard let data = result as? Data, let session = try? JSONDecoder().decode(Session.self, from: data) else {
+            throw GoogleError.usage("saved Google session is unreadable; run `google logout`, then `google login`")
+        }
+        return session
+    }
+
+    static func save(_ session: Session) throws {
+        let value: [CFString: Any] = [kSecValueData: try JSONEncoder().encode(session)]
+        var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
+        if status == errSecItemNotFound {
+            let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Google session"]) { $1 }
+            status = SecItemAdd(new as CFDictionary, nil)
+        }
+        try check(status)
+    }
+
+    static func delete() throws {
+        let status = SecItemDelete(item as CFDictionary)
+        if status != errSecItemNotFound { try check(status) }
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status != errSecSuccess else { return }
+        try KeychainPolicy.checkApproval(status)
+        let reason = SecCopyErrorMessageString(status, nil) as String? ?? "code \(status)"
+        throw GoogleError.usage("Keychain error: \(reason)")
+    }
+}
+
+/// Serializes session changes between processes. Close the descriptor to unlock.
+func lockSession() throws -> Int32 {
+    let path = NSTemporaryDirectory() + "splack.google-cli.lock"
+    let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard descriptor >= 0 else { throw GoogleError.usage("cannot lock the Google session") }
+    while flock(descriptor, LOCK_EX) != 0 {
+        guard errno == EINTR else {
+            close(descriptor)
+            throw GoogleError.usage("cannot lock the Google session")
+        }
+    }
+    return descriptor
+}
+
+/// The saved session, refreshed when its access token is about to expire.
+func currentSession() async throws -> Session {
+    if let session = try Keychain.load(), !session.needsRefresh { return session }
+
+    // Re-read under the lock: another process may have just refreshed or signed out.
+    let lock = try lockSession()
+    defer { close(lock) }
+    guard let session = try Keychain.load() else { throw GoogleError.usage("not signed in; run `google login`") }
+    guard session.needsRefresh else { return session }
+    let refreshed = try await refresh(session, client: Client(token: nil))
+    try Keychain.save(refreshed)
+    return refreshed
+}
+
+func refresh(_ session: Session, client: Client) async throws -> Session {
+    let reply: TokenReply = try await client.postOAuth("token", session.client.fields + [
+        ("grant_type", "refresh_token"), ("refresh_token", session.refreshToken),
+    ])
+    var refreshed = session
+    refreshed.accessToken = try reply.accessToken()
+    refreshed.refreshToken = firstNonEmpty(reply.refresh_token) ?? session.refreshToken
+    refreshed.expiresAt = Date(timeIntervalSinceNow: reply.expires_in ?? 3600)
+    return refreshed
+}
+
+// MARK: - OAuth
+
+/// Google's flow for desktop apps: system browser, loopback redirect and PKCE.
+/// https://developers.google.com/identity/protocols/oauth2/native-app
+enum OAuth {
+    static let timeout: TimeInterval = 300
+    static let manualPort: UInt16 = 47825
+
+    /// SPLACK_MANUAL_OAUTH=1 leaves opening the sign-in page to someone else.
+    static var isManual: Bool { ProcessInfo.processInfo.environment["SPLACK_MANUAL_OAUTH"] == "1" }
+    static let scopes = [
+        "openid",
+        "https://www.googleapis.com/auth/chat.spaces.readonly",
+        "https://www.googleapis.com/auth/chat.memberships.readonly",
+        "https://www.googleapis.com/auth/chat.messages",
+    ]
+    /// Sign-in works without this one; `unread` is then always false.
+    static let readStateScope = "https://www.googleapis.com/auth/chat.users.readstate.readonly"
+
+    static func authorizeURL(clientID: String, redirect: String, state: String, verifier: String) -> URL? {
+        URL(string: "https://accounts.google.com/o/oauth2/v2/auth?" + formEncode([
+            ("client_id", clientID), ("redirect_uri", redirect), ("response_type", "code"),
+            ("scope", (scopes + [readStateScope]).joined(separator: " ")), ("state", state),
+            ("code_challenge", base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))),
+            ("code_challenge_method", "S256"), ("access_type", "offline"), ("prompt", "select_account consent"),
+        ]))
+    }
+
+    static func randomToken() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw GoogleError.usage("cannot generate random data")
+        }
+        return base64URL(Data(bytes))
+    }
+
+    static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func decodeBase64URL(_ text: some StringProtocol) -> Data? {
+        let base = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        return Data(base64Encoded: base + String(repeating: "=", count: (4 - base.count % 4) % 4))
+    }
+}
+
+struct TokenReply: Decodable {
+    private struct Claims: Decodable { var sub: String; var aud: String }
+
+    var access_token: String?
+    var refresh_token: String?
+    var expires_in: Double?
+    var scope: String?
+    var id_token: String?
+
+    func accessToken() throws -> String {
+        guard let token = access_token, !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw GoogleError.usage("Google did not return an access token")
+        }
+        return token
+    }
+
+    /// Users can clear individual permissions on the consent screen.
+    func session(client: Installed) throws -> Session {
+        let granted = Set((scope ?? "").split(separator: " ").map(String.init))
+        let missing = OAuth.scopes.filter { !granted.contains($0) }.map { $0.split(separator: "/").last ?? "" }
+        guard missing.isEmpty else {
+            throw GoogleError.usage(
+                "Google did not grant \(missing.joined(separator: ", ")); sign in again and allow every permission")
+        }
+        guard let refresh = firstNonEmpty(refresh_token) else {
+            throw GoogleError.usage("Google did not return a refresh token")
+        }
+        return Session(
+            client: client, me: try user(clientID: client.client_id), accessToken: try accessToken(),
+            refreshToken: refresh, expiresAt: Date(timeIntervalSinceNow: expires_in ?? 3600),
+            readState: granted.contains(OAuth.readStateScope))
+    }
+
+    /// The ID token comes straight from Google over TLS, so its signature needs no separate check.
+    private func user(clientID: String) throws -> String {
+        let parts = (id_token ?? "").split(separator: ".")
+        guard parts.count == 3, let data = OAuth.decodeBase64URL(parts[1]),
+              let claims = try? JSONDecoder().decode(Claims.self, from: data), claims.aud == clientID,
+              claims.sub.wholeMatch(of: #/[0-9]{1,255}/#) != nil else {
+            throw GoogleError.usage("Google did not identify the account")
+        }
+        return "users/" + claims.sub
+    }
+}
+
+func login(from config: URL = Installed.file) async throws {
+    let installed = try Installed.load(from: config)
+    let state = try OAuth.randomToken()
+    let verifier = try OAuth.randomToken()
+    let manual = OAuth.isManual
+    let server = try CallbackServer(port: manual ? OAuth.manualPort : 0)
+    guard let url = OAuth.authorizeURL(
+        clientID: installed.client_id, redirect: server.redirect, state: state, verifier: verifier) else {
+        throw GoogleError.usage("cannot create the sign-in link")
+    }
+    if manual {
+        server.start = url
+    } else if LSOpenCFURLRef(url as CFURL, nil) != noErr {
+        throw GoogleError.usage("cannot open the browser")
+    }
+    let code = try server.waitForCode(state: state)
+
+    let reply: TokenReply = try await Client(token: nil).postOAuth("token", installed.fields + [
+        ("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier),
+        ("redirect_uri", server.redirect),
+    ])
+    let session = try reply.session(client: installed)
+    let lock = try lockSession()
+    defer { close(lock) }
+    try Keychain.save(session)
+}
+
+/// Always forgets the local session, even when Google cannot be reached.
+func logout() async throws {
+    let lock = try lockSession()
+    defer { close(lock) }
+    let session = try? Keychain.load()
+    Cache.delete()
+    try Keychain.delete()
+    guard let session else { return }
+    do {
+        let _: Ignored = try await Client(token: nil).postOAuth("revoke", [("token", session.refreshToken)])
+    } catch let error as GoogleError where error.isSignedOut {
+        return
+    } catch {
+        throw GoogleError.usage("signed out on this Mac, but Google may not have revoked access: \(describe(error))")
+    }
+}
+
+// MARK: - Loopback callback
+
+/// Listens on 127.0.0.1 only, for one OAuth redirect. Port 0 picks a free port.
+final class CallbackServer {
+    private struct Connection {
+        var descriptor: Int32
+        var request = Data()
+        var deadline = Date(timeIntervalSinceNow: 10)
+    }
+
+    private let listener: Int32
+    private var connections: [Connection] = []
+    let port: UInt16
+    /// When set, /start redirects here. Only manual sign-in uses it.
+    var start: URL?
+    var redirect: String { "http://127.0.0.1:\(port)" }
+
+    init(port requested: UInt16 = 0) throws {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        var address = sockaddr_in()
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        address.sin_len = UInt8(size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        address.sin_port = requested.bigEndian
+        // Lets a fixed port be used again right after a sign-in, but not while another one is listening.
+        var yes: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        let ready = descriptor >= 0 && withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, size) == 0 && listen(descriptor, 16) == 0 && getsockname(descriptor, $0, &size) == 0
+            }
+        }
+        guard ready else {
+            let inUse = errno == EADDRINUSE
+            if descriptor >= 0 { close(descriptor) }
+            throw GoogleError.usage(
+                inUse ? "127.0.0.1:\(requested) is in use; another sign-in may be open" : "cannot listen on 127.0.0.1")
+        }
+        listener = descriptor
+        port = UInt16(bigEndian: address.sin_port)
+        configure(descriptor)
+    }
+
+    deinit {
+        close(listener)
+        for connection in connections { close(connection.descriptor) }
+    }
+
+    private func configure(_ descriptor: Int32) {
+        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
+        var yes: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    /// Serves connections side by side, because browsers open idle ones speculatively.
+    func waitForCode(state: String, timeout: TimeInterval = OAuth.timeout) throws -> String {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while deadline.timeIntervalSinceNow > 0 {
+            var polls = ([listener] + connections.map(\.descriptor)).map {
+                pollfd(fd: $0, events: Int16(POLLIN), revents: 0)
+            }
+            guard poll(&polls, nfds_t(polls.count), 500) >= 0 || errno == EINTR else {
+                throw GoogleError.usage("cannot receive the Google callback")
+            }
+            let ready = Set(polls.filter { $0.revents != 0 }.map(\.fd))
+
+            var open: [Connection] = []
+            var result: Result<String, GoogleError>?
+            for var connection in connections {
+                guard ready.contains(connection.descriptor) else {
+                    if connection.deadline.timeIntervalSinceNow > 0 { open.append(connection) }
+                    else { close(connection.descriptor) }
+                    continue
+                }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                let count = read(connection.descriptor, &buffer, buffer.count)
+                if count > 0 { connection.request.append(contentsOf: buffer[..<count]) }
+                if count > 0, let end = connection.request.range(of: Data("\r\n\r\n".utf8)) {
+                    let answer = respond(to: connection.request[..<end.lowerBound], on: connection.descriptor, state: state)
+                    if result == nil { result = answer }
+                    close(connection.descriptor)
+                } else if count > 0 && connection.request.count < 16_384 || count < 0 && errno == EAGAIN {
+                    open.append(connection)
+                } else {
+                    close(connection.descriptor)
+                }
+            }
+            connections = open
+            if let result { return try result.get() }
+
+            if ready.contains(listener) {
+                let descriptor = accept(listener, nil, nil)
+                guard descriptor >= 0 else { continue }
+                guard connections.count < 16 else { close(descriptor); continue }
+                configure(descriptor)
+                connections.append(Connection(descriptor: descriptor))
+            }
+        }
+        throw GoogleError.usage("sign-in timed out; run `google login` to try again")
+    }
+
+    /// Returns nil for anything that is not our redirect, so stray requests cannot end the sign-in.
+    private func respond(to request: Data, on descriptor: Int32, state: String) -> Result<String, GoogleError>? {
+        let line = String(decoding: request.prefix { $0 != 0x0D }, as: UTF8.self).split(separator: " ")
+        if let start, line.count == 3, line[0] == "GET", line[1] == "/start" {
+            // The redirect holds the state and the PKCE challenge, never the verifier or client secret.
+            reply(on: descriptor, status: "302 Found", text: "Continue in Google.", location: start)
+            return nil
+        }
+        guard line.count == 3, line[0] == "GET", line[1].hasPrefix("/"),
+              let url = URLComponents(string: redirect + line[1]), url.path == "/" else {
+            reply(on: descriptor, status: "404 Not Found", text: "Not found.")
+            return nil
+        }
+        func value(_ name: String) -> String? { firstNonEmpty(url.queryItems?.first { $0.name == name }?.value) }
+        guard value("state") == state else {
+            reply(on: descriptor, status: "400 Bad Request", text: "This sign-in link is not valid. Start again from Splack.")
+            return nil
+        }
+        if let code = value("code") {
+            reply(on: descriptor, status: "200 OK", text: "Google approved the request. You can close this tab.")
+            return .success(code)
+        }
+        reply(on: descriptor, status: "200 OK", text: "Google sign-in was not completed. You can close this tab.")
+        let denied = value("error") == "access_denied"
+        return .failure(.usage(denied ? "sign-in cancelled in Google" : "Google did not approve the sign-in"))
+    }
+
+    private func reply(on descriptor: Int32, status: String, text: String, location: URL? = nil) {
+        let redirect = location.map { "Location: \($0.absoluteString)\r\n" } ?? ""
+        let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Splack</title><p>\(text)</p></html>"
+        let response = """
+            HTTP/1.1 \(status)\r
+            Content-Type: text/html; charset=utf-8\r
+            Content-Length: \(html.utf8.count)\r
+            Content-Security-Policy: default-src 'none'\r
+            Referrer-Policy: no-referrer\r
+            Cache-Control: no-store\r
+            Connection: close\r
+            \(redirect)\r
+            \(html)
+            """
+        let bytes = Array(response.utf8)
+        _ = write(descriptor, bytes, bytes.count)
+    }
+}
+
+// MARK: - Entry point
+
+/// These patterns also keep IDs safe inside URLs and filters.
+func isSpace(_ id: String) -> Bool {
+    id.wholeMatch(of: #/spaces\/[A-Za-z0-9_\-]{1,128}/#) != nil
+}
+
+/// Whether `id` is a resource such as spaces/A/messages/M directly inside `parent`.
+func isChild(_ id: String, _ kind: String, of parent: String) -> Bool {
+    let prefix = "\(parent)/\(kind)/"
+    return id.hasPrefix(prefix)
+        && id.dropFirst(prefix.count).wholeMatch(of: #/[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,255}/#) != nil
+}
+
+/// The message that holds an attachment such as spaces/A/messages/M/attachments/F, or nil if it is not one.
+/// The last part is only ever compared, never put in a URL.
+func messageID(ofFile id: String) -> String? {
+    guard let match = id.wholeMatch(
+        of: #/(spaces\/[A-Za-z0-9_\-]{1,128}\/messages\/[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,255})\/attachments\/[!-.0-~]{1,1024}/#)
+    else { return nil }
+    return String(match.1)
+}
+
+/// Accepts an emoji, a shortcode Splack knows, or the name of a custom emoji, with or without colons.
+func parseEmoji(_ text: String) -> Emoji? {
+    let name = text.trimmingCharacters(in: [":"])
+    let alias = ["+1": "thumbsup", "-1": "thumbsdown"][name] ?? name
+    if let known = shortcodes.first(where: { $0.key == alias })?.value { return Emoji(unicode: known) }
+    if name.wholeMatch(of: #/[A-Za-z0-9_\-]{1,100}/#) != nil, name.contains(where: { !$0.isNumber }) {
+        return Emoji(customEmoji: Emoji.Custom(emojiName: name))
+    }
+    let isEmoji = name.count == 1 && name.utf8.count <= 64
+        && name.unicodeScalars.contains { $0.properties.isEmoji && !$0.isASCII || $0 == "\u{20E3}" }
+    return isEmoji ? Emoji(unicode: name) : nil
+}
+
+enum Command {
+    case login
+    case logout
+    case list
+    case history(String)
+    case replies(String, thread: String)
+    case send(String)
+    case reply(String, thread: String)
+    case edit(String, message: String)
+    case delete(message: String)
+    case react(message: String, Emoji)
+    case unreact(message: String, Emoji)
+    case upload(String, thread: String?)
+    case download(String)
+
+    private static let usage = """
+        usage: google login | logout | list | history ROOM | replies ROOM THREAD | send ROOM | reply ROOM THREAD | \
+        edit ROOM TS | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
+        upload ROOM [THREAD] | download FILE_ID
+        """
+
+    init(_ arguments: [String]) throws {
+        func room() throws -> String {
+            guard isSpace(arguments[1]) else {
+                throw GoogleError.usage("ROOM must be a conversation ID from `google list`")
+            }
+            return arguments[1]
+        }
+        func thread() throws -> String {
+            guard isChild(arguments[2], "threads", of: try room()) else {
+                throw GoogleError.usage("THREAD must be the `thread` of a message in ROOM")
+            }
+            return arguments[2]
+        }
+        func message() throws -> String {
+            guard isChild(arguments[2], "messages", of: try room()) else {
+                throw GoogleError.usage("TS must be the `ts` of a message in ROOM")
+            }
+            return arguments[2]
+        }
+        func emoji() throws -> Emoji {
+            guard let emoji = parseEmoji(arguments[3]) else {
+                throw GoogleError.usage("EMOJI must be one emoji, or a name such as thumbsup")
+            }
+            return emoji
+        }
+        switch (arguments.first, arguments.count) {
+        case ("login", 1): self = .login
+        case ("logout", 1): self = .logout
+        case ("list", 1): self = .list
+        case ("history", 2): self = .history(try room())
+        case ("send", 2): self = .send(try room())
+        case ("replies", 3): self = .replies(try room(), thread: try thread())
+        case ("reply", 3): self = .reply(try room(), thread: try thread())
+        case ("edit", 3): self = .edit(try room(), message: try message())
+        case ("delete", 3): self = .delete(message: try message())
+        case ("react", 4): self = .react(message: try message(), try emoji())
+        case ("unreact", 4): self = .unreact(message: try message(), try emoji())
+        case ("upload", 2): self = .upload(try room(), thread: nil)
+        case ("upload", 3): self = .upload(try room(), thread: try thread())
+        case ("download", 2):
+            guard messageID(ofFile: arguments[1]) != nil else {
+                throw GoogleError.usage("FILE_ID must be the `id` of a file from `google history`")
+            }
+            self = .download(arguments[1])
+        default: throw GoogleError.usage(Self.usage)
+        }
+    }
+}
+
+func run(_ arguments: [String]) async -> Output {
+    do {
+        let restore = try KeychainPolicy.begin(arguments)
+        defer { KeychainPolicy.end(restore) }
+        if arguments == ["unlock"] {
+            guard try Keychain.load() != nil else { throw GoogleError.usage("not signed in; run `google login`") }
+            return Output()
+        }
+        if arguments == ["login", "--config-stdin"] {
+            guard let data = try FileHandle.standardInput.read(upToCount: 8193), data.count <= 8192,
+                  let path = String(data: data, encoding: .utf8), path.hasPrefix("/"),
+                  !path.contains("\0"), path.lowercased().hasSuffix(".json") else {
+                throw GoogleError.usage("Choose the desktop client JSON file downloaded from Google Cloud.")
+            }
+            let file = URL(fileURLWithPath: path)
+            let info = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size <= 65_536 else {
+                throw GoogleError.usage("Choose a desktop client JSON file smaller than 64 KB.")
+            }
+            try await login(from: file)
+            return Output()
+        }
+        let command = try Command(arguments)
+        var text = ""
+        switch command {
+        case .login:
+            try await login()
+            return Output()
+        case .logout:
+            try await logout()
+            return Output()
+        case .upload(let room, let thread):
+            _ = try await signedIn()  // before asking for a file
+            return try await upload(try await chooseUpload(), room: room, thread: thread, client: signedIn)
+        case .download(let id):
+            return try await download(id, client: signedIn, choose: chooseDestination)
+        case .send, .reply, .edit:
+            text = try readMessage()
+        default:
+            break
+        }
+
+        let session = try await currentSession()
+        let before = Cache.load(account: session.me)
+        var cache = before
+        defer {
+            if cache != before {
+                cache.prune()
+                cache.save()
+            }
+        }
+        return try await perform(
+            command, text: text, me: session.me, unread: session.readState,
+            client: Client(token: session.accessToken), cache: &cache)
+    } catch is KeychainPolicy.ApprovalRequired {
+        return Output(error: "Google Chat needs Keychain access. Open Settings → Accounts to reconnect.", needsApproval: true)
+    } catch {
+        return Output(error: describe(error))
+    }
+}
+
+func signedIn() async throws -> Client { Client(token: try await currentSession().accessToken) }
+
+/// Every command that uses the cache.
+func perform(
+    _ command: Command, text: String, me: String, unread: Bool, client: Client, cache: inout Cache
+) async throws -> Output {
+    switch command {
+    case .login, .logout, .upload, .download:
+        break  // handled by run
+    case .list:
+        return await list(me: me, unread: unread, client: client, cache: &cache)
+    case .history(let room):
+        return await history(room: room, me: me, client: client, cache: &cache)
+    case .replies(let room, let thread):
+        return await replies(room: room, thread: thread, me: me, client: client, cache: &cache)
+    case .send(let room):
+        let text = try await compose(text, room: room, client: client, cache: &cache)
+        return await send(room: room, text: text, client: client)
+    case .reply(let room, let thread):
+        let text = try await compose(text, room: room, client: client, cache: &cache)
+        return await send(room: room, thread: thread, text: text, client: client)
+    case .edit(let room, let message):
+        try await edit(
+            message: message, text: try await compose(text, room: room, client: client, cache: &cache), client: client)
+    case .delete(let message):
+        try await delete(message: message, client: client)
+    case .react(let message, let emoji):
+        cache.reactions[message] = nil
+        try await react(message: message, emoji: emoji, client: client)
+    case .unreact(let message, let emoji):
+        cache.reactions[message] = nil
+        try await unreact(message: message, emoji: emoji, me: me, client: client)
+    }
+    return Output()
+}
+
+func encode(_ output: Output) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    return try encoder.encode(output) + [0x0A]
+}
+
+#if !GOOGLE_TESTS
+let output = await run(Array(CommandLine.arguments.dropFirst()))
+try? FileHandle.standardOutput.write(contentsOf: encode(output))
+exit(output.error.isEmpty ? 0 : 1)
+#endif

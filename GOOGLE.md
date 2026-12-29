@@ -1,0 +1,181 @@
+# Google Chat
+
+The Mac app includes a helper for the official Google Chat API. The integration has offline test coverage. Live Google Workspace sign-in and messaging still need verification.
+
+## Setup
+
+Use a Google Workspace account with Chat enabled. You may need help from a Workspace administrator. If your team already has a desktop OAuth client, go straight to step 6.
+
+1. In [Google Cloud](https://console.cloud.google.com/projectcreate), create a project in your organization.
+2. [Enable the Google Chat API](https://console.cloud.google.com/flows/enableapi?apiid=chat.googleapis.com) for it.
+3. Set up the [consent screen](https://console.developers.google.com/auth/branding). For **Audience**, choose **Internal**.
+4. On the [Chat API Configuration page](https://console.developers.google.com/apis/api/chat.googleapis.com/hangouts-chat), enter an app name, avatar URL and description, turn **Interactive features** off, and save. Reading works without this step, but sending, editing, deleting and reacting do not.
+5. Under [Clients](https://console.developers.google.com/auth/clients), create a client of type **Desktop app** and download its JSON file.
+6. In Splack, open **Settings → Accounts**, choose **Connect** next to Google Chat, then **Choose JSON file**. Pick the downloaded file and complete sign-in in your browser. Keep the file private.
+
+Allow every permission on the consent screen. Without the read state permission, sign-in still works but `unread` is always false. If you clear any other, sign-in fails and names it.
+
+### Internal or External
+
+- **Internal** is for accounts in your own Workspace organization. An administrator may still need to allow the app.
+- **External, in testing** works only for the test users you add, and Google ends the sign-in after 7 days.
+- **External, published** needs Google's verification. `chat.messages` is a restricted scope, which has the strictest review.
+
+### Scopes
+
+`login` requests exactly these:
+
+| Scope | Google's category | Used for |
+| --- | --- | --- |
+| `openid` | Non-sensitive | your user ID, for `mine` and `mentioned` |
+| `https://www.googleapis.com/auth/chat.spaces.readonly` | Sensitive | `list` |
+| `https://www.googleapis.com/auth/chat.memberships.readonly` | Sensitive | names of direct messages and group chats, and mentions |
+| `https://www.googleapis.com/auth/chat.messages` | Restricted | reading, sending, editing, deleting, reacting, `upload` and `download` |
+| `https://www.googleapis.com/auth/chat.users.readstate.readonly` | Sensitive | `unread` (optional) |
+
+Google offers no narrower scope for editing and deleting than `chat.messages`. It includes reading, sending and reactions, so it replaces `chat.messages.readonly` and `chat.messages.create`. If you signed in with an older build, run `login` again.
+
+### How sign-in works
+
+`login` opens your default browser and uses Google's [flow for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app) with PKCE. Google returns to `http://127.0.0.1` on a free port, where the helper listens only while you sign in, for up to five minutes. Desktop clients need no redirect URL configured.
+
+### Signing in through another browser
+
+Set `SPLACK_MANUAL_OAUTH=1` to open the sign-in page yourself, or have a browser tool open it. It affects only `login`.
+
+```sh
+SPLACK_MANUAL_OAUTH=1 ./google login
+```
+
+The command prints nothing and waits. Within five minutes, open <http://127.0.0.1:47825/start> in a browser on the same Mac. It redirects to Google, and approval returns to the same port. The usual state and PKCE checks apply. The link contains the state and the PKCE challenge, but never the verifier, client secret or tokens. While it waits, any program on this Mac can open that address, so use it only for the sign-in.
+
+### What is stored
+
+- **Keychain**, service `splack.google-cli`: the tokens, your user ID, and a copy of the client ID and secret. The helper refreshes the access token itself. If macOS needs permission after a rebuild, sync pauses. Choose **Settings → Accounts → Reconnect → Review Keychain access**. Only grant ongoing access if you trust the build.
+- **Desktop OAuth JSON**: Splack reads the file you select at sign-in. The standalone `google login` command looks for `~/Library/Application Support/Splack/google.json` by default.
+- **`~/Library/Caches/Splack/google-cache.json`**: names, member lists of rooms where you used a mention, read times, and which reactions are yours. It is readable only by you and holds no message text or tokens. You can delete it at any time.
+
+## Commands
+
+For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These examples use placeholder IDs. Write commands act on the real account immediately.
+
+```sh
+./google login
+./google unlock
+./google logout
+./google list
+./google history spaces/AAAA
+./google replies spaces/AAAA spaces/AAAA/threads/BBBB
+printf 'Hello' | ./google send spaces/AAAA
+printf 'Hello' | ./google reply spaces/AAAA spaces/AAAA/threads/BBBB
+printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
+./google delete spaces/AAAA spaces/AAAA/messages/CCCC
+./google react spaces/AAAA spaces/AAAA/messages/CCCC 👍
+./google unreact spaces/AAAA spaces/AAAA/messages/CCCC thumbsup
+./google upload spaces/AAAA [spaces/AAAA/threads/BBBB]
+./google download spaces/AAAA/messages/CCCC/attachments/DDDD
+```
+
+`ROOM` is an `id` from `list`. `THREAD` and `TS` are the `thread` and `ts` of a message in that room.
+
+- **`login`** signs you in, replacing any saved session.
+- **`unlock`** explicitly requests Keychain access. Background commands return `needsApproval: true` if you need to reconnect.
+- **`logout`** revokes access and removes the session and cache. If Google cannot be reached, the local copy is still removed and `error` says so. `google.json` stays. Google revokes access for the whole Cloud project, so other Macs using it are signed out too.
+- **`list`** returns named spaces first, with `dm` false, then group chats and direct messages, with `dm` true. Google leaves most direct messages unnamed, so they are named after their members.
+- **`history`** returns up to 40 of the latest top-level messages, oldest first. Times are local and 24-hour.
+- **`replies`** returns the first message of a thread and its replies, oldest first, up to the latest 200.
+- **`send`** posts UTF-8 text from stdin as a new top-level message, up to 32,000 bytes.
+- **`reply`** does the same in a thread. It never falls back to a new thread on purpose; see [Limits](#limits).
+- **`edit`** replaces the text of one of your messages with text from stdin.
+- **`delete`** deletes a message without asking. Google refuses if the message has thread replies, because deleting it would delete those too.
+- **`react`** and **`unreact`** accept an emoji, a shortcode Splack knows, or a custom emoji name. Adding a reaction twice, or removing one that is not there, succeeds. A custom emoji can be added only if it is already on the message.
+- **`upload ROOM [THREAD]`** opens a file chooser and shares one file, in a thread if you give one. Nothing appears in Google Chat until the whole file has been sent. Folders, apps, empty files and files over 200 MB are refused.
+- **`download FILE_ID`** opens a save dialog and downloads the file. `FILE_ID` is the `id` of a file in a message. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
+
+Chat formatting such as `*bold*` applies, and shortcodes such as `:tada:` are sent as emoji. Google shows the app's name beside messages sent this way.
+
+### Mentions
+
+`send`, `reply` and `edit` turn `@Full Name` into a real mention, which **notifies that person**. `@all` notifies everyone in the room.
+
+- The name must match a member's full display name. Upper and lower case do not matter.
+- A name that matches nobody, or more than one member, is sent as plain text. To choose between people with the same name, write `<users/123>`, using the `user` of one of their messages.
+- Text in backquotes and email addresses are left alone.
+- If the member list cannot be read, nothing is sent and `error` says so.
+
+There is no `huddle` command.
+
+## Output
+
+Every run prints one line of JSON to stdout, always with all three top-level fields. The exit status is 0 when `error` is empty and 1 otherwise.
+
+```json
+{"error":"","messages":[{"author":"Name","date":"2026-12-29","files":[{"id":"spaces/AAAA/messages/BBBB.CCCC/attachments/DDDD","name":"plan.pdf","size":0}],"mentioned":false,"mine":false,"participating":true,"reactions":[{"count":2,"glyph":"👍","mine":true,"name":"thumbsup"}],"replies":3,"text":"...","thread":"spaces/AAAA/threads/BBBB","time":"14:02","ts":"spaces/AAAA/messages/BBBB.CCCC","user":"users/123"}],"rooms":[{"dm":false,"group":false,"id":"spaces/AAAA","name":"general","unread":true,"user":""}]}
+```
+
+Rooms:
+
+- **`dm`** is true for direct messages and group chats. **`group`** is true only for group chats.
+- **`user`** is the other person's user ID in a one-to-one message, for mention suggestions. It is empty for groups, spaces and Chat apps, and until the members have been looked up.
+- **`unread`** is true when, since you last read the room, someone else posted a top-level message or mentioned you by name in a thread. Other thread replies do not count.
+
+Messages:
+
+- **`ts`** is Google's message name. It is an ID, not a time.
+- **`thread`** is the thread name to pass to `replies` and `reply`.
+- **`user`** is the sender's ID.
+- **`date`** is the local day as `yyyy-MM-dd`, for day dividers. **`time`** is the local time.
+- **`files`** lists files that `download` can fetch. `size` is always 0, meaning unknown, because Google does not report it.
+- **`mine`** is true for messages you sent.
+- **`mentioned`** is true when someone else mentions you or everyone in this message.
+- **`participating`** is true on a thread's first message when you wrote it, replied, or were mentioned by name anywhere in the thread. `@all` does not count. It is false on replies. For a list of your threads, take messages with `participating` true and `replies` above 0.
+- **`replies`** is the number of thread replies. It is 0 on the replies themselves.
+- **`reactions`** have a `name`, which is the shortcode where Splack knows one, the emoji itself otherwise, or the name of a custom emoji. `glyph` is the emoji, or empty for a custom one. `mine` is true when you added it.
+
+`error` can come with data, for example when a later page fails. Errors never contain tokens or message text.
+
+## Limits
+
+- **Replies outside named spaces:** Google documents threaded replies only for named spaces. If it puts a reply elsewhere, the message has been sent and `error` says so.
+- **Google Drive files** cannot be downloaded here, because that needs a separate Drive permission. They appear in `text` with a link instead of in `files`.
+- **File transfers** time out after an hour and are not resumed. They need free disk space for a temporary copy of the file. Files go only to and from `chat.googleapis.com`, and redirects are refused. Google blocks some file types, and an administrator can turn off file sharing.
+- **Cancelling** a file dialog reports `upload cancelled` or `download cancelled` in `error`.
+- **Message size:** Google's documentation gives both 32,000 bytes and 4 KB as the limit for text. The helper allows 32,000, so Google may reject a long message.
+- **Unread is approximate:** Google has no list of unread rooms, so each active room is checked separately, up to 100 per run, most recently active first. Read state in threads and muting are ignored. Marking a room unread in Google Chat may not show here until there is new activity. Reading in Splack does not mark anything as read in Google Chat.
+- **Your own reactions** need one request per message, so at most 10 changed messages are checked per run, newest first. Until then `mine` is false.
+- **My threads** covers only messages that `history` returns. A thread whose first message is older than that is missing, even if it has new replies.
+- **Editing** starts from plain text, so formatting and custom link text from the original are lost. `@Full Name` becomes a mention again.
+- **History off:** Google does not return messages from rooms where history is turned off.
+- **Failed sends:** a dropped connection is retried once with the same request ID, so Google posts the message only once. If the retry fails too, `error` says the message may have been sent.
+- **Rate limits** are reported, not retried.
+- **Busy threads:** `history` reads at most 600 messages, including replies, so it may return fewer than 40.
+- **Names:** Google may leave out names of people who have left or whom you don't share a conversation with. Their user ID is shown instead. Direct message names refresh after a week, and at most 200 new ones are looked up per run. Member lists used for mentions refresh after a day, or when a name is not found.
+- **Links:** a link behind custom text shows only the text.
+- **Memory caps:** 8 MB per response, 1,000 rooms, 8,000 characters per message and 200 per name.
+
+## Speed
+
+Each command makes as few requests as it can, and asks Google only for the fields it uses.
+
+- **`list`** makes one request per 1,000 rooms. Names and unread checks run side by side, 16 at a time each. Later runs check only rooms that were unread or have new activity.
+- **`history`** usually makes one request, plus one for each message whose reactions changed.
+- **`send`**, **`reply`** and **`edit`** make one request, plus a member lookup when a mention is not in the cache.
+
+Every command is a new process, so each one opens a new connection to Google.
+
+## Troubleshooting
+
+- **`SERVICE_DISABLED`:** enable the Chat API (step 2), then wait a few minutes.
+- **Reading works but sending returns `NOT_FOUND` or `PERMISSION_DENIED`:** complete step 4. The space may also allow only managers to post.
+- **`ACCESS_TOKEN_SCOPE_INSUFFICIENT`:** you signed in before a permission was added. Run `./google login`.
+- **`127.0.0.1:47825 is in use`:** another manual sign-in is still waiting. Finish it, or wait five minutes.
+- **`invalid_grant`:** the sign-in expired or was revoked. Run `./google login`.
+- **Google says access is blocked:** the account is outside your organization, or an administrator must allow the app.
+
+## Tests
+
+The tests are offline: they use stubbed responses and a loopback socket, and never touch the Keychain, a browser or an account.
+
+```sh
+sh test-helpers.sh
+```

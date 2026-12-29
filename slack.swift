@@ -1,0 +1,2212 @@
+// slack: minimal Slack Web API helper. See SLACK.md.
+// Build: swiftc -O slack.swift -o slack
+import AppKit
+import CryptoKit
+import Foundation
+import Security
+
+// MARK: - Limits
+
+enum Limit {
+    static let messages = 40
+    static let historyPages = 3
+    static let contextMessages = 20  // on each side of a message
+    static let replies = 200  // the root plus the newest replies
+    static let replyPages = 5
+    static let rooms = 1_000
+    static let roomPages = 10
+    static let responseBytes = 8 * 1024 * 1024
+    static let sendCharacters = 40_000  // Slack truncates anything longer
+    static let sendBytes = 160_000
+    static let textCharacters = 8_000
+    static let nameCharacters = 200
+    static let directoryThreshold = 40  // above this, page users.list first
+    static let directoryPages = 5
+    static let userLookups = 60
+    static let concurrentLookups = 10
+    static let editCharacters = 4_000
+    static let mentions = 50
+    static let people = 1_000
+    static let cachedNames = 5_000
+    static let cacheBytes = 16 * 1024 * 1024
+}
+
+// MARK: - Output
+
+struct Room: Encodable, Sendable {
+    var id: String
+    var name: String
+    var dm: Bool
+    var group = false
+    var user = ""
+}
+
+struct Reaction: Encodable, Sendable {
+    var name: String
+    var count: UInt
+    var glyph: String  // empty when there is no Unicode equivalent
+    var mine: Bool
+}
+
+struct Message: Encodable, Sendable {
+    var author: String
+    var time: String
+    var text: String
+    var reactions: [Reaction]
+    var replies: UInt
+    var ts: String
+    var thread: String
+    var mine: Bool
+    var mentioned: Bool
+    var room = ""
+    var user = ""
+    var files: [FileInfo] = []
+    var participating = false
+    var date = ""
+}
+
+struct Emoji: Codable, Sendable {
+    var name: String
+    var glyph: String
+    var url: String
+}
+
+/// Someone to offer when choosing whom to mention. Names can repeat; IDs cannot.
+struct Person: Encodable, Sendable {
+    var id: String
+    var name: String
+}
+
+struct Output: Encodable, Sendable {
+    var error = ""
+    var rooms: [Room] = []
+    var messages: [Message] = []
+    var emoji: [Emoji]?  // omitted except by `emoji`
+    var people: [Person]?  // only from `list`, and only when there are any
+    var account: String?  // only from `list`: a key for preferences that belong to one account
+    var needsApproval: Bool?
+    var profile: Profile?
+    var art: [Art]?
+    var hasMore: Bool?  // only from `history`: whether there are older messages, when known
+}
+
+// MARK: - Errors
+
+/// Descriptions never include the token, message bodies or request URLs.
+enum SlackError: Error {
+    case usage(String)
+    case rateLimited(method: String, retryAfter: Int?)
+    case api(method: String, code: String, needed: String?)
+    case http(method: String, status: Int)
+    case network(method: String, reason: String)
+    case tooLarge(method: String)
+    case badResponse(method: String)
+
+    var text: String {
+        switch self {
+        case .usage(let message):
+            return message
+        case .rateLimited(let method, let seconds):
+            let wait = seconds.map { "retry after \($0)s" } ?? "retry later"
+            return "rate limited by Slack (\(method)); \(wait)"
+        case .api(let method, let code, let needed):
+            let scope = needed.map { "; needs scope \($0)" } ?? ""
+            let hint = isSignedOut || code == "missing_scope"
+                ? "; run `slack login`, or replace SLACK_TOKEN if you set it" : ""
+            return "Slack error (\(method)): \(code)" + scope + hint
+        case .http(let method, let status):
+            return "Slack returned HTTP \(status) (\(method))"
+        case .network(let method, let reason):
+            return "network error (\(method)): \(reason)"
+        case .tooLarge(let method):
+            return "Slack response too large (\(method))"
+        case .badResponse(let method):
+            return "unexpected response from Slack (\(method))"
+        }
+    }
+
+    /// Slack no longer accepts the token.
+    var isSignedOut: Bool {
+        guard case .api(_, let code, _) = self else { return false }
+        return ["invalid_auth", "not_authed", "token_expired", "token_revoked", "account_inactive",
+                "invalid_refresh_token"].contains(code)
+    }
+
+    /// The server may have acted on the request even though we saw no valid reply.
+    var isAmbiguous: Bool {
+        switch self {
+        case .network, .tooLarge, .badResponse: return true
+        case .http(_, let status): return status >= 500
+        case .usage, .rateLimited, .api: return false
+        }
+    }
+}
+
+func describe(_ error: any Error) -> String {
+    (error as? SlackError)?.text ?? "internal error"
+}
+
+// MARK: - Slack payloads
+
+struct Status: Decodable {
+    var ok: Bool
+    var error: String?
+    var needed: String?
+}
+
+struct Metadata: Decodable {
+    var next_cursor: String?
+}
+
+struct Conversation: Decodable {
+    var id: String
+    var name: String?
+    var user: String?
+    var is_im: Bool?
+    var is_mpim: Bool?
+}
+
+struct ConversationPage: Decodable {
+    var channels: [Conversation]
+    var response_metadata: Metadata?
+}
+
+struct RawMessage: Decodable {
+    struct Bot: Decodable { var name: String? }
+    struct Attachment: Decodable { var text: String?; var fallback: String? }
+    struct Reaction: Decodable { var name: String?; var count: Int?; var users: [String]? }
+
+    var user: String?
+    var username: String?
+    var bot_id: String?
+    var bot_profile: Bot?
+    var text: String?
+    var ts: String?
+    var thread_ts: String?
+    var files: [SlackFile]?
+    var attachments: [Attachment]?
+    var reactions: [Reaction]?
+    var reply_count: Int?
+    var reply_users: [String]?
+}
+
+struct HistoryPage: Decodable {
+    var messages: [RawMessage]
+    var has_more: Bool?
+    var response_metadata: Metadata?
+
+    var cursor: String { response_metadata?.next_cursor ?? "" }
+    var isPartial: Bool { has_more == true || !cursor.isEmpty }
+}
+
+struct User: Decodable, Sendable {
+    struct Profile: Decodable, Sendable { var display_name: String?; var real_name: String?; var image_72: String? }
+
+    var id: String
+    var name: String?
+    var real_name: String?
+    var profile: Profile?
+
+    var label: String {
+        firstNonEmpty(profile?.display_name, profile?.real_name, real_name, name) ?? id
+    }
+}
+
+struct UserReply: Decodable { var user: User }
+
+struct UserPage: Decodable {
+    var members: [User]
+    var response_metadata: Metadata?
+}
+
+struct Identity: Codable, Sendable {
+    var team_id: String?
+    var user_id: String?
+}
+
+struct EmojiReply: Decodable {
+    struct Category: Decodable { var emoji_names: [String]? }
+
+    var emoji: [String: String]?
+    var categories: [Category]?
+}
+
+/// Optional fields are left out of the JSON when nil.
+struct PostBody: Encodable {
+    var channel: String
+    var text: String?
+    var thread_ts: String?
+    var ts: String?
+}
+
+struct ReactionBody: Encodable {
+    var channel: String
+    var timestamp: String
+    var name: String
+}
+
+struct Ignored: Decodable {}
+
+// MARK: - Text
+
+func firstNonEmpty(_ candidates: String?...) -> String? {
+    for case let value? in candidates where !value.isEmpty { return value }
+    return nil
+}
+
+/// Drops control characters (terminal escapes and the like) and caps the length.
+func clean(_ text: String, limit: Int, keepLines: Bool = false) -> String {
+    var scalars = String.UnicodeScalarView()
+    for scalar in text.unicodeScalars {
+        if scalar.properties.generalCategory != .control || (keepLines && (scalar == "\n" || scalar == "\t")) {
+            scalars.append(scalar)
+        }
+    }
+    let result = String(scalars)
+    guard let end = result.index(result.startIndex, offsetBy: limit, limitedBy: result.endIndex),
+          end < result.endIndex else { return result }
+    return result[..<end] + "…"
+}
+
+/// Works on scalars, because a combining mark after "<" would hide it from a character search.
+func escapeMarkup(_ text: String) -> String {
+    var result = String.UnicodeScalarView()
+    for scalar in text.unicodeScalars {
+        switch scalar {
+        case "&": result.append(contentsOf: "&amp;".unicodeScalars)
+        case "<": result.append(contentsOf: "&lt;".unicodeScalars)
+        case ">": result.append(contentsOf: "&gt;".unicodeScalars)
+        default: result.append(scalar)
+        }
+    }
+    return String(result)
+}
+
+/// Escapes everything, then restores exactly <@ID> for the people chosen.
+/// Nothing else can notify anyone: not a pasted mention, @here, <!channel> or a plain @name.
+func outgoing(_ text: String, mentions: [String] = []) throws -> String {
+    var result = escapeMarkup(text)
+    for id in mentions {
+        let token = escapeMarkup("<@\(id)>")
+        guard result.range(of: token, options: .literal) != nil else {
+            throw SlackError.usage("\(id) was chosen, but the message does not contain <@\(id)>")
+        }
+        result = result.replacingOccurrences(of: token, with: "<@\(id)>", options: .literal)
+    }
+    return result
+}
+
+func unescapeMarkup(_ text: String) -> String {
+    text.replacingOccurrences(of: "&lt;", with: "<", options: .literal)
+        .replacingOccurrences(of: "&gt;", with: ">", options: .literal)
+        .replacingOccurrences(of: "&amp;", with: "&", options: .literal)
+}
+
+/// Rewrites every `<...>` token in Slack markup.
+func replaceTokens(in text: String, _ transform: (Substring) -> String) -> String {
+    var result = ""
+    var rest = text[...]
+    while let open = rest.firstIndex(of: "<"),
+          let close = rest[open...].firstIndex(of: ">") {
+        result += rest[..<open]
+        result += transform(rest[rest.index(after: open)..<close])
+        rest = rest[rest.index(after: close)...]
+    }
+    return result + rest
+}
+
+func mentionedUsers(in text: String) -> [String] {
+    var ids: [String] = []
+    _ = replaceTokens(in: text) { token in
+        if token.hasPrefix("@"), !token.contains("|") { ids.append(String(token.dropFirst())) }
+        return ""
+    }
+    return ids
+}
+
+/// True when the text names this user, or everyone in the conversation.
+func mentions(_ user: String, in text: String) -> Bool {
+    var found = false
+    _ = replaceTokens(in: text) { token in
+        let target = token.prefix { $0 != "|" }
+        if target == "@" + user || ["!here", "!channel", "!everyone"].contains(target) { found = true }
+        return ""
+    }
+    return found
+}
+
+func plainText(_ text: String, names: [String: String]) -> String {
+    let replaced = replaceTokens(in: text) { token in
+        let parts = token.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        let target = String(parts[0])
+        let label = parts.count > 1 && !parts[1].isEmpty ? String(parts[1]) : nil
+        // Names come from user profiles unescaped; escape them so the final unescape is lossless.
+        switch target.first {
+        case "@":
+            let id = String(target.dropFirst())
+            return "@" + (label ?? names[id].map(escapeMarkup) ?? id)
+        case "#":
+            return "#" + (label ?? String(target.dropFirst()))
+        case "!":
+            return label ?? "@" + target.dropFirst()
+        default:
+            guard let label, label != target else { return target }
+            return "\(label) (\(target))"
+        }
+    }
+    return unescapeMarkup(replaced)
+}
+
+func body(of message: RawMessage, names: [String: String]) -> String {
+    var parts: [String] = []
+    if let text = message.text, !text.isEmpty {
+        parts.append(plainText(text, names: names))
+    } else {
+        for attachment in message.attachments ?? [] {
+            if let text = firstNonEmpty(attachment.text, attachment.fallback) {
+                parts.append(plainText(text, names: names))
+            }
+        }
+    }
+    for file in message.files ?? [] where slackFileInfo([file]).isEmpty {
+        parts.append("[file: \(safeFileName(file.name, file.title))]")
+    }
+    return clean(parts.joined(separator: "\n"), limit: Limit.textCharacters, keepLines: true)
+}
+
+/// URLComponents leaves "+" alone, which corrupts cursors, so encode strictly.
+func formEncode(_ fields: KeyValuePairs<String, String>) -> String {
+    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    return fields.map { key, value in
+        "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+    }.joined(separator: "&")
+}
+
+// MARK: - Client
+
+/// Refuses redirects so the Authorization header can only ever reach slack.com.
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+struct Client: Sendable {
+    private static let base = "https://slack.com/api/"
+    private let token: String?
+    private let session: URLSession
+
+    /// Pass nil only for the OAuth token exchange, which is unauthenticated.
+    init(token: String?) {
+        self.token = token
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+        #if SLACK_TESTS
+        configuration.protocolClasses = TestHooks.protocols
+        #endif
+        session = URLSession(configuration: configuration)
+    }
+
+    func get<Reply: Decodable>(_ method: String, _ query: KeyValuePairs<String, String>) async throws -> Reply {
+        guard let url = URL(string: Self.base + method + "?" + formEncode(query)) else {
+            throw SlackError.badResponse(method: method)
+        }
+        return try await perform(method, URLRequest(url: url))
+    }
+
+    func post(_ method: String, _ body: some Encodable) async throws {
+        let _: Ignored = try await post(
+            method, body: try JSONEncoder().encode(body), type: "application/json; charset=utf-8")
+    }
+
+    func postForm<Reply: Decodable>(_ method: String, _ fields: KeyValuePairs<String, String>) async throws -> Reply {
+        try await post(method, body: Data(formEncode(fields).utf8), type: "application/x-www-form-urlencoded")
+    }
+
+    private func post<Reply: Decodable>(_ method: String, body: Data, type: String) async throws -> Reply {
+        guard let url = URL(string: Self.base + method) else { throw SlackError.badResponse(method: method) }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(type, forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        return try await perform(method, request)
+    }
+
+    private func perform<Reply: Decodable>(_ method: String, _ original: URLRequest) async throws -> Reply {
+        var request = original
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+
+        var data = Data()
+        let http: HTTPURLResponse
+        do {
+            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
+            guard let response = response as? HTTPURLResponse else { throw SlackError.badResponse(method: method) }
+            http = response
+            for try await byte in bytes {
+                guard data.count < Limit.responseBytes else {
+                    bytes.task.cancel()
+                    throw SlackError.tooLarge(method: method)
+                }
+                data.append(byte)
+            }
+        } catch let error as SlackError {
+            throw error
+        } catch {
+            throw SlackError.network(method: method, reason: Self.reason(error))
+        }
+
+        let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
+        if http.statusCode == 429 { throw SlackError.rateLimited(method: method, retryAfter: retryAfter) }
+
+        let decoder = JSONDecoder()
+        let status = try? decoder.decode(Status.self, from: data)
+        if let status, !status.ok {
+            let code = Self.identifier(status.error) ?? "unknown_error"
+            if code == "ratelimited" || code == "rate_limited" {
+                throw SlackError.rateLimited(method: method, retryAfter: retryAfter)
+            }
+            throw SlackError.api(method: method, code: code, needed: Self.identifier(status.needed))
+        }
+        guard http.statusCode == 200 else { throw SlackError.http(method: method, status: http.statusCode) }
+        guard status != nil, let reply = try? decoder.decode(Reply.self, from: data) else {
+            throw SlackError.badResponse(method: method)
+        }
+        return reply
+    }
+
+    /// Accepts only identifier-like server strings, so a reply cannot smuggle data into `error`.
+    private static func identifier(_ text: String?) -> String? {
+        guard let text, !text.isEmpty, text.count <= 120,
+              text.unicodeScalars.allSatisfy({ $0.isASCII && ($0.properties.isAlphabetic || "0123456789_:.,-".unicodeScalars.contains($0)) })
+        else { return nil }
+        return text
+    }
+
+    /// Fixed strings only: URLError descriptions can include the request URL.
+    private static func reason(_ error: any Error) -> String {
+        guard let code = (error as? URLError)?.code else { return "request failed" }
+        switch code {
+        case .timedOut: return "timed out"
+        case .notConnectedToInternet: return "offline"
+        case .cannotFindHost, .dnsLookupFailed: return "cannot resolve slack.com"
+        case .cannotConnectToHost: return "cannot connect"
+        case .networkConnectionLost: return "connection lost"
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot: return "TLS failure"
+        default: return "code \(code.rawValue)"
+        }
+    }
+}
+
+// MARK: - Cache
+
+/// Names, identity and emoji on disk, so opening a conversation normally needs one request.
+/// Holds no tokens or messages. Every failure here just means a slower run.
+struct Cache: Sendable {
+    struct Name: Codable, Sendable {
+        var text: String  // empty when Slack does not know the user
+        var fetched: Date
+        var photo: String?
+    }
+    struct People: Codable, Sendable {
+        var identity: Identity?
+        var names: [String: Name] = [:]
+    }
+    struct EmojiSet: Codable, Sendable {
+        var emoji: [Emoji]
+        var fetched: Date
+    }
+
+    static let day: TimeInterval = 86_400
+    private let key: String
+    private(set) var people = People()
+    private var added: [String: Name] = [:]
+    private var identityChanged = false
+
+    init(key: String) {
+        self.key = key
+        people = Self.read("\(key).people.json") ?? People()
+    }
+
+    /// Nil means the name must be looked up. Unknown users are retried daily.
+    func name(_ id: String, maxAge: TimeInterval) -> String? {
+        guard let name = people.names[id] else { return nil }
+        let age = -name.fetched.timeIntervalSinceNow
+        return age >= 0 && age < (name.text.isEmpty ? min(maxAge, Self.day) : maxAge) ? name.text : nil
+    }
+
+    mutating func remember(_ id: String, _ text: String, photo: String) {
+        added[id] = Name(text: text, fetched: Date(), photo: photo)
+        people.names[id] = added[id]
+    }
+
+    mutating func remember(_ identity: Identity) {
+        people.identity = identity
+        identityChanged = true
+    }
+
+    /// Merges into the file as it is now, because another helper may have written it meanwhile.
+    func save() {
+        guard !added.isEmpty || identityChanged else { return }
+        var latest: People = Self.read("\(key).people.json") ?? People()
+        latest.names.merge(added) { $1 }
+        if latest.names.count > Limit.cachedNames {
+            let newest = latest.names.sorted { $0.value.fetched > $1.value.fetched }.prefix(Limit.cachedNames)
+            latest.names = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+        }
+        if identityChanged { latest.identity = people.identity }
+        Self.write(latest, "\(key).people.json")
+    }
+
+    func emoji() -> EmojiSet? { Self.read("\(key).emoji.json") }
+    func save(_ emoji: EmojiSet) { Self.write(emoji, "\(key).emoji.json") }
+
+    static func removeAll() {
+        if let directory { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    private static var directory: URL? {
+        #if SLACK_TESTS
+        return TestHooks.cache
+        #else
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("splack.slack-cli", isDirectory: true)
+        #endif
+    }
+
+    private static func read<Value: Decodable>(_ file: String) -> Value? {
+        guard let url = directory?.appendingPathComponent(file),
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Limit.cacheBytes,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Value.self, from: data)
+    }
+
+    private static func write(_ value: some Encodable, _ file: String) {
+        guard let directory, let data = try? JSONEncoder().encode(value) else { return }
+        let files = FileManager.default
+        try? files.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // The directory is private, so the temporary file is never readable by others.
+        let url = directory.appendingPathComponent(file)
+        try? data.write(to: url, options: .atomic)
+        try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}
+
+/// auth.test, once per sign-in.
+func identify(client: Client, cached: Identity?) async -> Result<Identity, SlackError> {
+    if let cached, cached.user_id != nil, cached.team_id != nil { return .success(cached) }
+    do {
+        return .success(try await client.postForm("auth.test", [:]))
+    } catch {
+        return .failure(error as? SlackError ?? .badResponse(method: "auth.test"))
+    }
+}
+
+// MARK: - Name resolution
+
+struct Names: Sendable {
+    var byID: [String: String] = [:]
+    var error: SlackError?
+}
+
+/// Best effort: unresolved users are simply absent from `byID`. An expired name beats none.
+func resolveNames(_ ids: Set<String>, client: Client, cache: inout Cache, maxAge: TimeInterval) async -> Names {
+    var missing = ids.filter { cache.name($0, maxAge: maxAge) == nil }
+    let error = missing.isEmpty ? nil : await fetchNames(&missing, client: client, cache: &cache)
+    var names = Names(error: error)
+    for id in ids {
+        if let text = cache.people.names[id]?.text, !text.isEmpty { names.byID[id] = text }
+    }
+    return names
+}
+
+private func fetchNames(_ missing: inout Set<String>, client: Client, cache: inout Cache) async -> SlackError? {
+    if missing.count > Limit.directoryThreshold {
+        var cursor = ""
+        for _ in 0..<Limit.directoryPages where !missing.isEmpty {
+            do {
+                let page: UserPage = try await client.get("users.list", ["limit": "200", "cursor": cursor])
+                // Keep everyone on the page: they are likely authors in the next conversation opened.
+                for user in page.members {
+                    missing.remove(user.id)
+                    cache.remember(user.id, clean(user.label, limit: Limit.nameCharacters), photo: user.profile?.image_72 ?? "")
+                }
+                cursor = page.response_metadata?.next_cursor ?? ""
+                if cursor.isEmpty { break }
+            } catch {
+                return error as? SlackError
+            }
+        }
+    }
+
+    // Bounded fan-out: start a few lookups, add one as each finishes, stop on a real failure.
+    var failure: SlackError?
+    var queue = missing.sorted().prefix(Limit.userLookups)[...]
+    await withTaskGroup(of: (String, Result<User?, SlackError>).self) { group in
+        func startNext() {
+            guard let id = queue.popFirst() else { return }
+            group.addTask { (id, await lookUp(id, client: client)) }
+        }
+        for _ in 0..<Limit.concurrentLookups { startNext() }
+        while let (id, result) = await group.next() {
+            switch result {
+            case .success(let user):
+                cache.remember(id, user.map { clean($0.label, limit: Limit.nameCharacters) } ?? "", photo: user?.profile?.image_72 ?? "")
+                if failure == nil { startNext() }
+            case .failure(let error):
+                if failure == nil { failure = error }
+            }
+        }
+    }
+    return failure
+}
+
+func lookUp(_ id: String, client: Client) async -> Result<User?, SlackError> {
+    do {
+        let reply: UserReply = try await client.get("users.info", ["user": id])
+        return .success(reply.user)
+    } catch SlackError.api(_, let code, _) where ["user_not_found", "user_not_visible"].contains(code) {
+        return .success(nil)
+    } catch {
+        return .failure(error as? SlackError ?? .badResponse(method: "users.info"))
+    }
+}
+
+// MARK: - Commands
+
+/// Identifies one person in one workspace, and stays the same across sign-ins. It is made only from
+/// Slack's IDs, never from a token. Neither ID can contain the separator.
+func accountKey(_ identity: Identity) -> String? {
+    guard let team = identity.team_id, isSlackID(team, kinds: "TE"),
+          let user = identity.user_id, isSlackID(user, kinds: "UW") else { return nil }
+    return SHA256.hash(data: Data("\(team):\(user)".utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+}
+
+func list(client: Client, cache: Cache) async -> Output {
+    async let identity = identify(client: client, cached: cache.people.identity)
+    var cache = cache
+    var output = Output()
+    var conversations: [Conversation] = []
+    var cursor = ""
+    do {
+        for _ in 0..<Limit.roomPages {
+            let page: ConversationPage = try await client.get("users.conversations", [
+                "types": "public_channel,private_channel,mpim,im",
+                "exclude_archived": "true", "limit": "200", "cursor": cursor,
+            ])
+            conversations += page.channels
+            cursor = page.response_metadata?.next_cursor ?? ""
+            if cursor.isEmpty || conversations.count >= Limit.rooms { break }
+        }
+        if !cursor.isEmpty || conversations.count > Limit.rooms {
+            output.error = "room list truncated at \(min(conversations.count, Limit.rooms))"
+        }
+    } catch {
+        output.error = describe(error)
+    }
+    conversations = Array(conversations.prefix(Limit.rooms))
+
+    let people = Set(conversations.filter { $0.is_im == true }.compactMap(\.user))
+    let names = await resolveNames(people, client: client, cache: &cache, maxAge: Cache.day)
+    // The rooms are complete without an account key, so failing to get one is not reported.
+    if case .success(let me) = await identity, let key = accountKey(me) {
+        output.account = key
+        if cache.people.identity?.team_id != me.team_id || cache.people.identity?.user_id != me.user_id {
+            cache.remember(me)
+        }
+    }
+    cache.save()
+    if output.error.isEmpty, let error = names.error { output.error = error.text }
+
+    output.rooms = conversations.map { conversation in
+        let isGroup = conversation.is_mpim == true
+        let isDirect = conversation.is_im == true
+        let name: String
+        if isDirect {
+            name = conversation.user.map { names.byID[$0] ?? $0 } ?? conversation.id
+        } else {
+            let raw = firstNonEmpty(conversation.name) ?? conversation.id
+            name = isGroup ? groupName(raw) : raw
+        }
+        return Room(id: conversation.id, name: clean(name, limit: Limit.nameCharacters), dm: isDirect || isGroup,
+                    group: isGroup, user: conversation.user ?? "")
+    }
+    let known = mentionable(cache.people.names, first: people)
+    if !known.isEmpty { output.people = known }
+    output.rooms.sort { left, right in
+        if left.dm != right.dm { return !left.dm }
+        let order = left.name.localizedStandardCompare(right.name)
+        return order == .orderedSame ? left.id < right.id : order == .orderedAscending
+    }
+    return output
+}
+
+/// People whose names are already known, so offering them costs no requests. Direct message
+/// partners always make the cut, then whoever was seen most recently.
+func mentionable(_ names: [String: Cache.Name], first: Set<String>) -> [Person] {
+    names.filter { !$0.value.text.isEmpty && $0.key != "USLACKBOT" && isSlackID($0.key, kinds: "UW") }
+        .sorted { left, right in
+            let isFirst = (first.contains(left.key), first.contains(right.key))
+            if isFirst.0 != isFirst.1 { return isFirst.0 }
+            return left.value.fetched == right.value.fetched
+                ? left.key < right.key : left.value.fetched > right.value.fetched
+        }
+        .prefix(Limit.people)
+        .map { Person(id: $0.key, name: $0.value.text) }
+        .sorted { left, right in
+            let order = left.name.localizedStandardCompare(right.name)
+            return order == .orderedSame ? left.id < right.id : order == .orderedAscending
+        }
+}
+
+/// "mpdm-ann--bob--cy-1" becomes "ann, bob, cy".
+func groupName(_ raw: String) -> String {
+    guard raw.hasPrefix("mpdm-") else { return raw }
+    var name = raw.dropFirst("mpdm-".count)
+    if let dash = name.lastIndex(of: "-"), name[dash...].dropFirst().allSatisfy(\.isNumber) { name = name[..<dash] }
+    return name.replacingOccurrences(of: "--", with: ", ")
+}
+
+enum HistoryRange {
+    case latest
+    case before(String)
+    case around(String)
+}
+
+func history(channel: String, range: HistoryRange = .latest, client: Client, cache: Cache) async -> Output {
+    async let identity = identify(client: client, cached: cache.people.identity)
+    var older: Older
+    var newer: [RawMessage] = []
+    switch range {
+    case .latest:
+        older = await olderMessages(channel: channel, want: Limit.messages, client: client)
+    case .before(let ts):
+        older = await olderMessages(channel: channel, latest: ts, want: Limit.messages, client: client)
+    case .around(let ts):
+        async let first = newerPage(channel: channel, from: ts, client: client)
+        older = await olderMessages(
+            channel: channel, latest: ts, inclusive: true, want: Limit.contextMessages + 1, client: client)
+        do {
+            newer = try await newerMessages(
+                channel: channel, after: ts, neighbor: older.newestFirst.first?.ts, first: await first, client: client)
+        } catch {
+            if older.error.isEmpty { older.error = describe(error) }
+        }
+        // A reply is not in the history itself, which leaves one earlier message too many.
+        if older.newestFirst.first?.ts != ts, older.newestFirst.count > Limit.contextMessages {
+            older.newestFirst.removeLast()
+            older.hasMore = older.hasMore == nil ? nil : true
+        }
+    }
+    var output = await present(
+        older.newestFirst.reversed() + newer, error: older.error, identity: await identity, client: client, cache: cache)
+    output.hasMore = older.hasMore
+    return output
+}
+
+struct Older {
+    var newestFirst: [RawMessage] = []
+    var hasMore: Bool?  // nil after an error
+    var error = ""
+}
+
+/// Slack may return short pages, so this keeps going, up to a limit, until there are enough.
+func olderMessages(
+    channel: String, latest: String? = nil, inclusive: Bool = false, want: Int, client: Client
+) async -> Older {
+    var older = Older()
+    var cursor = ""
+    do {
+        for _ in 0..<Limit.historyPages {
+            let limit = String(want - older.newestFirst.count)
+            let page: HistoryPage
+            if let latest {
+                page = try await client.get("conversations.history", [
+                    "channel": channel, "latest": latest, "inclusive": String(inclusive), "limit": limit, "cursor": cursor,
+                ])
+                older.newestFirst += page.messages.filter { message in
+                    guard let ts = message.ts, isTimestamp(ts) else { return false }
+                    return isEarlier(ts, latest) || (inclusive && ts == latest)
+                }
+            } else {
+                page = try await client.get("conversations.history", ["channel": channel, "limit": limit, "cursor": cursor])
+                older.newestFirst += page.messages
+            }
+            cursor = page.cursor
+            older.hasMore = page.isPartial
+            if cursor.isEmpty || older.newestFirst.count >= want { break }
+        }
+    } catch {
+        older.error = describe(error)
+        older.hasMore = nil
+    }
+    if older.newestFirst.count > want {
+        older.newestFirst.removeSubrange(want...)
+        if older.hasMore != nil { older.hasMore = true }
+    }
+    return older
+}
+
+/// Messages from `ts` on, including the message at `ts` itself.
+private func newerPage(
+    channel: String, from ts: String, to latest: String? = nil, client: Client
+) async -> Result<HistoryPage, SlackError> {
+    do {
+        if let latest {
+            return .success(try await client.get("conversations.history", [
+                "channel": channel, "oldest": ts, "latest": latest, "inclusive": "true", "limit": "200",
+            ]))
+        }
+        return .success(try await client.get("conversations.history", [
+            "channel": channel, "oldest": ts, "inclusive": "true", "limit": String(Limit.contextMessages + 1),
+        ]))
+    } catch {
+        return .failure(error as? SlackError ?? .badResponse(method: "conversations.history"))
+    }
+}
+
+/// The messages right after `ts`, oldest first. Slack's documentation is unclear on whether a partial page
+/// holds the messages nearest to `oldest` or the newest of all. Asking for the starting message too settles it:
+/// if it comes back, nothing was skipped. `neighbor` is the last message before `ts`, for when `ts` is a reply.
+private func newerMessages(
+    channel: String, after ts: String, neighbor: String?, first: Result<HistoryPage, SlackError>, client: Client
+) async throws -> [RawMessage] {
+    var found: [String: RawMessage] = [:]
+    func add(_ page: HistoryPage) {
+        for message in page.messages {
+            if let time = message.ts, isTimestamp(time), isEarlier(ts, time) { found[time] = message }
+        }
+    }
+    func nearest() -> [RawMessage] {
+        found.sorted { isEarlier($0.key, $1.key) }.prefix(Limit.contextMessages).map(\.value)
+    }
+
+    var start = ts
+    var page = try first.get()
+    for attempt in 0..<Limit.historyPages {
+        if !page.isPartial || page.messages.contains(where: { $0.ts == start }) {
+            add(page)
+            let newest = found.keys.max(by: isEarlier)
+            guard page.isPartial, found.count < Limit.contextMessages, let newest, newest != start else { return nearest() }
+            start = newest
+        } else if attempt == 0, let neighbor, neighbor != ts {
+            start = neighbor
+        } else {
+            break
+        }
+        if attempt + 1 < Limit.historyPages { page = try await newerPage(channel: channel, from: start, client: client).get() }
+    }
+    if !found.isEmpty { return nearest() }
+
+    // Otherwise a window that fits in one page is certain to be complete.
+    for seconds: UInt64 in [86_400, 3_600] {
+        let page = try await newerPage(channel: channel, from: ts, to: later(ts, by: seconds), client: client).get()
+        guard !page.isPartial else { continue }
+        add(page)
+        return nearest()
+    }
+    throw SlackError.usage("newer messages could not be loaded")
+}
+
+/// The thread root, then its newest replies, oldest first.
+func replies(channel: String, thread: String, client: Client, cache: Cache) async -> Output {
+    async let identity = identify(client: client, cached: cache.people.identity)
+    var problem = ""
+    var byTime: [String: RawMessage] = [:]  // Slack may repeat the root on every page
+    var cursor = ""
+    do {
+        for _ in 0..<Limit.replyPages {
+            let page: HistoryPage = try await client.get("conversations.replies", [
+                "channel": channel, "ts": thread, "limit": "200", "cursor": cursor,
+            ])
+            for message in page.messages { if let ts = message.ts { byTime[ts] = message } }
+            cursor = page.response_metadata?.next_cursor ?? ""
+            if cursor.isEmpty { break }
+        }
+        if !cursor.isEmpty { problem = "thread is too long; the newest replies are missing" }
+    } catch {
+        problem = describe(error)
+    }
+    var messages = byTime.sorted { (Double($0.key) ?? 0) < (Double($1.key) ?? 0) }.map(\.value)
+    if messages.count > Limit.replies { messages.removeSubrange(1...(messages.count - Limit.replies)) }
+    return await present(messages, error: problem, identity: await identity, client: client, cache: cache)
+}
+
+/// Turns Slack's messages into output, resolving names and what concerns the signed-in user.
+func present(
+    _ messages: [RawMessage], error: String, identity: Result<Identity, SlackError>, client: Client, cache: Cache
+) async -> Output {
+    var output = Output(error: error)
+    var cache = cache
+    var me: String?
+    switch identity {
+    case .success(let identity):
+        me = identity.user_id
+        if cache.people.identity?.user_id != me { cache.remember(identity) }
+    case .failure(let error):
+        if output.error.isEmpty { output.error = error.text }
+    }
+
+    var people = Set<String>()
+    for message in messages {
+        if let user = message.user { people.insert(user) }
+        people.formUnion(mentionedUsers(in: message.text ?? ""))
+    }
+    let names = await resolveNames(people, client: client, cache: &cache, maxAge: 7 * Cache.day)
+    cache.save()
+    if output.error.isEmpty, let error = names.error { output.error = error.text }
+
+    let glyphs = glyphs(for: Set(messages.flatMap { $0.reactions ?? [] }.compactMap(\.name)), cache: cache)
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "HH:mm"
+    let day = DateFormatter()
+    day.locale = Locale(identifier: "en_US_POSIX")
+    day.dateFormat = "yyyy-MM-dd"
+    output.messages = messages.map { message in
+        let author = firstNonEmpty(
+            message.username, message.user.flatMap { names.byID[$0] }, message.bot_profile?.name,
+            message.user, message.bot_id) ?? "unknown"
+        let time = message.ts.flatMap(Double.init).map { formatter.string(from: Date(timeIntervalSince1970: $0)) }
+        let reactions = (message.reactions ?? []).compactMap { reaction in
+            firstNonEmpty(reaction.name).map { name in
+                Reaction(
+                    name: clean(name, limit: Limit.nameCharacters), count: UInt(max(0, reaction.count ?? 0)),
+                    glyph: glyphs[name] ?? "", mine: me.map { reaction.users?.contains($0) ?? false } ?? false)
+            }
+        }
+        let ts = message.ts.flatMap { isTimestamp($0) ? $0 : nil } ?? ""
+        return Message(
+            author: clean(author, limit: Limit.nameCharacters), time: time ?? "",
+            text: body(of: message, names: names.byID), reactions: reactions,
+            replies: UInt(max(0, message.reply_count ?? 0)),
+            ts: ts, thread: message.thread_ts.flatMap { isTimestamp($0) ? $0 : nil } ?? ts,
+            mine: me != nil && message.user == me,
+            mentioned: me.map { mentions($0, in: message.text ?? "") } ?? false,
+            user: message.user ?? "", files: slackFileInfo(message.files),
+            participating: me.map { message.reply_users?.contains($0) == true } ?? false,
+            date: Double(ts).map { day.string(from: Date(timeIntervalSince1970: $0)) } ?? "")
+    }
+    return output
+}
+
+/// Runs a request that changes something in Slack. `done` lists errors that mean it was already so.
+func change(_ warning: String, done: Set<String> = [], _ request: () async throws -> Void) async -> Output {
+    do {
+        try await request()
+        return Output()
+    } catch SlackError.api(_, let code, _) where done.contains(code) {
+        return Output()
+    } catch {
+        let ambiguous = (error as? SlackError)?.isAmbiguous ?? false
+        return Output(error: describe(error) + (ambiguous ? "; \(warning), check before retrying" : ""))
+    }
+}
+
+func send(channel: String, thread: String? = nil, text: String, client: Client) async -> Output {
+    await change("message may have been sent") {
+        try await client.post("chat.postMessage", PostBody(channel: channel, text: text, thread_ts: thread))
+    }
+}
+
+func edit(channel: String, ts: String, text: String, client: Client) async -> Output {
+    await change("message may have been edited") {
+        try await client.post("chat.update", PostBody(channel: channel, text: text, ts: ts))
+    }
+}
+
+func delete(channel: String, ts: String, client: Client) async -> Output {
+    await change("message may have been deleted") {
+        try await client.post("chat.delete", PostBody(channel: channel, ts: ts))
+    }
+}
+
+func react(channel: String, ts: String, name: String, add: Bool, client: Client) async -> Output {
+    await change("reaction may have changed", done: [add ? "already_reacted" : "no_reaction"]) {
+        try await client.post(
+            add ? "reactions.add" : "reactions.remove", ReactionBody(channel: channel, timestamp: ts, name: name))
+    }
+}
+
+/// Standard and workspace emoji. Falls back to the last saved list, then to the built-in table.
+func listEmoji(client: Client, cache: Cache) async -> Output {
+    let saved = cache.emoji()
+    if let saved, (0..<3_600).contains(-saved.fetched.timeIntervalSinceNow) { return Output(emoji: saved.emoji) }
+    do {
+        let reply: EmojiReply = try await client.get("emoji.list", ["include_categories": "true"])
+        let emoji = mergeEmoji(reply)
+        cache.save(Cache.EmojiSet(emoji: emoji, fetched: Date()))
+        return Output(emoji: emoji)
+    } catch {
+        return Output(error: describe(error), emoji: saved?.emoji ?? mergeEmoji(EmojiReply()))
+    }
+}
+
+@MainActor
+func openSlackHuddle(team: String, channel: String) async -> Bool {
+    let workspace = NSWorkspace.shared
+    guard let app = workspace.urlForApplication(withBundleIdentifier: "com.tinyspeck.slackmacgap"),
+          let link = URL(string: "slack://join-huddle?team=\(team)&id=\(channel)") else { return false }
+    do {
+        _ = try await workspace.open([link], withApplicationAt: app, configuration: .init())
+        return true
+    } catch {
+        return false
+    }
+}
+
+func openHuddle(channel: String, client: Client, cache: Cache, browserOnly: Bool) async throws {
+    let identity = try await identify(client: client, cached: cache.people.identity).get()
+    guard let team = identity.team_id, isSlackID(team, kinds: "TE"),
+          let url = URL(string: "https://app.slack.com/huddle/\(team)/\(channel)") else {
+        throw SlackError.badResponse(method: "auth.test")
+    }
+    if !browserOnly, await openSlackHuddle(team: team, channel: channel) { return }
+    guard await openInBrowser(url) else { throw SlackError.usage("cannot open the browser") }
+}
+
+func readMessage(limit: Int = Limit.sendCharacters, mentions: [String] = []) throws -> String {
+    var data = Data()
+    do {
+        while data.count <= Limit.sendBytes,
+              let chunk = try FileHandle.standardInput.read(upToCount: 65_536), !chunk.isEmpty {
+            data.append(chunk)
+        }
+    } catch {
+        throw SlackError.usage("cannot read message from stdin")
+    }
+    guard data.count <= Limit.sendBytes else { throw SlackError.usage("message too long") }
+    guard let text = String(data: data, encoding: .utf8) else { throw SlackError.usage("message is not valid UTF-8") }
+    guard text.contains(where: { !$0.isWhitespace }) else { throw SlackError.usage("message is empty") }
+    let escaped = try outgoing(text, mentions: mentions)
+    guard escaped.unicodeScalars.count <= limit else { throw SlackError.usage("message too long") }
+    return escaped
+}
+
+// MARK: - Emoji
+
+enum StandardEmoji {
+    /// Splits bytes, not characters: a skin tone would merge with the space before it.
+    static let entries: [(glyph: String, names: [String])] = table.utf8
+        .split { $0 == UInt8(ascii: " ") || $0 == UInt8(ascii: "\n") }
+        .compactMap { entry in
+            guard let equals = entry.lastIndex(of: UInt8(ascii: "=")) else { return nil }
+            let names = entry[entry.index(after: equals)...].split(separator: UInt8(ascii: ","))
+            return (String(decoding: entry[..<equals], as: UTF8.self), names.map { String(decoding: $0, as: UTF8.self) })
+        }
+    static let glyphs = Dictionary(
+        entries.flatMap { entry in entry.names.map { ($0, entry.glyph) } }, uniquingKeysWith: { first, _ in first })
+    static let names = Dictionary(
+        entries.map { (withoutVariation($0.glyph), $0.names[0]) }, uniquingKeysWith: { first, _ in first })
+
+    /// U+FE0F only asks for color, and keyboards include it inconsistently.
+    static func withoutVariation(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter { $0.value != 0xFE0F }))
+    }
+
+    /// Accepts "thumbsup" and "thumbsup::skin-tone-2".
+    static func glyph(_ name: String) -> String? {
+        if let glyph = glyphs[name] { return glyph }
+        let parts = name.components(separatedBy: "::")
+        guard parts.count == 2, let base = glyphs[parts[0]], let tone = glyphs[parts[1]],
+              parts[1].hasPrefix("skin-tone-"), let first = base.unicodeScalars.first else { return nil }
+        // The tone follows the first scalar and replaces its variation selector.
+        let rest = base.unicodeScalars.dropFirst().drop { $0.value == 0xFE0F }
+        return String(first) + tone + String(String.UnicodeScalarView(rest))
+    }
+}
+
+/// Turns an emoji, "name" or ":name:" into the name Slack expects. Workspace emoji pass through by name.
+func reactionName(_ input: String) -> String? {
+    var plain = String.UnicodeScalarView()
+    var tones = Set<UInt32>()
+    for scalar in StandardEmoji.withoutVariation(input).unicodeScalars {
+        if (0x1F3FB...0x1F3FF).contains(scalar.value) { tones.insert(scalar.value) } else { plain.append(scalar) }
+    }
+    if tones.count <= 1, let name = StandardEmoji.names[String(plain)] {
+        return name + (tones.first.map { "::skin-tone-\($0 - 0x1F3FB + 2)" } ?? "")
+    }
+
+    var name = input[...]
+    if name.count > 2, name.hasPrefix(":"), name.hasSuffix(":") { name = name.dropFirst().dropLast() }
+    var base = name
+    if let tone = name.range(of: "::skin-tone-") {
+        guard ["2", "3", "4", "5", "6"].contains(name[tone.upperBound...]) else { return nil }
+        base = name[..<tone.lowerBound]
+    }
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-+'"))
+    guard !base.isEmpty, base.count <= 100, base.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
+    return String(name)
+}
+
+/// Unicode for reaction names. Only a workspace alias needs the saved emoji list; this never uses the network.
+func glyphs(for names: Set<String>, cache: Cache) -> [String: String] {
+    var result: [String: String] = [:]
+    for name in names { result[name] = StandardEmoji.glyph(name) }
+    guard result.count < names.count, let saved = cache.emoji() else { return result }
+    for emoji in saved.emoji where !emoji.glyph.isEmpty && names.contains(emoji.name) {
+        if result[emoji.name] == nil { result[emoji.name] = emoji.glyph }
+    }
+    return result
+}
+
+/// Slack's standard names in picker order, other standard aliases, then workspace emoji by name.
+/// Slack sends names without Unicode, so glyphs come from the built-in table.
+func mergeEmoji(_ reply: EmojiReply) -> [Emoji] {
+    var result: [Emoji] = []
+    var seen = Set<String>()
+    func add(_ name: String, glyph: String, url: String = "") {
+        guard name.count <= Limit.nameCharacters, seen.insert(name).inserted else { return }
+        result.append(Emoji(name: clean(name, limit: Limit.nameCharacters), glyph: glyph, url: url))
+    }
+    let custom = reply.emoji ?? [:]
+    for name in (reply.categories ?? []).flatMap({ $0.emoji_names ?? [] }) where custom[name] == nil {
+        add(name, glyph: StandardEmoji.glyph(name) ?? "")
+    }
+    for entry in StandardEmoji.entries {
+        for name in entry.names where custom[name] == nil { add(name, glyph: entry.glyph) }
+    }
+    for name in custom.keys.sorted() {
+        // Follow aliases a few steps, so a loop cannot hang us.
+        var target = name
+        for _ in 0..<8 {
+            guard let value = custom[target], value.hasPrefix("alias:") else { break }
+            target = String(value.dropFirst("alias:".count))
+        }
+        if let url = custom[target] {
+            add(name, glyph: "", url: url.hasPrefix("https://") ? clean(url, limit: 2_000) : "")
+        } else {
+            add(name, glyph: StandardEmoji.glyph(target) ?? "")
+        }
+    }
+    return result
+}
+
+/// Slack's names for Unicode emoji, from https://github.com/iamcal/emoji-data v16.0.0.
+/// The MIT License (MIT). Copyright (c) 2013 Cal Henderson.
+/// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+/// documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+/// the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+/// to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above
+/// copyright notice and this permission notice shall be included in all copies or substantial portions of the
+/// Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+/// LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+/// SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+/// OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+/// DEALINGS IN THE SOFTWARE.
+extension StandardEmoji {
+    static let table = """
+    😀=grinning 😃=smiley 😄=smile 😁=grin 😆=laughing,satisfied 😅=sweat_smile 🤣=rolling_on_the_floor_laughing 😂=joy
+    🙂=slightly_smiling_face 🙃=upside_down_face 🫠=melting_face 😉=wink 😊=blush 😇=innocent 🥰=smiling_face_with_3_hearts
+    😍=heart_eyes 🤩=star-struck,grinning_face_with_star_eyes 😘=kissing_heart 😗=kissing ☺️=relaxed
+    😚=kissing_closed_eyes 😙=kissing_smiling_eyes 🥲=smiling_face_with_tear 😋=yum 😛=stuck_out_tongue
+    😜=stuck_out_tongue_winking_eye 🤪=zany_face,grinning_face_with_one_large_and_one_small_eye
+    😝=stuck_out_tongue_closed_eyes 🤑=money_mouth_face 🤗=hugging_face
+    🤭=face_with_hand_over_mouth,smiling_face_with_smiling_eyes_and_hand_covering_mouth
+    🫢=face_with_open_eyes_and_hand_over_mouth 🫣=face_with_peeking_eye
+    🤫=shushing_face,face_with_finger_covering_closed_lips 🤔=thinking_face 🫡=saluting_face 🤐=zipper_mouth_face
+    🤨=face_with_raised_eyebrow,face_with_one_eyebrow_raised 😐=neutral_face 😑=expressionless 😶=no_mouth
+    🫥=dotted_line_face 😶‍🌫️=face_in_clouds 😏=smirk 😒=unamused 🙄=face_with_rolling_eyes 😬=grimacing 😮‍💨=face_exhaling
+    🤥=lying_face 🫨=shaking_face 🙂‍↔️=head_shaking_horizontally 🙂‍↕️=head_shaking_vertically 😌=relieved 😔=pensive
+    😪=sleepy 🤤=drooling_face 😴=sleeping 🫩=face_with_bags_under_eyes 😷=mask 🤒=face_with_thermometer
+    🤕=face_with_head_bandage 🤢=nauseated_face 🤮=face_vomiting,face_with_open_mouth_vomiting 🤧=sneezing_face
+    🥵=hot_face 🥶=cold_face 🥴=woozy_face 😵=dizzy_face 😵‍💫=face_with_spiral_eyes
+    🤯=exploding_head,shocked_face_with_exploding_head 🤠=face_with_cowboy_hat 🥳=partying_face 🥸=disguised_face
+    😎=sunglasses 🤓=nerd_face 🧐=face_with_monocle 😕=confused 🫤=face_with_diagonal_mouth 😟=worried
+    🙁=slightly_frowning_face ☹️=white_frowning_face 😮=open_mouth 😯=hushed 😲=astonished 😳=flushed 🥺=pleading_face
+    🥹=face_holding_back_tears 😦=frowning 😧=anguished 😨=fearful 😰=cold_sweat 😥=disappointed_relieved 😢=cry 😭=sob
+    😱=scream 😖=confounded 😣=persevere 😞=disappointed 😓=sweat 😩=weary 😫=tired_face 🥱=yawning_face 😤=triumph 😡=rage
+    😠=angry 🤬=face_with_symbols_on_mouth,serious_face_with_symbols_covering_mouth 😈=smiling_imp 👿=imp 💀=skull
+    ☠️=skull_and_crossbones 💩=hankey,poop,shit 🤡=clown_face 👹=japanese_ogre 👺=japanese_goblin 👻=ghost 👽=alien
+    👾=space_invader 🤖=robot_face 😺=smiley_cat 😸=smile_cat 😹=joy_cat 😻=heart_eyes_cat 😼=smirk_cat 😽=kissing_cat
+    🙀=scream_cat 😿=crying_cat_face 😾=pouting_cat 🙈=see_no_evil 🙉=hear_no_evil 🙊=speak_no_evil 💌=love_letter 💘=cupid
+    💝=gift_heart 💖=sparkling_heart 💗=heartpulse 💓=heartbeat 💞=revolving_hearts 💕=two_hearts 💟=heart_decoration
+    ❣️=heavy_heart_exclamation_mark_ornament 💔=broken_heart ❤️‍🔥=heart_on_fire ❤️‍🩹=mending_heart ❤️=heart
+    🩷=pink_heart 🧡=orange_heart 💛=yellow_heart 💚=green_heart 💙=blue_heart 🩵=light_blue_heart 💜=purple_heart
+    🤎=brown_heart 🖤=black_heart 🩶=grey_heart 🤍=white_heart 💋=kiss 💯=100 💢=anger 💥=boom,collision 💫=dizzy
+    💦=sweat_drops 💨=dash 🕳️=hole 💬=speech_balloon 👁️‍🗨️=eye-in-speech-bubble 🗨️=left_speech_bubble
+    🗯️=right_anger_bubble 💭=thought_balloon 💤=zzz 👋=wave 🤚=raised_back_of_hand 🖐️=raised_hand_with_fingers_splayed
+    ✋=hand,raised_hand 🖖=spock-hand 🫱=rightwards_hand 🫲=leftwards_hand 🫳=palm_down_hand 🫴=palm_up_hand
+    🫷=leftwards_pushing_hand 🫸=rightwards_pushing_hand 👌=ok_hand 🤌=pinched_fingers 🤏=pinching_hand ✌️=v
+    🤞=crossed_fingers,hand_with_index_and_middle_fingers_crossed 🫰=hand_with_index_finger_and_thumb_crossed
+    🤟=i_love_you_hand_sign 🤘=the_horns,sign_of_the_horns 🤙=call_me_hand 👈=point_left 👉=point_right 👆=point_up_2
+    🖕=middle_finger,reversed_hand_with_middle_finger_extended 👇=point_down ☝️=point_up 🫵=index_pointing_at_the_viewer
+    👍=+1,thumbsup 👎=-1,thumbsdown ✊=fist 👊=facepunch,punch 🤛=left-facing_fist 🤜=right-facing_fist 👏=clap
+    🙌=raised_hands 🫶=heart_hands 👐=open_hands 🤲=palms_up_together 🤝=handshake 🙏=pray ✍️=writing_hand 💅=nail_care
+    🤳=selfie 💪=muscle 🦾=mechanical_arm 🦿=mechanical_leg 🦵=leg 🦶=foot 👂=ear 🦻=ear_with_hearing_aid 👃=nose 🧠=brain
+    🫀=anatomical_heart 🫁=lungs 🦷=tooth 🦴=bone 👀=eyes 👁️=eye 👅=tongue 👄=lips 🫦=biting_lip 👶=baby 🧒=child 👦=boy 👧=girl
+    🧑=adult 👱=person_with_blond_hair 👨=man 🧔=bearded_person 🧔‍♂️=man_with_beard 🧔‍♀️=woman_with_beard
+    👨‍🦰=red_haired_man 👨‍🦱=curly_haired_man 👨‍🦳=white_haired_man 👨‍🦲=bald_man 👩=woman 👩‍🦰=red_haired_woman
+    🧑‍🦰=red_haired_person 👩‍🦱=curly_haired_woman 🧑‍🦱=curly_haired_person 👩‍🦳=white_haired_woman
+    🧑‍🦳=white_haired_person 👩‍🦲=bald_woman 🧑‍🦲=bald_person 👱‍♀️=blond-haired-woman 👱‍♂️=blond-haired-man
+    🧓=older_adult 👴=older_man 👵=older_woman 🙍=person_frowning 🙍‍♂️=man-frowning 🙍‍♀️=woman-frowning
+    🙎=person_with_pouting_face 🙎‍♂️=man-pouting 🙎‍♀️=woman-pouting 🙅=no_good 🙅‍♂️=man-gesturing-no
+    🙅‍♀️=woman-gesturing-no 🙆=ok_woman 🙆‍♂️=man-gesturing-ok 🙆‍♀️=woman-gesturing-ok 💁=information_desk_person
+    💁‍♂️=man-tipping-hand 💁‍♀️=woman-tipping-hand 🙋=raising_hand 🙋‍♂️=man-raising-hand 🙋‍♀️=woman-raising-hand
+    🧏=deaf_person 🧏‍♂️=deaf_man 🧏‍♀️=deaf_woman 🙇=bow 🙇‍♂️=man-bowing 🙇‍♀️=woman-bowing 🤦=face_palm
+    🤦‍♂️=man-facepalming 🤦‍♀️=woman-facepalming 🤷=shrug 🤷‍♂️=man-shrugging 🤷‍♀️=woman-shrugging 🧑‍⚕️=health_worker
+    👨‍⚕️=male-doctor 👩‍⚕️=female-doctor 🧑‍🎓=student 👨‍🎓=male-student 👩‍🎓=female-student 🧑‍🏫=teacher 👨‍🏫=male-teacher
+    👩‍🏫=female-teacher 🧑‍⚖️=judge 👨‍⚖️=male-judge 👩‍⚖️=female-judge 🧑‍🌾=farmer 👨‍🌾=male-farmer 👩‍🌾=female-farmer
+    🧑‍🍳=cook 👨‍🍳=male-cook 👩‍🍳=female-cook 🧑‍🔧=mechanic 👨‍🔧=male-mechanic 👩‍🔧=female-mechanic 🧑‍🏭=factory_worker
+    👨‍🏭=male-factory-worker 👩‍🏭=female-factory-worker 🧑‍💼=office_worker 👨‍💼=male-office-worker
+    👩‍💼=female-office-worker 🧑‍🔬=scientist 👨‍🔬=male-scientist 👩‍🔬=female-scientist 🧑‍💻=technologist
+    👨‍💻=male-technologist 👩‍💻=female-technologist 🧑‍🎤=singer 👨‍🎤=male-singer 👩‍🎤=female-singer 🧑‍🎨=artist
+    👨‍🎨=male-artist 👩‍🎨=female-artist 🧑‍✈️=pilot 👨‍✈️=male-pilot 👩‍✈️=female-pilot 🧑‍🚀=astronaut 👨‍🚀=male-astronaut
+    👩‍🚀=female-astronaut 🧑‍🚒=firefighter 👨‍🚒=male-firefighter 👩‍🚒=female-firefighter 👮=cop 👮‍♂️=male-police-officer
+    👮‍♀️=female-police-officer 🕵️=sleuth_or_spy 🕵️‍♂️=male-detective 🕵️‍♀️=female-detective 💂=guardsman
+    💂‍♂️=male-guard 💂‍♀️=female-guard 🥷=ninja 👷=construction_worker 👷‍♂️=male-construction-worker
+    👷‍♀️=female-construction-worker 🫅=person_with_crown 🤴=prince 👸=princess 👳=man_with_turban 👳‍♂️=man-wearing-turban
+    👳‍♀️=woman-wearing-turban 👲=man_with_gua_pi_mao 🧕=person_with_headscarf 🤵=person_in_tuxedo 🤵‍♂️=man_in_tuxedo
+    🤵‍♀️=woman_in_tuxedo 👰=bride_with_veil 👰‍♂️=man_with_veil 👰‍♀️=woman_with_veil 🤰=pregnant_woman 🫃=pregnant_man
+    🫄=pregnant_person 🤱=breast-feeding 👩‍🍼=woman_feeding_baby 👨‍🍼=man_feeding_baby 🧑‍🍼=person_feeding_baby 👼=angel
+    🎅=santa 🤶=mrs_claus,mother_christmas 🧑‍🎄=mx_claus 🦸=superhero 🦸‍♂️=male_superhero 🦸‍♀️=female_superhero
+    🦹=supervillain 🦹‍♂️=male_supervillain 🦹‍♀️=female_supervillain 🧙=mage 🧙‍♂️=male_mage 🧙‍♀️=female_mage 🧚=fairy
+    🧚‍♂️=male_fairy 🧚‍♀️=female_fairy 🧛=vampire 🧛‍♂️=male_vampire 🧛‍♀️=female_vampire 🧜=merperson 🧜‍♂️=merman
+    🧜‍♀️=mermaid 🧝=elf 🧝‍♂️=male_elf 🧝‍♀️=female_elf 🧞=genie 🧞‍♂️=male_genie 🧞‍♀️=female_genie 🧟=zombie
+    🧟‍♂️=male_zombie 🧟‍♀️=female_zombie 🧌=troll 💆=massage 💆‍♂️=man-getting-massage 💆‍♀️=woman-getting-massage
+    💇=haircut 💇‍♂️=man-getting-haircut 💇‍♀️=woman-getting-haircut 🚶=walking 🚶‍♂️=man-walking 🚶‍♀️=woman-walking
+    🚶‍➡️=person_walking_facing_right 🚶‍♀️‍➡️=woman_walking_facing_right 🚶‍♂️‍➡️=man_walking_facing_right
+    🧍=standing_person 🧍‍♂️=man_standing 🧍‍♀️=woman_standing 🧎=kneeling_person 🧎‍♂️=man_kneeling 🧎‍♀️=woman_kneeling
+    🧎‍➡️=person_kneeling_facing_right 🧎‍♀️‍➡️=woman_kneeling_facing_right 🧎‍♂️‍➡️=man_kneeling_facing_right
+    🧑‍🦯=person_with_probing_cane 🧑‍🦯‍➡️=person_with_white_cane_facing_right 👨‍🦯=man_with_probing_cane
+    👨‍🦯‍➡️=man_with_white_cane_facing_right 👩‍🦯=woman_with_probing_cane 👩‍🦯‍➡️=woman_with_white_cane_facing_right
+    🧑‍🦼=person_in_motorized_wheelchair 🧑‍🦼‍➡️=person_in_motorized_wheelchair_facing_right
+    👨‍🦼=man_in_motorized_wheelchair 👨‍🦼‍➡️=man_in_motorized_wheelchair_facing_right 👩‍🦼=woman_in_motorized_wheelchair
+    👩‍🦼‍➡️=woman_in_motorized_wheelchair_facing_right 🧑‍🦽=person_in_manual_wheelchair
+    🧑‍🦽‍➡️=person_in_manual_wheelchair_facing_right 👨‍🦽=man_in_manual_wheelchair
+    👨‍🦽‍➡️=man_in_manual_wheelchair_facing_right 👩‍🦽=woman_in_manual_wheelchair
+    👩‍🦽‍➡️=woman_in_manual_wheelchair_facing_right 🏃=runner,running 🏃‍♂️=man-running 🏃‍♀️=woman-running
+    🏃‍➡️=person_running_facing_right 🏃‍♀️‍➡️=woman_running_facing_right 🏃‍♂️‍➡️=man_running_facing_right 💃=dancer
+    🕺=man_dancing 🕴️=man_in_business_suit_levitating 👯=dancers
+    👯‍♂️=men-with-bunny-ears-partying,man-with-bunny-ears-partying
+    👯‍♀️=women-with-bunny-ears-partying,woman-with-bunny-ears-partying 🧖=person_in_steamy_room
+    🧖‍♂️=man_in_steamy_room 🧖‍♀️=woman_in_steamy_room 🧗=person_climbing 🧗‍♂️=man_climbing 🧗‍♀️=woman_climbing
+    🤺=fencer 🏇=horse_racing ⛷️=skier 🏂=snowboarder 🏌️=golfer 🏌️‍♂️=man-golfing 🏌️‍♀️=woman-golfing 🏄=surfer
+    🏄‍♂️=man-surfing 🏄‍♀️=woman-surfing 🚣=rowboat 🚣‍♂️=man-rowing-boat 🚣‍♀️=woman-rowing-boat 🏊=swimmer
+    🏊‍♂️=man-swimming 🏊‍♀️=woman-swimming ⛹️=person_with_ball ⛹️‍♂️=man-bouncing-ball ⛹️‍♀️=woman-bouncing-ball
+    🏋️=weight_lifter 🏋️‍♂️=man-lifting-weights 🏋️‍♀️=woman-lifting-weights 🚴=bicyclist 🚴‍♂️=man-biking
+    🚴‍♀️=woman-biking 🚵=mountain_bicyclist 🚵‍♂️=man-mountain-biking 🚵‍♀️=woman-mountain-biking
+    🤸=person_doing_cartwheel 🤸‍♂️=man-cartwheeling 🤸‍♀️=woman-cartwheeling 🤼=wrestlers 🤼‍♂️=man-wrestling
+    🤼‍♀️=woman-wrestling 🤽=water_polo 🤽‍♂️=man-playing-water-polo 🤽‍♀️=woman-playing-water-polo 🤾=handball
+    🤾‍♂️=man-playing-handball 🤾‍♀️=woman-playing-handball 🤹=juggling 🤹‍♂️=man-juggling 🤹‍♀️=woman-juggling
+    🧘=person_in_lotus_position 🧘‍♂️=man_in_lotus_position 🧘‍♀️=woman_in_lotus_position 🛀=bath
+    🛌=sleeping_accommodation 🧑‍🤝‍🧑=people_holding_hands 👭=two_women_holding_hands,women_holding_hands
+    👫=man_and_woman_holding_hands,woman_and_man_holding_hands,couple 👬=two_men_holding_hands,men_holding_hands
+    💏=couplekiss 👩‍❤️‍💋‍👨=woman-kiss-man 👨‍❤️‍💋‍👨=man-kiss-man 👩‍❤️‍💋‍👩=woman-kiss-woman 💑=couple_with_heart
+    👩‍❤️‍👨=woman-heart-man 👨‍❤️‍👨=man-heart-man 👩‍❤️‍👩=woman-heart-woman 👨‍👩‍👦=man-woman-boy 👨‍👩‍👧=man-woman-girl
+    👨‍👩‍👧‍👦=man-woman-girl-boy 👨‍👩‍👦‍👦=man-woman-boy-boy 👨‍👩‍👧‍👧=man-woman-girl-girl 👨‍👨‍👦=man-man-boy
+    👨‍👨‍👧=man-man-girl 👨‍👨‍👧‍👦=man-man-girl-boy 👨‍👨‍👦‍👦=man-man-boy-boy 👨‍👨‍👧‍👧=man-man-girl-girl
+    👩‍👩‍👦=woman-woman-boy 👩‍👩‍👧=woman-woman-girl 👩‍👩‍👧‍👦=woman-woman-girl-boy 👩‍👩‍👦‍👦=woman-woman-boy-boy
+    👩‍👩‍👧‍👧=woman-woman-girl-girl 👨‍👦=man-boy 👨‍👦‍👦=man-boy-boy 👨‍👧=man-girl 👨‍👧‍👦=man-girl-boy 👨‍👧‍👧=man-girl-girl
+    👩‍👦=woman-boy 👩‍👦‍👦=woman-boy-boy 👩‍👧=woman-girl 👩‍👧‍👦=woman-girl-boy 👩‍👧‍👧=woman-girl-girl
+    🗣️=speaking_head_in_silhouette 👤=bust_in_silhouette 👥=busts_in_silhouette 🫂=people_hugging 👪=family
+    🧑‍🧑‍🧒=family_adult_adult_child 🧑‍🧑‍🧒‍🧒=family_adult_adult_child_child 🧑‍🧒=family_adult_child
+    🧑‍🧒‍🧒=family_adult_child_child 👣=footprints 🫆=fingerprint 🏻=skin-tone-2 🏼=skin-tone-3 🏽=skin-tone-4 🏾=skin-tone-5
+    🏿=skin-tone-6 🐵=monkey_face 🐒=monkey 🦍=gorilla 🦧=orangutan 🐶=dog 🐕=dog2 🦮=guide_dog 🐕‍🦺=service_dog 🐩=poodle
+    🐺=wolf 🦊=fox_face 🦝=raccoon 🐱=cat 🐈=cat2 🐈‍⬛=black_cat 🦁=lion_face 🐯=tiger 🐅=tiger2 🐆=leopard 🐴=horse 🫎=moose
+    🫏=donkey 🐎=racehorse 🦄=unicorn_face 🦓=zebra_face 🦌=deer 🦬=bison 🐮=cow 🐂=ox 🐃=water_buffalo 🐄=cow2 🐷=pig 🐖=pig2
+    🐗=boar 🐽=pig_nose 🐏=ram 🐑=sheep 🐐=goat 🐪=dromedary_camel 🐫=camel 🦙=llama 🦒=giraffe_face 🐘=elephant 🦣=mammoth
+    🦏=rhinoceros 🦛=hippopotamus 🐭=mouse 🐁=mouse2 🐀=rat 🐹=hamster 🐰=rabbit 🐇=rabbit2 🐿️=chipmunk 🦫=beaver 🦔=hedgehog
+    🦇=bat 🐻=bear 🐻‍❄️=polar_bear 🐨=koala 🐼=panda_face 🦥=sloth 🦦=otter 🦨=skunk 🦘=kangaroo 🦡=badger 🐾=feet,paw_prints
+    🦃=turkey 🐔=chicken 🐓=rooster 🐣=hatching_chick 🐤=baby_chick 🐥=hatched_chick 🐦=bird 🐧=penguin 🕊️=dove_of_peace
+    🦅=eagle 🦆=duck 🦢=swan 🦉=owl 🦤=dodo 🪶=feather 🦩=flamingo 🦚=peacock 🦜=parrot 🪽=wing 🐦‍⬛=black_bird 🪿=goose
+    🐦‍🔥=phoenix 🐸=frog 🐊=crocodile 🐢=turtle 🦎=lizard 🐍=snake 🐲=dragon_face 🐉=dragon 🦕=sauropod 🦖=t-rex 🐳=whale
+    🐋=whale2 🐬=dolphin,flipper 🦭=seal 🐟=fish 🐠=tropical_fish 🐡=blowfish 🦈=shark 🐙=octopus 🐚=shell 🪸=coral 🪼=jellyfish
+    🦀=crab 🦞=lobster 🦐=shrimp 🦑=squid 🦪=oyster 🐌=snail 🦋=butterfly 🐛=bug 🐜=ant 🐝=bee,honeybee 🪲=beetle
+    🐞=ladybug,lady_beetle 🦗=cricket 🪳=cockroach 🕷️=spider 🕸️=spider_web 🦂=scorpion 🦟=mosquito 🪰=fly 🪱=worm 🦠=microbe
+    💐=bouquet 🌸=cherry_blossom 💮=white_flower 🪷=lotus 🏵️=rosette 🌹=rose 🥀=wilted_flower 🌺=hibiscus 🌻=sunflower
+    🌼=blossom 🌷=tulip 🪻=hyacinth 🌱=seedling 🪴=potted_plant 🌲=evergreen_tree 🌳=deciduous_tree 🌴=palm_tree 🌵=cactus
+    🌾=ear_of_rice 🌿=herb ☘️=shamrock 🍀=four_leaf_clover 🍁=maple_leaf 🍂=fallen_leaf 🍃=leaves 🪹=empty_nest
+    🪺=nest_with_eggs 🍄=mushroom 🪾=leafless_tree 🍇=grapes 🍈=melon 🍉=watermelon 🍊=tangerine 🍋=lemon 🍋‍🟩=lime 🍌=banana
+    🍍=pineapple 🥭=mango 🍎=apple 🍏=green_apple 🍐=pear 🍑=peach 🍒=cherries 🍓=strawberry 🫐=blueberries 🥝=kiwifruit
+    🍅=tomato 🫒=olive 🥥=coconut 🥑=avocado 🍆=eggplant 🥔=potato 🥕=carrot 🌽=corn 🌶️=hot_pepper 🫑=bell_pepper 🥒=cucumber
+    🥬=leafy_green 🥦=broccoli 🧄=garlic 🧅=onion 🥜=peanuts 🫘=beans 🌰=chestnut 🫚=ginger_root 🫛=pea_pod 🍄‍🟫=brown_mushroom
+    🫜=root_vegetable 🍞=bread 🥐=croissant 🥖=baguette_bread 🫓=flatbread 🥨=pretzel 🥯=bagel 🥞=pancakes 🧇=waffle
+    🧀=cheese_wedge 🍖=meat_on_bone 🍗=poultry_leg 🥩=cut_of_meat 🥓=bacon 🍔=hamburger 🍟=fries 🍕=pizza 🌭=hotdog 🥪=sandwich
+    🌮=taco 🌯=burrito 🫔=tamale 🥙=stuffed_flatbread 🧆=falafel 🥚=egg 🍳=fried_egg,cooking 🥘=shallow_pan_of_food 🍲=stew
+    🫕=fondue 🥣=bowl_with_spoon 🥗=green_salad 🍿=popcorn 🧈=butter 🧂=salt 🥫=canned_food 🍱=bento 🍘=rice_cracker
+    🍙=rice_ball 🍚=rice 🍛=curry 🍜=ramen 🍝=spaghetti 🍠=sweet_potato 🍢=oden 🍣=sushi 🍤=fried_shrimp 🍥=fish_cake
+    🥮=moon_cake 🍡=dango 🥟=dumpling 🥠=fortune_cookie 🥡=takeout_box 🍦=icecream 🍧=shaved_ice 🍨=ice_cream 🍩=doughnut
+    🍪=cookie 🎂=birthday 🍰=cake 🧁=cupcake 🥧=pie 🍫=chocolate_bar 🍬=candy 🍭=lollipop 🍮=custard 🍯=honey_pot 🍼=baby_bottle
+    🥛=glass_of_milk ☕=coffee 🫖=teapot 🍵=tea 🍶=sake 🍾=champagne 🍷=wine_glass 🍸=cocktail 🍹=tropical_drink 🍺=beer
+    🍻=beers 🥂=clinking_glasses 🥃=tumbler_glass 🫗=pouring_liquid 🥤=cup_with_straw 🧋=bubble_tea 🧃=beverage_box
+    🧉=mate_drink 🧊=ice_cube 🥢=chopsticks 🍽️=knife_fork_plate 🍴=fork_and_knife 🥄=spoon 🔪=hocho,knife 🫙=jar 🏺=amphora
+    🌍=earth_africa 🌎=earth_americas 🌏=earth_asia 🌐=globe_with_meridians 🗺️=world_map 🗾=japan 🧭=compass
+    🏔️=snow_capped_mountain ⛰️=mountain 🌋=volcano 🗻=mount_fuji 🏕️=camping 🏖️=beach_with_umbrella 🏜️=desert
+    🏝️=desert_island 🏞️=national_park 🏟️=stadium 🏛️=classical_building 🏗️=building_construction 🧱=bricks 🪨=rock
+    🪵=wood 🛖=hut 🏘️=house_buildings 🏚️=derelict_house_building 🏠=house 🏡=house_with_garden 🏢=office 🏣=post_office
+    🏤=european_post_office 🏥=hospital 🏦=bank 🏨=hotel 🏩=love_hotel 🏪=convenience_store 🏫=school 🏬=department_store
+    🏭=factory 🏯=japanese_castle 🏰=european_castle 💒=wedding 🗼=tokyo_tower 🗽=statue_of_liberty ⛪=church 🕌=mosque
+    🛕=hindu_temple 🕍=synagogue ⛩️=shinto_shrine 🕋=kaaba ⛲=fountain ⛺=tent 🌁=foggy 🌃=night_with_stars 🏙️=cityscape
+    🌄=sunrise_over_mountains 🌅=sunrise 🌆=city_sunset 🌇=city_sunrise 🌉=bridge_at_night ♨️=hotsprings 🎠=carousel_horse
+    🛝=playground_slide 🎡=ferris_wheel 🎢=roller_coaster 💈=barber 🎪=circus_tent 🚂=steam_locomotive 🚃=railway_car
+    🚄=bullettrain_side 🚅=bullettrain_front 🚆=train2 🚇=metro 🚈=light_rail 🚉=station 🚊=tram 🚝=monorail
+    🚞=mountain_railway 🚋=train 🚌=bus 🚍=oncoming_bus 🚎=trolleybus 🚐=minibus 🚑=ambulance 🚒=fire_engine 🚓=police_car
+    🚔=oncoming_police_car 🚕=taxi 🚖=oncoming_taxi 🚗=car,red_car 🚘=oncoming_automobile 🚙=blue_car 🛻=pickup_truck
+    🚚=truck 🚛=articulated_lorry 🚜=tractor 🏎️=racing_car 🏍️=racing_motorcycle 🛵=motor_scooter 🦽=manual_wheelchair
+    🦼=motorized_wheelchair 🛺=auto_rickshaw 🚲=bike 🛴=scooter 🛹=skateboard 🛼=roller_skate 🚏=busstop 🛣️=motorway
+    🛤️=railway_track 🛢️=oil_drum ⛽=fuelpump 🛞=wheel 🚨=rotating_light 🚥=traffic_light 🚦=vertical_traffic_light
+    🛑=octagonal_sign 🚧=construction ⚓=anchor 🛟=ring_buoy ⛵=boat,sailboat 🛶=canoe 🚤=speedboat 🛳️=passenger_ship
+    ⛴️=ferry 🛥️=motor_boat 🚢=ship ✈️=airplane 🛩️=small_airplane 🛫=airplane_departure 🛬=airplane_arriving 🪂=parachute
+    💺=seat 🚁=helicopter 🚟=suspension_railway 🚠=mountain_cableway 🚡=aerial_tramway 🛰️=satellite 🚀=rocket
+    🛸=flying_saucer 🛎️=bellhop_bell 🧳=luggage ⌛=hourglass ⏳=hourglass_flowing_sand ⌚=watch ⏰=alarm_clock ⏱️=stopwatch
+    ⏲️=timer_clock 🕰️=mantelpiece_clock 🕛=clock12 🕧=clock1230 🕐=clock1 🕜=clock130 🕑=clock2 🕝=clock230 🕒=clock3
+    🕞=clock330 🕓=clock4 🕟=clock430 🕔=clock5 🕠=clock530 🕕=clock6 🕡=clock630 🕖=clock7 🕢=clock730 🕗=clock8 🕣=clock830
+    🕘=clock9 🕤=clock930 🕙=clock10 🕥=clock1030 🕚=clock11 🕦=clock1130 🌑=new_moon 🌒=waxing_crescent_moon
+    🌓=first_quarter_moon 🌔=moon,waxing_gibbous_moon 🌕=full_moon 🌖=waning_gibbous_moon 🌗=last_quarter_moon
+    🌘=waning_crescent_moon 🌙=crescent_moon 🌚=new_moon_with_face 🌛=first_quarter_moon_with_face
+    🌜=last_quarter_moon_with_face 🌡️=thermometer ☀️=sunny 🌝=full_moon_with_face 🌞=sun_with_face 🪐=ringed_planet
+    ⭐=star 🌟=star2 🌠=stars 🌌=milky_way ☁️=cloud ⛅=partly_sunny ⛈️=thunder_cloud_and_rain
+    🌤️=mostly_sunny,sun_small_cloud 🌥️=barely_sunny,sun_behind_cloud 🌦️=partly_sunny_rain,sun_behind_rain_cloud
+    🌧️=rain_cloud 🌨️=snow_cloud 🌩️=lightning,lightning_cloud 🌪️=tornado,tornado_cloud 🌫️=fog 🌬️=wind_blowing_face
+    🌀=cyclone 🌈=rainbow 🌂=closed_umbrella ☂️=umbrella ☔=umbrella_with_rain_drops ⛱️=umbrella_on_ground ⚡=zap
+    ❄️=snowflake ☃️=snowman ⛄=snowman_without_snow ☄️=comet 🔥=fire 💧=droplet 🌊=ocean 🎃=jack_o_lantern
+    🎄=christmas_tree 🎆=fireworks 🎇=sparkler 🧨=firecracker ✨=sparkles 🎈=balloon 🎉=tada 🎊=confetti_ball 🎋=tanabata_tree
+    🎍=bamboo 🎎=dolls 🎏=flags 🎐=wind_chime 🎑=rice_scene 🧧=red_envelope 🎀=ribbon 🎁=gift 🎗️=reminder_ribbon
+    🎟️=admission_tickets 🎫=ticket 🎖️=medal 🏆=trophy 🏅=sports_medal 🥇=first_place_medal 🥈=second_place_medal
+    🥉=third_place_medal ⚽=soccer ⚾=baseball 🥎=softball 🏀=basketball 🏐=volleyball 🏈=football 🏉=rugby_football 🎾=tennis
+    🥏=flying_disc 🎳=bowling 🏏=cricket_bat_and_ball 🏑=field_hockey_stick_and_ball 🏒=ice_hockey_stick_and_puck
+    🥍=lacrosse 🏓=table_tennis_paddle_and_ball 🏸=badminton_racquet_and_shuttlecock 🥊=boxing_glove
+    🥋=martial_arts_uniform 🥅=goal_net ⛳=golf ⛸️=ice_skate 🎣=fishing_pole_and_fish 🤿=diving_mask
+    🎽=running_shirt_with_sash 🎿=ski 🛷=sled 🥌=curling_stone 🎯=dart 🪀=yo-yo 🪁=kite 🔫=gun 🎱=8ball 🔮=crystal_ball
+    🪄=magic_wand 🎮=video_game 🕹️=joystick 🎰=slot_machine 🎲=game_die 🧩=jigsaw 🧸=teddy_bear 🪅=pinata 🪩=mirror_ball
+    🪆=nesting_dolls ♠️=spades ♥️=hearts ♦️=diamonds ♣️=clubs ♟️=chess_pawn 🃏=black_joker 🀄=mahjong
+    🎴=flower_playing_cards 🎭=performing_arts 🖼️=frame_with_picture 🎨=art 🧵=thread 🪡=sewing_needle 🧶=yarn 🪢=knot
+    👓=eyeglasses 🕶️=dark_sunglasses 🥽=goggles 🥼=lab_coat 🦺=safety_vest 👔=necktie 👕=shirt,tshirt 👖=jeans 🧣=scarf
+    🧤=gloves 🧥=coat 🧦=socks 👗=dress 👘=kimono 🥻=sari 🩱=one-piece_swimsuit 🩲=briefs 🩳=shorts 👙=bikini 👚=womans_clothes
+    🪭=folding_hand_fan 👛=purse 👜=handbag 👝=pouch 🛍️=shopping_bags 🎒=school_satchel 🩴=thong_sandal 👞=mans_shoe,shoe
+    👟=athletic_shoe 🥾=hiking_boot 🥿=womans_flat_shoe 👠=high_heel 👡=sandal 🩰=ballet_shoes 👢=boot 🪮=hair_pick 👑=crown
+    👒=womans_hat 🎩=tophat 🎓=mortar_board 🧢=billed_cap 🪖=military_helmet ⛑️=helmet_with_white_cross 📿=prayer_beads
+    💄=lipstick 💍=ring 💎=gem 🔇=mute 🔈=speaker 🔉=sound 🔊=loud_sound 📢=loudspeaker 📣=mega 📯=postal_horn 🔔=bell 🔕=no_bell
+    🎼=musical_score 🎵=musical_note 🎶=notes 🎙️=studio_microphone 🎚️=level_slider 🎛️=control_knobs 🎤=microphone
+    🎧=headphones 📻=radio 🎷=saxophone 🪗=accordion 🎸=guitar 🎹=musical_keyboard 🎺=trumpet 🎻=violin 🪕=banjo
+    🥁=drum_with_drumsticks 🪘=long_drum 🪇=maracas 🪈=flute 🪉=harp 📱=iphone 📲=calling ☎️=phone,telephone
+    📞=telephone_receiver 📟=pager 📠=fax 🔋=battery 🪫=low_battery 🔌=electric_plug 💻=computer 🖥️=desktop_computer
+    🖨️=printer ⌨️=keyboard 🖱️=three_button_mouse 🖲️=trackball 💽=minidisc 💾=floppy_disk 💿=cd 📀=dvd 🧮=abacus
+    🎥=movie_camera 🎞️=film_frames 📽️=film_projector 🎬=clapper 📺=tv 📷=camera 📸=camera_with_flash 📹=video_camera 📼=vhs
+    🔍=mag 🔎=mag_right 🕯️=candle 💡=bulb 🔦=flashlight 🏮=izakaya_lantern,lantern 🪔=diya_lamp
+    📔=notebook_with_decorative_cover 📕=closed_book 📖=book,open_book 📗=green_book 📘=blue_book 📙=orange_book 📚=books
+    📓=notebook 📒=ledger 📃=page_with_curl 📜=scroll 📄=page_facing_up 📰=newspaper 🗞️=rolled_up_newspaper 📑=bookmark_tabs
+    🔖=bookmark 🏷️=label 💰=moneybag 🪙=coin 💴=yen 💵=dollar 💶=euro 💷=pound 💸=money_with_wings 💳=credit_card 🧾=receipt
+    💹=chart ✉️=email,envelope 📧=e-mail 📨=incoming_envelope 📩=envelope_with_arrow 📤=outbox_tray 📥=inbox_tray 📦=package
+    📫=mailbox 📪=mailbox_closed 📬=mailbox_with_mail 📭=mailbox_with_no_mail 📮=postbox 🗳️=ballot_box_with_ballot
+    ✏️=pencil2 ✒️=black_nib 🖋️=lower_left_fountain_pen 🖊️=lower_left_ballpoint_pen 🖌️=lower_left_paintbrush
+    🖍️=lower_left_crayon 📝=memo,pencil 💼=briefcase 📁=file_folder 📂=open_file_folder 🗂️=card_index_dividers 📅=date
+    📆=calendar 🗒️=spiral_note_pad 🗓️=spiral_calendar_pad 📇=card_index 📈=chart_with_upwards_trend
+    📉=chart_with_downwards_trend 📊=bar_chart 📋=clipboard 📌=pushpin 📍=round_pushpin 📎=paperclip 🖇️=linked_paperclips
+    📏=straight_ruler 📐=triangular_ruler ✂️=scissors 🗃️=card_file_box 🗄️=file_cabinet 🗑️=wastebasket 🔒=lock 🔓=unlock
+    🔏=lock_with_ink_pen 🔐=closed_lock_with_key 🔑=key 🗝️=old_key 🔨=hammer 🪓=axe ⛏️=pick ⚒️=hammer_and_pick
+    🛠️=hammer_and_wrench 🗡️=dagger_knife ⚔️=crossed_swords 💣=bomb 🪃=boomerang 🏹=bow_and_arrow 🛡️=shield
+    🪚=carpentry_saw 🔧=wrench 🪛=screwdriver 🔩=nut_and_bolt ⚙️=gear 🗜️=compression ⚖️=scales 🦯=probing_cane 🔗=link
+    ⛓️‍💥=broken_chain ⛓️=chains 🪝=hook 🧰=toolbox 🧲=magnet 🪜=ladder 🪏=shovel ⚗️=alembic 🧪=test_tube 🧫=petri_dish 🧬=dna
+    🔬=microscope 🔭=telescope 📡=satellite_antenna 💉=syringe 🩸=drop_of_blood 💊=pill 🩹=adhesive_bandage 🩼=crutch
+    🩺=stethoscope 🩻=x-ray 🚪=door 🛗=elevator 🪞=mirror 🪟=window 🛏️=bed 🛋️=couch_and_lamp 🪑=chair 🚽=toilet 🪠=plunger
+    🚿=shower 🛁=bathtub 🪤=mouse_trap 🪒=razor 🧴=lotion_bottle 🧷=safety_pin 🧹=broom 🧺=basket 🧻=roll_of_paper 🪣=bucket
+    🧼=soap 🫧=bubbles 🪥=toothbrush 🧽=sponge 🧯=fire_extinguisher 🛒=shopping_trolley 🚬=smoking ⚰️=coffin 🪦=headstone
+    ⚱️=funeral_urn 🧿=nazar_amulet 🪬=hamsa 🗿=moyai 🪧=placard 🪪=identification_card 🏧=atm 🚮=put_litter_in_its_place
+    🚰=potable_water ♿=wheelchair 🚹=mens 🚺=womens 🚻=restroom 🚼=baby_symbol 🚾=wc 🛂=passport_control 🛃=customs
+    🛄=baggage_claim 🛅=left_luggage ⚠️=warning 🚸=children_crossing ⛔=no_entry 🚫=no_entry_sign 🚳=no_bicycles
+    🚭=no_smoking 🚯=do_not_litter 🚱=non-potable_water 🚷=no_pedestrians 📵=no_mobile_phones 🔞=underage
+    ☢️=radioactive_sign ☣️=biohazard_sign ⬆️=arrow_up ↗️=arrow_upper_right ➡️=arrow_right ↘️=arrow_lower_right
+    ⬇️=arrow_down ↙️=arrow_lower_left ⬅️=arrow_left ↖️=arrow_upper_left ↕️=arrow_up_down ↔️=left_right_arrow
+    ↩️=leftwards_arrow_with_hook ↪️=arrow_right_hook ⤴️=arrow_heading_up ⤵️=arrow_heading_down 🔃=arrows_clockwise
+    🔄=arrows_counterclockwise 🔙=back 🔚=end 🔛=on 🔜=soon 🔝=top 🛐=place_of_worship ⚛️=atom_symbol 🕉️=om_symbol
+    ✡️=star_of_david ☸️=wheel_of_dharma ☯️=yin_yang ✝️=latin_cross ☦️=orthodox_cross ☪️=star_and_crescent
+    ☮️=peace_symbol 🕎=menorah_with_nine_branches 🔯=six_pointed_star 🪯=khanda ♈=aries ♉=taurus ♊=gemini ♋=cancer ♌=leo
+    ♍=virgo ♎=libra ♏=scorpius ♐=sagittarius ♑=capricorn ♒=aquarius ♓=pisces ⛎=ophiuchus 🔀=twisted_rightwards_arrows
+    🔁=repeat 🔂=repeat_one ▶️=arrow_forward ⏩=fast_forward ⏭️=black_right_pointing_double_triangle_with_vertical_bar
+    ⏯️=black_right_pointing_triangle_with_double_vertical_bar ◀️=arrow_backward ⏪=rewind
+    ⏮️=black_left_pointing_double_triangle_with_vertical_bar 🔼=arrow_up_small ⏫=arrow_double_up 🔽=arrow_down_small
+    ⏬=arrow_double_down ⏸️=double_vertical_bar ⏹️=black_square_for_stop ⏺️=black_circle_for_record ⏏️=eject 🎦=cinema
+    🔅=low_brightness 🔆=high_brightness 📶=signal_strength 🛜=wireless 📳=vibration_mode 📴=mobile_phone_off
+    ♀️=female_sign ♂️=male_sign ⚧️=transgender_symbol ✖️=heavy_multiplication_x ➕=heavy_plus_sign ➖=heavy_minus_sign
+    ➗=heavy_division_sign 🟰=heavy_equals_sign ♾️=infinity ‼️=bangbang ⁉️=interrobang ❓=question ❔=grey_question
+    ❕=grey_exclamation ❗=exclamation,heavy_exclamation_mark 〰️=wavy_dash 💱=currency_exchange 💲=heavy_dollar_sign
+    ⚕️=medical_symbol,staff_of_aesculapius ♻️=recycle ⚜️=fleur_de_lis 🔱=trident 📛=name_badge 🔰=beginner ⭕=o
+    ✅=white_check_mark ☑️=ballot_box_with_check ✔️=heavy_check_mark ❌=x ❎=negative_squared_cross_mark ➰=curly_loop
+    ➿=loop 〽️=part_alternation_mark ✳️=eight_spoked_asterisk ✴️=eight_pointed_black_star ❇️=sparkle ©️=copyright
+    ®️=registered ™️=tm 🫟=splatter #️⃣=hash *️⃣=keycap_star 0️⃣=zero 1️⃣=one 2️⃣=two 3️⃣=three 4️⃣=four 5️⃣=five
+    6️⃣=six 7️⃣=seven 8️⃣=eight 9️⃣=nine 🔟=keycap_ten 🔠=capital_abcd 🔡=abcd 🔢=1234 🔣=symbols 🔤=abc 🅰️=a 🆎=ab 🅱️=b
+    🆑=cl 🆒=cool 🆓=free ℹ️=information_source 🆔=id Ⓜ️=m 🆕=new 🆖=ng 🅾️=o2 🆗=ok 🅿️=parking 🆘=sos 🆙=up 🆚=vs 🈁=koko 🈂️=sa
+    🈷️=u6708 🈶=u6709 🈯=u6307 🉐=ideograph_advantage 🈹=u5272 🈚=u7121 🈲=u7981 🉑=accept 🈸=u7533 🈴=u5408 🈳=u7a7a
+    ㊗️=congratulations ㊙️=secret 🈺=u55b6 🈵=u6e80 🔴=red_circle 🟠=large_orange_circle 🟡=large_yellow_circle
+    🟢=large_green_circle 🔵=large_blue_circle 🟣=large_purple_circle 🟤=large_brown_circle ⚫=black_circle ⚪=white_circle
+    🟥=large_red_square 🟧=large_orange_square 🟨=large_yellow_square 🟩=large_green_square 🟦=large_blue_square
+    🟪=large_purple_square 🟫=large_brown_square ⬛=black_large_square ⬜=white_large_square ◼️=black_medium_square
+    ◻️=white_medium_square ◾=black_medium_small_square ◽=white_medium_small_square ▪️=black_small_square
+    ▫️=white_small_square 🔶=large_orange_diamond 🔷=large_blue_diamond 🔸=small_orange_diamond 🔹=small_blue_diamond
+    🔺=small_red_triangle 🔻=small_red_triangle_down 💠=diamond_shape_with_a_dot_inside 🔘=radio_button
+    🔳=white_square_button 🔲=black_square_button 🏁=checkered_flag 🚩=triangular_flag_on_post 🎌=crossed_flags
+    🏴=waving_black_flag 🏳️=waving_white_flag 🏳️‍🌈=rainbow-flag 🏳️‍⚧️=transgender_flag 🏴‍☠️=pirate_flag 🇦🇨=flag-ac
+    🇦🇩=flag-ad 🇦🇪=flag-ae 🇦🇫=flag-af 🇦🇬=flag-ag 🇦🇮=flag-ai 🇦🇱=flag-al 🇦🇲=flag-am 🇦🇴=flag-ao 🇦🇶=flag-aq 🇦🇷=flag-ar
+    🇦🇸=flag-as 🇦🇹=flag-at 🇦🇺=flag-au 🇦🇼=flag-aw 🇦🇽=flag-ax 🇦🇿=flag-az 🇧🇦=flag-ba 🇧🇧=flag-bb 🇧🇩=flag-bd 🇧🇪=flag-be
+    🇧🇫=flag-bf 🇧🇬=flag-bg 🇧🇭=flag-bh 🇧🇮=flag-bi 🇧🇯=flag-bj 🇧🇱=flag-bl 🇧🇲=flag-bm 🇧🇳=flag-bn 🇧🇴=flag-bo 🇧🇶=flag-bq
+    🇧🇷=flag-br 🇧🇸=flag-bs 🇧🇹=flag-bt 🇧🇻=flag-bv 🇧🇼=flag-bw 🇧🇾=flag-by 🇧🇿=flag-bz 🇨🇦=flag-ca 🇨🇨=flag-cc 🇨🇩=flag-cd
+    🇨🇫=flag-cf 🇨🇬=flag-cg 🇨🇭=flag-ch 🇨🇮=flag-ci 🇨🇰=flag-ck 🇨🇱=flag-cl 🇨🇲=flag-cm 🇨🇳=cn,flag-cn 🇨🇴=flag-co 🇨🇵=flag-cp
+    🇨🇶=flag-sark 🇨🇷=flag-cr 🇨🇺=flag-cu 🇨🇻=flag-cv 🇨🇼=flag-cw 🇨🇽=flag-cx 🇨🇾=flag-cy 🇨🇿=flag-cz 🇩🇪=de,flag-de
+    🇩🇬=flag-dg 🇩🇯=flag-dj 🇩🇰=flag-dk 🇩🇲=flag-dm 🇩🇴=flag-do 🇩🇿=flag-dz 🇪🇦=flag-ea 🇪🇨=flag-ec 🇪🇪=flag-ee 🇪🇬=flag-eg
+    🇪🇭=flag-eh 🇪🇷=flag-er 🇪🇸=es,flag-es 🇪🇹=flag-et 🇪🇺=flag-eu 🇫🇮=flag-fi 🇫🇯=flag-fj 🇫🇰=flag-fk 🇫🇲=flag-fm 🇫🇴=flag-fo
+    🇫🇷=fr,flag-fr 🇬🇦=flag-ga 🇬🇧=gb,uk,flag-gb 🇬🇩=flag-gd 🇬🇪=flag-ge 🇬🇫=flag-gf 🇬🇬=flag-gg 🇬🇭=flag-gh 🇬🇮=flag-gi
+    🇬🇱=flag-gl 🇬🇲=flag-gm 🇬🇳=flag-gn 🇬🇵=flag-gp 🇬🇶=flag-gq 🇬🇷=flag-gr 🇬🇸=flag-gs 🇬🇹=flag-gt 🇬🇺=flag-gu 🇬🇼=flag-gw
+    🇬🇾=flag-gy 🇭🇰=flag-hk 🇭🇲=flag-hm 🇭🇳=flag-hn 🇭🇷=flag-hr 🇭🇹=flag-ht 🇭🇺=flag-hu 🇮🇨=flag-ic 🇮🇩=flag-id 🇮🇪=flag-ie
+    🇮🇱=flag-il 🇮🇲=flag-im 🇮🇳=flag-in 🇮🇴=flag-io 🇮🇶=flag-iq 🇮🇷=flag-ir 🇮🇸=flag-is 🇮🇹=it,flag-it 🇯🇪=flag-je 🇯🇲=flag-jm
+    🇯🇴=flag-jo 🇯🇵=jp,flag-jp 🇰🇪=flag-ke 🇰🇬=flag-kg 🇰🇭=flag-kh 🇰🇮=flag-ki 🇰🇲=flag-km 🇰🇳=flag-kn 🇰🇵=flag-kp
+    🇰🇷=kr,flag-kr 🇰🇼=flag-kw 🇰🇾=flag-ky 🇰🇿=flag-kz 🇱🇦=flag-la 🇱🇧=flag-lb 🇱🇨=flag-lc 🇱🇮=flag-li 🇱🇰=flag-lk 🇱🇷=flag-lr
+    🇱🇸=flag-ls 🇱🇹=flag-lt 🇱🇺=flag-lu 🇱🇻=flag-lv 🇱🇾=flag-ly 🇲🇦=flag-ma 🇲🇨=flag-mc 🇲🇩=flag-md 🇲🇪=flag-me 🇲🇫=flag-mf
+    🇲🇬=flag-mg 🇲🇭=flag-mh 🇲🇰=flag-mk 🇲🇱=flag-ml 🇲🇲=flag-mm 🇲🇳=flag-mn 🇲🇴=flag-mo 🇲🇵=flag-mp 🇲🇶=flag-mq 🇲🇷=flag-mr
+    🇲🇸=flag-ms 🇲🇹=flag-mt 🇲🇺=flag-mu 🇲🇻=flag-mv 🇲🇼=flag-mw 🇲🇽=flag-mx 🇲🇾=flag-my 🇲🇿=flag-mz 🇳🇦=flag-na 🇳🇨=flag-nc
+    🇳🇪=flag-ne 🇳🇫=flag-nf 🇳🇬=flag-ng 🇳🇮=flag-ni 🇳🇱=flag-nl 🇳🇴=flag-no 🇳🇵=flag-np 🇳🇷=flag-nr 🇳🇺=flag-nu 🇳🇿=flag-nz
+    🇴🇲=flag-om 🇵🇦=flag-pa 🇵🇪=flag-pe 🇵🇫=flag-pf 🇵🇬=flag-pg 🇵🇭=flag-ph 🇵🇰=flag-pk 🇵🇱=flag-pl 🇵🇲=flag-pm 🇵🇳=flag-pn
+    🇵🇷=flag-pr 🇵🇸=flag-ps 🇵🇹=flag-pt 🇵🇼=flag-pw 🇵🇾=flag-py 🇶🇦=flag-qa 🇷🇪=flag-re 🇷🇴=flag-ro 🇷🇸=flag-rs 🇷🇺=ru,flag-ru
+    🇷🇼=flag-rw 🇸🇦=flag-sa 🇸🇧=flag-sb 🇸🇨=flag-sc 🇸🇩=flag-sd 🇸🇪=flag-se 🇸🇬=flag-sg 🇸🇭=flag-sh 🇸🇮=flag-si 🇸🇯=flag-sj
+    🇸🇰=flag-sk 🇸🇱=flag-sl 🇸🇲=flag-sm 🇸🇳=flag-sn 🇸🇴=flag-so 🇸🇷=flag-sr 🇸🇸=flag-ss 🇸🇹=flag-st 🇸🇻=flag-sv 🇸🇽=flag-sx
+    🇸🇾=flag-sy 🇸🇿=flag-sz 🇹🇦=flag-ta 🇹🇨=flag-tc 🇹🇩=flag-td 🇹🇫=flag-tf 🇹🇬=flag-tg 🇹🇭=flag-th 🇹🇯=flag-tj 🇹🇰=flag-tk
+    🇹🇱=flag-tl 🇹🇲=flag-tm 🇹🇳=flag-tn 🇹🇴=flag-to 🇹🇷=flag-tr 🇹🇹=flag-tt 🇹🇻=flag-tv 🇹🇼=flag-tw 🇹🇿=flag-tz 🇺🇦=flag-ua
+    🇺🇬=flag-ug 🇺🇲=flag-um 🇺🇳=flag-un 🇺🇸=us,flag-us 🇺🇾=flag-uy 🇺🇿=flag-uz 🇻🇦=flag-va 🇻🇨=flag-vc 🇻🇪=flag-ve 🇻🇬=flag-vg
+    🇻🇮=flag-vi 🇻🇳=flag-vn 🇻🇺=flag-vu 🇼🇫=flag-wf 🇼🇸=flag-ws 🇽🇰=flag-xk 🇾🇪=flag-ye 🇾🇹=flag-yt 🇿🇦=flag-za 🇿🇲=flag-zm
+    🇿🇼=flag-zw 🏴󠁧󠁢󠁥󠁮󠁧󠁿=flag-england 🏴󠁧󠁢󠁳󠁣󠁴󠁿=flag-scotland 🏴󠁧󠁢󠁷󠁬󠁳󠁿=flag-wales
+    """
+}
+
+// MARK: - Stored session
+
+struct Session: Codable, Sendable {
+    var clientID: String
+    var accessToken: String
+    var refreshToken: String?
+    var expiresAt: Date?
+    var cacheID: String?  // survives token refreshes, changes on every sign-in
+}
+
+/// A token, and the cache that belongs to the same sign-in.
+struct Access: Sendable {
+    var token: String
+    var cacheKey: String
+
+    init(token: String, cacheID: String? = nil) {
+        self.token = token
+        let digest = SHA256.hash(data: Data((cacheID ?? token).utf8))
+        cacheKey = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    init(_ session: Session) { self.init(token: session.accessToken, cacheID: session.cacheID) }
+}
+
+/// One generic password in the login keychain holds the whole session.
+enum Keychain {
+    private static let service = "splack.slack-cli"
+    private static var item: [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: "session"]
+    }
+
+    static func load() throws -> Session? {
+        guard let data = try read() else { return nil }
+        guard let session = try? JSONDecoder().decode(Session.self, from: data) else {
+            throw SlackError.usage("saved Slack session is unreadable; run `slack logout`, then `slack login`")
+        }
+        return session
+    }
+
+    #if SLACK_TESTS
+    private static func read() throws -> Data? { TestHooks.keychain }
+    static func save(_ session: Session) throws { TestHooks.keychain = try JSONEncoder().encode(session) }
+    static func delete() throws { TestHooks.keychain = nil }
+    #else
+    private static func read() throws -> Data? {
+        var query = item
+        query[kSecReturnData] = true
+        query.merge(KeychainPolicy.readOptions(Array(CommandLine.arguments.dropFirst()))) { _, option in option }
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        return result as? Data ?? Data()
+    }
+
+    static func save(_ session: Session) throws {
+        let value: [CFString: Any] = [kSecValueData: try JSONEncoder().encode(session)]
+        var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
+        if status == errSecItemNotFound {
+            let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Slack session"]) { $1 }
+            status = SecItemAdd(new as CFDictionary, nil)
+        }
+        try check(status)
+    }
+
+    static func delete() throws {
+        let status = SecItemDelete(item as CFDictionary)
+        if status != errSecItemNotFound { try check(status) }
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status != errSecSuccess else { return }
+        try KeychainPolicy.checkApproval(status)
+        let reason = SecCopyErrorMessageString(status, nil) as String? ?? "code \(status)"
+        throw SlackError.usage("Keychain error: \(reason)")
+    }
+    #endif
+}
+
+/// Serializes session changes between processes. Close the descriptor to unlock.
+func lockSession() throws -> Int32 {
+    #if SLACK_TESTS
+    let path = TestHooks.lock
+    #else
+    let path = NSTemporaryDirectory() + "splack.slack-cli.lock"
+    #endif
+    let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard descriptor >= 0 else { throw SlackError.usage("cannot lock the Slack session") }
+    while flock(descriptor, LOCK_EX) != 0 {
+        guard errno == EINTR else {
+            close(descriptor)
+            throw SlackError.usage("cannot lock the Slack session")
+        }
+    }
+    return descriptor
+}
+
+func isUserToken(_ token: String) -> Bool {
+    (token.hasPrefix("xoxp-") || token.hasPrefix("xoxe.xoxp-")) && token.utf8.allSatisfy { (33...126).contains($0) }
+}
+
+func environmentValue(_ name: String) -> String? {
+    firstNonEmpty(ProcessInfo.processInfo.environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines))
+}
+
+/// SLACK_TOKEN wins; otherwise the saved session, refreshed when it is about to expire.
+func currentAccess() async throws -> Access {
+    if let token = environmentValue("SLACK_TOKEN") {
+        guard isUserToken(token) else { throw SlackError.usage("SLACK_TOKEN must be a Slack user token (xoxp-)") }
+        return Access(token: token)
+    }
+    if let session = try Keychain.load(), !needsRefresh(session) { return Access(session) }
+
+    // Refresh tokens are single use, so re-read under the lock: another process may have just refreshed.
+    let lock = try lockSession()
+    defer { close(lock) }
+    guard let session = try Keychain.load() else { throw SlackError.usage("not signed in; run `slack login`") }
+    guard needsRefresh(session), let refreshToken = session.refreshToken else { return Access(session) }
+    let reply: TokenReply = try await Client(token: nil).postForm("oauth.v2.access", [
+        "grant_type": "refresh_token", "refresh_token": refreshToken, "client_id": session.clientID,
+    ])
+    var refreshed = try reply.session(clientID: session.clientID)
+    refreshed.cacheID = session.cacheID
+    try Keychain.save(refreshed)
+    return Access(refreshed)
+}
+
+func needsRefresh(_ session: Session) -> Bool {
+    guard session.refreshToken != nil, let expiry = session.expiresAt else { return false }
+    return expiry.timeIntervalSinceNow < 300
+}
+
+// MARK: - OAuth
+
+/// Slack's PKCE flow for public desktop clients: no client secret, user scopes only.
+/// https://docs.slack.dev/authentication/using-pkce
+enum OAuth {
+    static let port: UInt16 = 47823
+    static let path = "/slack/callback"
+    static let redirect = "http://localhost:\(port)\(path)"
+    static let timeout: TimeInterval = 300
+    static let scopes = [
+        "channels:read", "groups:read", "im:read", "mpim:read",
+        "channels:history", "groups:history", "im:history", "mpim:history",
+        "users:read", "users.profile:read", "chat:write",
+        "emoji:read", "reactions:read", "reactions:write",
+        "search:read", "files:read", "files:write",
+    ]
+
+    /// Same content as manifest.json, so the app can be created from a link.
+    static let manifest = """
+        {"display_information":{"name":"Splack"},\
+        "oauth_config":{"redirect_urls":["\(redirect)"],\
+        "scopes":{"user":[\(scopes.map { "\"\($0)\"" }.joined(separator: ","))]},"pkce_enabled":true},\
+        "settings":{"org_deploy_enabled":false,"socket_mode_enabled":false,"token_rotation_enabled":false}}
+        """
+
+    static var createAppURL: URL? {
+        URL(string: "https://api.slack.com/apps?" + formEncode(["new_app": "1", "manifest_json": manifest]))
+    }
+
+    static func authorizeURL(clientID: String, state: String, verifier: String) -> URL? {
+        URL(string: "https://slack.com/oauth/v2/authorize?" + formEncode([
+            "client_id": clientID, "scope": "", "user_scope": scopes.joined(separator: ","),
+            "redirect_uri": redirect, "state": state,
+            "code_challenge": base64URL(Data(SHA256.hash(data: Data(verifier.utf8)))),
+            "code_challenge_method": "S256",
+        ]))
+    }
+
+    static func randomToken() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw SlackError.usage("cannot generate random data")
+        }
+        return base64URL(Data(bytes))
+    }
+
+    static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func isClientID(_ text: String) -> Bool {
+        text.wholeMatch(of: #/[0-9]{1,32}\.[0-9]{1,32}/#) != nil
+    }
+}
+
+struct TokenReply: Decodable {
+    struct Grant: Decodable {
+        var access_token: String?
+        var refresh_token: String?
+        var expires_in: Double?
+    }
+
+    var authed_user: Grant?
+    var access_token: String?
+    var refresh_token: String?
+    var expires_in: Double?
+
+    /// Sign-in nests the user token in `authed_user`; a refresh may return it at the top level.
+    func session(clientID: String) throws -> Session {
+        let top = Grant(access_token: access_token, refresh_token: refresh_token, expires_in: expires_in)
+        for case let grant? in [authed_user, top] {
+            guard let token = grant.access_token, isUserToken(token) else { continue }
+            return Session(
+                clientID: clientID, accessToken: token, refreshToken: firstNonEmpty(grant.refresh_token),
+                expiresAt: grant.expires_in.map { Date(timeIntervalSinceNow: $0) })
+        }
+        throw SlackError.usage("Slack did not return a user token")
+    }
+}
+
+func login(clientID given: String?) async throws {
+    let clientID: String
+    if let given {
+        clientID = given
+    } else if let value = environmentValue("SLACK_CLIENT_ID") {
+        guard OAuth.isClientID(value) else { throw SlackError.usage("SLACK_CLIENT_ID is not a Slack client ID") }
+        clientID = value
+    } else if let saved = try? Keychain.load() {
+        clientID = saved.clientID
+    } else if let config = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+              let id = try? String(contentsOf: config.appendingPathComponent("Splack/slack-client-id"), encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              OAuth.isClientID(id) {
+        clientID = id
+    } else {
+        clientID = try await askForClientID()
+    }
+
+    let state = try OAuth.randomToken()
+    let verifier = try OAuth.randomToken()
+    let server = try CallbackServer()
+    guard let url = OAuth.authorizeURL(clientID: clientID, state: state, verifier: verifier) else {
+        throw SlackError.usage("invalid Slack sign-in URL")
+    }
+    if environmentValue("SPLACK_MANUAL_OAUTH") == "1" {
+        server.startURL = url
+    } else if !(await openInBrowser(url)) {
+        throw SlackError.usage("cannot open the browser")
+    }
+    let code = try server.waitForCode(state: state)
+
+    let reply: TokenReply = try await Client(token: nil).postForm("oauth.v2.access", [
+        "client_id": clientID, "code": code, "code_verifier": verifier, "redirect_uri": OAuth.redirect,
+    ])
+    var session = try reply.session(clientID: clientID)
+    session.cacheID = try OAuth.randomToken()
+    let lock = try lockSession()
+    defer { close(lock) }
+    try Keychain.save(session)
+    Cache.removeAll()
+}
+
+/// Always forgets the local session, even when Slack cannot be reached.
+func logout() async throws {
+    let lock = try lockSession()
+    defer { close(lock) }
+    let session = try? Keychain.load()
+    try Keychain.delete()
+    Cache.removeAll()
+    guard let session else { return }
+    do {
+        let _: Ignored = try await Client(token: session.accessToken).postForm("auth.revoke", [:])
+    } catch let error as SlackError where error.isSignedOut {
+        return
+    } catch {
+        throw SlackError.usage("signed out on this Mac, but Slack may not have revoked access: \(describe(error))")
+    }
+}
+
+// MARK: - Native UI
+
+@MainActor
+func openInBrowser(_ url: URL) -> Bool {
+    #if SLACK_TESTS
+    return TestHooks.open(url)
+    #else
+    NSWorkspace.shared.open(url)
+    #endif
+}
+
+/// Opens Slack's page for creating the app, filled in from the manifest. Signs nobody in.
+func setup() async throws {
+    guard let url = OAuth.createAppURL, await openInBrowser(url) else {
+        throw SlackError.usage("cannot open the browser")
+    }
+}
+
+@MainActor
+func askForClientID() throws -> String {
+    guard CGSessionCopyCurrentDictionary() != nil else {
+        throw SlackError.usage("set SLACK_CLIENT_ID to sign in without a desktop session")
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.mainMenu = editMenu()
+    let (alert, field) = clientIDAlert()
+    while true {
+        app.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if OAuth.isClientID(text) {
+                alert.window.orderOut(nil)
+                return text
+            }
+            alert.informativeText = "That isn’t a Client ID. It looks like 1234567890.1234567890, "
+                + "under Basic Information > App Credentials."
+        case .alertSecondButtonReturn:
+            if let url = OAuth.createAppURL { _ = openInBrowser(url) }
+        default:
+            throw SlackError.usage("sign-in cancelled")
+        }
+    }
+}
+
+@MainActor
+func clientIDAlert() -> (NSAlert, NSTextField) {
+    let alert = NSAlert()
+    alert.messageText = "Connect to Slack"
+    alert.informativeText = "Choose Create App to set up a Slack app in your workspace. "
+        + "Then paste its Client ID from Basic Information > App Credentials."
+    alert.addButton(withTitle: "Continue")
+    alert.addButton(withTitle: "Create App")
+    alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 230, height: 24))
+    field.placeholderString = "Client ID"
+    field.setAccessibilityLabel("Client ID")
+    alert.accessoryView = field
+    alert.window.initialFirstResponder = field
+    alert.window.level = .floating
+    return (alert, field)
+}
+
+/// Command-V only works in the text field when a menu item provides it.
+@MainActor
+func editMenu() -> NSMenu {
+    let edit = NSMenu(title: "Edit")
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let main = NSMenu()
+    main.addItem(NSMenuItem())  // the first item is the application menu
+    let holder = NSMenuItem()
+    holder.submenu = edit
+    main.addItem(holder)
+    return main
+}
+
+// MARK: - Loopback callback
+
+/// Listens on localhost only, for one OAuth redirect.
+final class CallbackServer {
+    var startURL: URL?
+    private struct Connection {
+        var descriptor: Int32
+        var request = Data()
+        var deadline = Date(timeIntervalSinceNow: 10)
+    }
+
+    private var listeners: [Int32] = []
+    private var connections: [Connection] = []
+
+    init() throws {
+        // Browsers may resolve localhost to either address.
+        var v4 = sockaddr_in()
+        v4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        v4.sin_family = sa_family_t(AF_INET)
+        v4.sin_port = OAuth.port.bigEndian
+        v4.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        var v6 = sockaddr_in6()
+        v6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        v6.sin6_family = sa_family_t(AF_INET6)
+        v6.sin6_port = OAuth.port.bigEndian
+        v6.sin6_addr = in6addr_loopback
+        try listen(AF_INET, &v4)
+        try listen(AF_INET6, &v6)
+        guard !listeners.isEmpty else { throw SlackError.usage("cannot listen on localhost:\(OAuth.port)") }
+    }
+
+    deinit {
+        for descriptor in listeners + connections.map(\.descriptor) { close(descriptor) }
+    }
+
+    /// An address in use is fatal; an unavailable address family is not.
+    private func listen<Address>(_ family: Int32, _ address: inout Address) throws {
+        let descriptor = socket(family, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return }
+        configure(descriptor)
+        var yes: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, socklen_t(MemoryLayout<Address>.size))
+            }
+        }
+        if bound == 0, Darwin.listen(descriptor, 16) == 0 {
+            listeners.append(descriptor)
+            return
+        }
+        let inUse = errno == EADDRINUSE
+        close(descriptor)
+        if inUse {
+            throw SlackError.usage("localhost:\(OAuth.port) is in use; another sign-in may be open")
+        }
+    }
+
+    private func configure(_ descriptor: Int32) {
+        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
+        var yes: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    /// Serves connections side by side, because browsers open idle ones speculatively.
+    func waitForCode(state: String) throws -> String {
+        let deadline = Date(timeIntervalSinceNow: OAuth.timeout)
+        while deadline.timeIntervalSinceNow > 0 {
+            var polls = (listeners + connections.map(\.descriptor)).map {
+                pollfd(fd: $0, events: Int16(POLLIN), revents: 0)
+            }
+            guard poll(&polls, nfds_t(polls.count), 500) >= 0 || errno == EINTR else {
+                throw SlackError.usage("cannot receive the Slack callback")
+            }
+            let ready = Set(polls.filter { $0.revents != 0 }.map(\.fd))
+
+            var open: [Connection] = []
+            var result: Result<String, SlackError>?
+            for var connection in connections {
+                guard ready.contains(connection.descriptor) else {
+                    if connection.deadline.timeIntervalSinceNow > 0 { open.append(connection) }
+                    else { close(connection.descriptor) }
+                    continue
+                }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                let count = read(connection.descriptor, &buffer, buffer.count)
+                if count > 0 { connection.request.append(contentsOf: buffer[..<count]) }
+                if count > 0, let end = connection.request.range(of: Data("\r\n\r\n".utf8)) {
+                    let answer = respond(to: connection.request[..<end.lowerBound], on: connection.descriptor, state: state)
+                    if result == nil { result = answer }
+                    close(connection.descriptor)
+                } else if count > 0 && connection.request.count < 16_384 || count < 0 && errno == EAGAIN {
+                    open.append(connection)
+                } else {
+                    close(connection.descriptor)
+                }
+            }
+            connections = open
+            if let result { return try result.get() }
+
+            for listener in listeners where ready.contains(listener) {
+                let descriptor = accept(listener, nil, nil)
+                guard descriptor >= 0 else { continue }
+                guard connections.count < 16 else { close(descriptor); continue }
+                configure(descriptor)
+                connections.append(Connection(descriptor: descriptor))
+            }
+        }
+        throw SlackError.usage("sign-in timed out; run `slack login` to try again")
+    }
+
+    /// Returns nil for anything that is not our redirect, so stray requests cannot end the sign-in.
+    private func respond(to request: Data, on descriptor: Int32, state: String) -> Result<String, SlackError>? {
+        let line = String(decoding: request.prefix { $0 != 0x0D }, as: UTF8.self).split(separator: " ")
+        if line.count == 3, line[0] == "GET", line[1] == "/start", let url = startURL,
+           String(decoding: request, as: UTF8.self).lowercased().components(separatedBy: "\r\n")
+            .contains("host: localhost:\(OAuth.port)") {
+            let response = "HTTP/1.1 302 Found\r\nLocation: \(url.absoluteString)\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let bytes = Array(response.utf8)
+            _ = write(descriptor, bytes, bytes.count)
+            return nil
+        }
+        guard line.count == 3, line[0] == "GET", line[1].hasPrefix("/"),
+              let url = URLComponents(string: "http://localhost" + line[1]), url.path == OAuth.path else {
+            reply(on: descriptor, status: "404 Not Found", text: "Not found.")
+            return nil
+        }
+        func value(_ name: String) -> String? { firstNonEmpty(url.queryItems?.first { $0.name == name }?.value) }
+        guard value("state") == state else {
+            reply(on: descriptor, status: "400 Bad Request", text: "This sign-in link is not valid. Start again from Splack.")
+            return nil
+        }
+        if let code = value("code") {
+            reply(on: descriptor, status: "200 OK", text: "Slack approved the request. You can close this tab.")
+            return .success(code)
+        }
+        reply(on: descriptor, status: "200 OK", text: "Slack sign-in was not completed. You can close this tab.")
+        let denied = value("error") == "access_denied"
+        return .failure(.usage(denied ? "sign-in cancelled in Slack" : "Slack did not approve the sign-in"))
+    }
+
+    private func reply(on descriptor: Int32, status: String, text: String) {
+        let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Splack</title><p>\(text)</p></html>"
+        let response = """
+            HTTP/1.1 \(status)\r
+            Content-Type: text/html; charset=utf-8\r
+            Content-Length: \(html.utf8.count)\r
+            Content-Security-Policy: default-src 'none'\r
+            Referrer-Policy: no-referrer\r
+            Cache-Control: no-store\r
+            Connection: close\r
+            \r
+            \(html)
+            """
+        let bytes = Array(response.utf8)
+        _ = write(descriptor, bytes, bytes.count)
+    }
+}
+
+// MARK: - Entry point
+
+/// Uppercase ASCII letters and digits only, so an ID is always safe inside a URL.
+func isSlackID(_ id: String, kinds: String) -> Bool {
+    guard let kind = id.first, kinds.contains(kind), (2...64).contains(id.utf8.count) else { return false }
+    return id.utf8.allSatisfy { (65...90).contains($0) || (48...57).contains($0) }
+}
+
+/// Message timestamps are IDs, such as 1712345678.123456. Never treat them as numbers.
+func isTimestamp(_ text: String) -> Bool {
+    let parts = text.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
+    return parts.count == 2 && (1...16).contains(parts[0].count) && parts[1].count == 6
+        && parts.allSatisfy { $0.allSatisfy { (48...57).contains($0) } }
+}
+
+#if SLACK_TESTS
+/// Stands in for everything outside the process. slack_tests.swift sets these before running anything.
+enum TestHooks {
+    nonisolated(unsafe) static var protocols: [AnyClass] = []
+    nonisolated(unsafe) static var keychain: Data?
+    nonisolated(unsafe) static var open: (URL) -> Bool = { _ in false }
+    static let cache = FileManager.default.temporaryDirectory
+        .appendingPathComponent("slack-tests-\(UUID().uuidString)", isDirectory: true)
+    static let lock = cache.path + ".lock"
+}
+#endif
+
+/// Compares whole seconds, then microseconds, because a Double cannot hold every timestamp exactly.
+func isEarlier(_ left: String, _ right: String) -> Bool {
+    func parts(_ ts: String) -> (UInt64, UInt64) {
+        let numbers = ts.split(separator: ".").map { UInt64($0) ?? 0 }
+        return (numbers.first ?? 0, numbers.count > 1 ? numbers[1] : 0)
+    }
+    return parts(left) < parts(right)
+}
+
+func later(_ ts: String, by seconds: UInt64) -> String {
+    let parts = ts.split(separator: ".")
+    return "\((UInt64(parts[0]) ?? 0) + seconds).\(parts[1])"
+}
+
+enum Command {
+    case setup
+    case login(String?)
+    case logout
+    case list
+    case emoji
+    case history(String, HistoryRange)
+    case replies(String, thread: String)
+    case send(String, mentions: [String])
+    case reply(String, thread: String, mentions: [String])
+    case edit(String, ts: String)
+    case delete(String, ts: String)
+    case react(String, ts: String, name: String, add: Bool)
+    case huddle(String, browserOnly: Bool)
+
+    private static let usage = """
+        usage: slack setup | login [CLIENT_ID] | logout | list | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
+        send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
+        """
+
+    init(_ arguments: [String]) throws {
+        switch (arguments.first, arguments.count) {
+        case ("setup", 1): self = .setup
+        case ("login", 1): self = .login(nil)
+        case ("login", 2):
+            guard OAuth.isClientID(arguments[1]) else {
+                throw SlackError.usage("CLIENT_ID must look like 1234567890.1234567890")
+            }
+            self = .login(arguments[1])
+        case ("logout", 1): self = .logout
+        case ("list", 1): self = .list
+        case ("emoji", 1): self = .emoji
+        case ("history", 2), ("history", 3):
+            self = .history(try Self.channel(arguments[1]), try Self.range(arguments.dropFirst(2).first))
+        case ("replies", 3): self = .replies(try Self.channel(arguments[1]), thread: try Self.timestamp(arguments[2]))
+        case ("send", 2), ("send", 3):
+            self = .send(try Self.channel(arguments[1]), mentions: try Self.mentions(arguments.dropFirst(2).first))
+        case ("reply", 3), ("reply", 4):
+            self = .reply(
+                try Self.channel(arguments[1]), thread: try Self.timestamp(arguments[2]),
+                mentions: try Self.mentions(arguments.dropFirst(3).first))
+        case ("edit", 3): self = .edit(try Self.channel(arguments[1]), ts: try Self.timestamp(arguments[2]))
+        case ("delete", 3): self = .delete(try Self.channel(arguments[1]), ts: try Self.timestamp(arguments[2]))
+        case ("react", 4), ("unreact", 4):
+            guard let name = reactionName(arguments[3]) else {
+                throw SlackError.usage("EMOJI must be an emoji or a Slack name such as thumbsup")
+            }
+            self = .react(
+                try Self.channel(arguments[1]), ts: try Self.timestamp(arguments[2]), name: name,
+                add: arguments[0] == "react")
+        case ("huddle", 2), ("web-huddle", 2):
+            self = .huddle(try Self.channel(arguments[1]), browserOnly: arguments[0] == "web-huddle")
+        default: throw SlackError.usage(Self.usage)
+        }
+    }
+
+    private static func range(_ argument: String?) throws -> HistoryRange {
+        guard let argument else { return .latest }
+        let parts = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        switch (parts[0], parts.count) {
+        case ("--before", 2): return .before(try timestamp(parts[1]))
+        case ("--around", 2): return .around(try timestamp(parts[1]))
+        default: throw SlackError.usage(Self.usage)
+        }
+    }
+
+    /// An empty list means nobody, so a caller can always pass the option.
+    private static func mentions(_ argument: String?) throws -> [String] {
+        guard let argument else { return [] }
+        let option = "--mentions="
+        guard argument.hasPrefix(option) else { throw SlackError.usage(Self.usage) }
+        guard argument != option else { return [] }
+        var ids: [String] = []
+        for id in argument.dropFirst(option.count).split(separator: ",", omittingEmptySubsequences: false).map(String.init) {
+            guard isSlackID(id, kinds: "UW"), id != "USLACKBOT" else {
+                throw SlackError.usage("--mentions takes user IDs such as U0123456789, separated by commas")
+            }
+            if !ids.contains(id) { ids.append(id) }
+        }
+        guard ids.count <= Limit.mentions else {
+            throw SlackError.usage("a message can mention at most \(Limit.mentions) people")
+        }
+        return ids
+    }
+
+    private static func timestamp(_ text: String) throws -> String {
+        guard isTimestamp(text) else {
+            throw SlackError.usage("message ID must be a `ts` or `thread` value from `slack history`")
+        }
+        return text
+    }
+
+    private static func channel(_ id: String) throws -> String {
+        guard isSlackID(id, kinds: "CDG") else {
+            throw SlackError.usage("ROOM must be a conversation ID from `slack list`")
+        }
+        return id
+    }
+}
+
+func run(_ arguments: [String]) async -> Output {
+    do {
+        let restore = try KeychainPolicy.begin(arguments)
+        defer { KeychainPolicy.end(restore) }
+        if arguments == ["unlock"] {
+            guard try Keychain.load() != nil else { throw SlackError.usage("not signed in; run `slack login`") }
+            return Output()
+        }
+        if let result = try await slackFeature(arguments) { return result }
+        let command = try Command(arguments)
+        switch command {
+        case .setup:
+            try await setup()
+            return Output()
+        case .login(let clientID):
+            try await login(clientID: clientID)
+            return Output()
+        case .logout:
+            try await logout()
+            return Output()
+        default:
+            return try await runSignedIn(command)
+        }
+    } catch is KeychainPolicy.ApprovalRequired {
+        return Output(error: "Slack needs Keychain access. Open Settings → Accounts to reconnect.", needsApproval: true)
+    } catch {
+        return Output(error: describe(error))
+    }
+}
+
+func runSignedIn(_ command: Command) async throws -> Output {
+    // Reject bad input before touching the Keychain or the network.
+    var text = ""
+    switch command {
+    case .send(_, let mentions), .reply(_, _, let mentions): text = try readMessage(mentions: mentions)
+    case .edit: text = try readMessage(limit: Limit.editCharacters)
+    default: break
+    }
+    let access = try await currentAccess()
+    let client = Client(token: access.token)
+    var cache: Cache { Cache(key: access.cacheKey) }
+
+    switch command {
+    case .setup, .login, .logout:
+        return Output()  // handled by run
+    case .list:
+        return await list(client: client, cache: cache)
+    case .emoji:
+        return await listEmoji(client: client, cache: cache)
+    case .history(let channel, let range):
+        return await history(channel: channel, range: range, client: client, cache: cache)
+    case .replies(let channel, let thread):
+        return await replies(channel: channel, thread: thread, client: client, cache: cache)
+    case .send(let channel, _):
+        return await send(channel: channel, text: text, client: client)
+    case .reply(let channel, let thread, _):
+        return await send(channel: channel, thread: thread, text: text, client: client)
+    case .edit(let channel, let ts):
+        return await edit(channel: channel, ts: ts, text: text, client: client)
+    case .delete(let channel, let ts):
+        return await delete(channel: channel, ts: ts, client: client)
+    case .react(let channel, let ts, let name, let add):
+        return await react(channel: channel, ts: ts, name: name, add: add, client: client)
+    case .huddle(let channel, let browserOnly):
+        try await openHuddle(channel: channel, client: client, cache: cache, browserOnly: browserOnly)
+        return Output()
+    }
+}
+
+let output = await run(Array(CommandLine.arguments.dropFirst()))
+let encoder = JSONEncoder()
+encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+var line = try encoder.encode(output)
+line.append(0x0A)
+try? FileHandle.standardOutput.write(contentsOf: line)
+exit(output.error.isEmpty ? 0 : 1)

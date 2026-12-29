@@ -1,0 +1,86 @@
+namespace splack
+
+/// Only the open conversation can grow beyond the most recent page.
+priv const HISTORY_LIMIT: u64 = 200
+
+priv fn timeline_has_older(s: State, id: str) -> bool {
+    if !s.live || s.host != "slack" || !(s.more.lookup(id) ?? false) { return false }
+    let .Some(posts) = s.history.get_view(id) else { return false }
+    !posts.is_empty() && !posts[0].ts.is_empty() && posts.len() < HISTORY_LIMIT
+}
+
+priv fn request_earlier(mut s: State) {
+    let id = current(s)
+    if !timeline_has_older(s, id) || !s.pending.is_empty() || waiting(s, "earlier", id) || waiting(s, "around", id) { return }
+    let .Some(posts) = s.history.get_view(id) else { return }
+    s.before = posts[0].ts.clone()
+    s.pending = "earlier"
+}
+
+priv fn leave_context(mut s: State) {
+    let id = current(s)
+    s.work.retain { r => r.verb != "earlier" && r.verb != "around" }
+    if !s.context.is_empty() {
+        let _ = s.history.shift_remove(id)
+        s.context = ""
+    } else if s.history.get_view(id) is .Some(posts) && posts.len() > 40 {
+        let end = posts.len()
+        let latest = posts.slice(end - 40, end)
+        s.history.insert(id.clone(), move latest)
+        s.more.insert(id, true)
+    }
+    s.before = ""
+}
+
+/// A newer authoritative page replaces everything from its first message. Keep
+/// earlier pages only when the two overlap, so there is never a silent gap.
+priv fn history_page(mut s: State, id: str, move posts: Vec<Post>, more: bool) {
+    let older: Vec<Post> = []
+    let has_more = more
+    if !posts.is_empty() && !posts[0].ts.is_empty() && s.context.is_empty() && s.history.get_view(id) is .Some(old) && old.len() > 40 {
+        if old.find_index(|p| p.ts == posts[0].ts) is .Some(i) && i > 0 {
+            let keep = std.num.min(i, HISTORY_LIMIT - std.num.min(posts.len(), HISTORY_LIMIT))
+            older = old.slice(i - keep, i)
+            has_more = keep < i || (s.more.lookup(id) ?? false)
+        }
+    }
+    if older.is_empty() { cache_room(mut s, id, move posts) }
+    else {
+        for post in posts { older.push(post.clone()) }
+        cache_room(mut s, id, move older)
+    }
+    s.more.insert(id.clone(), has_more)
+}
+
+priv fn history_context(mut s: State, r: Request, move reply: Reply) {
+    if current(s) != r.id { return }
+    if r.verb == "earlier" {
+        let .Some(posts) = s.history.get_view(r.id) else { return }
+        if posts.is_empty() || r.argument != "--before=${posts[0].ts}" { return }
+        if !reply.error.is_empty() && reply.messages.is_empty() { s.error = move reply.error; return }
+        let start = reply.messages.len() - std.num.min(reply.messages.len(), HISTORY_LIMIT - std.num.min(HISTORY_LIMIT, posts.len()))
+        let before: Vec<Post> = []
+        for i in start..reply.messages.len() {
+            let item = reply.messages[i]
+            if !item.ts.is_empty() && posts.find_index(|post| post.ts == item.ts).is_none() { before.push(item.clone()) }
+        }
+        let more = !before.is_empty() && reply.hasMore
+        for p in posts { before.push(p.clone()) }
+        cache_room(mut s, r.id, move before)
+        s.more.insert(r.id.clone(), more)
+    } else {
+        if s.found is .None || s.context.is_empty() || r.argument != "--around=${s.context}" { return }
+        let .Some(at) = reply.messages.find_index(|post| post.ts == s.context) else {
+            s.error = if reply.error.is_empty() { "This message is no longer in the conversation." } else { move reply.error }
+            return
+        }
+        cache_room(mut s, r.id, move reply.messages)
+        s.more.insert(r.id.clone(), reply.hasMore)
+        timeline_update(mut s, .Show(at))
+        s.found = .None
+    }
+    s.error = move reply.error
+    thread_sync(mut s)
+    search_sync(mut s)
+    capture_request(mut s)
+}

@@ -1,0 +1,263 @@
+namespace splack
+
+/// A small PNG the local helper wrote. `key` is `user:ID` or `emoji:NAME`. An empty `path`
+/// removes the picture. The helper must use a new path when a picture changes.
+@derive(std.Json)
+priv struct Art { key: str, path: str }
+
+priv struct ArtImage { id: ui.ImageId, path: str, w: f32, h: f32 }
+
+@derive(Copy, Eq)
+priv enum ArtShape { Circle, Rounded }
+
+/// Uploaded pictures, least recently mentioned first. Changes wait in `queue` and `stale` until
+/// `art_sync`, the only place that reads files or calls the window host.
+priv struct ArtCache {
+    shape: ArtShape = .Circle
+    images: Map<str, ArtImage> = Map.new()
+    queue: Vec<Art> = []
+    stale: Vec<ui.ImageId> = []
+    requested: Map<str, u64> = Map.new()
+    scan: bool = false
+    next_scan: u64 = 0
+}
+
+priv const ART_MAX: u64 = 128
+priv const ART_SIDE: u32 = 96
+/// A 96 by 96 RGBA picture is 36 KB before compression.
+priv const ART_BYTES: u64 = 65536
+
+/// Accepts the helper's pictures. Anything past `ART_MAX` in one turn is ignored.
+priv fn art_queue(mut c: ArtCache, move items: Vec<Art>) {
+    for item in items {
+        if c.queue.len() >= ART_MAX { return }
+        if !item.key.starts_with("user:") && !item.key.starts_with("emoji:") { continue }
+        if !item.path.is_empty() && !item.path.starts_with("/") { continue }
+        c.queue.push(Art { key: item.key.clone(), path: item.path.clone() })
+    }
+}
+
+/// Forgets every picture. The next `art_sync` frees their textures.
+priv fn art_clear(mut c: ArtCache) {
+    c.queue = []
+    c.requested.clear()
+    c.scan = false
+    c.next_scan = 0
+    for key in c.images.keys_view() {
+        if c.images.get_view(key) is .Some(image) { c.stale.push(image.id) }
+    }
+    c.images = Map.new()
+}
+
+/// Frees dropped textures and uploads queued pictures. `host` is `Window.host_handle()`.
+///
+/// `Window.run_with` holds the window for its whole run, so this calls the host service that
+/// `Window.upload_image` wraps. That skips the window's tracking of pictures that are fading
+/// out: do not put `fade_exit` on anything that shows one.
+priv fn art_sync(mut c: ArtCache, host: u64) needs { ui.WindowHost, std.sys.Fs } {
+    if host == 0 { return }
+    for id in c.stale { let _ = ui.WindowHost.release_image(host, id.raw.to_u64()) }
+    c.stale.clear()
+    if c.queue.is_empty() { return }
+    // Decode in small batches so a whole grid never blocks a frame.
+    let items = if c.queue.len() <= 8 { std.mem.take(mut c.queue) } else {
+        let first = c.queue.slice(0, 8)
+        c.queue = c.queue.slice(8, c.queue.len())
+        move first
+    }
+    for item in items {
+        let old = c.images.shift_remove(item.key)
+        if item.path.is_empty() {
+            if old is .Some(image) { let _ = ui.WindowHost.release_image(host, image.id.raw.to_u64()) }
+            continue
+        }
+        let same = if old is .Some(image) { image.path == item.path } else { false }
+        let next: Option<ArtImage> = if same { .None } else { art_upload(host, item, if old is .Some(image) { image.id } else { ui.ImageId.none() }, c.shape) }
+        if next is .None { next = move old }
+        if move next is .Some(image) {
+            let _ = c.requested.remove(item.key)
+            if c.images.len() >= ART_MAX {
+                let oldest = c.images.keys_view()[0].clone()
+                if c.images.shift_remove(oldest) is .Some(gone) { let _ = ui.WindowHost.release_image(host, gone.id.raw.to_u64()) }
+            }
+            c.images.insert(item.key.clone(), move image)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ArtBatch { emoji: Vec<str> = [], users: Vec<str> = [] }
+
+/// Missing pictures are a normal response (e.g. a user with no profile photo).
+/// Back off before trying those IDs again, and forget them on account switches.
+priv fn art_need(c: ArtCache, mut batch: ArtBatch, user: bool, name: str, now: u64) {
+    if name.is_empty() || name.len() > 200 || batch.users.len() + batch.emoji.len() >= 64 { return }
+    let key = if user { "user:$name" } else { "emoji:$name" }
+    if c.images.contains(key) || (c.requested.lookup(key) ?? 0) > now { return }
+    if user {
+        if !batch.users.contains(name) { batch.users.push(name.clone()) }
+    } else if !batch.emoji.contains(name) { batch.emoji.push(name.clone()) }
+}
+
+priv fn art_post(c: ArtCache, mut batch: ArtBatch, post: Post, now: u64) {
+    art_need(c, mut batch, true, post.user, now)
+    for r in post.reactions {
+        if r.glyph.is_empty() && rich_locate(r.name).is_none() { art_need(c, mut batch, false, r.name, now) }
+    }
+    let text = post.text
+    let at: u64 = 0
+    while at < text.len() && batch.users.len() + batch.emoji.len() < 64 {
+        let start = text.find_from(":", at) ?? text.len()
+        if start == text.len() { break }
+        at = start + 1
+        let .Some(end) = rich_code_end(text, start, text.len()) else { continue }
+        let name = text[at..end - 1].clone()
+        if name.is_empty() || name.contains("::") || rich_locate(name).is_some() { continue }
+        let valid = for i in 0..name.len() {
+            let b = name.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '+' { break false }
+        } else { true }
+        if valid { art_need(c, mut batch, false, name, now); at = end }
+    }
+}
+
+priv fn art_visible(s: State, scene: ui.Scene<Msg>, now: u64) -> ArtBatch {
+    let batch = ArtBatch {}
+    let e = s.picker
+    if e.shown {
+        let start = (e.scroll / EMOJI_CELL).to_u64()
+        let end = std.num.min(e.lines.len(), start + (EMOJI_VIEW / EMOJI_CELL).to_u64() + 2)
+        for i in start..end {
+            let line = e.lines[i]
+            for j in line.first..line.first + line.count {
+                if e.hits[j] is .Custom(k) && e.custom[k].glyph.is_empty() { art_need(s.art, mut batch, false, e.custom[k].name, now) }
+            }
+        }
+        return move batch
+    }
+    let root = ui.key("window").child("root")
+    if s.threads.selected is .Some(i) {
+        let t = s.threads.items[i]
+        let column = root.child("thread").child("feed${thread_draft_key(t)}")
+        art_post(s.art, mut batch, t.root, now)
+        if scene.rect_of(column) is .Some(rect) {
+            for j in 0..t.replies.len() {
+                if scene.rect_of(column.index(j + 1)) is .Some(row) && row.y + row.h >= rect.y && row.y < rect.y + rect.h {
+                    art_post(s.art, mut batch, t.replies[j], now)
+                }
+            }
+        }
+    }
+    let feed = root.child("main").child("timeline").child("feed").child("rows")
+    if s.history.get_view(current(s)) is .Some(posts) {
+        for i in 0..posts.len() {
+            if scene.rect_of(feed.index(i)).is_some() { art_post(s.art, mut batch, posts[i], now) }
+        }
+    }
+    if scene.rect_of(nav_list_id()) is .Some(rect) {
+        let first = nav_at(s.nav, s.nav.offset)
+        let last = std.num.min(s.nav.rows.len(), first + (rect.h / NAV_ROW).to_u64() + 3)
+        for i in first..last {
+            if s.nav.rows[i] is .Room(j) && j < s.rooms.len() && s.rooms[j].dm { art_need(s.art, mut batch, true, s.rooms[j].user, now) }
+        }
+    }
+    move batch
+}
+
+priv fn art_scan(mut s: State, scene: ui.Scene<Msg>, now: u64) {
+    if !s.live || s.locked || s.host != "slack" || s.settings || setup_visible(s) || changing_account(s) {
+        s.art.scan = false
+        return
+    }
+    if !s.art.scan || s.art.next_scan > now || !s.art.queue.is_empty() || waiting(s, "art", "") || s.work.len() >= MAX_WORKERS { return }
+    s.art.scan = false
+    s.art.next_scan = now + 125_000_000
+    let batch = art_visible(s, scene, now)
+    if batch.users.is_empty() && batch.emoji.is_empty() { return }
+    if s.art.requested.len() > 448 { s.art.requested.clear() }
+    for user in batch.users { s.art.requested.insert("user:$user", now + 120_000_000_000) }
+    for code in batch.emoji { s.art.requested.insert("emoji:$code", now + 120_000_000_000) }
+    s.serial += 1
+    s.work.push(Request { verb: "art", helper: s.helper.clone(), body: std.json.encode(batch), id: "", background: true, serial: s.serial })
+}
+
+/// Uploads `item`, reusing the texture slot `id` if there is one. `.None` leaves that slot as it was.
+priv fn art_upload(host: u64, item: Art, id: ui.ImageId, shape: ArtShape) -> Option<ArtImage> needs { ui.WindowHost, std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(item.path, ART_BYTES) catch { std.sys.IoError { .. } => return .None }
+    let .Some(picture) = art_decode(bytes.view_of()) else { return .None }
+    if item.key.starts_with("user:") {
+        picture = art_square(move picture)
+        art_mask(mut picture, shape)
+    }
+    let raw = ui.WindowHost.image(host, id.raw.to_u64(), picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
+    if raw == 0 { return .None }
+    .Some(ArtImage { id: ui.ImageId { raw: raw.to_u32() }, path: item.path.clone(), w: picture.w.to_f32(), h: picture.h.to_f32() })
+}
+
+/// Decodes a PNG of at most `ART_SIDE` on each side. The size is checked before decoding.
+priv fn art_decode(bytes: [u8]) -> Option<image.Image> {
+    let caps = image.Caps { max_pixels: ART_SIDE.to_u64() * ART_SIDE.to_u64() }
+    let .Some(header) = image.probe(bytes, caps) else { return .None }
+    if header.format != .Png || header.w == 0 || header.h == 0 || header.w > ART_SIDE || header.h > ART_SIDE { return .None }
+    (try image.decode(bytes, caps)).ok()
+}
+
+/// The middle square of `picture`.
+priv fn art_square(move picture: image.Image) -> image.Image {
+    if picture.w == picture.h { return move picture }
+    let side = std.num.min(picture.w, picture.h)
+    let left = ((picture.w - side) / 2).to_u64()
+    let top = ((picture.h - side) / 2).to_u64()
+    let row = side.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(row * side.to_u64())
+    for y in top..top + side.to_u64() {
+        let from = (y * picture.w.to_u64() + left) * 4
+        for i in from..from + row { pixels.push(picture.pixels[i]) }
+    }
+    image.Image { w: side, h: side, pixels: move pixels }
+}
+
+priv fn art_radius(shape: ArtShape, size: f32) -> f32 {
+    match shape { .Circle => size / 2.0, .Rounded => size * 0.25 }
+}
+
+/// Fades out the corners. The renderer draws pictures as plain rectangles, so the shape has to
+/// be in the pixels.
+priv fn art_mask(mut picture: image.Image, shape: ArtShape) {
+    let half = picture.w.to_f32() / 2.0
+    let radius = art_radius(shape, picture.w.to_f32())
+    let at: u64 = 3
+    for y in 0..picture.h {
+        for x in 0..picture.w {
+            let dx = std.num.max(0.0f32, std.f32.abs(x.to_f32() + 0.5 - half) - half + radius)
+            let dy = std.num.max(0.0f32, std.f32.abs(y.to_f32() + 0.5 - half) - half + radius)
+            let cover = std.num.clamp(radius + 0.5 - std.f32.sqrt(dx * dx + dy * dy), 0.0f32, 1.0f32)
+            if cover < 1.0 { picture.pixels[at] = (picture.pixels[at].to_f32() * cover).to_u8() }
+            at += 4
+        }
+    }
+}
+
+/// `user`'s picture, or the first letter of `name` on a color while there is none.
+priv fn art_avatar(c: ArtCache, mut v: ui.View<Msg>, key: str, user: str, name: str, size: f32) {
+    if !user.is_empty() && c.images.get_view("user:$user") is .Some(picture) {
+        v.image(key, ui.Size { w: size, h: size }, picture.id)
+        v.describe_image(name)
+        return
+    }
+    let tile = v.style(ui.Style { bg: .Some(ink(thread_hue(name))), radius: art_radius(c.shape, size) })
+    v.col(key, ui.Box { style: tile, w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        let n = name.floor_char_boundary(std.num.min(name.len(), 1u64))
+        v.text("initial", if n == 0 { "•" } else { name[0..n] }, type_style(mut v, size * 0.42, 0x221820, true))
+    }
+}
+
+/// Draws the workspace emoji `name` to fit `size`, and says whether it had a picture. When it
+/// returns false, show the emoji as text.
+priv fn art_emoji(c: ArtCache, mut v: ui.View<Msg>, key: str, name: str, size: f32) -> bool {
+    let .Some(picture) = c.images.get_view("emoji:$name") else { return false }
+    let scale = size / std.num.max(picture.w, picture.h)
+    v.image(key, ui.Size { w: picture.w * scale, h: picture.h * scale }, picture.id)
+    v.describe_image(":$name:")
+    true
+}

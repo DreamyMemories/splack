@@ -1,0 +1,141 @@
+namespace splack
+
+priv fn emoji_state() -> State {
+    let s = demo()
+    emoji_show(mut s, "")
+    move s
+}
+
+priv fn emoji_first(s: State) -> str {
+    if s.picker.hits.is_empty() { return "" }
+    emoji_entry(s.picker, s.picker.hits[0]).0.clone()
+}
+
+test "emoji names resolve through aliases and skin tones" {
+    let s = demo()
+    assert emoji_find(s, "+1") == .Some("👍") && emoji_find(s, "thumbsup") == .Some("👍")
+    assert emoji_find(s, "wave::skin-tone-4") == .Some("👋🏽")
+    assert emoji_find(s, "v::skin-tone-2") == .Some("✌🏻")
+    assert emoji_find(s, "heart::skin-tone-2") == .Some("❤️")
+    assert emoji_find(s, "flag-wales") == .Some("🏴󠁧󠁢󠁷󠁬󠁳󠁿")
+    for bad in ["", " ", "thumbs", "Popular", "wave wave", "\n", "::skin-tone-2"] { assert emoji_find(s, bad).is_none() }
+}
+
+test "search ranks exact names first and tolerates typos" {
+    let s = emoji_state()
+    for (query, name) in [("fire", "fire"), (":Thumbsup:", "+1"), ("-1", "-1"), ("thumbs down", "-1"), ("man rowing", "man-rowing-boat"), ("🚀", "rocket"), ("rockt", "rocket")] {
+        let _ = emoji_update(mut s, .Search(query.clone()))
+        assert emoji_first(s) == name
+    }
+    let _ = emoji_update(mut s, .Search("zzzzqqqq"))
+    assert s.picker.hits.is_empty()
+    assert emoji_update(mut s, .Choose).is_none() && emoji_open(s)
+    let _ = emoji_update(mut s, .Move(.Down))
+}
+
+test "workspace names and aliases resolve, and images insert their shortcode" {
+    let s = demo()
+    emoji_set(mut s, [
+        Emoji { name: "shipit", glyph: "", url: "https://example.com/shipit.png" }
+        Emoji { name: "yes", glyph: "", url: "alias:thumbsup" }
+        Emoji { name: "aye", glyph: "", url: "alias:yes" }
+        Emoji { name: "ouroboros", glyph: "", url: "alias:ouroboros" }
+        Emoji { name: "bad name", glyph: "x" }
+    ])
+    assert s.picker.custom.len() == 4
+    assert emoji_find(s, "aye") == .Some("👍")
+    assert emoji_find(s, "shipit").is_none() && emoji_find(s, "ouroboros").is_none()
+    emoji_show(mut s, "171.5")
+    let _ = emoji_update(mut s, .Search("shipit"))
+    assert emoji_update(mut s, .Choose) == .Some(("171.5", "shipit", ":shipit:"))
+    assert !emoji_open(s)
+    emoji_show(mut s, "")
+    assert emoji_first(s) == "shipit"
+}
+
+test "picks carry the skin tone and recents stay unique and bounded" {
+    let s = emoji_state()
+    let _ = emoji_update(mut s, .Tone(3))
+    let _ = emoji_update(mut s, .Search("wave"))
+    assert emoji_update(mut s, .Choose) == .Some(("", "wave::skin-tone-4", "👋🏽"))
+    for i in 0..30u64 {
+        emoji_show(mut s, "")
+        let _ = emoji_update(mut s, .Pick(s.picker.hits.len() - 1 - i))
+    }
+    assert s.picker.recent.len() == EMOJI_RECENT
+    emoji_show(mut s, "")
+    let last = s.picker.recent[5].clone()
+    let _ = emoji_update(mut s, .Pick(5))
+    assert s.picker.recent[0] == last && s.picker.recent.len() == EMOJI_RECENT
+    emoji_show(mut s, "")
+    assert emoji_update(mut s, .Pick(99999)).is_none()
+}
+
+test "moving through the whole grid keeps the highlight in view" {
+    let s = emoji_state()
+    for step in [EmojiMove.Down, EmojiMove.Right, EmojiMove.PageUp, EmojiMove.PageDown, EmojiMove.Up, EmojiMove.Left] {
+        for _ in 0..250u64 {
+            let _ = emoji_update(mut s, .Move(step))
+            let y = emoji_line_of(s.picker, s.picker.cursor).to_f32() * EMOJI_CELL
+            assert s.picker.cursor < s.picker.hits.len()
+            assert y >= s.picker.scroll && y + EMOJI_CELL <= s.picker.scroll + EMOJI_VIEW
+        }
+    }
+}
+
+priv fn emoji_test_draw(s: State, mut v: ui.View<Msg>) {
+    v.stack("window", ui.Box.fill()) { mut v =>
+        if emoji_open(s) { emoji_panel(s, mut v, palette(s.theme)) }
+    }
+}
+
+priv fn emoji_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Picker(action) => if emoji_update(mut s, move action) is .Some((_, code, _)) { s.error = move code }
+        _ => {}
+    }
+    move cmds
+}
+
+test "the panel takes typing, arrows, the wheel, clicks and Escape" {
+    let s = emoji_state()
+    let scene = ui.Scene.open<Msg>(256, 820.0, 520.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, emoji_test_draw)
+    let panel = ui.key("window").child("emoji").child("center").child("panel")
+    let rows = panel.child("grid").child("rows")
+    let .Some(box) = scene.rect_of(panel) else { assert false; return }
+    assert box.y >= 0.0 && box.y + box.h <= 520.0
+    let .Some(cell) = scene.rect_of(rows.index(1).index(2)) else { assert false; return }
+    assert cell.w == EMOJI_CELL && cell.x >= box.x && cell.y >= box.y
+    // Rows are only declared near the viewport.
+    assert scene.rect_of(rows.index(40)).is_none()
+
+    scene.input_with(mut s, .Move { x: cell.x + 20.0, y: cell.y + 20.0 }, emoji_test_draw, emoji_test_on)
+    assert s.picker.cursor == 2
+    scene.input_with(mut s, .Wheel { x: cell.x + 20.0, y: cell.y + 20.0, dy: 130.0 }, emoji_test_draw, emoji_test_on)
+    assert s.picker.scroll == 130.0
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, emoji_test_draw)
+    let .Some(moved) = scene.rect_of(rows.index(5)) else { assert false; return }
+    let .Some(view) = scene.rect_of(rows) else { assert false; return }
+    assert moved.y == view.y + 70.0
+
+    scene.input_with(mut s, .Focus { id: emoji_focus() }, emoji_test_draw, emoji_test_on)
+    scene.input_with(mut s, .Commit { text: "rocket" }, emoji_test_draw, emoji_test_on)
+    assert s.picker.query == "rocket" && emoji_first(s) == "rocket"
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, emoji_test_draw)
+    assert scene.rect_of(panel) == .Some(box)
+    scene.input_with(mut s, .Key { key: .Enter }, emoji_test_draw, emoji_test_on)
+    assert !emoji_open(s) && s.error == "rocket"
+
+    emoji_show(mut s, "")
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, emoji_test_draw)
+    scene.input_with(mut s, .Activate { id: rows.index(1).index(0) }, emoji_test_draw, emoji_test_on)
+    assert !emoji_open(s) && s.error == "rocket"
+    emoji_show(mut s, "")
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, emoji_test_draw)
+    scene.input_with(mut s, .Key { key: .Escape }, emoji_test_draw, emoji_test_on)
+    assert !emoji_open(s)
+}

@@ -1,0 +1,96 @@
+namespace splack
+
+/// A PNG of one color. Test pictures are generated here; none come from an account.
+priv fn art_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for _ in 0..w * h { pixels.push(rgb[0]); pixels.push(rgb[1]); pixels.push(rgb[2]); pixels.push(255) }
+    (try image.png_encode(image.Image { w, h, pixels: move pixels })).ok() ?? []
+}
+
+test "decoding takes small PNGs only" {
+    assert art_decode(art_png(96, 96, [1, 2, 3])).is_some()
+    assert art_decode(art_png(97, 1, [1, 2, 3])).is_none()
+    assert art_decode(art_png(1, 97, [1, 2, 3])).is_none()
+    assert art_decode([]).is_none()
+    let cut = art_png(20, 20, [1, 2, 3])
+    assert art_decode(cut.slice(0, cut.len() / 2)).is_none()
+    let gif = (try image.gif_encode(image.Image { w: 1, h: 1, pixels: [0, 0, 0, 255] })).ok() ?? []
+    assert !gif.is_empty() && art_decode(gif).is_none()
+}
+
+test "avatars are cropped square and lose their corners" {
+    for (shape, inside) in [(ArtShape.Circle, 12u64), (ArtShape.Rounded, 4u64)] {
+        let .Some(picture) = art_decode(art_png(60, 40, [9, 9, 9])) else { assert false; return }
+        picture = art_square(move picture)
+        art_mask(mut picture, shape)
+        assert picture.w == 40 && picture.h == 40
+        for (x, y) in [(0u64, 0u64), (39u64, 0u64), (0u64, 39u64), (39u64, 39u64)] { assert picture.pixels[(y * 40 + x) * 4 + 3] == 0 }
+        assert picture.pixels[(20 * 40 + 20) * 4 + 3] == 255
+        assert picture.pixels[20 * 4 + 3] > 240
+        assert picture.pixels[(inside * 40 + inside) * 4 + 3] == 255
+    }
+}
+
+test "the queue takes known keys and absolute paths, up to a limit" {
+    let c = ArtCache {}
+    art_queue(mut c, [Art { key: "file:1", path: "/a.png" }, Art { key: "user:U1", path: "a.png" }, Art { key: "user:U1", path: "" }])
+    assert c.queue.len() == 1
+    for i in 0..300u64 { art_queue(mut c, [Art { key: "emoji:e$i", path: "/$i.png" }]) }
+    assert c.queue.len() == ART_MAX
+    art_clear(mut c)
+    assert c.queue.is_empty()
+}
+
+test "sync uploads, reuses, replaces, evicts and frees textures" {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs } {
+        let window = ui.Window.open(64.0, 64.0, "art", .Dark, .Headless {})
+        defer window.close()
+        // Machines without a GPU have no textures to test.
+        let probe = window.upload_image([0, 0, 0, 255], 1, 1)
+        if probe.is_none() { return }
+        window.release_image(probe)
+        let dir = std.r#test.TempDir.with_prefix("splack-art")?
+        defer dir.close_quiet()
+        let host = window.host_handle()
+        let red = std.path.join(dir.path(), "red.png")
+        let blue = std.path.join(dir.path(), "blue.png")
+        let bad = std.path.join(dir.path(), "bad.png")
+        std.sys.Fs.write(red, art_png(8, 8, [255, 0, 0]))?
+        std.sys.Fs.write(blue, art_png(8, 4, [0, 0, 255]))?
+        std.sys.Fs.write(bad, [1, 2, 3])?
+        let c = ArtCache {}
+        art_queue(mut c, [Art { key: "user:U1", path: red.clone() }, Art { key: "user:U2", path: bad.clone() }, Art { key: "user:U3", path: "/nonexistent/x.png" }])
+        art_sync(mut c, 0)
+        assert c.queue.len() == 3
+        art_sync(mut c, host)
+        assert c.images.len() == 1 && c.queue.is_empty()
+        let .Some(first) = c.images.get_view("user:U1") else { assert false; return }
+        let slot = first.id
+
+        // A changed path replaces the picture in place, and a broken one keeps the last good one.
+        art_queue(mut c, [Art { key: "user:U1", path: blue.clone() }, Art { key: "user:U1", path: bad.clone() }])
+        art_sync(mut c, host)
+        let .Some(second) = c.images.get_view("user:U1") else { assert false; return }
+        assert second.id == slot && second.path == blue
+
+        // Filling the cache drops the least recently mentioned, not the one just mentioned again.
+        art_queue(mut c, [Art { key: "emoji:old", path: red.clone() }, Art { key: "user:U1", path: blue.clone() }])
+        art_sync(mut c, host)
+        for i in 0..ART_MAX - 1 { art_queue(mut c, [Art { key: "emoji:e$i", path: red.clone() }]) }
+        while !c.queue.is_empty() { art_sync(mut c, host) }
+        assert c.images.len() == ART_MAX
+        assert c.images.contains("user:U1") && !c.images.contains("emoji:old")
+
+        art_queue(mut c, [Art { key: "user:U1", path: "" }])
+        art_sync(mut c, host)
+        assert !c.images.contains("user:U1") && c.images.len() == ART_MAX - 1
+
+        art_clear(mut c)
+        assert c.images.len() == 0 && c.stale.len() == ART_MAX - 1
+        art_sync(mut c, host)
+        assert c.stale.is_empty()
+        // Slots are handed out from 1, so the first being free means nothing was leaked before it.
+        let again = window.upload_image([0, 0, 0, 255], 1, 1)
+        assert again.raw == 1
+    }
+}

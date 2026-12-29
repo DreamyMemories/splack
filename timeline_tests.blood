@@ -1,0 +1,499 @@
+namespace splack
+
+/// A Slack room with `n` messages of every kind, three to a person.
+priv fn feed(n: u64) -> State {
+    let s = State { live: true, host: "slack", rooms: [Room { id: "A", name: "general" }, Room { id: "B", name: "builds" }] }
+    let posts: Vec<Post> = []
+    for i in 0..n { posts.push(feed_post(i)) }
+    s.history.insert("A", move posts)
+    s.history.insert("B", [])
+    move s
+}
+
+priv fn feed_post(i: u64) -> Post {
+    let names = ["Maya Chen", "Jon Bell", "Wilhelmina Featherstonehaugh-Cholmondeley of Marketing"]
+    let who = i / 3 % 3
+    let post = Post {
+        author: names[who].clone(), user: "U$who", ts: "ts$i", time: "${10 + i / 30 % 10}:${10 + i % 30}", date: "2026-12-${10 + i / 40}"
+        text: match i % 7 {
+            0 => "Short one."
+            1 => "A longer message that has to wrap onto a second line in most windows, because it goes on for quite a while without saying very much at all."
+            2 => "Notes (https://example.com/an/extremely/long/path/that/keeps/going/and/going/and/going/without/any/place/to/break?q=1234567890), thanks!"
+            3 => "@You can you look at this?\n\n    let indented = true"
+            4 => "文字がたくさんある長いメッセージです。改行する場所がないので、どこでも折り返せるようにします。文字がたくさんある長いメッセージです。"
+            5 => ""
+            _ => "👍🏽 fine by me"
+        }
+    }
+    if i % 7 == 5 { post.files = [FileInfo { id: "F$i", name: "a-very-long-file-name-that-nobody-shortened-before-sending-it-to-the-room-${i}.pdf", size: 9 }] }
+    if i % 5 == 0 { for j in 0..9u64 { post.reactions.push(Reaction { name: "custom_emoji_with_a_long_name_$j", count: 12 + j, mine: j == 0 }) } }
+    if i % 11 == 0 { post.replies = 4 }
+    move post
+}
+
+priv fn feed_long(mut s: State, at: u64, lines: u64) {
+    let posts = s.history.lookup("A") ?? []
+    posts[at].text = "line"
+    for i in 1..lines { posts[at].text.push("\nline $i") }
+    s.history.insert("A", move posts)
+}
+
+/// Like `interact`, but notes the requests that `main.blood` answers in its own way.
+priv fn feed_interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Link(url) => { s.prefill = move url; move cmds }
+        .Earlier => { s.prefill = "earlier"; move cmds }
+        .More(i) => { s.prefill = "more $i"; move cmds }
+        other => interact(mut s, move other, move cmds)
+    }
+}
+
+priv fn feed_step(s: State, mut scene: ui.Scene<Msg>) {
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+priv fn feed_view() -> ui.Id { ui.key("window").child("root").child("main").child("timeline") }
+priv fn feed_row(i: u64) -> ui.Id { feed_view().child("feed").child("rows").index(i) }
+priv fn feed_tool(i: u64, name: str) -> ui.Id { feed_row(i).child("tools").child("bar").child(name) }
+priv fn feed_content(i: u64) -> ui.Id { feed_row(i).child("post").child("message").child("content") }
+priv fn feed_rect(scene: ui.Scene<Msg>, id: ui.Id) -> ui.Rect { scene.rect_of(id) ?? ui.Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 } }
+
+priv fn feed_near(a: f32, b: f32) -> bool { a - b < 0.6 && b - a < 0.6 }
+
+priv fn feed_wheel(mut s: State, mut scene: ui.Scene<Msg>, dy: f32) {
+    let view = feed_rect(scene, feed_view())
+    scene.input_with(mut s, .Wheel { x: view.x + 60.0, y: view.y + 100.0, dy }, draw, feed_interact)
+    feed_step(s, mut scene)
+}
+
+/// Layout faults in the message list, and rows that do not have the height they were given.
+priv fn feed_faults(s: State, scene: ui.Scene<Msg>, count: u64) -> str {
+    let out = ""
+    let view = feed_rect(scene, feed_view())
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig { check_text_below_6pt: true }) {
+        let inside = f.rect.x >= view.x - 1.0 && f.rect.x < view.x + view.w && f.rect.y >= view.y && f.rect.y < view.y + view.h
+        if inside && (f.rule is .ContentOverflow | .SiblingOverlap | .DuplicateSiblingKey | .TextBelow6pt) {
+            out.push("${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}; ")
+        }
+    }
+    for i in 0..count {
+        if scene.rect_of(feed_row(i)) is .Some(row) {
+            let content = feed_rect(scene, feed_content(i))
+            if !feed_near(content.y + content.h + TIMELINE_PAD, row.y + row.h) { out.push("row $i ends at ${row.y + row.h}, content at ${content.y + content.h}; ") }
+            if content.x + content.w > view.x + view.w + 0.6 { out.push("row $i is too wide; ") }
+        }
+    }
+    move out
+}
+
+test "every window layout fills the room, starts at the newest message and builds few rows" {
+    for size in [(1100.0f32, 760.0f32), (820.0f32, 520.0f32), (1700.0f32, 1000.0f32)] {
+        for mode in 0..8u64 {
+            let s = feed(120)
+            s.layout.expanded = mode % 2 == 1
+            s.layout.focus = mode / 2 % 2 == 1
+            if mode >= 4 { thread_update(mut s, .Inbox) }
+            let scene = ui.Scene.open<Msg>(512, size.0, size.1)
+            feed_step(s, mut scene)
+            let view = feed_rect(scene, feed_view())
+            let box = feed_rect(scene, ui.key("window").child("root").child("main").child("compose"))
+            assert feed_near(view.w, timeline_width(s, size.0))
+            assert feed_near(view.y + view.h + 10.0, box.y)
+            assert feed_near(view.h, size.1 - TIMELINE_CHROME + (if s.layout.focus || (mode >= 4 && size.0 < 1040.0) { 10.0 } else { 0.0 }))
+            let last = feed_rect(scene, feed_row(119))
+            assert feed_near(last.y + last.h + TIMELINE_BOTTOM, view.y + view.h)
+            assert feed_faults(s, scene, 120) == ""
+            let built: u64 = 0
+            for i in 0..120u64 { if scene.rect_of(feed_row(i)).is_some() { built += 1 } }
+            assert built >= 3 && built < 45
+            assert scene.rect_of(feed_view().child("overlay")).is_none()
+        }
+    }
+}
+
+test "the wheel reaches both ends without a gap or a jump" {
+    let s = feed(120)
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let view = feed_rect(scene, feed_view())
+    let before = feed_rect(scene, feed_row(118))
+    feed_wheel(mut s, mut scene, -30.0)
+    assert feed_near(feed_rect(scene, feed_row(118)).y, before.y + 30.0)
+    assert scene.rect_of(feed_view().child("overlay").child("latest")).is_some()
+    let steps: u64 = 0
+    while scene.rect_of(feed_row(0)).is_none() && steps < 100 {
+        feed_wheel(mut s, mut scene, -400.0)
+        assert feed_faults(s, scene, 120) == ""
+        steps += 1
+    }
+    for _ in 0..3u64 { feed_wheel(mut s, mut scene, -400.0) }
+    assert steps > 5 && feed_near(feed_rect(scene, feed_row(0)).y, view.y + TIMELINE_TOP)
+    // Pushing past the end leaves nothing to undo.
+    feed_wheel(mut s, mut scene, 25.0)
+    assert feed_near(feed_rect(scene, feed_row(0)).y, view.y + TIMELINE_TOP - 25.0)
+    for _ in 0..100u64 { feed_wheel(mut s, mut scene, 400.0) }
+    let last = feed_rect(scene, feed_row(119))
+    assert !s.timeline.held && feed_near(last.y + last.h + TIMELINE_BOTTOM, view.y + view.h)
+}
+
+test "page keys scroll and the button returns to the newest message" {
+    let s = feed(120)
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    scene.input_with(mut s, .Key { key: .PageUp }, draw, feed_interact)
+    feed_step(s, mut scene)
+    assert s.timeline.held && scene.rect_of(feed_row(119)).is_none()
+    scene.input_with(mut s, .Activate { id: feed_view().child("overlay").child("latest") }, draw, feed_interact)
+    feed_step(s, mut scene)
+    assert !s.timeline.held && scene.rect_of(feed_row(119)).is_some()
+}
+
+test "messages arriving or dropping off do not move what is being read" {
+    let s = feed(60)
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    feed_wheel(mut s, mut scene, -700.0)
+    let at = s.timeline.at
+    let before = feed_rect(scene, feed_row(at))
+    let posts = (s.history.lookup("A") ?? []).slice(9, 60)
+    for i in 60..64u64 { posts.push(feed_post(i)) }
+    s.history.insert("A", move posts)
+    feed_step(s, mut scene)
+    assert feed_near(feed_rect(scene, feed_row(at - 9)).y, before.y)
+    // At the bottom, new messages come into view.
+    timeline_update(mut s, .Latest)
+    feed_step(s, mut scene)
+    assert scene.rect_of(feed_row(54)).is_some()
+    // Another room starts at its own end, and so does this one afterwards.
+    feed_wheel(mut s, mut scene, -700.0)
+    s.active = 1
+    feed_step(s, mut scene)
+    assert scene.rect_of(feed_view().child("empty")).is_some()
+    timeline_update(mut s, .Hover(.None))
+    s.active = 0
+    feed_step(s, mut scene)
+    assert scene.rect_of(feed_row(54)).is_some()
+}
+
+test "a long message opens downward and closes again" {
+    let s = feed(40)
+    feed_long(mut s, 36, 60)
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let toggle = feed_content(36).child("more").child("toggle")
+    let before = feed_rect(scene, feed_row(36))
+    let link = feed_rect(scene, toggle)
+    scene.input_with(mut s, .Activate { id: toggle }, draw, feed_interact)
+    feed_step(s, mut scene)
+    let open = feed_rect(scene, feed_row(36))
+    assert feed_near(open.y, before.y) && feed_near(open.h, before.h + 48.0 * TIMELINE_LINE)
+    assert feed_faults(s, scene, 40) == ""
+    // Reading on to the end of it brings the button into view.
+    for _ in 0..2u64 { feed_wheel(mut s, mut scene, 480.0) }
+    let less = feed_rect(scene, toggle)
+    scene.input_with(mut s, .Activate { id: toggle }, draw, feed_interact)
+    feed_step(s, mut scene)
+    assert feed_near(feed_rect(scene, feed_row(36)).h, before.h) && feed_near(feed_rect(scene, toggle).y, less.y)
+    // Fourteen lines fit without a button.
+    feed_long(mut s, 36, 14)
+    feed_step(s, mut scene)
+    assert link.h > 0.0 && scene.rect_of(toggle).is_none()
+}
+
+test "actions appear under the pointer without moving anything" {
+    let s = feed(40)
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let row = feed_rect(scene, feed_row(38))
+    let text = feed_rect(scene, feed_content(38))
+    scene.input_with(mut s, .Move { x: row.x + 100.0, y: row.y + row.h - 8.0 }, draw, feed_interact)
+    assert s.timeline.hover == .Some(38)
+    feed_step(s, mut scene)
+    assert feed_rect(scene, feed_row(38)) == row && feed_rect(scene, feed_content(38)) == text
+    assert feed_faults(s, scene, 40) == ""
+    let more = feed_rect(scene, feed_tool(38, "More actions"))
+    scene.input_with(mut s, .Down { x: more.x + 5.0, y: more.y + 5.0 }, draw, feed_interact)
+    scene.input_with(mut s, .Up { x: more.x + 5.0, y: more.y + 5.0 }, draw, feed_interact)
+    assert s.prefill == "more 38"
+    // The other rows' actions work too, without the pointer.
+    scene.input_with(mut s, .Activate { id: feed_tool(37, "More actions") }, draw, feed_interact)
+    assert s.prefill == "more 37"
+    scene.input_with(mut s, .Activate { id: feed_tool(38, "Reply in thread") }, draw, feed_interact)
+    assert s.threads.selected.is_some()
+    // Leaving the list hides them.
+    scene.input_with(mut s, .Move { x: 20.0, y: 400.0 }, draw, feed_interact)
+    assert s.timeline.hover.is_none()
+}
+
+test "links, people, files, reactions and replies stay clickable" {
+    let s = feed(40)
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 1400.0)
+    feed_step(s, mut scene)
+    scene.input_with(mut s, .Activate { id: feed_content(37).child("body").index(0).child("link1") }, draw, feed_interact)
+    assert s.prefill == "https://example.com/an/extremely/long/path/that/keeps/going/and/going/and/going/without/any/place/to/break?q=1234567890"
+    scene.input_with(mut s, .Activate { id: feed_row(36).child("post").child("message").child("gutter").child("person") }, draw, feed_interact)
+    assert s.pending == "profile" && s.action_ts == "U0"
+    s.pending = ""
+    scene.input_with(mut s, .Activate { id: feed_content(35).child("reactions0").index(0) }, draw, feed_interact)
+    assert s.pending == "unreact" && s.action_ts == "ts35"
+    s.pending = ""
+    scene.input_with(mut s, .Activate { id: feed_content(33).child("file0").child("open") }, draw, feed_interact)
+    assert s.pending == "download"
+    s.pending = ""
+    scene.input_with(mut s, .Activate { id: feed_content(33).child("replies").child("open") }, draw, feed_interact)
+    assert s.threads.selected.is_some()
+}
+
+test "a jump shows its message, and scrolling takes over from there" {
+    for at in [101u64, 50u64, 5u64, 0u64] {
+        let s = feed(120)
+        timeline_update(mut s, .Show(at))
+        let scene = ui.Scene.open<Msg>(512, 820.0, 520.0)
+        feed_step(s, mut scene)
+        let view = feed_rect(scene, feed_view())
+        let row = feed_rect(scene, feed_row(at))
+        assert row.h > 0.0 && row.y + row.h <= view.y + view.h + 0.6
+        assert feed_rect(scene, feed_row(0)).y <= view.y + TIMELINE_TOP + 1.0
+        if at == 50 { assert feed_near(row.y + row.h, view.y + view.h) }
+        feed_wheel(mut s, mut scene, 40.0)
+        assert s.timeline.held && feed_near(feed_rect(scene, feed_row(at)).y, row.y - 40.0)
+    }
+    let s = feed(120)
+    timeline_update(mut s, .Show(119))
+    assert !s.timeline.held
+}
+
+/// Scrolled to the very top of messages 20 to 59.
+priv fn feed_top(mut s: State, mut scene: ui.Scene<Msg>) {
+    let posts = s.history.lookup("A") ?? []
+    s.history.insert("A", posts.slice(20, 60))
+    feed_step(s, mut scene)
+    for _ in 0..40u64 { feed_wheel(mut s, mut scene, -400.0) }
+}
+
+test "older messages arrive without moving the text on screen" {
+    for tall in [false, true] {
+        let s = feed(60)
+        // One message that fills the view on its own is the hard case: it has nothing to hold on to below.
+        if tall { feed_long(mut s, 20, 90) }
+        let all = s.history.lookup("A") ?? []
+        s.work = [Request { helper: "", verb: "earlier", id: "A", body: "" }]
+        let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+        feed_top(mut s, mut scene)
+        if tall {
+            scene.input_with(mut s, .Activate { id: feed_content(0).child("more").child("toggle") }, draw, feed_interact)
+            feed_step(s, mut scene)
+            for _ in 0..12u64 { feed_wheel(mut s, mut scene, -400.0) }
+            assert s.timeline.held && s.timeline.at == 0
+        }
+        let view = feed_rect(scene, feed_view())
+        assert feed_near(feed_rect(scene, feed_row(0)).y, view.y + TIMELINE_TOP + TIMELINE_EARLIER)
+        assert scene.rect_of(feed_view().child("earlier").child("loading")).is_some()
+        scene.input_with(mut s, .Move { x: view.x + 100.0, y: view.y + 90.0 }, draw, feed_interact)
+        let hover = s.timeline.hover ?? 99
+        let before: Vec<f32> = []
+        for i in 0..5u64 { before.push(feed_rect(scene, feed_content(i).child("body")).y) }
+        // The first message had a date and an author. Now it only continues the one before it.
+        s.work = []
+        s.history.insert("A", move all)
+        feed_step(s, mut scene)
+        for i in 0..5u64 {
+            if before[i] >= 0.0 { assert feed_near(feed_rect(scene, feed_content(i + 20).child("body")).y, before[i]) }
+        }
+        assert scene.rect_of(feed_content(20).child("meta")).is_none()
+        assert scene.rect_of(feed_view().child("earlier")).is_none() && feed_faults(s, scene, 60) == ""
+        // The next movement of the pointer finds the actions where they already are.
+        scene.input_with(mut s, .Move { x: view.x + 101.0, y: view.y + 90.0 }, draw, feed_interact)
+        assert hover < 5
+        feed_wheel(mut s, mut scene, -30.0)
+        assert feed_near(feed_rect(scene, feed_content(20).child("body")).y, before[0] + 30.0)
+    }
+}
+
+/// The list alone, in a room that has older messages.
+priv fn feed_older(s: State, mut v: ui.View<Msg>) {
+    v.stack("window", ui.Box.fill()) { mut v =>
+        v.row("root", ui.Box { h: .Fill }) { mut v =>
+            v.col("main", ui.Box { w: .Fixed(timeline_width(s, v.width())), h: .Fill }) { mut v =>
+                if s.history.get_view("A") is .Some(posts) { timeline_list(s, mut v, "A", posts, true, palette(0)) }
+            }
+        }
+    }
+}
+
+test "the button for older messages is only at the very top" {
+    let s = feed(60)
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    let button = feed_view().child("earlier").child("load")
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, feed_older)
+    assert scene.rect_of(button).is_none()
+    for _ in 0..40u64 {
+        scene.input_with(mut s, .Wheel { x: 60.0, y: 100.0, dy: -400.0 }, feed_older, feed_interact)
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, feed_older)
+    }
+    let spot = feed_rect(scene, button)
+    let first = feed_rect(scene, feed_row(0))
+    assert spot.y >= TIMELINE_TOP - 0.6 && spot.y + spot.h <= first.y && feed_near(first.y, TIMELINE_TOP + TIMELINE_EARLIER)
+    scene.input_with(mut s, .Down { x: spot.x + 5.0, y: spot.y + 5.0 }, feed_older, feed_interact)
+    scene.input_with(mut s, .Up { x: spot.x + 5.0, y: spot.y + 5.0 }, feed_older, feed_interact)
+    assert s.prefill == "earlier"
+    // While loading there is nothing to press, and nothing moves.
+    s.work = [Request { helper: "", verb: "earlier", id: "A", body: "" }]
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, feed_older)
+    assert scene.rect_of(button).is_none() && feed_rect(scene, feed_row(0)) == first
+    // A room that fits in the view shows the button above its first message.
+    s.work = []
+    s.history.insert("A", feed(3).history.lookup("A") ?? [])
+    timeline_update(mut s, .Latest)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, feed_older)
+    assert feed_rect(scene, button).y > 100.0
+}
+
+test "short and empty rooms rest on the composer" {
+    let s = demo()
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let view = feed_rect(scene, feed_view())
+    let last = feed_rect(scene, feed_row(4))
+    assert feed_near(last.y + last.h + TIMELINE_BOTTOM, view.y + view.h)
+    feed_wheel(mut s, mut scene, -200.0)
+    assert !s.timeline.held && feed_rect(scene, feed_row(4)) == last
+    s.history.insert("G", [])
+    feed_step(s, mut scene)
+    assert scene.rect_of(feed_view().child("empty")).is_some()
+}
+
+test "messages are grouped by person, time and day" {
+    let a = Post { author: "Ana", user: "U1", time: "09:58", date: "2026-12-28", text: "a" }
+    let b = Post { author: "Ana", user: "U1", time: "10:03", date: "2026-12-28", text: "b" }
+    assert timeline_joined(a, b) && !timeline_joined(b, a)
+    b.time = "10:04"
+    assert !timeline_joined(a, b)
+    b.time = "09:59"
+    b.date = "2026-12-29"
+    assert !timeline_joined(a, b)
+    b.date = a.date.clone()
+    b.user = "U2"
+    assert !timeline_joined(a, b)
+    a.time = "soon"
+    assert !timeline_joined(a, a)
+    assert timeline_day("2026-12-29", "2026") == "Tuesday, 29 December"
+    assert timeline_day("2024-02-29", "2026") == "Thursday, 29 February 2024"
+    assert timeline_day("2026-13-01", "2026") == "2026-13-01" && timeline_day("today", "") == "today"
+}
+
+/// The pieces of `word`, separated by `|`, with links as `<...>` and pictures as `[...]`.
+priv fn feed_pieces(s: State, word: str) -> str {
+    let out: Vec<str> = []
+    let names = RichNames {}
+    for piece in rich_pieces(s, mut names, word, 0, rich_code(word)) {
+        out.push(match piece.kind { .Plain => piece.text.clone(), .Mention => "@${piece.text}", .Link => "<${piece.target}>", .Image => "[${piece.target}]" })
+    }
+    std.text.join(out, "|")
+}
+
+/// `party` is a picture, `fiesta` another name for it, `yay` another name for a standard emoji.
+priv fn feed_emoji(mut s: State) {
+    s.art.images.insert("emoji:party", ArtImage { id: ui.ImageId.none(), path: "/p.png", w: 96.0, h: 48.0 })
+    s.art.images.insert("user:U0", ArtImage { id: ui.ImageId.none(), path: "/u.png", w: 96.0, h: 96.0 })
+    emoji_set(mut s, [
+        Emoji { name: "party", glyph: "", url: "https://example.com/p.png" }, Emoji { name: "fiesta", glyph: "", url: "alias:party" }
+        Emoji { name: "yay", glyph: "", url: "alias:tada" }, Emoji { name: "late", glyph: "", url: "https://example.com/l.png" }
+        Emoji { name: "aa1", glyph: "", url: "alias:aa2" }, Emoji { name: "aa2", glyph: "", url: "alias:aa1" }
+    ])
+}
+
+test "web addresses are separated from the text around them" {
+    let s = State {}
+    assert feed_pieces(s, "(https://example.com/a_(b)).") == "(|<https://example.com/a_(b)>|)."
+    assert feed_pieces(s, "<http://example.com/x?y=1>,") == "<|<http://example.com/x?y=1>|>,"
+    assert feed_pieces(s, "https://") == "https://" && feed_pieces(s, "javascript:alert(1)") == "javascript:alert(1)"
+    assert feed_pieces(s, "@You,") == "@@You,"
+}
+
+test "the emoji index has every standard name" {
+    let names: u64 = 0
+    for line in EMOJI_DATA.split("\n") {
+        if line.is_empty() || line.starts_with("#") { continue }
+        for name in emoji_names(line).split(" ") {
+            assert rich_locate(name).is_some() && rich_locate(name) == emoji_locate(name)
+            names += 1
+        }
+    }
+    // Room for the data to grow before the table is slow.
+    assert names > 1000 && names < RICH_SLOTS / 4 * 3
+    assert rich_locate("").is_none() && rich_locate("wav").is_none() && rich_locate("nobody_knows").is_none() && rich_locate("Smileys").is_none()
+}
+
+test "emoji names become emoji, and everything else stays readable" {
+    let s = State {}
+    feed_emoji(mut s)
+    assert feed_pieces(s, "(:wave::skin-tone-4:!)") == "(|👋🏽|!)"
+    assert feed_pieces(s, ":+1::heart::tada:") == "👍|❤️|🎉" && feed_pieces(s, "done:") == "done:"
+    assert feed_pieces(s, ":party:,") == "[party]|," && feed_pieces(s, ":fiesta:") == "[party]" && feed_pieces(s, ":yay:") == "🎉"
+    for word in [":nobody_knows:", ":late:", ":aa1:", "10:30:45", "a:b:c", "::", ":", ":wave", ":wave::skin-tone-9:", "std::heart::x"] {
+        assert feed_pieces(s, word).contains(word) || word == ":wave::skin-tone-9:"
+    }
+    assert feed_pieces(s, ":nobody::tada:") == ":nobody:|🎉" && feed_pieces(s, "文字:tada:") == "文字|🎉"
+    assert feed_pieces(s, "https://example.com:8080/:tada:/x") == "<https://example.com:8080/:tada:/x>"
+    assert feed_pieces(s, ":tada:https://example.com") == "🎉|<https://example.com>"
+    assert feed_pieces(s, "`:tada:`:tada:") == "`:tada:`|🎉" && feed_pieces(s, "`:tada:") == "`|🎉"
+}
+
+priv struct RichProbe { state: State, text: str, width: f32, most: u64 }
+
+priv fn rich_probe(probe: RichProbe, mut v: ui.View<Msg>) {
+    v.col("box", ui.Box { w: .Fixed(probe.width) }) { mut v => rich_text(probe.state, mut v, "text", probe.text, 14.0, 0xffffff, palette(0), probe.width, probe.most) }
+}
+
+test "rich text can be used outside the timeline" {
+    let s = State {}
+    feed_emoji(mut s)
+    let probe = RichProbe { state: move s, width: 200.0, most: 3, text: "@You :party: see `x :tada:` and\n```\n:tada:\n```\nhttps://example.com/some/long/path/here and more words after that" }
+    let scene = ui.Scene.open<Msg>(256, 200.0, 400.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, rich_probe)
+    let text = ui.key("box").child("text")
+    assert feed_rect(scene, text).h == 3.0 * rich_height(14.0) && rich_height(14.0) == TIMELINE_LINE
+    let image = feed_rect(scene, text.index(0).child("emoji1"))
+    assert image.w == 18.0 && image.h == 9.0
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig {}) { assert !(f.rule is .ContentOverflow | .SiblingOverlap) }
+}
+
+test "a visible character is never split" {
+    for one in ["a", "é", "e\u{301}", "👋🏽", "❤️", "🧑‍🧒‍🧒", "🇬🇧", "1️⃣", "文"] { assert rich_next("${one}x", 0) == one.len() && rich_next("$one🎉", 0) == one.len() }
+    assert rich_next("🇬🇧🇫🇷", 0) == "🇬🇧".len() && rich_next("文字", 0) == 3
+}
+
+test "pictures of people and workspace emoji are shown" {
+    let s = feed(40)
+    feed_emoji(mut s)
+    let posts = s.history.lookup("A") ?? []
+    posts[36].text = "look :party: and :nobody_knows: here"
+    posts[36].reactions = [Reaction { name: "fiesta", count: 2 }, Reaction { name: "wave::skin-tone-2", count: 1 }, Reaction { name: "nobody_knows", count: 3 }]
+    s.history.insert("A", move posts)
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    assert scene.rect_of(feed_content(36).child("body").index(0).child("emoji1")).is_some()
+    let chips = feed_content(36).child("reactions0")
+    assert feed_rect(scene, chips.index(0).child("art")).w == TIMELINE_ART && scene.rect_of(chips.index(1).child("art")).is_none()
+    let avatar = feed_row(36).child("post").child("message").child("gutter").child("person").child("avatar")
+    assert feed_rect(scene, avatar).w == TIMELINE_AVATAR && scene.rect_of(avatar.child("initial")).is_none()
+    assert feed_faults(s, scene, 40) == ""
+}
+
+test "scrolling is limited to the content" {
+    let rows: Vec<f32> = [100.0, 100.0, 100.0]
+    let end = TimelineSpot { at: 3, lift: TIMELINE_BOTTOM }
+    assert timeline_shift(rows, 0, 3, end, -5.0, 200.0, TIMELINE_TOP) == .Some(TimelineSpot { at: 2, lift: 105.0 })
+    assert timeline_shift(rows, 0, 3, end, -900.0, 200.0, TIMELINE_TOP) == .Some(TimelineSpot { at: 1, lift: 92.0 })
+    assert timeline_shift(rows, 0, 3, end, 50.0, 200.0, TIMELINE_TOP).is_none()
+    assert timeline_shift(rows, 0, 3, end, -50.0, 900.0, TIMELINE_TOP).is_none()
+    assert timeline_under(rows, 0, end, 5.0).is_none() && timeline_under(rows, 0, end, 15.0) == .Some(2)
+    assert timeline_under(rows, 0, end, 250.0) == .Some(0) && timeline_under(rows, 0, end, 400.0).is_none()
+}
