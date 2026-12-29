@@ -26,6 +26,8 @@ priv const REPLIES_KEPT: u64 = 200
 priv const REPLIES_RESTING: u64 = 20
 /// Threads listed under the active room in the sidebar.
 priv const THREADS_NESTED: u64 = 5
+/// Space below the last row of the pane's lists.
+priv const PANE_BOTTOM: f32 = 16.0
 
 @derive(Copy, Eq)
 priv enum ThreadFilter { All, Mentions, Unread, Following }
@@ -34,10 +36,25 @@ priv enum ThreadFilter { All, Mentions, Unread, Following }
 @derive(Copy, Eq)
 priv enum ThreadPicker { Hidden, Compose, Post(u64) }
 
+/// A reply to scroll to once. It is dropped when done, or when the person scrolls first.
+priv struct ThreadReveal {
+    /// The thread's draft key.
+    key: str
+    /// The message to show, or none for the newest reply.
+    post: Option<Post> = .None
+    /// Replies are still loading, so the message can be missing or move.
+    wait: bool = false
+    /// Where the list was left, to notice scrolling by hand.
+    at: Option<f32> = .None
+}
+
 priv struct Threads {
     items: Vec<Thread> = []
     selected: Option<u64> = .None
     inbox: bool = false
+    /// The open thread was chosen in My threads, so Escape goes back there.
+    from_inbox: bool = false
+    reveal: Option<ThreadReveal> = .None
     filter: ThreadFilter = .All
     drafts: Map<str, str> = Map.new()
     /// Server ID and room of the thread the request in flight is for, and the text it sends.
@@ -53,7 +70,7 @@ priv enum ThreadMsg {
     Open(u64)
     Inbox
     Close
-    /// From a thread to My threads, and from there to closed.
+    /// From a thread to My threads if it was opened there, otherwise to closed.
     Back
     /// Open a thread by its place in `Threads.items`, changing room if needed.
     Jump(u64)
@@ -322,7 +339,9 @@ priv fn thread_select(mut s: State, i: u64) {
     if emoji_open(s) { emoji_close(mut s) }
     if s.threads.selected != .Some(i) { thread_rest(mut s) }
     s.threads.inbox = false
+    s.threads.from_inbox = false
     s.threads.selected = .Some(i)
+    s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), wait: s.live })
     s.threads.items[i].ping = false
     s.threads.items[i].fresh = false
     if s.live { s.threads.items[i].loaded = false; s.threads.items[i].asked = false }
@@ -333,7 +352,69 @@ priv fn thread_hide(mut s: State) {
     if emoji_open(s) { emoji_close(mut s) }
     thread_rest(mut s)
     s.threads.inbox = false
+    s.threads.from_inbox = false
+    s.threads.reveal = .None
     s.threads.selected = .None
+}
+
+/// Show `post`, a search result, instead of the newest reply of the thread just opened.
+priv fn thread_seek(mut s: State, post: Post) {
+    let .Some(goal) = std.mem.replace(mut s.threads.reveal, .None) else { return }
+    goal.post = .Some(post.clone())
+    s.threads.reveal = .Some(move goal)
+}
+
+/// The row of `post` in the pane, where 0 is the first message.
+priv fn thread_row(t: Thread, post: Post) -> Option<u64> {
+    if thread_same(t.root, post) { return .Some(0) }
+    for i in 0..t.replies.len() { if thread_same(t.replies[i], post) { return .Some(i + 1) } }
+    .None
+}
+
+/// Demo messages have no server ID, so their content identifies them.
+priv fn thread_same(a: Post, b: Post) -> bool {
+    if b.ts.is_empty() { a.author == b.author && a.time == b.time && a.text == b.text } else { a.ts == b.ts }
+}
+
+/// Scroll the list `id` so that `row` is in view, with its top showing if it is too tall. `last` is
+/// the lowest row. Positions come from the frame just laid out. Returns whether anything moved.
+priv fn pane_show(mut scene: ui.Scene<Msg>, id: ui.Id, row: ui.Id, last: ui.Id) -> bool {
+    let .Some(view) = scene.rect_of(id) else { return false }
+    let .Some(r) = scene.rect_of(row) else { return false }
+    let .Some(end) = scene.rect_of(last) else { return false }
+    let left = std.num.max(0.0f32, end.y + end.h + PANE_BOTTOM - view.y - view.h)
+    let dy = if r.y < view.y || r.h > view.h { r.y - view.y }
+        else if row == last { left }
+        else { std.num.max(0.0f32, r.y + r.h - view.y - view.h) }
+    if dy < 0.5 && dy > -0.5 { return false }
+    let most = scene.eph.scroll_at(id, scene.now_ns).x + left
+    if !scene.eph.scroll_by(id, dy, most, scene.now_ns) { return false }
+    scene.invalidate()
+    true
+}
+
+/// Carry out `Threads.reveal`. Call it after a frame is laid out; returns whether it needs another.
+priv fn thread_reveal(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let .Some(goal) = std.mem.replace(mut s.threads.reveal, .None) else { return false }
+    let .Some(i) = s.threads.selected else { return false }
+    let t = s.threads.items[i]
+    if thread_draft_key(t) != goal.key { return false }
+    let list = ui.key("window").child("root").child("thread").child("feed${goal.key}")
+    if scene.rect_of(list).is_none() {
+        // Settings can cover the pane.
+        s.threads.reveal = .Some(move goal)
+        return false
+    }
+    let now = scene.eph.scroll_at(list, scene.now_ns).x
+    if goal.at is .Some(old) && (now - old > 1.0 || old - now > 1.0) { return false }
+    let row: Option<u64> = .None
+    if goal.post is .Some(post) { row = thread_row(t, post) } else if !t.replies.is_empty() { row = .Some(t.replies.len()) }
+    let moved = if row is .Some(at) { pane_show(mut scene, list, list.index(at), list.index(t.replies.len())) } else { false }
+    if goal.wait {
+        goal.at = .Some(scene.eph.scroll_at(list, scene.now_ns).x)
+        s.threads.reveal = .Some(move goal)
+    }
+    moved
 }
 
 /// Returns false when a request in flight still depends on the current room. History does not:
@@ -347,6 +428,7 @@ priv fn thread_enter_room(mut s: State, i: u64) -> bool {
         if at == s.rooms.len() { return false }
         leave_context(mut s)
         s.active = at
+        s.vim = Vim {}
         s.rooms[at].unread = false
         if emoji_open(s) { emoji_close(mut s) }
     }
@@ -380,6 +462,7 @@ priv fn thread_send(mut s: State) {
     let _ = s.threads.drafts.remove(key)
     compose_forget(mut s, key)
     thread_store(mut s, i)
+    s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]) })
 }
 
 /// Add or take back your reaction: at once in the demo, through the helper when connected.
@@ -461,7 +544,11 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
         }
         .Jump(i) => if i < s.threads.items.len() {
             thread_absorb(mut s)
-            if thread_enter_room(mut s, i) { thread_select(mut s, i) }
+            let listed = s.threads.inbox
+            if thread_enter_room(mut s, i) {
+                thread_select(mut s, i)
+                s.threads.from_inbox = listed
+            }
         }
         .Inbox => {
             thread_hide(mut s)
@@ -469,7 +556,7 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
             thread_sync(mut s)
         }
         .Back => {
-            let inbox = s.threads.selected.is_some()
+            let inbox = s.threads.selected.is_some() && s.threads.from_inbox
             thread_hide(mut s)
             s.threads.inbox = inbox
         }
@@ -480,7 +567,10 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
         .Filter(filter) => s.threads.filter = filter
         .Follow => if s.threads.selected is .Some(i) { s.threads.items[i].following = !s.threads.items[i].following }
         .Load => if s.live && s.pending.is_empty() {
-            if s.threads.selected is .Some(i) { thread_request(mut s, i, "replies") }
+            if s.threads.selected is .Some(i) {
+                s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), wait: true })
+                thread_request(mut s, i, "replies")
+            }
         }
         .Edit(text) => if s.threads.selected is .Some(i) {
             let key = thread_draft_key(s.threads.items[i])
@@ -508,9 +598,15 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     let body = std.mem.take(mut s.threads.submitted)
     s.error = reply.error.clone()
     let .Some(i) = thread_find(s, room, id) else { return }
-    if !s.error.is_empty() && reply.messages.is_empty() { return }
+    let key = thread_draft_key(s.threads.items[i])
+    let aimed = if s.threads.reveal is .Some(goal) { goal.key == key } else { false }
+    if !s.error.is_empty() && reply.messages.is_empty() {
+        // A later refresh must not scroll for a load that failed.
+        if verb == "replies" && aimed { s.threads.reveal = .None }
+        return
+    }
     if verb == "reply" {
-        let key = thread_draft_key(s.threads.items[i])
+        if s.threads.selected == .Some(i) { s.threads.reveal = .Some(ThreadReveal { key: key.clone(), wait: true }) }
         if (s.threads.drafts.lookup(key) ?? "") == body { let _ = s.threads.drafts.remove(key); compose_forget(mut s, key) }
         s.threads.items[i].following = true
         thread_request(mut s, i, "replies")
@@ -530,6 +626,10 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     let n = replies.len()
     s.threads.items[i].replies = if n > keep { replies.slice(n - keep, n) } else { move replies }
     s.threads.items[i].loaded = true
+    if aimed && std.mem.replace(mut s.threads.reveal, .None) is .Some(goal) {
+        goal.wait = false
+        s.threads.reveal = .Some(move goal)
+    }
     for r in reply.messages {
         if r.mine { s.threads.items[i].joined = true } else if r.mentioned { s.threads.items[i].named = true }
     }
@@ -837,7 +937,7 @@ priv fn thread_header(s: State, mut v: ui.View<Msg>, p: Palette) {
         if s.threads.selected is .Some(i) {
             let back = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)), pad: ui.Insets.xy(6.0, 5.0) })
             v.row("back", ui.Box { w: .Hug, style: back, gap: 7.0, align: .Center }) { mut v =>
-                v.on_click(.Thread(.Back))
+                v.on_click(.Thread(.Inbox))
                 v.describe_label("Back to my threads")
                 v.icon("icon", "chevron.left", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { weight: 2, tint: .Color(ink(p.muted)) })
                 v.text_box("label", "My threads", .Hug, .Hug, title)
@@ -878,16 +978,19 @@ priv fn thread_detail(s: State, mut v: ui.View<Msg>, p: Palette, i: u64, width: 
     v.scroll("feed$key", ui.Box { h: .Fill, gap: 22.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 18.0, bottom: 16.0 } }) { mut v =>
         thread_post(s, mut v, p, t, 0, width)
         let n = if s.live { std.num.max(t.count, t.replies.len()) } else { t.replies.len() }
+        let loading = s.live && !t.loaded && (s.pending == "replies" || waiting(s, "replies", t.room))
         v.row("replies", ui.Box { gap: 14.0, align: .Center }) { mut v =>
             thread_rule(mut v, "left", p)
             let part = t.loaded && t.replies.len() < n && !t.replies.is_empty()
-            v.text_box("count", if n == 0 { "Start a thread" } else if part { "Latest ${t.replies.len()} of ${thread_replies(n)}" } else { thread_replies(n) }, .Hug, .Hug, small)
+            // Said here when there are replies, because a row of its own would move them.
+            let more = loading && t.replies.len() < n && !t.replies.is_empty()
+            v.text_box("count", if more { "Loading replies…" } else if n == 0 { "Start a thread" } else if part { "Latest ${t.replies.len()} of ${thread_replies(n)}" } else { thread_replies(n) }, .Hug, .Hug, small)
             thread_rule(mut v, "right", p)
         }
         // Above the replies, because only the end of a thread is kept while it is closed.
         if s.live && !t.loaded {
-            if s.pending == "replies" || waiting(s, "replies", t.room) { v.text("loading", "Loading replies…", small) }
-            else if s.pending.is_empty() { control(mut v, p, "Load replies", false, .Thread(.Load)) }
+            if loading { if t.replies.is_empty() { v.text("loading", "Loading replies…", small) } }
+            else if s.pending.is_empty() && (t.asked || t.replies.is_empty()) { control(mut v, p, "Load replies", false, .Thread(.Load)) }
         }
         for at in 0..t.replies.len() { thread_post(s, mut v, p, t, at + 1, width) }
     }

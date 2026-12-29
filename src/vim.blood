@@ -16,8 +16,17 @@ priv struct Vim {
     key: str = ""
     reveal: bool = false
     up: bool = false
+    /// The row was not laid out, so its height has to be checked in the next frame.
+    placed: bool = false
+    /// The message to return to when Escape leaves the composer of `place`.
+    back: str = ""
+    place: str = ""
     focus: Option<ui.Id> = .None
 }
+
+/// The first and last items in view in the last frame, and the selected one if it is not in view.
+priv struct VimSeen { place: str = "", first: str = "", last: str = "", away: str = "" }
+priv struct VimView { main: VimSeen = VimSeen {}, side: VimSeen = VimSeen {} }
 
 priv fn vim_enabled(s: State) -> bool {
     s.layout.vim && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !s.account_menu &&
@@ -66,18 +75,47 @@ priv fn vim_reply_key(t: Thread, i: u64) -> str {
 }
 
 priv fn vim_index(s: State, pane: VimPane) -> Option<u64> {
-    if s.vim.key.is_empty() || s.vim.pane != pane { return .None }
+    if s.vim.pane != pane { return .None }
+    vim_find(s, pane, s.vim.key)
+}
+
+priv fn vim_find(s: State, pane: VimPane, key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
     match pane {
         .Messages => if s.history.get_view(current(s)) is .Some(posts) {
-            return posts.find_index(|post| vim_post_key(post) == s.vim.key)
+            return posts.find_index(|post| vim_post_key(post) == key)
         }
         .Replies => if s.threads.selected is .Some(i) {
             let t = s.threads.items[i]
-            for j in 0..t.replies.len() + 1 { if vim_reply_key(t, j) == s.vim.key { return .Some(j) } }
+            for j in 0..t.replies.len() + 1 { if vim_reply_key(t, j) == key { return .Some(j) } }
         }
-        .Inbox => return s.threads.items.find_index(|t| thread_draft_key(t) == s.vim.key)
+        .Inbox => return s.threads.items.find_index(|t| thread_draft_key(t) == key)
     }
     .None
+}
+
+/// The list a pane shows. Another room, thread or account is another place.
+priv fn vim_place(s: State, pane: VimPane) -> str {
+    let name = match pane { .Messages => current(s), .Replies => compose_key(s, true), .Inbox => "threads" }
+    "${s.generation}/$name"
+}
+
+/// Where to go when nothing is selected or the selection was scrolled out of view: the nearest
+/// item in view. None while the selection is in view, or before a frame shows what is.
+priv fn vim_edge(s: State, pane: VimPane, at: Option<u64>, motion: VimMove) -> Option<str> {
+    if motion == .First || motion == .Last { return .None }
+    let seen = if pane == .Messages { s.vim_view.main.clone() } else { s.vim_view.side.clone() }
+    if seen.first.is_empty() || seen.place != vim_place(s, pane) { return .None }
+    let .Some(first) = vim_find(s, pane, seen.first) else { return .None }
+    if vim_find(s, pane, seen.last).is_none() { return .None }
+    let .Some(i) = at else { return .Some(if motion == .Down { seen.first } else { seen.last }) }
+    if s.vim.reveal || seen.away != s.vim.key { return .None }
+    let above = i < first
+    if pane == .Inbox {
+        let rows = thread_rows(s)
+        above = (rows.find_index(|r| r == i) ?? 0) < (rows.find_index(|r| r == first) ?? 0)
+    }
+    .Some(if above { seen.first } else { seen.last })
 }
 
 priv fn vim_step(at: Option<u64>, n: u64, motion: VimMove) -> u64 {
@@ -88,7 +126,12 @@ priv fn vim_step(at: Option<u64>, n: u64, motion: VimMove) -> u64 {
 }
 
 priv fn vim_move(mut s: State, pane: VimPane, motion: VimMove) {
+    if pane == .Replies { s.threads.reveal = .None }
     let at = vim_index(s, pane)
+    if vim_edge(s, pane, at, motion) is .Some(near) {
+        s.vim = Vim { pane, key: near, focus: .Some(ui.Id.none()) }
+        return
+    }
     let key = ""
     match pane {
         .Messages => if s.history.get_view(current(s)) is .Some(posts) && !posts.is_empty() {
@@ -96,7 +139,7 @@ priv fn vim_move(mut s: State, pane: VimPane, motion: VimMove) {
                 request_earlier(mut s)
                 return
             }
-            key = vim_post_key(posts[vim_step(at, posts.len(), motion)])
+            key = vim_post_key(posts[vim_step(at, posts.len(), if at.is_none() && motion == .Down { .Last } else { motion })])
         }
         .Replies => if s.threads.selected is .Some(i) {
             let t = s.threads.items[i]
@@ -118,7 +161,7 @@ priv fn vim_left(mut s: State, view: f32) {
         let parent = if s.threads.selected is .Some(i) { vim_post_key(s.threads.items[i].root) } else { "" }
         thread_update(mut s, .Close)
         s.vim = Vim { key: parent, reveal: true, focus: .Some(ui.Id.none()) }
-        if vim_index(s, .Messages).is_none() { vim_move(mut s, .Messages, .Last) }
+        if vim_index(s, .Messages).is_none() { vim_move(mut s, .Messages, .Up) }
         return
     }
     s.layout.focus = false
@@ -137,13 +180,24 @@ priv fn vim_left(mut s: State, view: f32) {
 
 priv fn vim_insert(mut s: State, reply: bool) {
     if current(s).is_empty() || (reply && s.threads.selected.is_none()) { return }
-    s.vim = Vim { focus: .Some(if reply { thread_focus(s) } else { main_focus(s) }) }
+    let pane = if reply { VimPane.Replies } else { VimPane.Messages }
+    let back = if s.vim.pane == pane { s.vim.key.clone() } else { "" }
+    s.vim = Vim { back, place: vim_place(s, pane), focus: .Some(if reply { thread_focus(s) } else { main_focus(s) }) }
+}
+
+/// Leave the composer for the message selected before typing, or else the last one in view.
+priv fn vim_normal(mut s: State, pane: VimPane) {
+    let key = if s.vim.place == vim_place(s, pane) { s.vim.back.clone() } else { "" }
+    s.vim = Vim {}
+    if vim_find(s, pane, key).is_none() { vim_move(mut s, pane, .Up); return }
+    if pane == .Replies { s.threads.reveal = .None }
+    s.vim = Vim { pane, key, focus: .Some(ui.Id.none()) }
 }
 
 priv fn vim_open(mut s: State, write: bool) {
     let pane = vim_pane(s)
     if pane == .Replies { vim_insert(mut s, true); return }
-    if s.vim.key.is_empty() { vim_move(mut s, pane, if pane == .Inbox { .First } else { .Last }) }
+    if s.vim.key.is_empty() { vim_move(mut s, pane, if pane == .Inbox { .Down } else { .Up }) }
     let .Some(i) = vim_index(s, pane) else { s.vim = Vim {}; return }
     if pane == .Inbox {
         if !thread_rows(s).contains(i) { return }
@@ -162,7 +216,7 @@ priv fn vim_update(mut s: State, move action: VimMsg) {
     if !vim_enabled(s) { return }
     match move action {
         .Toggle => {}
-        .Normal(reply) => vim_move(mut s, if reply { .Replies } else { .Messages }, .Last)
+        .Normal(reply) => vim_normal(mut s, if reply { .Replies } else { .Messages })
         .Move(motion) => vim_move(mut s, vim_pane(s), motion)
         .Left(view) => vim_left(mut s, view)
         .Right => vim_open(mut s, false)
@@ -181,35 +235,102 @@ priv fn vim_update(mut s: State, move action: VimMsg) {
     }
 }
 
-/// Move the viewport only when the cursor reaches an edge. Message history
-/// uses virtual rows; the right pane uses Blood's native scroll container.
-priv fn vim_reveal(mut s: State, mut scene: ui.Scene<Msg>) {
-    if !s.vim.reveal { return }
-    s.vim.reveal = false
-    let pane = s.vim.pane
-    let .Some(at) = vim_index(s, pane) else { return }
+priv fn vim_list(s: State, pane: VimPane) -> ui.Id {
     let root = ui.key("window").child("root")
-    if pane == .Messages {
-        let viewport = root.child("main").child("timeline")
-        let .Some(bounds) = scene.rect_of(viewport) else { return }
-        let row = scene.rect_of(viewport.child("feed").child("rows").index(at))
-        if row is .Some(r) && r.y >= bounds.y && r.y + r.h <= bounds.y + bounds.h { return }
-        let above = if row is .Some(r) { r.y < bounds.y } else { s.vim.up }
-        if above {
-            if s.timeline.room != current(s) { s.timeline = Timeline { room: current(s) } }
-            timeline_hold(mut s, at, bounds.h - TIMELINE_TOP, .None)
-        } else { timeline_update(mut s, .Show(at)) }
-        scene.invalidate()
-        return
+    match pane {
+        .Messages => root.child("main").child("timeline")
+        .Replies => root.child("thread").child("feed${compose_key(s, true)}")
+        .Inbox => root.child("thread").child("queue")
     }
-    let key = if pane == .Inbox { "queue" } else { "feed${compose_key(s, true)}" }
-    let list = root.child("thread").child(key)
-    let .Some(bounds) = scene.rect_of(list) else { return }
-    let .Some(r) = scene.rect_of(list.index(at)) else { return }
-    let .Some(range) = scene.scroll_range_of(list) else { return }
-    let dy = if r.y < bounds.y || r.h > bounds.h { r.y - bounds.y }
-        else { std.num.max(0.0f32, r.y + r.h - bounds.y - bounds.h) }
-    if dy != 0.0 && scene.eph.scroll_by(list, dy, range.most, scene.now_ns) { scene.invalidate() }
+}
+
+/// Note which items of a pane are in view. A row too tall to fit counts when nothing else does.
+priv fn vim_see(s: State, scene: ui.Scene<Msg>, pane: VimPane) -> VimSeen {
+    let list = vim_list(s, pane)
+    let .Some(view) = scene.rect_of(list) else { return VimSeen {} }
+    let rows = if pane == .Messages { list.child("feed").child("rows") } else { list }
+    let order: Vec<u64> = []
+    match pane {
+        .Messages => if s.history.get_view(current(s)) is .Some(posts) { for i in 0..posts.len() { order.push(i) } }
+        .Replies => if s.threads.selected is .Some(i) { for j in 0..s.threads.items[i].replies.len() + 1 { order.push(j) } }
+        .Inbox => order = thread_rows(s)
+    }
+    let whole: Option<(u64, u64)> = .None
+    let part: Option<(u64, u64)> = .None
+    let chosen = vim_index(s, pane)
+    let away = chosen.is_some()
+    for i in order {
+        let .Some(r) = scene.rect_of(rows.index(i)) else { continue }
+        if r.y + r.h <= view.y + 0.5 || r.y >= view.y + view.h - 0.5 { continue }
+        if chosen == .Some(i) { away = false }
+        part = .Some(if part is .Some((first, _)) { (first, i) } else { (i, i) })
+        if r.y >= view.y - 0.5 && r.y + r.h <= view.y + view.h + 0.5 { whole = .Some(if whole is .Some((first, _)) { (first, i) } else { (i, i) }) }
+    }
+    if whole.is_none() { whole = part }
+    let .Some((first, last)) = whole else { return VimSeen {} }
+    VimSeen { place: vim_place(s, pane), first: vim_key_at(s, pane, first), last: vim_key_at(s, pane, last), away: if away { s.vim.key.clone() } else { "" } }
+}
+
+priv fn vim_key_at(s: State, pane: VimPane, i: u64) -> str {
+    match pane {
+        .Messages => if s.history.get_view(current(s)) is .Some(posts) && i < posts.len() { return vim_post_key(posts[i]) }
+        .Replies => if s.threads.selected is .Some(at) { return vim_reply_key(s.threads.items[at], i) }
+        .Inbox => return thread_draft_key(s.threads.items[i])
+    }
+    ""
+}
+
+/// Carry out pending scrolling after a frame is laid out. Returns whether another frame is needed.
+priv fn view_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let replies = thread_reveal(mut s, mut scene)
+    let cursor = vim_reveal(mut s, mut scene)
+    if !cursor && vim_enabled(s) {
+        s.vim_view = VimView {
+            main: vim_see(s, scene, .Messages)
+            side: if thread_open(s) { vim_see(s, scene, if s.threads.inbox { .Inbox } else { .Replies }) } else { VimSeen {} }
+        }
+    }
+    replies || cursor
+}
+
+/// Move the viewport only when the cursor reaches an edge, and show the top of a message that is
+/// taller than the view. Message history uses virtual rows; the right pane scrolls natively.
+priv fn vim_reveal(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if !s.vim.reveal { return false }
+    let placed = s.vim.placed
+    s.vim.reveal = false
+    s.vim.placed = false
+    let pane = s.vim.pane
+    let .Some(at) = vim_index(s, pane) else { return false }
+    let list = vim_list(s, pane)
+    if pane != .Messages {
+        let last = if pane == .Replies { if s.threads.selected is .Some(i) { s.threads.items[i].replies.len() } else { 0 } }
+            else { let rows = thread_rows(s); if rows.is_empty() { at } else { rows[rows.len() - 1] } }
+        let moved = pane_show(mut scene, list, list.index(at), list.index(last))
+        if moved { s.vim_view = VimView {} }
+        return moved
+    }
+    let .Some(bounds) = scene.rect_of(list) else { return false }
+    let row = scene.rect_of(list.child("feed").child("rows").index(at))
+    let above = s.vim.up
+    if row is .Some(r) {
+        let tall = r.h > bounds.h
+        let off = r.y - bounds.y - TIMELINE_TOP
+        if if tall { off < 1.0 && off > -1.0 } else { r.y >= bounds.y && r.y + r.h <= bounds.y + bounds.h } { return false }
+        above = tall || r.y < bounds.y
+    } else {
+        if placed { return false }
+        s.vim.reveal = true
+        s.vim.placed = true
+    }
+    // What was in view no longer is.
+    s.vim_view = VimView {}
+    if above {
+        if s.timeline.room != current(s) { s.timeline = Timeline { room: current(s) } }
+        timeline_hold(mut s, at, bounds.h - TIMELINE_TOP, .None)
+    } else { timeline_update(mut s, .Show(at)) }
+    scene.invalidate()
+    true
 }
 
 priv fn vim_highlight(mut v: ui.View<Msg>, p: Palette, active: bool) -> ui.StyleId {
