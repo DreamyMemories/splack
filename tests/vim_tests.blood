@@ -1,0 +1,127 @@
+namespace splack
+
+priv fn vim_bench(move s: State) -> NavBench {
+    s.layout.vim = true
+    nav_bench(move s, 1100.0, 760.0)
+}
+
+priv fn vim_key(mut b: NavBench, key: ui.KeyIn) {
+    let shift = key == ui.KeyIn.Char { ch: 'G' }
+    nav_input(mut b, .Key { key, mods: ui.Mods { shift } })
+    vim_reveal(mut b.s, mut b.scene)
+    nav_frame(mut b)
+}
+
+priv fn vim_type(mut b: NavBench, keys: str) {
+    for ch in keys.chars() { vim_key(mut b, .Char { ch }) }
+}
+
+test "Vim navigation is opt-in, toggled in Keyboard shortcuts and saved with the layout" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    vim_type(mut b, "hjr")
+    assert b.s.vim.key.is_empty() && !thread_open(b.s) && b.scene.focused().is_none()
+    nav_input(mut b, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } })
+    let page = ui.key("window").child("root").child("settings")
+    nav_click(mut b, page.child("header").child("Keyboard shortcuts"))
+    nav_click(mut b, page.child("vim"))
+    assert b.s.layout.vim
+    let saved = std.json.decode<Layout>(std.json.encode(b.s.layout))?
+    let old = std.json.decode<Layout>(r#"{"expanded":true,"focus":false}"#)?
+    assert saved.vim && !old.vim && old.expanded
+    nav_click(mut b, page.child("header").child("Done"))
+    vim_type(mut b, "i")
+    assert b.scene.focused() == main_focus(b.s)
+}
+
+test "Vim navigation keys type normally in a draft and Escape never sends" {
+    let b = vim_bench(demo())
+    vim_type(mut b, "i")
+    assert b.scene.focused() == main_focus(b.s)
+    vim_type(mut b, "hjklirtgG/")
+    assert b.s.drafts.lookup("G") == .Some("hjklirtgG/") && b.s.vim.key.is_empty()
+    assert !thread_open(b.s) && !b.s.search.open
+    vim_key(mut b, .Escape)
+    assert b.scene.focused().is_none() && vim_index(b.s, .Messages) == .Some(4)
+    vim_type(mut b, "kk")
+    assert vim_index(b.s, .Messages) == .Some(2) && b.s.drafts.lookup("G") == .Some("hjklirtgG/")
+    vim_type(mut b, "r")
+    assert b.scene.focused() == thread_focus(b.s)
+    let .Some(i) = b.s.threads.selected else { assert false; return }
+    assert b.s.threads.items[i].root.text == "How about 11:45 at the south entrance?"
+    vim_type(mut b, "jlik")
+    assert b.s.threads.drafts.lookup(thread_draft_key(b.s.threads.items[i])) == .Some("jlik")
+    vim_key(mut b, .Escape)
+    assert b.scene.focused().is_none() && b.s.threads.selected == .Some(i)
+    vim_type(mut b, "h")
+    assert !thread_open(b.s) && vim_index(b.s, .Messages) == .Some(2)
+    assert b.s.work.is_empty() && b.s.pending.is_empty()
+}
+
+test "Vim h j k l follow sidebar order, skip collapsed groups and enter the selected composer" {
+    let b = vim_bench(demo())
+    vim_type(mut b, "h")
+    assert b.scene.focused() == nav_row_id("G")
+    vim_type(mut b, "jjk")
+    assert b.scene.focused() == nav_row_id("B") && current(b.s) == "G"
+    vim_type(mut b, "l")
+    assert current(b.s) == "B" && b.scene.focused().is_none() && vim_index(b.s, .Messages) == .Some(0)
+    vim_type(mut b, "hji")
+    assert current(b.s) == "D" && b.scene.focused() == main_focus(b.s)
+    vim_key(mut b, .Escape)
+    update(mut b.s, .Nav(.Toggle { section: .Channels, view: 648.0 }))
+    nav_frame(mut b)
+    vim_type(mut b, "h")
+    // Only the open room is retained in a collapsed category.
+    assert b.scene.focused() == nav_row_id("D")
+    vim_type(mut b, "j")
+    assert b.scene.focused() == nav_row_id("M")
+    vim_type(mut b, "j")
+    vim_key(mut b, .Enter)
+    assert current(b.s) == "J" && !thread_open(b.s)
+}
+
+test "Vim inbox opens the chosen thread and typing search or mentions stays in the field" {
+    let b = vim_bench(demo())
+    vim_type(mut b, "t")
+    assert b.s.threads.inbox && vim_index(b.s, .Inbox).is_some()
+    vim_type(mut b, "j")
+    let selected = vim_index(b.s, .Inbox)
+    vim_type(mut b, "l")
+    assert b.s.threads.selected == selected && vim_index(b.s, .Replies) == .Some(0)
+    vim_type(mut b, "i")
+    nav_input(mut b, .Commit { text: "@ma" })
+    assert b.s.composer.rows.len() == 1
+    vim_key(mut b, .Escape)
+    assert b.s.composer.rows.is_empty() && b.scene.focused() == thread_focus(b.s)
+    vim_key(mut b, .Escape)
+    vim_type(mut b, "h/")
+    assert b.s.search.open && b.scene.focused() == search_focus()
+    vim_type(mut b, "jkrit")
+    assert b.s.search.query == "jkrit" && b.s.search.open
+    vim_key(mut b, .Escape)
+    assert !b.s.search.open && !thread_open(b.s)
+}
+
+test "Vim selections survive prepends and never redirect a reply to a deleted post" {
+    let b = vim_bench(page_live(20, 60))
+    vim_type(mut b, "gj")
+    assert b.s.vim.key == "21"
+    b.s.history.insert("C1", page_posts(0, 60))
+    assert vim_index(b.s, .Messages) == .Some(21)
+    b.s.history.insert("C1", page_posts(22, 62))
+    nav_frame(mut b)
+    vim_type(mut b, "r")
+    assert !thread_open(b.s) && b.s.pending.is_empty() && b.s.work.is_empty()
+}
+
+test "Vim movement keeps the selected virtual message in the window" {
+    let b = vim_bench(feed(120))
+    let view = nav_rect(b, ui.key("window").child("root").child("main").child("timeline"))
+    for ch in "g jj jjjjjjjjjjjjjjj G kkkkkkkkkkk".chars() {
+        if ch == ' ' { continue }
+        vim_key(mut b, .Char { ch })
+        let .Some(i) = vim_index(b.s, .Messages) else { assert false; return }
+        let row = nav_rect(b, feed_row(i))
+        assert row.h > 0.0 && row.y >= view.y - 0.5 && row.y + row.h <= view.y + view.h + 0.5
+    }
+}

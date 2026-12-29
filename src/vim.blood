@@ -1,0 +1,218 @@
+namespace splack
+
+/// Text entry is owned by Blood's focused field. The navigation cursor only
+/// stores identities, so a refresh cannot move a reply to the next message.
+@derive(Copy, Eq)
+priv enum VimPane { Messages, Replies, Inbox }
+@derive(Copy, Eq)
+priv enum VimMove { Up, Down, First, Last }
+priv enum VimMsg {
+    Toggle, Normal(bool), Move(VimMove), Left(f32), Right, Insert, Reply, Inbox
+    Room { id: str, write: bool }
+}
+
+priv struct Vim {
+    pane: VimPane = .Messages
+    key: str = ""
+    reveal: bool = false
+    up: bool = false
+    focus: Option<ui.Id> = .None
+}
+
+priv fn vim_enabled(s: State) -> bool {
+    s.layout.vim && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !s.account_menu &&
+        !emoji_open(s) && s.profile.is_none() && !actions_visible(s) && s.nav.menu.is_none() && s.nav.drag.is_none()
+}
+
+priv fn main_focus(s: State) -> ui.Id {
+    ui.key("window").child("root").child("main").child("compose").child("input${current(s)}")
+}
+
+priv fn vim_keys(s: State, mut v: ui.View<Msg>) {
+    if !vim_enabled(s) { return }
+    v.key(.Char { ch: 'h' }, ui.Mods {}, .Vim(.Left(nav_view(s, v.height()))))
+    v.key(.Char { ch: 'l' }, ui.Mods {}, .Vim(.Right))
+    v.key(.Char { ch: 'j' }, ui.Mods {}, .Vim(.Move(.Down)))
+    v.key(.Char { ch: 'k' }, ui.Mods {}, .Vim(.Move(.Up)))
+    v.key(.Char { ch: 'g' }, ui.Mods {}, .Vim(.Move(.First)))
+    v.key(.Char { ch: 'G' }, ui.Mods { shift: true }, .Vim(.Move(.Last)))
+    v.key(.Char { ch: 'i' }, ui.Mods {}, .Vim(.Insert))
+    v.key(.Char { ch: 'r' }, ui.Mods {}, .Vim(.Reply))
+    v.key(.Char { ch: 't' }, ui.Mods {}, .Vim(.Inbox))
+    v.key(.Char { ch: '/' }, ui.Mods {}, .Search(.Open))
+    if !s.vim.key.is_empty() { v.key(.Enter, ui.Mods {}, .Vim(.Right)) }
+}
+
+priv fn vim_room_keys(mut v: ui.View<Msg>, id: str, view: f32) {
+    v.on_key(.Char { ch: 'j' }, ui.Mods {}, .Nav(.Step { room: id.clone(), down: true, view }))
+    v.on_key(.Char { ch: 'k' }, ui.Mods {}, .Nav(.Step { room: id.clone(), down: false, view }))
+    v.on_key(.Char { ch: 'l' }, ui.Mods {}, .Vim(.Room { id: id.clone(), write: false }))
+    v.on_key(.Enter, ui.Mods {}, .Vim(.Room { id: id.clone(), write: false }))
+    v.on_key(.Char { ch: 'i' }, ui.Mods {}, .Vim(.Room { id: id.clone(), write: true }))
+    v.on_key(.Char { ch: 'r' }, ui.Mods {}, .Vim(.Room { id: id.clone(), write: false }))
+}
+
+priv fn vim_pane(s: State) -> VimPane {
+    if !s.vim.key.is_empty() { return s.vim.pane }
+    if s.threads.inbox { .Inbox } else if s.threads.selected.is_some() { .Replies } else { .Messages }
+}
+
+priv fn vim_post_key(post: Post) -> str {
+    if post.ts.is_empty() { thread_id(post) } else { post.ts.clone() }
+}
+
+priv fn vim_reply_key(t: Thread, i: u64) -> str {
+    if i == 0 { vim_post_key(t.root) } else { vim_post_key(t.replies[i - 1]) }
+}
+
+priv fn vim_index(s: State, pane: VimPane) -> Option<u64> {
+    if s.vim.key.is_empty() || s.vim.pane != pane { return .None }
+    match pane {
+        .Messages => if s.history.get_view(current(s)) is .Some(posts) {
+            return posts.find_index(|post| vim_post_key(post) == s.vim.key)
+        }
+        .Replies => if s.threads.selected is .Some(i) {
+            let t = s.threads.items[i]
+            for j in 0..t.replies.len() + 1 { if vim_reply_key(t, j) == s.vim.key { return .Some(j) } }
+        }
+        .Inbox => return s.threads.items.find_index(|t| thread_draft_key(t) == s.vim.key)
+    }
+    .None
+}
+
+priv fn vim_step(at: Option<u64>, n: u64, motion: VimMove) -> u64 {
+    if n == 0 || motion == .First { return 0 }
+    if motion == .Last { return n - 1 }
+    let .Some(i) = at else { return if motion == .Down { 0 } else { n - 1 } }
+    if motion == .Up { i - std.num.min(i, 1u64) } else { std.num.min(n - 1, i + 1) }
+}
+
+priv fn vim_move(mut s: State, pane: VimPane, motion: VimMove) {
+    let at = vim_index(s, pane)
+    let key = ""
+    match pane {
+        .Messages => if s.history.get_view(current(s)) is .Some(posts) && !posts.is_empty() {
+            if at == .Some(0) && motion == .Up && timeline_has_older(s, current(s)) {
+                request_earlier(mut s)
+                return
+            }
+            key = vim_post_key(posts[vim_step(at, posts.len(), motion)])
+        }
+        .Replies => if s.threads.selected is .Some(i) {
+            let t = s.threads.items[i]
+            key = vim_reply_key(t, vim_step(at, t.replies.len() + 1, motion))
+        }
+        .Inbox => {
+            let rows = thread_rows(s)
+            if !rows.is_empty() {
+                let current_row = rows.find_index(|i| at == .Some(i))
+                key = thread_draft_key(s.threads.items[rows[vim_step(current_row, rows.len(), motion)]])
+            }
+        }
+    }
+    s.vim = Vim { pane, key, up: motion == .Up || motion == .First, reveal: true, focus: .Some(ui.Id.none()) }
+}
+
+priv fn vim_left(mut s: State, view: f32) {
+    if thread_open(s) {
+        let parent = if s.threads.selected is .Some(i) { vim_post_key(s.threads.items[i].root) } else { "" }
+        thread_update(mut s, .Close)
+        s.vim = Vim { key: parent, reveal: true, focus: .Some(ui.Id.none()) }
+        if vim_index(s, .Messages).is_none() { vim_move(mut s, .Messages, .Last) }
+        return
+    }
+    s.layout.focus = false
+    s.vim = Vim {}
+    let nav = std.mem.replace(mut s.nav, RoomNav {})
+    nav_settle(s, mut nav, view)
+    // A hidden conversation stays hidden; choose the first visible row instead.
+    let row = if s.active < nav.spots.len() { nav.spots[s.active] } else { NAV_NONE }
+    if row == NAV_NONE { row = nav.rows.find_index(|r| r is .Room(_)) ?? NAV_NONE }
+    if row < nav.rows.len() && nav.rows[row] is .Room(i) {
+        nav_show(mut nav, row, view)
+        nav.focus = .Some(nav_row_id(s.rooms[i].id))
+    }
+    s.nav = move nav
+}
+
+priv fn vim_insert(mut s: State, reply: bool) {
+    if current(s).is_empty() || (reply && s.threads.selected.is_none()) { return }
+    s.vim = Vim { focus: .Some(if reply { thread_focus(s) } else { main_focus(s) }) }
+}
+
+priv fn vim_open(mut s: State, write: bool) {
+    let pane = vim_pane(s)
+    if pane == .Replies { vim_insert(mut s, true); return }
+    if s.vim.key.is_empty() { vim_move(mut s, pane, if pane == .Inbox { .First } else { .Last }) }
+    let .Some(i) = vim_index(s, pane) else { s.vim = Vim {}; return }
+    if pane == .Inbox {
+        if !thread_rows(s).contains(i) { return }
+        thread_update(mut s, .Jump(i))
+    } else { thread_update(mut s, .Open(i)) }
+    if s.threads.selected.is_none() { return }
+    if write { vim_insert(mut s, true) } else { vim_move(mut s, .Replies, .First) }
+}
+
+priv fn vim_update(mut s: State, move action: VimMsg) {
+    if action is .Toggle {
+        s.layout.vim = !s.layout.vim
+        s.vim = Vim {}
+        return
+    }
+    if !vim_enabled(s) { return }
+    match move action {
+        .Toggle => {}
+        .Normal(reply) => vim_move(mut s, if reply { .Replies } else { .Messages }, .Last)
+        .Move(motion) => vim_move(mut s, vim_pane(s), motion)
+        .Left(view) => vim_left(mut s, view)
+        .Right => vim_open(mut s, false)
+        .Reply => vim_open(mut s, true)
+        .Insert => if vim_pane(s) == .Inbox { vim_open(mut s, true) } else { vim_insert(mut s, vim_pane(s) == .Replies) }
+        .Inbox => {
+            thread_update(mut s, .Inbox)
+            vim_move(mut s, .Inbox, .First)
+        }
+        .Room { id, write } => {
+            let .Some(i) = nav_find(s, id) else { return }
+            open_room(mut s, i)
+            if current(s) != id { return }
+            if write { vim_insert(mut s, false) } else { vim_move(mut s, .Messages, .Last) }
+        }
+    }
+}
+
+/// Move the viewport only when the cursor reaches an edge. Message history
+/// uses virtual rows; the right pane uses Blood's native scroll container.
+priv fn vim_reveal(mut s: State, mut scene: ui.Scene<Msg>) {
+    if !s.vim.reveal { return }
+    s.vim.reveal = false
+    let pane = s.vim.pane
+    let .Some(at) = vim_index(s, pane) else { return }
+    let root = ui.key("window").child("root")
+    if pane == .Messages {
+        let viewport = root.child("main").child("timeline")
+        let .Some(bounds) = scene.rect_of(viewport) else { return }
+        let row = scene.rect_of(viewport.child("feed").child("rows").index(at))
+        if row is .Some(r) && r.y >= bounds.y && r.y + r.h <= bounds.y + bounds.h { return }
+        let above = if row is .Some(r) { r.y < bounds.y } else { s.vim.up }
+        if above {
+            if s.timeline.room != current(s) { s.timeline = Timeline { room: current(s) } }
+            timeline_hold(mut s, at, bounds.h - TIMELINE_TOP, .None)
+        } else { timeline_update(mut s, .Show(at)) }
+        scene.invalidate()
+        return
+    }
+    let key = if pane == .Inbox { "queue" } else { "feed${compose_key(s, true)}" }
+    let list = root.child("thread").child(key)
+    let .Some(bounds) = scene.rect_of(list) else { return }
+    let .Some(r) = scene.rect_of(list.index(at)) else { return }
+    let .Some(range) = scene.scroll_range_of(list) else { return }
+    let dy = if r.y < bounds.y || r.h > bounds.h { r.y - bounds.y }
+        else { std.num.max(0.0f32, r.y + r.h - bounds.y - bounds.h) }
+    if dy != 0.0 && scene.eph.scroll_by(list, dy, range.most, scene.now_ns) { scene.invalidate() }
+}
+
+priv fn vim_highlight(mut v: ui.View<Msg>, p: Palette, active: bool) -> ui.StyleId {
+    if active { v.style(ui.Style { bg: .Some(ink(p.accent).with_alpha(0.13)), radius: 8.0 }) }
+    else { ui.StyleId.none() }
+}

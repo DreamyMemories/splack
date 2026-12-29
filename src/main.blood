@@ -36,14 +36,14 @@ priv struct Request {
     serial: u64 = 0, started: bool = false, background: bool = false, thread: str = ""
 }
 priv enum Msg {
-    Open(u64), Edit(str), Filter(str), Send, Refresh, Compose(ComposeMsg)
+    Open(u64), Edit(str), Filter(str), Send, Refresh, Compose(ComposeMsg), Vim(VimMsg)
     Huddle(bool), Settings, Shortcuts(bool), ToggleSidebar, Focus, AccountMenu, Pick(u64)
     Emoji, Picker(EmojiMsg), Channels, Switch, Step(bool), Choose, Close, Thread(ThreadMsg), Search(SearchMsg)
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg)
 }
 @derive(Copy, Eq, std.Json)
-priv struct Layout { expanded: bool = false, focus: bool = false }
+priv struct Layout { expanded: bool = false, focus: bool = false, vim: bool = false }
 priv struct State {
     helper: str = ""
     host: str = "demo"
@@ -86,6 +86,7 @@ priv struct State {
     settings: bool = false
     shortcuts: bool = false
     layout: Layout = Layout {}
+    vim: Vim = Vim {}
     account_menu: bool = false
     switching: bool = false
     cursor: u64 = 0
@@ -361,9 +362,11 @@ priv fn open_room(mut s: State, i: u64) {
 priv fn update(mut s: State, move msg: Msg) {
     let id = current(s)
     let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_))
+    if !passive && !(msg is .Vim(_)) && !s.vim.key.is_empty() { s.vim = Vim {} }
     if !passive && !(msg is .AccountMenu) { s.account_menu = false }
     if !passive && !(msg is .Compose(_)) && !s.composer.rows.is_empty() { s.composer.rows = [] }
     match move msg {
+        .Vim(action) => vim_update(mut s, move action)
         .Compose(action) => compose_update(mut s, move action)
         .Nav(action) => room_nav_update(mut s, move action)
         .Earlier => request_earlier(mut s)
@@ -520,11 +523,13 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     let picked = msg is .Compose(.Pick(_))
     update(mut s, move msg)
     actions_sync(mut s)
-    if moves != s.actions.moves {
+    if std.mem.replace(mut s.vim.focus, .None) is .Some(target) {
+        cmds.focus(target)
+    } else if moves != s.actions.moves {
         cmds.focus(actions_focus(s))
     } else if picked {
         if s.composer.reply { cmds.focus(thread_focus(s)) }
-        else { cmds.focus(ui.key("window").child("root").child("main").child("compose").child("input${current(s)}")) }
+        else { cmds.focus(main_focus(s)) }
     } else if !searching && s.search.open {
         cmds.focus(search_focus())
     } else if !was_picker && emoji_open(s) {
@@ -532,7 +537,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         if s.host == "slack" && s.live && !s.emoji_loaded && s.pending.is_empty() { s.pending = "emoji" }
     } else if was_picker && !emoji_open(s) {
         if in_thread && s.threads.selected.is_some() { cmds.focus(thread_focus(s)) }
-        else { cmds.focus(ui.key("window").child("root").child("main").child("compose").child("input${current(s)}")) }
+        else { cmds.focus(main_focus(s)) }
     } else if previous_thread != s.threads.selected && s.threads.selected.is_some() {
         cmds.focus(thread_focus(s))
     } else if search_shortcuts {
@@ -540,7 +545,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     } else if s.switching && !was_switching {
         cmds.focus(ui.key("window").child("switcher").child("center").child("panel").child("search").child("filter"))
     } else if ((!s.switching && was_switching) || (searching && !s.search.open)) && !s.settings {
-        cmds.focus(ui.key("window").child("root").child("main").child("compose").child("input${current(s)}"))
+        if s.layout.vim { cmds.focus(ui.Id.none()) } else { cmds.focus(main_focus(s)) }
     }
     room_nav_cmds(mut s, mut cmds)
     move cmds
@@ -826,6 +831,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
     let field = v.style(ui.Style { bg: .Some(ink(p.panel)), color: .Some(ink(p.text)), radius: 10.0, pad: ui.Insets.xy(6.0, 10.0), caret_ink: .Some(ink(p.accent)) })
     v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Settings)
     if !settings {
+        vim_keys(s, mut v)
         v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Switch)
         v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(.Open))
         v.key(.Char { ch: '/' }, ui.Mods { cmd: true }, .ToggleSidebar)
@@ -947,6 +953,8 @@ pub fn main() -> u8 {
             if args.contains("--light") { state.theme = 3 }
             if args.contains("--switch") { update(mut state, .Switch); update(mut state, .Filter("Maya")) }
             if args.contains("--settings") { update(mut state, .Settings) }
+            if args.contains("--shortcuts") { update(mut state, .Shortcuts(true)) }
+            if args.contains("--vim") { state.layout.vim = true }
             if args.contains("--emoji") { emoji_show(mut state, "") }
             if args.contains("--welcome") { state.setup.page = .Welcome }
             if args.contains("--setup-slack") { state.setup.page = .Slack; state.host = "slack"; state.slack_config = false }
