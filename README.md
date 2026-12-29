@@ -11,6 +11,23 @@ Jump between conversations with **⌘K**, follow a thread or send a reaction. **
 
 **Early preview · Apple silicon.** Slack messaging is working. Google Chat is still being tested. The preview uses fictional conversations.
 
+## Try it
+
+On an Apple silicon Mac running macOS 15 or later, open **Settings → Accounts** to [connect Slack](SLACK.md#setup), [set up Google Chat](GOOGLE.md#setup) or try the local demo.
+
+## Build from source
+
+Install [Xcode Command Line Tools](https://developer.apple.com/xcode/resources/) and [Blood](https://github.com/anomalyco/blood#get-started), then run:
+
+```sh
+git clone https://github.com/DreamyMemories/splack.git
+cd splack
+sh build.sh
+open Splack.app
+```
+
+See [AGENTS.md](AGENTS.md) for development and tests. Each push to `main` produces a [test build](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml) you can download for 14 days with a GitHub account.
+
 ## Credits
 
 Shoutout to these works shaped Splack:
