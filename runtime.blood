@@ -25,7 +25,7 @@ priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { s
     let seconds: u64 = match r.verb { "login" | "unlock" => 360, "upload" | "download" => 3700, _ => 75 }
     std.sys.timeout(mut cmd, seconds * 1_000_000_000)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    child.write_all(r.body) catch { std.sys.IoError { .. } => {
+    child.write_all(if r.wire.is_empty() { r.body } else { r.wire }) catch { std.sys.IoError { .. } => {
         std.sys.IoChild.abort(move child)
         return ""
     } }
@@ -104,6 +104,10 @@ priv fn capture_request(mut s: State) {
         s.threads.submitted = ""
     }
     if r.verb == "send" || r.verb == "edit" { s.submitted = "" }
+    if !r.wire.is_empty() && r.body.contains(if s.host == "google" { "<users/" } else { "<@" }) {
+        s.error = "Remove pasted mention codes before sending a selected mention."
+        return
+    }
     if s.locked && r.verb != "login" && r.verb != "logout" && r.verb != "unlock" && r.verb != "setup" {
         if r.verb == "edit" || r.verb == "delete" {
             actions_reply(mut s, r.verb, Reply { error: "Reconnect in Settings → Accounts before saving changes." })
@@ -112,7 +116,7 @@ priv fn capture_request(mut s: State) {
         return
     }
     for active in s.work {
-        if active.verb == r.verb && active.id == r.id && active.argument == r.argument && active.extra == r.extra && active.body == r.body { return }
+        if active.verb == r.verb && active.id == r.id && active.argument == r.argument && active.extra == r.extra && active.body == r.body && active.wire == r.wire { return }
     }
     if r.verb == "history" {
         let count: u64 = 0
@@ -139,6 +143,12 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
         return
     }
     let here = current(s)
+    if r.verb == "send" || r.verb == "reply" {
+        let key = if r.verb == "send" { r.id.clone() } else { "${r.id}/${r.argument}" }
+        let (wire, _) = mention_payload(s, key, r.body)
+        // A new selection can have the same label but a different recipient.
+        if wire != r.wire { r.body = "" }
+    }
     if r.verb == "earlier" || r.verb == "around" {
         history_context(mut s, r, move reply)
         return
@@ -152,7 +162,7 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
         s.work.retain { old => old.id != r.id || (old.verb != "history" && old.verb != "replies" && old.verb != "earlier" && old.verb != "around") }
         if here == r.id && !s.context.is_empty() { leave_context(mut s); s.found = .None }
         if r.verb != "reply" && here != r.id {
-            if r.verb == "send" && (s.drafts.lookup(r.id) ?? "") == r.body { let _ = s.drafts.remove(r.id) }
+            if r.verb == "send" && (s.drafts.lookup(r.id) ?? "") == r.body { let _ = s.drafts.remove(r.id); compose_forget(mut s, r.id) }
             let _ = s.history.shift_remove(r.id)
             if r.verb == "edit" || r.verb == "delete" { actions_reply(mut s, r.verb, move reply) }
             return

@@ -29,6 +29,8 @@ enum Limit {
     static let cachedUsers = 10_000
     static let responseBytes = 8 * 1024 * 1024
     static let sendBytes = 32_000  // Google Chat's maximum message size
+    static let mentions = 50  // people chosen with --mentions
+    static let userIDDigits = 64
     static let textCharacters = 8_000
     static let nameCharacters = 200
     static let fileNameCharacters = 120
@@ -307,8 +309,12 @@ struct MessagePage: Decodable {
 /// The reply to an upload, passed back unchanged to attach the file to a message.
 struct Uploaded: Codable { var attachmentDataRef: RawMessage.Attachment.Media }
 
+/// The syntax in which <users/123> is a mention. Unless a request names one, the Cloud project's setting applies.
+let chatMarkup = "MARKUP_SYNTAX_CHAT"
+
 struct PostBody: Encodable {
     var text: String?
+    var markupSyntax: String?
     var thread: RawMessage.Thread?
     var attachment: [Uploaded]?
 }
@@ -318,7 +324,7 @@ struct Posted: Decodable {
     var thread: RawMessage.Thread?
 }
 
-struct EditBody: Encodable { var text: String }
+struct EditBody: Encodable { var text: String; var markupSyntax: String? }
 
 struct Ignored: Decodable {}
 
@@ -456,6 +462,29 @@ func resolveMentions(in text: String, members: [User]) -> (text: String, unresol
         rest = end
     }
     return (result + text[rest...], unresolved)
+}
+
+/// Requires the mention markup in `text` to be exactly the <users/123> tokens of the people in `chosen`.
+/// Anything else that Google might read as a mention is refused, in either of its syntaxes and in code too.
+/// Matches Unicode scalars, because a neighbouring mark can hide a bracket from ordinary string searches.
+func checkMentions(in text: String, chosen: [String]) throws {
+    let markup = #/<\s*(?:users\/|chat-user)[^<>]*>?/#.ignoresCase().matchingSemantics(.unicodeScalar)
+    let code = #/```[\s\S]*?```|`[^`\n]+`/#.matchingSemantics(.unicodeScalar)
+    let tokens = Set(chosen.map { "<\($0)>" })
+    let found = text.matches(of: markup).map(\.range)
+    guard found.allSatisfy({ tokens.contains(String(text[$0])) }) else {
+        throw GoogleError.usage(
+            "the message contains mention markup for someone who was not chosen, so nothing was sent; "
+                + "remove the <users/...> or <chat-user ...> text, or choose the person from the mention list")
+    }
+    let present = Set(found.map { String(text[$0]) })
+    if let missing = chosen.first(where: { !present.contains("<\($0)>") }) {
+        throw GoogleError.usage("the message does not contain <\(missing)>, so nothing was sent; add it or drop it from --mentions")
+    }
+    let blocks = found.isEmpty ? [] : text.matches(of: code).map(\.range)
+    guard !found.contains(where: { token in blocks.contains { $0.overlaps(token) } }) else {
+        throw GoogleError.usage("a chosen mention is inside backquotes, so nothing was sent; move it out of the code")
+    }
 }
 
 /// Makes Google's timestamps comparable as text, to the millisecond.
@@ -1059,8 +1088,39 @@ func render(
     }
 }
 
-/// Finishes text for sending. Members are fetched only when an "@" matches nobody already known.
-func compose(_ raw: String, room: String, client: Client, cache: inout Cache) async throws -> String {
+/// Members of `room` straight from Google, remembered for later mentions.
+func roster(of room: String, client: Client, cache: inout Cache) async throws -> [User] {
+    let users: [User]
+    do {
+        users = try await members(of: room, pages: Limit.memberPages, client: client)
+    } catch {
+        throw GoogleError.usage("cannot look up mentions, so nothing was sent: \(describe(error))")
+    }
+    users.forEach { cache.learn($0) }
+    cache.rosters[room] = Cache.Roster(users: users.compactMap(\.name), at: Date())
+    return users
+}
+
+/// Finishes text for sending. With `mentions`, only those people are mentioned and names stay text.
+/// Without it, members are fetched only when an "@" matches nobody already known.
+func compose(
+    _ raw: String, mentions: [String]? = nil, room: String, client: Client, cache: inout Cache
+) async throws -> String {
+    if let mentions {
+        let text = expandShortcodes(raw)
+        guard text.utf8.count <= Limit.sendBytes else { throw GoogleError.usage("message too long") }
+        try checkMentions(in: text, chosen: mentions)
+        if !mentions.isEmpty {
+            // Not from the cache, which could still list somebody who has left.
+            let present = Set(try await roster(of: room, client: client, cache: &cache).compactMap(\.name))
+            if let stranger = mentions.first(where: { !present.contains($0) }) {
+                throw GoogleError.usage(
+                    "\(stranger) was not found among the members of this conversation, so nothing was sent; "
+                        + "remove that mention")
+            }
+        }
+        return text
+    }
     var text = raw
     if !mentionStarts(in: raw).isEmpty {
         var resolved: (text: String, unresolved: Bool) = (raw, true)
@@ -1069,15 +1129,7 @@ func compose(_ raw: String, room: String, client: Client, cache: inout Cache) as
                 in: raw, members: roster.users.map { User(name: $0, displayName: cache.users[$0]) })
         }
         if resolved.unresolved {
-            let users: [User]
-            do {
-                users = try await members(of: room, pages: Limit.memberPages, client: client)
-            } catch {
-                throw GoogleError.usage("cannot look up mentions, so nothing was sent: \(describe(error))")
-            }
-            users.forEach { cache.learn($0) }
-            cache.rosters[room] = Cache.Roster(users: users.compactMap(\.name), at: Date())
-            resolved = resolveMentions(in: raw, members: users)
+            resolved = resolveMentions(in: raw, members: try await roster(of: room, client: client, cache: &cache))
         }
         text = resolved.text
     }
@@ -1086,9 +1138,10 @@ func compose(_ raw: String, room: String, client: Client, cache: inout Cache) as
     return text
 }
 
-func edit(message: String, text: String, client: Client) async throws {
+func edit(message: String, text: String, markup: String? = nil, client: Client) async throws {
     let _: Ignored = try await client.write(
-        "messages.patch", "PATCH", message, [("updateMask", "text"), ("fields", "name")], EditBody(text: text))
+        "messages.patch", "PATCH", message, [("updateMask", "text"), ("fields", "name")],
+        EditBody(text: text, markupSyntax: markup))
 }
 
 /// Without `force`, Google refuses to delete a message that has replies, which would delete them too.
@@ -1127,12 +1180,14 @@ func unreact(message: String, emoji: Emoji, me: String, client: Client) async th
 
 /// Posts to `thread`, or at the top level when it is nil.
 func send(
-    room: String, thread: String? = nil, text: String?, file: Uploaded? = nil, client: Client
+    room: String, thread: String? = nil, text: String?, markup: String? = nil, file: Uploaded? = nil, client: Client
 ) async -> Output {
     // Google ignores a repeated request ID, so one retry cannot post the message twice.
     var query = [("requestId", UUID().uuidString.lowercased()), ("fields", "name,thread/name")]
     if thread != nil { query.append(("messageReplyOption", "REPLY_MESSAGE_OR_FAIL")) }
-    let body = PostBody(text: text, thread: thread.map { RawMessage.Thread(name: $0) }, attachment: file.map { [$0] })
+    let body = PostBody(
+        text: text, markupSyntax: markup, thread: thread.map { RawMessage.Thread(name: $0) },
+        attachment: file.map { [$0] })
     var ambiguous = false
     do {
         let posted: Posted
@@ -1755,6 +1810,14 @@ func isSpace(_ id: String) -> Bool {
     id.wholeMatch(of: #/spaces\/[A-Za-z0-9_\-]{1,128}/#) != nil
 }
 
+/// One person by number. Google also accepts "users/all" and email addresses, which are not one exact identity.
+func isUser(_ id: String) -> Bool {
+    let prefix = "users/".utf8
+    let digits = id.utf8.dropFirst(prefix.count)
+    return id.utf8.starts(with: prefix) && (1...Limit.userIDDigits).contains(digits.count)
+        && digits.allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+}
+
 /// Whether `id` is a resource such as spaces/A/messages/M directly inside `parent`.
 func isChild(_ id: String, _ kind: String, of parent: String) -> Bool {
     let prefix = "\(parent)/\(kind)/"
@@ -1790,9 +1853,10 @@ enum Command {
     case list
     case history(String)
     case replies(String, thread: String)
-    case send(String)
-    case reply(String, thread: String)
-    case edit(String, message: String)
+    // `mentions` is nil without the option, which leaves "@Full Name" to be resolved.
+    case send(String, mentions: [String]?)
+    case reply(String, thread: String, mentions: [String]?)
+    case edit(String, message: String, mentions: [String]?)
     case delete(message: String)
     case react(message: String, Emoji)
     case unreact(message: String, Emoji)
@@ -1800,8 +1864,8 @@ enum Command {
     case download(String)
 
     private static let usage = """
-        usage: google login | logout | list | history ROOM | replies ROOM THREAD | send ROOM | reply ROOM THREAD | \
-        edit ROOM TS | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
+        usage: google login | logout | list | history ROOM | replies ROOM THREAD | \
+        send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
         upload ROOM [THREAD] | download FILE_ID
         """
 
@@ -1830,15 +1894,41 @@ enum Command {
             }
             return emoji
         }
+        /// The final argument at `index`, if there is one. An empty list means nobody.
+        func mentions(at index: Int) throws -> [String]? {
+            guard arguments.count > index else { return nil }
+            let option = "--mentions="
+            guard arguments[index].utf8.starts(with: option.utf8) else { throw GoogleError.usage(Self.usage) }
+            let list = arguments[index].utf8.dropFirst(option.utf8.count)
+            guard !list.isEmpty else { return [] }
+            var ids: [String] = []
+            for part in list.split(separator: UInt8(ascii: ","), omittingEmptySubsequences: false) {
+                let id = String(decoding: part, as: UTF8.self)
+                guard isUser(id) else {
+                    throw GoogleError.usage("--mentions takes user IDs such as users/123, separated by commas")
+                }
+                if !ids.contains(id) { ids.append(id) }
+            }
+            guard ids.count <= Limit.mentions else {
+                throw GoogleError.usage("a message can mention at most \(Limit.mentions) people")
+            }
+            return ids
+        }
         switch (arguments.first, arguments.count) {
         case ("login", 1): self = .login
         case ("logout", 1): self = .logout
         case ("list", 1): self = .list
         case ("history", 2): self = .history(try room())
-        case ("send", 2): self = .send(try room())
+        case ("send", 2), ("send", 3): self = .send(try room(), mentions: try mentions(at: 2))
         case ("replies", 3): self = .replies(try room(), thread: try thread())
-        case ("reply", 3): self = .reply(try room(), thread: try thread())
-        case ("edit", 3): self = .edit(try room(), message: try message())
+        case ("reply", 3), ("reply", 4):
+            self = .reply(try room(), thread: try thread(), mentions: try mentions(at: 3))
+        case ("edit", 3), ("edit", 4):
+            let chosen = try mentions(at: 3)
+            guard chosen?.isEmpty != false else {
+                throw GoogleError.usage("an edit cannot mention people; use an empty --mentions= and send a new message instead")
+            }
+            self = .edit(try room(), message: try message(), mentions: chosen)
         case ("delete", 3): self = .delete(message: try message())
         case ("react", 4): self = .react(message: try message(), try emoji())
         case ("unreact", 4): self = .unreact(message: try message(), try emoji())
@@ -1930,15 +2020,16 @@ func perform(
         return await history(room: room, me: me, client: client, cache: &cache)
     case .replies(let room, let thread):
         return await replies(room: room, thread: thread, me: me, client: client, cache: &cache)
-    case .send(let room):
-        let text = try await compose(text, room: room, client: client, cache: &cache)
-        return await send(room: room, text: text, client: client)
-    case .reply(let room, let thread):
-        let text = try await compose(text, room: room, client: client, cache: &cache)
-        return await send(room: room, thread: thread, text: text, client: client)
-    case .edit(let room, let message):
-        try await edit(
-            message: message, text: try await compose(text, room: room, client: client, cache: &cache), client: client)
+    case .send(let room, let mentions):
+        let text = try await compose(text, mentions: mentions, room: room, client: client, cache: &cache)
+        return await send(room: room, text: text, markup: mentions.map { _ in chatMarkup }, client: client)
+    case .reply(let room, let thread, let mentions):
+        let text = try await compose(text, mentions: mentions, room: room, client: client, cache: &cache)
+        return await send(
+            room: room, thread: thread, text: text, markup: mentions.map { _ in chatMarkup }, client: client)
+    case .edit(let room, let message, let mentions):
+        let text = try await compose(text, mentions: mentions, room: room, client: client, cache: &cache)
+        try await edit(message: message, text: text, markup: mentions.map { _ in chatMarkup }, client: client)
     case .delete(let message):
         try await delete(message: message, client: client)
     case .react(let message, let emoji):

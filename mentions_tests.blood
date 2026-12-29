@@ -1,0 +1,197 @@
+namespace splack
+
+priv fn mention_fixture() -> State {
+    let s = setup_fixture("slack")
+    let rooms = account_reply()
+    rooms.people = [
+        Person { id: "U12", name: "Sam Lee" }, Person { id: "W3", name: "Sam Lee" },
+        Person { id: "U45", name: "Zoë" }, Person { id: "U66", name: "山田" }
+    ]
+    receive(mut s, s.serial, move rooms)
+    update(mut s, .Setup(.Continue))
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply { messages: [Post { ts: "1.000001", author: "Sam Lee", user: "U12", text: "Hi", time: "12:00" }] })
+    move s
+}
+
+priv fn mention_type(mut s: State, text: str, reply: bool) {
+    let key = compose_key(s, reply)
+    let old = if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" }
+    compose_change(mut s, key, reply, ui.FieldChange {
+        operation: .Commit, text: text.clone(), selection: ui.doc.Selection { anchor: old.len(), caret: old.len() }
+    })
+}
+
+test "keyboard selection inserts a readable name before Return can send" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    nav_input(mut b, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    nav_input(mut b, .Key { key: .Enter })
+    nav_input(mut b, .Commit { text: "Morning @" })
+    assert b.s.composer.rows.len() == 2
+    let panel = nav_rect(b, ui.key("window").child("mentions").child("people"))
+    let field = nav_rect(b, ui.key("window").child("root").child("main").child("compose"))
+    assert panel.w > 250.0 && panel.y + panel.h <= field.y && panel.x == field.x
+    nav_input(mut b, .Key { key: .Down })
+    assert b.s.composer.cursor == 1 && b.s.composer.rows.len() == 2
+    nav_input(mut b, .Key { key: .Enter })
+    assert b.s.drafts.lookup("G") == .Some("Morning @Jon Bell ")
+    assert b.s.composer.rows.is_empty() && b.s.mentions.marks.contains("G")
+    assert (b.s.history.lookup("G") ?? []).len() == 5
+    nav_input(mut b, .Commit { text: "and @ma" })
+    assert b.s.composer.rows.len() == 1
+    nav_input(mut b, .Key { key: .Tab })
+    assert b.s.drafts.lookup("G") == .Some("Morning @Jon Bell and @Maya Chen ")
+    nav_input(mut b, .Key { key: .Enter })
+    assert !b.s.mentions.marks.contains("G") && !b.s.drafts.contains("G")
+    assert (b.s.history.lookup("G") ?? []).len() == 6
+}
+
+test "same-name Slack users keep their identities and repeated selections share one allowlist entry" {
+    let s = mention_fixture()
+    mention_type(mut s, "Hello @s", false)
+    assert s.composer.rows.len() == 2
+    compose_pick(mut s, "W3")
+    mention_type(mut s, "@zo", false)
+    compose_pick(mut s, "U45")
+    mention_type(mut s, "and @sam", false)
+    compose_pick(mut s, "W3")
+    update(mut s, .Send)
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].argument == "--mentions=W3,U45"
+    assert s.work[0].body == "Hello @Sam Lee @Zoë and @Sam Lee "
+    assert s.work[0].wire == "Hello <@W3> <@U45> and <@W3> "
+    let job = s.serial
+    update(mut s, .Send)
+    capture_request(mut s)
+    assert s.work.len() == 1
+    receive(mut s, job, Reply { error: "offline" })
+    assert s.mentions.marks.contains("D1") && s.drafts.contains("D1")
+    update(mut s, .Send)
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply {})
+    assert !s.mentions.marks.contains("D1") && !s.drafts.contains("D1")
+}
+
+test "mention byte ranges track emoji and CJK edits, including a replacement in the middle" {
+    let s = mention_fixture()
+    mention_type(mut s, "👋 @山", false)
+    compose_pick(mut s, "U66")
+    mention_type(mut s, "and @zo", false)
+    compose_pick(mut s, "U45")
+    compose_change(mut s, "D1", false, ui.FieldChange { operation: .Commit, selection: ui.doc.Selection {}, text: "Hey " })
+    let (before, ids) = mention_payload(s, "D1", s.composer.field.value)
+    assert before == "Hey 👋 <@U66> and <@U45> " && ids == "--mentions=U66,U45"
+    let lo = "Hey 👋 @".len()
+    compose_change(mut s, "D1", false, ui.FieldChange { operation: .Paste, selection: ui.doc.Selection { anchor: lo, caret: lo + 6 }, text: "friend" })
+    let (after, remaining) = mention_payload(s, "D1", s.composer.field.value)
+    assert after == "Hey 👋 @friend and <@U45> " && remaining == "--mentions=U45"
+    compose_change(mut s, "D1", false, ui.FieldChange { operation: .Undo, selection: s.composer.field.selection })
+    assert !s.mentions.marks.contains("D1")
+}
+
+test "typing over a selection with the same display name cannot retain the previous identity" {
+    let s = mention_fixture()
+    mention_type(mut s, "@Sam", false)
+    compose_pick(mut s, "W3")
+    compose_change(mut s, "D1", false, ui.FieldChange { operation: .Paste, selection: ui.doc.Selection { anchor: 0, caret: 8 }, text: "@Sam Lee" })
+    assert !s.mentions.marks.contains("D1") && s.composer.rows.is_empty()
+    update(mut s, .Send)
+    let r = request_for(s)
+    assert r.wire.is_empty() && r.argument.is_empty() && r.body == "@Sam Lee "
+}
+
+test "names in addresses, code and pasted Slack markup never select a notification" {
+    let s = mention_fixture()
+    for sample in ["a@Sam", "`@Sam", "press <@U12>", "@all", "@everyone", "@channel", "@here"] {
+        update(mut s, .Edit(""))
+        mention_type(mut s, sample, false)
+        assert s.composer.rows.is_empty() && !s.mentions.marks.contains("D1")
+    }
+    update(mut s, .Edit(""))
+    mention_type(mut s, "<@U12> @Sam", false)
+    compose_pick(mut s, "U12")
+    update(mut s, .Send)
+    capture_request(mut s)
+    assert s.work.is_empty() && s.error.contains("pasted mention")
+    update(mut s, .Compose(.Clear("D1")))
+    update(mut s, .Send)
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].argument.is_empty() && s.work[0].wire.is_empty()
+}
+
+test "a reply selection is bound to its original thread across a room switch" {
+    let s = mention_fixture()
+    mention_type(mut s, "@Sam", false)
+    compose_pick(mut s, "U12")
+    update(mut s, .Thread(.Open(0)))
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply {})
+    let key = compose_key(s, true)
+    mention_type(mut s, "Thanks @Sam", true)
+    compose_pick(mut s, "W3")
+    update(mut s, .Thread(.Send))
+    capture_request(mut s)
+    let sent = s.serial
+    assert s.work.len() == 1 && s.work[0].verb == "reply" && s.work[0].argument == "1.000001"
+    assert s.work[0].extra == "--mentions=W3" && s.work[0].wire == "Thanks <@W3> "
+    update(mut s, .Open(1))
+    capture_request(mut s)
+    receive(mut s, sent, Reply {})
+    assert current(s) == "C2" && !s.threads.drafts.contains(key) && !s.mentions.marks.contains(key)
+    assert s.drafts.lookup("D1") == .Some("@Sam Lee ") && s.mentions.marks.contains("D1")
+}
+
+test "changing to a namesake while a send is pending preserves the new choice" {
+    let s = mention_fixture()
+    mention_type(mut s, "@Sam", false)
+    compose_pick(mut s, "W3")
+    update(mut s, .Send)
+    capture_request(mut s)
+    update(mut s, .Edit(""))
+    mention_type(mut s, "@Sam", false)
+    compose_pick(mut s, "U12")
+    receive(mut s, s.serial, Reply {})
+    assert s.drafts.lookup("D1") == .Some("@Sam Lee ")
+    let (body, ids) = mention_payload(s, "D1", s.composer.field.value)
+    assert body == "<@U12> " && ids == "--mentions=U12"
+}
+
+test "Google only offers people known in this space and always uses explicit mentions" {
+    let s = mention_fixture()
+    s.host = "google"
+    s.rooms[0].user = "users/12"
+    assert mention_matches(s, "", false).len() == 1
+    mention_type(mut s, "@sa", false)
+    compose_pick(mut s, "users/12")
+    update(mut s, .Send)
+    let r = request_for(s)
+    assert r.argument == "--mentions=users/12" && r.wire == "<users/12> "
+    s.pending = ""
+    update(mut s, .Edit("@all"))
+    update(mut s, .Send)
+    assert request_for(s).argument == "--mentions=" && request_for(s).wire.is_empty()
+    s.pending = "edit"
+    assert request_for(s).extra == "--mentions="
+}
+
+test "clicking a suggestion in a narrow thread returns focus and Escape keeps the draft" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    b.s.threads.selected = .None
+    thread_update(mut b.s, .Open(0))
+    let key = compose_key(b.s, true)
+    mention_type(mut b.s, "@", true)
+    nav_frame(mut b)
+    let item = ui.key("window").child("mentions").child("people").child("personU1")
+    let r = nav_rect(b, item)
+    assert r.x > 495.0 && r.x + r.w < 820.0 && r.y + r.h < 455.0
+    nav_input(mut b, .Move { x: r.x + 22.0, y: r.y + 14.0 })
+    nav_input(mut b, .Down { x: r.x + 22.0, y: r.y + 14.0 })
+    nav_input(mut b, .Up { x: r.x + 22.0, y: r.y + 14.0 })
+    assert b.s.threads.drafts.lookup(key) == .Some("@Maya Chen ")
+    nav_input(mut b, .Commit { text: "@j" })
+    assert b.s.composer.rows.len() == 1
+    nav_input(mut b, .Key { key: .Escape })
+    assert b.s.composer.rows.is_empty()
+    assert b.s.threads.selected.is_some()
+    assert b.s.threads.drafts.lookup(key) == .Some("@Maya Chen @j")
+}

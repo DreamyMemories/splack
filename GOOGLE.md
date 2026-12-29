@@ -68,6 +68,7 @@ For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These e
 ./google replies spaces/AAAA spaces/AAAA/threads/BBBB
 printf 'Hello' | ./google send spaces/AAAA
 printf 'Hello' | ./google reply spaces/AAAA spaces/AAAA/threads/BBBB
+printf 'Hello <users/123>' | ./google send spaces/AAAA --mentions=users/123
 printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
 ./google delete spaces/AAAA spaces/AAAA/messages/CCCC
 ./google react spaces/AAAA spaces/AAAA/messages/CCCC 👍
@@ -96,12 +97,38 @@ Chat formatting such as `*bold*` applies, and shortcodes such as `:tada:` are se
 
 ### Mentions
 
+In Splack, type `@`, then pick a person from the current conversation with the pointer, Return or Tab. The app uses the explicit ID list below. Pasted names and `@all` stay plain text. You can clear the selections with the `×` beside the mention count.
+
+#### Standalone helper without an ID list
+
 `send`, `reply` and `edit` turn `@Full Name` into a real mention, which **notifies that person**. `@all` notifies everyone in the room.
 
 - The name must match a member's full display name. Upper and lower case do not matter.
 - A name that matches nobody, or more than one member, is sent as plain text. To choose between people with the same name, write `<users/123>`, using the `user` of one of their messages.
 - Text in backquotes and email addresses are left alone.
 - If the member list cannot be read, nothing is sent and `error` says so.
+
+These rules apply only without `--mentions`. They rely on the project's markup setting: new Chat apps [default to](https://developers.google.com/workspace/chat/format-messages) **Markdown**, where `<users/123>` is not a mention and `*bold*` is italic. Set **Markup syntax** to **Chat** on the Chat API Configuration page (step 4 of [Setup](#setup)).
+
+#### Choosing exact people
+
+Add `--mentions=` as the final argument to mention only the people you list, by ID:
+
+```sh
+printf 'Ask <users/123> and <users/456>' | ./google send ROOM --mentions=users/123,users/456
+printf 'Ask <users/123>' | ./google reply ROOM THREAD --mentions=users/123
+printf 'No mentions, even of @all' | ./google send ROOM --mentions=
+printf 'Fixed' | ./google edit ROOM TS --mentions=
+```
+
+- **IDs** are `users/` and a number, as in the `user` of a message or room. List up to 50 different people, separated by commas without spaces. `users/all`, email addresses and names are refused.
+- **The text** must contain `<users/123>` at least once for each person listed, outside backquotes.
+- **Names stay text.** `@Full Name` and `@all` are sent as typed and notify nobody.
+- **Other mention markup is refused**, even in backquotes: `<users/...>` for anyone not listed, `<users/all>`, and `<chat-user ...>`. Remove it or list the person. The text is never changed to make it fit.
+- **Membership** is checked with Google on every send that lists someone, not from the cache. Everyone must be in that room, or invited to it. If anyone is not found, or the list cannot be read, nothing is sent. Only the first 3,000 members can be checked.
+- **An empty list** mentions nobody and looks nobody up.
+- **`edit`** accepts only the empty list. A mention already in the message becomes plain text.
+- **Formatting** always uses Chat syntax, such as `*bold*`, whatever the project's setting. Shortcodes such as `:tada:` still become emoji.
 
 There is no `huddle` command.
 
@@ -144,12 +171,12 @@ Messages:
 - **Unread is approximate:** Google has no list of unread rooms, so each active room is checked separately, up to 100 per run, most recently active first. Read state in threads and muting are ignored. Marking a room unread in Google Chat may not show here until there is new activity. Reading in Splack does not mark anything as read in Google Chat.
 - **Your own reactions** need one request per message, so at most 10 changed messages are checked per run, newest first. Until then `mine` is false.
 - **My threads** covers only messages that `history` returns. A thread whose first message is older than that is missing, even if it has new replies.
-- **Editing** starts from plain text, so formatting and custom link text from the original are lost. `@Full Name` becomes a mention again.
+- **Editing** starts from plain text, so formatting and custom link text from the original are lost. `@Full Name` becomes a mention again, unless you pass `--mentions=`.
 - **History off:** Google does not return messages from rooms where history is turned off.
 - **Failed sends:** a dropped connection is retried once with the same request ID, so Google posts the message only once. If the retry fails too, `error` says the message may have been sent.
 - **Rate limits** are reported, not retried.
 - **Busy threads:** `history` reads at most 600 messages, including replies, so it may return fewer than 40.
-- **Names:** Google may leave out names of people who have left or whom you don't share a conversation with. Their user ID is shown instead. Direct message names refresh after a week, and at most 200 new ones are looked up per run. Member lists used for mentions refresh after a day, or when a name is not found.
+- **Names:** Google may leave out names of people who have left or whom you don't share a conversation with. Their user ID is shown instead. Direct message names refresh after a week, and at most 200 new ones are looked up per run. Member lists used for mentions refresh after a day, when a name is not found, or when `--mentions` lists someone.
 - **Links:** a link behind custom text shows only the text.
 - **Memory caps:** 8 MB per response, 1,000 rooms, 8,000 characters per message and 200 per name.
 
@@ -159,7 +186,7 @@ Each command makes as few requests as it can, and asks Google only for the field
 
 - **`list`** makes one request per 1,000 rooms. Names and unread checks run side by side, 16 at a time each. Later runs check only rooms that were unread or have new activity.
 - **`history`** usually makes one request, plus one for each message whose reactions changed.
-- **`send`**, **`reply`** and **`edit`** make one request, plus a member lookup when a mention is not in the cache.
+- **`send`**, **`reply`** and **`edit`** make one request, plus a member lookup when a mention is not in the cache or `--mentions` lists someone.
 
 Every command is a new process, so each one opens a new connection to Google.
 

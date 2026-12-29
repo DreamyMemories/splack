@@ -26,15 +26,17 @@ priv struct Reply {
     profile: Option<Profile> = .None, emoji: Vec<Emoji> = []
     art: Vec<Art> = []
     account: str = ""
+    people: Vec<Person> = []
     hasMore: bool = false
     needsApproval: bool = false
 }
 priv struct Request {
     helper: str, verb: str, id: str, body: str, argument: str = "", extra: str = ""
+    wire: str = ""
     serial: u64 = 0, started: bool = false, background: bool = false, thread: str = ""
 }
 priv enum Msg {
-    Open(u64), Edit(str), Filter(str), Send, Refresh
+    Open(u64), Edit(str), Filter(str), Send, Refresh, Compose(ComposeMsg)
     Huddle(bool), Settings, Shortcuts(bool), ToggleSidebar, Focus, AccountMenu, Pick(u64)
     Emoji, Picker(EmojiMsg), Channels, Switch, Step(bool), Choose, Close, Thread(ThreadMsg), Search(SearchMsg)
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str), ReactTo(u64)
@@ -90,6 +92,8 @@ priv struct State {
     rooms: Vec<Room> = []
     active: u64 = 0
     drafts: Map<str, str> = Map.new()
+    mentions: Mentions = Mentions {}
+    composer: Composer = Composer {}
     history: Map<str, Vec<Post>> = Map.new()
     filter: str = ""
     error: str = ""
@@ -103,6 +107,7 @@ priv fn demo() -> State {
         Room { id: "D", name: "design" }, Room { id: "R", name: "random" },
         Room { id: "M", name: "Maya Chen", dm: true }, Room { id: "J", name: "Jon Bell", dm: true }
     ] }
+    s.mentions.people = [Person { id: "U1", name: "Maya Chen" }, Person { id: "U2", name: "Jon Bell" }]
     s.history.insert("G", [
         Post { author: "Maya Chen", time: "09:12", text: "Morning! Anyone up for a walk by the river before lunch?", reactions: [Reaction { name: "raised_hands", count: 4 }, Reaction { name: "heart", count: 2 }], replies: 3 },
         Post { author: "Jon Bell", time: "09:15", text: "Count me in. I can bring the camera this time." },
@@ -233,6 +238,8 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.account = move reply.account
         s.history = Map.new()
         s.drafts = Map.new()
+        s.mentions = Mentions { people: move reply.people }
+        s.composer = Composer {}
         s.threads = Threads {}
         s.generation += 1
         s.paused = false
@@ -264,7 +271,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
     } else {
         let id = current(s)
         if verb == "send" {
-            if (s.drafts.lookup(id) ?? "") == s.submitted { let _ = s.drafts.remove(id) }
+            if (s.drafts.lookup(id) ?? "") == s.submitted { let _ = s.drafts.remove(id); compose_forget(mut s, id) }
             timeline_update(mut s, .Latest)
             s.pending = "history"
         } else {
@@ -353,8 +360,11 @@ priv fn open_room(mut s: State, i: u64) {
 
 priv fn update(mut s: State, move msg: Msg) {
     let id = current(s)
-    if !(msg is .AccountMenu) && !(msg is .Sync(_)) { s.account_menu = false }
+    let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_))
+    if !passive && !(msg is .AccountMenu) { s.account_menu = false }
+    if !passive && !(msg is .Compose(_)) && !s.composer.rows.is_empty() { s.composer.rows = [] }
     match move msg {
+        .Compose(action) => compose_update(mut s, move action)
         .Nav(action) => room_nav_update(mut s, move action)
         .Earlier => request_earlier(mut s)
         .Timeline(action) => timeline_update(mut s, move action)
@@ -468,6 +478,7 @@ priv fn update(mut s: State, move msg: Msg) {
         }
         .Filter(text) => { s.filter = move text; s.cursor = 0 }
         .Edit(text) => if !id.is_empty() {
+            compose_forget(mut s, id)
             if text.is_empty() { let _ = s.drafts.remove(id) }
             else { s.drafts.insert(id, move text) }
         }
@@ -488,6 +499,7 @@ priv fn update(mut s: State, move msg: Msg) {
                 if posts.len() > 40 { posts = posts.slice(1, posts.len()) }
                 s.history.insert(id.clone(), move posts)
                 let _ = s.drafts.remove(id)
+                compose_forget(mut s, id)
                 timeline_update(mut s, .Latest)
             } else {
                 s.submitted = body
@@ -505,10 +517,14 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     let in_thread = !s.picker.thread.is_empty()
     let searching = s.search.open
     let search_shortcuts = msg is .Shortcuts(true)
+    let picked = msg is .Compose(.Pick(_))
     update(mut s, move msg)
     actions_sync(mut s)
     if moves != s.actions.moves {
         cmds.focus(actions_focus(s))
+    } else if picked {
+        if s.composer.reply { cmds.focus(thread_focus(s)) }
+        else { cmds.focus(ui.key("window").child("root").child("main").child("compose").child("input${current(s)}")) }
     } else if !searching && s.search.open {
         cmds.focus(search_focus())
     } else if !was_picker && emoji_open(s) {
@@ -783,6 +799,7 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("window", ui.Box.fill()) { mut v =>
         workspace(s, mut v)
+        if !s.settings && !setup_visible(s) && !s.composer.rows.is_empty() { mention_panel(s, mut v, palette(s.theme)) }
         if !s.settings && !setup_visible(s) && s.nav.menu.is_some() { room_menu(s, mut v, palette(s.theme)) }
         if s.switching { switcher(s, mut v, palette(s.theme)) }
         if s.search.open { search_panel(s, mut v, palette(s.theme)) }
@@ -882,8 +899,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
                 v.row("compose", ui.Box { style: box, gap: 6.0, align: .Center }) { mut v =>
                     if s.live { icon_button(mut v, p, "paperclip", "Attach file", .Upload) }
                     icon_button(mut v, p, "face.smiling", "Insert emoji", .Emoji)
-                    v.field("input$id", "Message $title", s.drafts.lookup(id) ?? "", ui.FieldSpec { h: .Fixed(36.0), style: field }, |move text| .Edit(move text))
-                    v.on_key(.Enter, ui.Mods {}, .Send)
+                    compose_field(s, mut v, field, id, "Message $title", false)
                     let send = v.style(ui.Style { bg: .Some(ink(p.accent)), radius: 10.0 })
                     v.col("send", ui.Box { style: send, w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v =>
                         v.on_click(.Send)
@@ -924,6 +940,10 @@ pub fn main() -> u8 {
             state.layout = Layout { expanded: args.contains("--expanded") }
             state.theme = 0
             if args.contains("--thread") { thread_update(mut state, .Open(0)) }
+            if args.contains("--mentions") {
+                let reply = state.threads.selected.is_some()
+                compose_change(mut state, compose_key(state, reply), reply, ui.FieldChange { operation: .Commit, selection: ui.doc.Selection {}, text: "Morning @" })
+            }
             if args.contains("--inbox") { thread_update(mut state, .Inbox) }
             if args.contains("--light") { state.theme = 3 }
             if args.contains("--switch") { update(mut state, .Switch); update(mut state, .Filter("Maya")) }

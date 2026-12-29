@@ -1,0 +1,310 @@
+namespace splack
+
+@derive(std.Json)
+priv struct Person { id: str, name: str }
+
+/// An identity belongs to a selected range of this draft. A typed or pasted
+/// display name has no identity, even when two people have identical names.
+priv struct Mention { start: u64, end: u64, person: Person }
+priv struct Mentions {
+    people: Vec<Person> = []
+    marks: Map<str, Vec<Mention>> = Map.new()
+}
+
+/// Keep undo and selection for the active editor only. Inactive rooms retain
+/// their plain drafts and chosen identities, never a copy of the undo stack.
+priv struct Composer {
+    key: str = ""
+    reply: bool = false
+    field: ui.TextField = ui.TextField {}
+    rows: Vec<Person> = []
+    cursor: u64 = 0
+    start: u64 = 0
+}
+
+priv enum ComposeMsg {
+    Change { key: str, reply: bool, edit: ui.FieldChange }
+    Step(bool), Pick(str), Dismiss, Clear(str)
+}
+
+priv fn compose_key(s: State, reply: bool) -> str {
+    if !reply { return current(s) }
+    if s.threads.selected is .Some(i) { return thread_draft_key(s.threads.items[i]) }
+    ""
+}
+
+priv fn compose_forget(mut s: State, key: str) {
+    let _ = s.mentions.marks.remove(key)
+    if s.composer.key == key { s.composer = Composer {} }
+}
+
+priv fn mention_id(host: str, id: str) -> bool {
+    if host == "google" {
+        if !id.starts_with("users/") || id.len() <= 6 || id.len() > 70 { return false }
+        for i in 6..id.len() { if !std.text.is_ascii_digit(id.byte(i)) { return false } }
+        return true
+    }
+    if id.len() < 2 || id.len() > 64 || (id.byte(0) != 'U' && id.byte(0) != 'W') || id == "USLACKBOT" { return false }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_upper(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+priv fn mention_left(text: str, start: u64) -> bool {
+    if start == 0 { return true }
+    let b = text.byte(start - 1)
+    std.text.is_ascii_space(b) || b == '(' || b == '[' || b == '{' || b == ',' || b == ':'
+}
+
+priv fn mention_right(text: str, end: u64) -> bool {
+    end == text.len() || (text.is_char_boundary(end) && text.byte(end) != '_' && !std.text.is_alphanumeric(std.text.decode_char(text, end).c))
+}
+
+/// Rebase only marks entirely outside a verified splice. An edit touching a
+/// mention drops it. Undo/redo never silently restores a notification.
+priv fn mention_splice(mut book: Mentions, key: str, old: str, text: str, lo: u64, caret: u64) {
+    let .Some(previous) = book.marks.remove(key) else { return }
+    if lo > old.len() || caret > text.len() || lo > caret || text.len() - caret > old.len() - lo { return }
+    let hi = old.len() - (text.len() - caret)
+    if !old.is_char_boundary(lo) || !text.is_char_boundary(lo) || !old.is_char_boundary(hi) || !text.is_char_boundary(caret) { return }
+    if old[0..lo] != text[0..lo] || old[hi..old.len()] != text[caret..text.len()] { return }
+    let keep: Vec<Mention> = []
+    for mark in previous {
+        if mark.start < hi && mark.end > lo { continue }
+        let start = if mark.start >= hi { caret + (mark.start - hi) } else { mark.start }
+        let end = start + (mark.end - mark.start)
+        if end <= text.len() && mention_left(text, start) && mention_right(text, end) {
+            keep.push(Mention { start, end, person: mark.person.clone() })
+        }
+    }
+    if !keep.is_empty() { book.marks.insert(key.clone(), move keep) }
+}
+
+priv fn mention_offer(mut rows: Vec<Person>, s: State, id: str, name: str, query: str, prefix: bool) {
+    if rows.len() >= 5 || name.is_empty() || name.contains("<") || name.contains(">") || !mention_id(s.host, id) { return }
+    let folded = std.text.lower(name)
+    if folded.starts_with(query) != prefix || (!prefix && !folded.contains(query)) { return }
+    if rows.find_index(|p| p.id == id).is_some() { return }
+    let label = ui.field_single_line(name).trim()
+    if !label.is_empty() { rows.push(Person { id: id.clone(), name: label }) }
+}
+
+/// Suggestions use only information already returned by the provider. In
+/// Google Chat the candidates come from the current space and its open thread.
+priv fn mention_matches(s: State, query: str, reply: bool) -> Vec<Person> {
+    let rows: Vec<Person> = []
+    let room = current(s)
+    if room.is_empty() { return [] }
+    for first in [true, false] {
+        let r = s.rooms[s.active]
+        mention_offer(mut rows, s, r.user, r.name, query, first)
+        if reply && s.threads.selected is .Some(i) {
+            let t = s.threads.items[i]
+            mention_offer(mut rows, s, t.root.user, t.root.author, query, first)
+            for post in t.replies {
+                mention_offer(mut rows, s, post.user, post.author, query, first)
+                if rows.len() == 5 { return move rows }
+            }
+        }
+        if s.history.get_view(room) is .Some(posts) {
+            for post in posts {
+                mention_offer(mut rows, s, post.user, post.author, query, first)
+                if rows.len() == 5 { return move rows }
+            }
+        }
+        if s.host != "google" {
+            for person in s.mentions.people {
+                mention_offer(mut rows, s, person.id, person.name, query, first)
+                if rows.len() == 5 { return move rows }
+            }
+        }
+        if query.is_empty() { break }
+    }
+    move rows
+}
+
+priv fn compose_suggest(mut s: State) {
+    let field = s.composer.field
+    if !field.selection.is_empty() || field.selection.caret == 0 { return }
+    let caret = field.selection.caret
+    if !mention_right(field.value, caret) { return }
+    let start = caret
+    while start > 0 && caret - start < 80 {
+        start -= 1
+        let b = field.value.byte(start)
+        if b == '@' { break }
+        if b < 128 && !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != ' ' { return }
+    }
+    if field.value.byte(start) != '@' || !mention_left(field.value, start) { return }
+    if caret > start + 1 && field.value.byte(start + 1) == ' ' { return }
+    let quoted = false
+    for i in 0..start { if field.value.byte(i) == '`' { quoted = !quoted } }
+    if quoted { return }
+    if s.mentions.marks.get_view(s.composer.key) is .Some(marks) {
+        if marks.len() >= 50 || marks.find_index(|m| m.start == start).is_some() { return }
+    }
+    let query = std.text.lower(field.value[start + 1..caret])
+    let rows = mention_matches(s, query, s.composer.reply)
+    s.composer.rows = move rows
+    s.composer.cursor = 0
+    s.composer.start = start
+}
+
+priv fn compose_store(mut s: State) {
+    let key = s.composer.key.clone()
+    let value = s.composer.field.value.clone()
+    if s.composer.reply {
+        if value.is_empty() { let _ = s.threads.drafts.remove(key) } else { s.threads.drafts.insert(key, value) }
+    } else {
+        if value.is_empty() { let _ = s.drafts.remove(key) } else { s.drafts.insert(key, value) }
+    }
+}
+
+priv fn compose_change(mut s: State, key: str, reply: bool, edit: ui.FieldChange) {
+    if key.is_empty() || key != compose_key(s, reply) { return }
+    let old = if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" }
+    if s.composer.key != key || s.composer.field.value != old {
+        s.composer = Composer { key: key.clone(), reply }
+        s.composer.field.set(old)
+    }
+    s.composer.rows = []
+    let action = s.composer.field.apply_change(edit)
+    if action == .Pass || edit.operation is .Select { return }
+    if edit.operation is .Undo || edit.operation is .Redo {
+        if action == .Changed { let _ = s.mentions.marks.remove(key) }
+    } else {
+        let caret = s.composer.field.selection.caret
+        mention_splice(mut s.mentions, key, old, s.composer.field.value, std.num.min(edit.selection.start(), caret), caret)
+    }
+    if action != .Changed { return }
+    compose_store(mut s)
+    if !(edit.operation is .Paste) && !(edit.operation is .Undo) && !(edit.operation is .Redo) { compose_suggest(mut s) }
+}
+
+priv fn compose_pick(mut s: State, id: str) {
+    let .Some(i) = s.composer.rows.find_index(|r| r.id == id) else { return }
+    let key = s.composer.key.clone()
+    if key != compose_key(s, s.composer.reply) { return }
+    let person = s.composer.rows[i].clone()
+    let start = s.composer.start
+    let old = s.composer.field.value.clone()
+    let caret = s.composer.field.selection.caret
+    let name = "@${person.name}"
+    let suffix = if caret == old.len() { " " } else { "" }
+    s.composer.rows = []
+    s.composer.field.select(start, caret)
+    let _ = s.composer.field.paste("$name$suffix")
+    let end = start + name.len()
+    if end > s.composer.field.value.len() || s.composer.field.value[start..end] != name { return }
+    mention_splice(mut s.mentions, key, old, s.composer.field.value, start, s.composer.field.selection.caret)
+    let marks = s.mentions.marks.remove(key) ?? []
+    marks.push(Mention { start, end, person })
+    marks.sort_by_key(|m| m.start)
+    s.mentions.marks.insert(key, move marks)
+    compose_store(mut s)
+}
+
+priv fn compose_update(mut s: State, move action: ComposeMsg) {
+    match move action {
+        .Change { key, reply, edit } => compose_change(mut s, key, reply, edit)
+        .Dismiss => s.composer.rows = []
+        .Clear(key) => { let _ = s.mentions.marks.remove(key); s.composer.rows = [] }
+        .Pick(id) => compose_pick(mut s, id)
+        .Step(down) => {
+            let n = s.composer.rows.len()
+            if n > 0 { s.composer.cursor = if down { (s.composer.cursor + 1) % n } else { (s.composer.cursor + n - 1) % n } }
+        }
+    }
+}
+
+/// Keep readable text for draft acknowledgement and pass the provider syntax
+/// only on stdin. Authorise only the IDs represented by intact selected ranges.
+priv fn mention_payload(s: State, key: str, text: str) -> (str, str) {
+    let ids: Vec<str> = []
+    let body = ""
+    let at: u64 = 0
+    if s.mentions.marks.get_view(key) is .Some(marks) {
+        for m in marks {
+            if m.start < at || m.end > text.len() || !text.is_char_boundary(m.start) || !text.is_char_boundary(m.end) { continue }
+            if text[m.start..m.end] != "@${m.person.name}" || !mention_id(s.host, m.person.id) { continue }
+            body.push(text[at..m.start])
+            body.push(if s.host == "google" { "<${m.person.id}>" } else { "<@${m.person.id}>" })
+            if !ids.contains(m.person.id) { ids.push(m.person.id.clone()) }
+            at = m.end
+        }
+    }
+    if at > 0 { body.push(text[at..text.len()]) }
+    (move body, if ids.is_empty() && s.host != "google" { "" } else { "--mentions=${std.text.join(ids, ",")}" })
+}
+
+priv fn compose_field(s: State, mut v: ui.View<Msg>, style: ui.StyleId, key: str, label: str, reply: bool) {
+    let text = if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" }
+    let current_field = s.composer.key == key && s.composer.field.value == text
+    let fallback = ui.TextField {}
+    if !current_field { fallback.set(text) }
+    let spec = ui.FieldSpec { h: .Fixed(36.0), style }
+    if current_field {
+        v.text_field("input$key", label, s.composer.field, spec, |move edit| .Compose(.Change { key: key.clone(), reply, edit: move edit }))
+    } else {
+        v.text_field("input$key", label, fallback, spec, |move edit| .Compose(.Change { key: key.clone(), reply, edit: move edit }))
+    }
+    if current_field && !s.composer.rows.is_empty() {
+        let id = s.composer.rows[s.composer.cursor].id.clone()
+        v.on_key(.Enter, ui.Mods {}, .Compose(.Pick(id.clone())))
+        v.on_key(.Tab, ui.Mods {}, .Compose(.Pick(id)))
+        v.on_key(.Up, ui.Mods {}, .Compose(.Step(false)))
+        v.on_key(.Down, ui.Mods {}, .Compose(.Step(true)))
+        v.on_key(.Escape, ui.Mods {}, .Compose(.Dismiss))
+    } else { v.on_key(.Enter, ui.Mods {}, if reply { .Thread(.Send) } else { .Send }) }
+    if s.mentions.marks.get_view(key) is .Some(marks) {
+        let p = palette(s.theme)
+        let names: Vec<str> = []
+        for m in marks { names.push(m.person.name.clone()) }
+        let badge = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(5.0, 6.0) })
+        v.row("marked", ui.Box { style: badge, w: .Hug }) { mut v =>
+            v.on_click(.Compose(.Clear(key.clone())))
+            v.describe_label("Remove mentions: ${std.text.join(names, ", ")}")
+            v.text("count", "@${marks.len()} ×", type_style(mut v, 12.0, p.accent, true))
+        }
+    }
+}
+
+priv fn mention_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let c = s.composer
+    if c.rows.is_empty() || c.key != compose_key(s, c.reply) { return }
+    let focus = s.layout.focus || (thread_open(s) && v.width() < 1040.0)
+    let left: f32 = if c.reply { v.width() - thread_width(v.width()) - (if focus { 0.0 } else { FRAME }) }
+        else if focus { 0.0 } else if s.layout.expanded { 305.0 } else { 260.0 }
+    // A non-modal overlay keeps keyboard focus and arrow keys in the editor.
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: left + 16.0, bottom: if focus { 72.0 } else { 82.0 } } })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: false, bg: .Some(ink(p.bg)), radius: 12.0
+        border: .Some(ink(p.border)), border_w: 1.0, pad: ui.Insets.all(5.0)
+        shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.24
+    })
+    v.col("mentions", ui.Box { style: layer, h: .Fill, justify: .End }) { mut v =>
+        v.col("people", ui.Box { style: panel, w: .Fixed(288.0) }) { mut v =>
+            for i in 0..c.rows.len() {
+                let r = c.rows[i]
+                let style = v.style(ui.Style {
+                    radius: 8.0, bg: .Some(if i == c.cursor { ink(p.selected) } else { ui.Color.clear() })
+                    hover_bg: .Some(ink(p.panel)), pad: ui.Insets.xy(9.0, 0.0)
+                })
+                v.row("person${r.id}", ui.Box { style, h: .Fixed(36.0), gap: 9.0, align: .Center }) { mut v =>
+                    v.on_click(.Compose(.Pick(r.id.clone())))
+                    v.describe_label("Mention ${r.name}, ${r.id}")
+                    art_avatar(s.art, mut v, "avatar", r.id, r.name, 24.0)
+                    let same = c.rows.find_index(|other| other.id != r.id && other.name == r.name).is_some()
+                    let label = thread_fit(mut v, r.name, 13.0, false, if same { 116.0 } else { 220.0 })
+                    v.text("name", label, type_style(mut v, 13.0, p.text, false))
+                    if same {
+                        v.space()
+                        v.text("id", thread_fit(mut v, r.id, 11.0, false, 94.0), type_style(mut v, 11.0, p.muted, false))
+                    }
+                }
+            }
+        }
+    }
+}

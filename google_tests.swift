@@ -313,6 +313,112 @@ check(failure.contains("nothing was sent") && Stub.calls.allSatisfy { $0.method 
 failure = await attempt(["send", "spaces/A"], String(repeating: "🎉", count: 8_001))
 check(failure == "message too long", "limit applies after expansion")
 
+// Chosen mentions: parsing
+func chosen(_ argument: String?) -> [String]?? {
+    guard case .send(_, let ids)? = try? Command(["send", "spaces/A"] + [argument].compactMap { $0 }) else { return nil }
+    return .some(ids)
+}
+check(chosen(nil) == .some(nil) && chosen("--mentions=") == .some([]), "no option is not the same as nobody")
+check(chosen("--mentions=users/2,users/3,users/2") == .some(["users/2", "users/3"]), "chosen IDs, no repeats")
+let fifty = (1...Limit.mentions).map { "users/\($0)" }.joined(separator: ",")
+check(chosen("--mentions=" + fifty)??.count == 50 && chosen("--mentions=" + fifty + ",users/50")??.count == 50, "fifty people")
+for bad in [
+    "hello", "users/2", "--mentions", "--mention=users/2", "--Mentions=users/2", "--mentions= ", "--mentions=,",
+    "--mentions=users/2,", "--mentions=,users/2", "--mentions=users/2, users/3", "--mentions=users/2 ", "--mentions=users/2\n",
+    "--mentions=2", "--mentions=users/", "--mentions=users/all", "--mentions=users/app", "--mentions=users/a@b.com",
+    "--mentions=users/2a", "--mentions=users/-2", "--mentions=users/٢", "--mentions=users/2\u{301}", "--mentions=Users/2",
+    "--mentions=<users/2>", "--mentions=users/2/x", "--mentions=users/2;users/3", "--mentions=@Bea", "--mentions=\u{301}users/2",
+    "--mentions=users/" + String(repeating: "1", count: 65), "--mentions=" + fifty + ",users/51",
+] { check(chosen(bad) == nil, "accepted \(bad.prefix(40))") }
+for bad in [
+    ["send", "--mentions=", "spaces/A"], ["send", "spaces/A", "--mentions=", "--mentions="], ["reply", "spaces/A", "--mentions="],
+    ["reply", "spaces/A", thread, "x"], ["edit", "spaces/A", target, "x"], ["edit", "spaces/A", "--mentions="],
+    ["delete", "spaces/A", target, "--mentions="], ["history", "spaces/A", "--mentions="], ["upload", "spaces/A", "--mentions="],
+] { check(error { _ = try Command(bad) } != "", "accepted \(bad)") }
+check(error { _ = try Command(["edit", "spaces/A", target, "--mentions=users/2"]) }.contains("edit cannot mention"), "edits take nobody")
+
+// Chosen mentions: sending
+let chat = "MARKUP_SYNTAX_CHAT"
+let namesakes = #"{"memberships":[{"member":{"name":"users/4","displayName":"Sam"}},{"member":{"name":"users/5","displayName":"Sam"}},{"member":{"name":"users/6"}}]}"#
+func roomServer(_ members: String) -> (Stub.Call) -> Stub.Answer? {
+    { $0.method == "GET" ? (200, members) : (200, #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"}}"#) }
+}
+Stub.answer(roomServer(namesakes))
+let formatted = "<users/5>: *bold* _it_ `@Sam <b>` <https://x.example|link>\n> @Sam @all @Bea Li a@b.com <users/6><users/5> "
+failure = await attempt(["send", "spaces/A", "--mentions=users/5,users/6"], formatted + ":tada:")
+check(failure.isEmpty && Stub.calls.map(\.method) == ["GET", "POST"], "chosen send \(failure)")
+check(Stub.calls[0].url.path == "/v1/spaces/A/members", "members of the same room")
+check(Stub.calls.last?.json == ["text": formatted + "🎉", "markupSyntax": chat] as NSDictionary, "only emoji change, and only chosen people are active")
+Stub.answer(roomServer(namesakes))
+failure = await attempt(["reply", "spaces/A", thread, "--mentions=users/4"], "ok <users/4>")
+check(failure.isEmpty && Stub.calls.last?.json == ["text": "ok <users/4>", "markupSyntax": chat, "thread": ["name": thread]], "chosen reply \(failure)")
+check(Stub.calls.last?.query("messageReplyOption") == "REPLY_MESSAGE_OR_FAIL", "chosen reply never falls back")
+
+// Nobody chosen: names stay text and nobody is looked up, even with an empty cache.
+cache.rosters = [:]
+let plain = "@all @Sam @Bea Li, users/2 </Users/me> a < b <customEmojis/:cat:>"
+for command in [["send", "spaces/A"], ["reply", "spaces/A", thread], ["edit", "spaces/A", target]] {
+    Stub.answer(roomServer(namesakes))
+    failure = await attempt(command + ["--mentions="], plain + " :tada:")
+    let json = Stub.calls.first?.json
+    check(failure.isEmpty && Stub.calls.count == 1 && Stub.calls[0].method != "GET", "nobody chosen: \(command[0]) \(failure)")
+    check(json?["text"] as? String == plain + " 🎉" && json?["markupSyntax"] as? String == chat, "names stay text: \(command[0])")
+}
+check(Stub.calls[0].query("updateMask") == "text", "Google refuses markupSyntax in the mask")
+
+// Refused before any request
+for (ids, text, reason) in [
+    ("", "<users/2>", "not chosen"), ("", "<users/all>", "not chosen"), ("", "x `<users/all>`", "not chosen"),
+    ("users/2", "<users/2> <users/3>", "not chosen"), ("users/2", "<users/2> <users/all>", "not chosen"),
+    ("users/2", "<users/2> <users/22>", "not chosen"), ("users/2", "<users/2> <users/a@b.com>", "not chosen"),
+    ("users/2", "<users/2> <Users/2>", "not chosen"), ("users/2", "<users/2> < users/2>", "not chosen"),
+    ("users/2", "<users/2> <users/2 >", "not chosen"), ("users/2", "<users/2> <users/2|Bea>", "not chosen"),
+    ("users/2", "<users/2> <users/", "not chosen"), ("users/2", "<users/2<users/2>", "not chosen"),
+    ("", #"<chat-user data-user="users/all">"#, "not chosen"), ("", #"<CHAT-USER data-email="a@b.com"/>"#, "not chosen"),
+    ("", "\u{600}<users/all>", "not chosen"), ("", "<users/all>\u{301}", "not chosen"), ("", "\r\n<users/all>", "not chosen"),
+    ("", "<https://x.example|<users/all>>", "not chosen"),
+    ("users/2", "hi @Bea Li", "does not contain <users/2>"), ("users/2,users/3", "<users/2>", "does not contain <users/3>"),
+    ("users/2", "users/2", "does not contain"), ("users/2", "&lt;users/2&gt;", "does not contain"),
+    ("users/2", "`<users/2>`", "backquotes"), ("users/2", "```\n<users/2>\n```", "backquotes"),
+    ("users/2", "<users/2> `a <users/2>`", "backquotes"),
+] {
+    Stub.answer(roomServer(directory))
+    failure = await attempt(["send", "spaces/A", "--mentions=" + ids], text)
+    check(failure.contains(reason) && failure.contains("nothing was sent") && Stub.calls.isEmpty, "\(ids) \(text): \(failure)")
+    check(!failure.contains("a@b.com"), "errors do not repeat the message")
+}
+Stub.answer { _ in (200, "{}") }
+failure = await attempt(["edit", "spaces/A", target, "--mentions="], "<users/2>")
+check(failure.contains("not chosen") && Stub.calls.isEmpty, "a pasted mention in an edit is refused")
+failure = await attempt(["send", "spaces/A", "--mentions="], String(repeating: "🎉", count: 8_001))
+check(failure == "message too long" && Stub.calls.isEmpty, "limit applies to chosen mentions")
+
+// Membership is checked in this room, now
+cache.rosters["spaces/A"] = Cache.Roster(users: ["users/2"], at: Date())
+Stub.answer(roomServer(namesakes))
+failure = await attempt(["send", "spaces/A", "--mentions=users/4,users/2"], "<users/4> <users/2>")
+check(failure.contains("users/2 was not found") && Stub.calls.map(\.method) == ["GET"], "somebody who left, despite the cache")
+check(cache.rosters["spaces/A"]?.users == ["users/4", "users/5", "users/6"], "the fresh list is kept")
+Stub.answer { call in
+    if call.method != "GET" { return (200, #"{"name":"spaces/A/messages/9"}"#) }
+    return call.query("pageToken") == nil ? (200, #"{"memberships":[],"nextPageToken":"n"}"#) : (200, directory)
+}
+failure = await attempt(["send", "spaces/A", "--mentions=users/2"], "<users/2>")
+check(failure.isEmpty && Stub.calls.map(\.method) == ["GET", "GET", "POST"], "later member pages")
+for status in [403, 404, 429, 500] {
+    Stub.answer { $0.method == "GET" ? (status, "{}") : (200, "{}") }
+    failure = await attempt(["send", "spaces/A", "--mentions=users/2"], "<users/2>")
+    check(failure.contains("nothing was sent") && Stub.calls.allSatisfy { $0.method == "GET" }, "members refused with \(status): \(failure)")
+}
+Stub.answer { _ in nil }
+failure = await attempt(["send", "spaces/A", "--mentions=users/2"], "<users/2>")
+check(failure.contains("cannot look up mentions") && Stub.calls.allSatisfy { $0.method == "GET" }, "no connection, no message")
+
+// Without the option nothing changes
+Stub.answer(roomServer(directory))
+failure = await attempt(["send", "spaces/A"], "<users/3> <users/all>")
+check(failure.isEmpty && Stub.calls.count == 1 && Stub.calls[0].json == ["text": "<users/3> <users/all>"], "raw markup still passes without the option")
+
 // Message input
 func input(_ data: Data) throws -> String {
     let pipe = Pipe()

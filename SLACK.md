@@ -13,6 +13,10 @@ You need a browser and permission to install an app in your workspace. Some team
 
 If the link does not fill in the app, create it at <https://api.slack.com/apps> with **From a manifest** and paste in `manifest.json`.
 
+### Mentions
+
+In a message or thread reply, type `@` and part of a name. Pick a person with the pointer or the arrow keys and Return or Tab. When names match, check the user ID next to each name. The `×` beside the mention count clears all notifications while keeping the text. Pasted names, `@here` and `@channel` stay plain text.
+
 ### Updating an existing app
 
 Reactions and emoji need scopes that earlier versions did not request:
