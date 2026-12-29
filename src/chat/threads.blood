@@ -198,13 +198,16 @@ priv struct ThreadGroup { id: str, posts: Vec<u64> }
 priv fn thread_absorb(mut s: State) {
     let room = current(s)
     let groups: Vec<ThreadGroup> = []
+    let places: Map<str, u64> = Map.new()
     let found: Vec<Thread> = []
     if s.history.get_view(room) is .Some(posts) {
         for at in 0..posts.len() {
             let id = thread_id(posts[at])
-            let i: u64 = 0
-            while i < groups.len() && groups[i].id != id { i += 1 }
-            if i == groups.len() { groups.push(ThreadGroup { id, posts: [at] }) } else { groups[i].posts.push(at) }
+            if places.lookup(id) is .Some(i) { groups[i].posts.push(at) }
+            else {
+                places.insert(id.clone(), groups.len())
+                groups.push(ThreadGroup { id, posts: [at] })
+            }
         }
         for g in groups {
             let first = posts[g.posts[0]]
@@ -217,18 +220,17 @@ priv fn thread_absorb(mut s: State) {
             found.push(move t)
         }
     }
-    for t in found {
-        if thread_find(s, room, t.id) is .Some(i) { thread_merge(mut s, i, t) }
+    for t in move found {
+        if thread_find(s, room, t.id) is .Some(i) { thread_merge(mut s, i, move t) }
         else if thread_involved(t) {
-            let next = t.clone()
-            next.ping = next.named
-            let _ = thread_add(mut s, move next)
+            t.ping = t.named
+            let _ = thread_add(mut s, move t)
         }
     }
 }
 
 /// Update a known thread from what the room history shows of it.
-priv fn thread_merge(mut s: State, i: u64, t: Thread) {
+priv fn thread_merge(mut s: State, i: u64, move t: Thread) {
     let last = t.replies.len()
     if t.count > s.threads.items[i].count {
         s.threads.items[i].count = t.count
@@ -240,10 +242,10 @@ priv fn thread_merge(mut s: State, i: u64, t: Thread) {
             if last > 0 && t.replies[last - 1].mentioned { s.threads.items[i].ping = true }
         }
     }
-    if !s.threads.items[i].loaded && last > s.threads.items[i].replies.len() { s.threads.items[i].replies = t.replies.clone() }
+    if !s.threads.items[i].loaded && last > s.threads.items[i].replies.len() { s.threads.items[i].replies = move t.replies }
     // The history can start inside a thread, so only the same post replaces the parent.
     if t.root.ts == s.threads.items[i].root.ts && t.root.text == s.threads.items[i].root.text {
-        s.threads.items[i].root = t.root.clone()
+        s.threads.items[i].root = move t.root
     }
     if t.named { s.threads.items[i].named = true }
     if t.joined { s.threads.items[i].joined = true }
@@ -638,9 +640,10 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     if s.live && s.pending.is_empty() && !s.history.contains(current(s)) { s.pending = "history" }
 }
 
-/// Put thread `i` in its place in the rows.
-priv fn thread_rank(s: State, mut rows: Vec<u64>, i: u64) {
-    rows.push(i)
+/// Put thread `i` in its place in the rows, which keep only the first `most`.
+priv fn thread_rank(s: State, mut rows: Vec<u64>, i: u64, most: u64) {
+    if rows.len() < most { rows.push(i) }
+    else if most == 0 || !thread_before(s.threads.items[i], s.threads.items[rows[most - 1]]) { return }
     let at = rows.len() - 1
     while at > 0 && thread_before(s.threads.items[i], s.threads.items[rows[at - 1]]) {
         rows[at] = rows[at - 1]
@@ -660,7 +663,7 @@ priv fn thread_rows(s: State) -> Vec<u64> {
             .Unread => t.ping || t.fresh
             .Following => t.following
         }
-        if shown { thread_rank(s, mut rows, i) }
+        if shown { thread_rank(s, mut rows, i, std.u64.MAX) }
     }
     move rows
 }
@@ -671,13 +674,14 @@ priv fn thread_nearby(s: State) -> (Vec<u64>, u64) {
     let room = current(s)
     let ranked: Vec<u64> = []
     if s.threads.selected is .Some(i) { if s.threads.items[i].room == room { ranked.push(i) } }
+    let total = ranked.len()
+    let most = THREADS_NESTED - total
     let others: Vec<u64> = []
     for i in 0..s.threads.items.len() {
         let t = s.threads.items[i]
-        if t.room == room && thread_involved(t) && !ranked.contains(i) { thread_rank(s, mut others, i) }
+        if t.room == room && thread_involved(t) && !ranked.contains(i) { total += 1; thread_rank(s, mut others, i, most) }
     }
-    let total = ranked.len() + others.len()
-    for i in others { if ranked.len() < THREADS_NESTED { ranked.push(i) } }
+    for i in others { ranked.push(i) }
     let rows: Vec<u64> = []
     for i in ranked {
         rows.push(i)
@@ -705,8 +709,8 @@ priv fn thread_before(a: Thread, b: Thread) -> bool {
     if !x.ts.is_empty() && !y.ts.is_empty() { x.ts > y.ts } else { x.time > y.time }
 }
 
-priv fn thread_last(t: Thread) -> Post {
-    if t.replies.is_empty() { t.root.clone() } else { t.replies[t.replies.len() - 1].clone() }
+priv fn thread_last(t: Thread) -> view Post {
+    if t.replies.is_empty() { t.root } else { t.replies[t.replies.len() - 1] }
 }
 
 priv fn thread_dark(p: Palette) -> bool { ((p.bg >> 8) & 255) < 128 }
@@ -844,7 +848,7 @@ priv fn thread_reactions(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, 
 }
 
 priv fn thread_post(s: State, mut v: ui.View<Msg>, p: Palette, t: Thread, at: u64, width: f32) {
-    let post = if at == 0 { t.root.clone() } else { t.replies[at - 1].clone() }
+    let post = if at == 0 { t.root } else { t.replies[at - 1] }
     let selected = !s.vim.key.is_empty() && s.vim.pane == .Replies && vim_post_key(post) == s.vim.key
     v.row_ix(at, ui.Box { gap: 10.0, style: vim_highlight(mut v, p, selected) }) { mut v =>
         v.on_right_click(.ThreadMore(at))
