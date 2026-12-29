@@ -151,6 +151,7 @@ priv fn capture_request(mut s: State) {
     if !r.background { s.error = "" }
     s.serial += 1
     r.serial = s.serial
+    if r.verb == "send" || r.verb == "reply" { r.trail = delivery_start(r.body) }
     s.work.push(move r)
 }
 
@@ -164,18 +165,20 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     }
     let here = current(s)
     if r.verb == "send" || r.verb == "reply" {
-        let key = if r.verb == "send" { r.id.clone() } else { "${r.id}/${r.argument}" }
+        // Room IDs can repeat between accounts, so an answer only belongs to its own.
+        if r.account != s.account { return }
+        let key = delivery_key(r)
+        // Google can deliver a reply outside its thread. It is an error, but it was sent.
+        let misplaced = reply.error.starts_with("message sent, but")
+        if reply.error.is_empty() || misplaced { delivery_settle(mut s, mut r) }
         if reply.error.is_empty() { let _ = s.failures.remove(key) }
         else {
             s.failures.insert(key.clone(), SendFailure { room: r.id.clone(), reply: r.verb == "reply", reason: reply.error.clone() })
             if r.id != here {
-                if nav_find(s, r.id) is .Some(i) { s.error = "Check the unsent draft in ${s.rooms[i].name}." }
+                if nav_find(s, r.id) is .Some(i) { s.error = "Check the ${if misplaced { "reply you sent" } else { "unsent draft" }} in ${s.rooms[i].name}." }
                 return
             }
         }
-        let (wire, _) = mention_payload(s, key, r.body)
-        // A new selection can have the same label but a different recipient.
-        if wire != r.wire { r.body = "" }
     }
     if r.verb == "earlier" || r.verb == "around" {
         history_context(mut s, r, move reply)
@@ -190,7 +193,6 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
         s.work.retain { old => old.id != r.id || (old.verb != "history" && old.verb != "replies" && old.verb != "earlier" && old.verb != "around") }
         if here == r.id && !s.context.is_empty() { leave_context(mut s); s.found = .None }
         if r.verb != "reply" && here != r.id {
-            if r.verb == "send" && (s.drafts.lookup(r.id) ?? "") == r.body { let _ = s.drafts.remove(r.id); compose_forget(mut s, r.id) }
             let _ = s.history.shift_remove(r.id)
             if r.verb == "edit" || r.verb == "delete" { actions_reply(mut s, r.verb, move reply) }
             return
@@ -199,11 +201,10 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     if r.verb == "profile" && !r.background && !r.argument.is_empty() && r.argument != here { return }
     s.pending = r.verb.clone()
     s.background_sync = r.background
-    if r.verb == "send" || r.verb == "edit" { s.submitted = r.body.clone() }
+    if r.verb == "edit" { s.submitted = r.body.clone() }
     if r.verb == "replies" || r.verb == "reply" || r.verb == "react" || r.verb == "unreact" {
         s.threads.target = r.thread.clone()
         s.threads.target_room = r.id.clone()
-        s.threads.submitted = r.body.clone()
         s.action_ts = r.argument.clone()
     }
     apply_reply(mut s, move reply)

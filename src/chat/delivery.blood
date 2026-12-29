@@ -1,0 +1,226 @@
+namespace splack
+
+/// A draft as it was at some moment while its text was being sent. `start..end` is
+/// what remains of the sent text, and `left` how many of its bytes were never deleted.
+priv struct DraftStep { text: str, start: u64, end: u64, left: u64, intact: bool = true }
+
+/// Enough to follow Undo and Redo during one request.
+priv const DRAFT_STEPS: u64 = 256
+priv const DRAFT_STEP_BYTES: u64 = 1_048_576
+
+priv fn delivery_start(body: str) -> Vec<DraftStep> {
+    [DraftStep { text: body.clone(), start: 0, end: body.len(), left: body.len() }]
+}
+
+priv fn delivery_key(r: Request) -> str { if r.verb == "reply" { "${r.id}/${r.argument}" } else { r.id.clone() } }
+
+/// The smallest replacement that turns `old` into `text`: from, to, and its end in `text`.
+priv fn draft_diff(old: str, text: str) -> (u64, u64, u64) {
+    let most = std.num.min(old.len(), text.len())
+    let lo: u64 = 0
+    while lo < most && old.byte(lo) == text.byte(lo) { lo += 1 }
+    while !old.is_char_boundary(lo) || !text.is_char_boundary(lo) { lo -= 1 }
+    let same: u64 = 0
+    while same < most - lo && old.byte(old.len() - same - 1) == text.byte(text.len() - same - 1) { same += 1 }
+    while !old.is_char_boundary(old.len() - same) || !text.is_char_boundary(text.len() - same) { same -= 1 }
+    (lo, old.len() - same, text.len() - same)
+}
+
+/// Follow the sent text through one replacement of `lo..hi` by `lo..caret`.
+priv fn delivery_step(last: DraftStep, text: str, lo: u64, hi: u64, caret: u64) -> DraftStep {
+    let next = DraftStep { text: text.clone(), start: last.start, end: last.end, left: last.left, intact: last.intact }
+    if hi <= last.start {
+        next.start = last.start - hi + caret
+        next.end = last.end - hi + caret
+    } else if lo < last.end {
+        let gone = std.num.min(hi, last.end) - std.num.max(lo, last.start)
+        next.left -= std.num.min(next.left, gone)
+        next.intact = false
+        next.start = if lo > last.start { last.start } else { caret }
+        next.end = if hi < last.end { last.end - hi + caret } else { std.num.max(lo, next.start) }
+    }
+    move next
+}
+
+/// Bring the last step up to `text` when a draft changed without an editor event.
+priv fn delivery_catch_up(mut trail: Vec<DraftStep>, text: str) {
+    if trail.is_empty() { return }
+    let last = trail[trail.len() - 1]
+    if last.text == text { return }
+    // The editor shows a multi-line draft on one line. That is not an edit.
+    if last.intact && last.start == 0 && last.end == last.text.len() && ui.field_single_line(last.text) == text {
+        trail.push(DraftStep { text: text.clone(), start: 0, end: text.len(), left: text.len() })
+        return
+    }
+    let (lo, hi, caret) = draft_diff(last.text, text)
+    let next = delivery_step(last, text, lo, hi, caret)
+    trail.push(move next)
+}
+
+/// Call after each edit of a draft, with its text before the edit. `lo` and `caret` bound the
+/// inserted text. Does nothing unless that draft is being sent.
+priv fn delivery_edit(mut s: State, key: str, reply: bool, old: str, text: str, lo: u64, caret: u64, history: bool) {
+    let verb = if reply { "reply" } else { "send" }
+    let .Some(at) = s.work.find_index(|r| r.verb == verb && delivery_key(r) == key) else { return }
+    let trail = std.mem.take(mut s.work[at].trail)
+    delivery_catch_up(mut trail, old)
+    let known: Option<u64> = .None
+    if history { for i in 0..trail.len() { if trail[i].text == text { known = .Some(i) } } }
+    if known is .Some(i) {
+        let was = trail[i]
+        let next = DraftStep { text: text.clone(), start: was.start, end: was.end, left: was.left, intact: was.intact }
+        trail.push(move next)
+    } else if !trail.is_empty() {
+        let span: Option<(u64, u64, u64)> = .None
+        // The editor knows which of several equal letters was typed; a comparison does not.
+        if !history && lo <= caret && caret <= text.len() && text.len() - caret <= old.len() {
+            let hi = old.len() - (text.len() - caret)
+            if lo <= hi && old.is_char_boundary(lo) && text.is_char_boundary(lo) && old.is_char_boundary(hi) && text.is_char_boundary(caret) &&
+               old[0..lo] == text[0..lo] && old[hi..old.len()] == text[caret..text.len()] { span = .Some((lo, hi, caret)) }
+        }
+        let (from, to, end) = span ?? draft_diff(old, text)
+        let next = delivery_step(trail[trail.len() - 1], text, from, to, end)
+        trail.push(move next)
+    }
+    let bytes: u64 = 0
+    for step in trail { bytes += step.text.len() }
+    while trail.len() > 1 && (trail.len() > DRAFT_STEPS || bytes > DRAFT_STEP_BYTES) {
+        bytes -= trail[0].text.len()
+        let _ = trail.try_remove(0)
+    }
+    s.work[at].trail = move trail
+}
+
+/// Whether `a..b` of the current draft notifies the same people as the sent message.
+priv fn delivery_same_people(s: State, key: str, text: str, a: u64, b: u64, r: Request) -> bool {
+    let (before, _) = mention_payload(s, key, text[0..a])
+    let (whole, _) = mention_payload(s, key, text[0..b])
+    if before.is_empty() { before = text[0..a].clone() }
+    if whole.is_empty() { whole = text[0..b].clone() }
+    let sent = if r.wire.is_empty() { ui.field_single_line(r.body) } else { r.wire.clone() }
+    "$before$sent" == whole
+}
+
+/// The part of a draft that was delivered. Text that was edited stays whole unless the
+/// sent words are back in place, so a correction is never cut in half.
+priv fn delivery_cut(s: State, key: str, step: DraftStep, r: Request, now: bool) -> Option<(u64, u64)> {
+    if step.intact { return .Some((step.start, step.end)) }
+    let text = step.text
+    let body = ui.field_single_line(r.body)
+    let n = body.len()
+    if n == 0 { return .None }
+    if text == body { return if !now || delivery_same_people(s, key, text, 0, n, r) { .Some((0, n)) } else { .None } }
+    if step.left == 0 { return .None }
+    let p = step.start + 1
+    while p > 0 && p + n > step.end {
+        p -= 1
+        if p + n < step.end || p + n > text.len() { continue }
+        if !text.is_char_boundary(p) || !text.is_char_boundary(p + n) || text[p..p + n] != body { continue }
+        if mention_right(text, p + n) && (!now || delivery_same_people(s, key, text, p, p + n, r)) { return .Some((p, p + n)) }
+    }
+    .None
+}
+
+priv fn delivery_without(text: str, cut: Option<(u64, u64)>) -> str {
+    if cut is .Some(span) { let (a, b) = span; "${text[0..a]}${text[b..text.len()]}" } else { text.clone() }
+}
+
+priv fn delivery_offset(at: u64, a: u64, b: u64) -> u64 {
+    if at <= a { at } else if at >= b { at - (b - a) } else { a }
+}
+
+/// An undo state without the delivered text, or none if it is older than the send.
+priv fn delivery_past(s: State, key: str, trail: Vec<DraftStep>, text: str, r: Request) -> Option<str> {
+    let known: Option<u64> = .None
+    for i in 0..trail.len() { if trail[i].text == text { known = .Some(i) } }
+    let .Some(i) = known else { return .None }
+    .Some(delivery_without(text, delivery_cut(s, key, trail[i], r, false)))
+}
+
+priv fn delivery_history(mut field: ui.TextField, operation: ui.FieldOperation) -> bool {
+    let selection = field.selection
+    field.apply_change(ui.FieldChange { operation, selection }) == .Changed
+}
+
+/// Make `text` the next undoable state of the editor.
+priv fn delivery_replay(mut field: ui.TextField, text: str) {
+    if field.value == text { return }
+    let (lo, hi, caret) = draft_diff(field.value, text)
+    let added = text[lo..caret].clone()
+    field.select(lo, hi)
+    if field.selection.start() != lo || field.selection.end() != hi {
+        // The change is inside one visible character, which cannot be selected in part.
+        field.select_all()
+        added = text.clone()
+    }
+    let _ = if added.is_empty() { field.cut() } else { field.paste(added) }
+}
+
+/// Take delivered text out of its own draft, whichever room is open now. Later words, their
+/// mentions, the selection and Undo stay; Undo can no longer bring the delivered text back.
+priv fn delivery_settle(mut s: State, mut r: Request) {
+    let reply = r.verb == "reply"
+    let key = delivery_key(r)
+    let text = if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" }
+    let trail = std.mem.take(mut r.trail)
+    // Most acknowledgements arrive before the next keystroke. Avoid walking
+    // the undo stack and verify identities even when the displayed names match.
+    if trail.len() == 1 && text == r.body {
+        if mention_payload(s, key, text).0 != r.wire { return }
+        if reply { let _ = s.threads.drafts.remove(key) } else { let _ = s.drafts.remove(key) }
+        compose_forget(mut s, key)
+        return
+    }
+    delivery_catch_up(mut trail, text)
+    if trail.is_empty() { return }
+    let cut = delivery_cut(s, key, trail[trail.len() - 1], r, true)
+    let rest = delivery_without(text, cut)
+    let editing = s.composer.key == key && s.composer.reply == reply && s.composer.field.value == text
+    let past: Vec<str> = []
+    let future: Vec<str> = []
+    let selection = s.composer.field.selection
+    if editing {
+        let undone: Vec<str> = []
+        while delivery_history(mut s.composer.field, .Undo) { undone.push(s.composer.field.value.clone()) }
+        for _ in 0..undone.len() { let _ = delivery_history(mut s.composer.field, .Redo) }
+        for old in undone {
+            // One typing step can begin before the send. Its new part is still a step.
+            let kept = delivery_past(s, key, trail, old, r) ?? ""
+            let same = if past.is_empty() { kept == rest } else { kept == past[past.len() - 1] }
+            if !same { past.push(move kept) }
+            if trail.find_index(|step| step.text == old).is_none() { break }
+        }
+        while delivery_history(mut s.composer.field, .Redo) {
+            let .Some(kept) = delivery_past(s, key, trail, s.composer.field.value, r) else { break }
+            let same = if future.is_empty() { kept == rest } else { kept == future[future.len() - 1] }
+            if !same { future.push(move kept) }
+        }
+    }
+    if reply {
+        if rest.is_empty() { let _ = s.threads.drafts.remove(key) } else { s.threads.drafts.insert(key.clone(), rest.clone()) }
+    } else {
+        if rest.is_empty() { let _ = s.drafts.remove(key) } else { s.drafts.insert(key.clone(), rest.clone()) }
+    }
+    if rest.is_empty() && past.is_empty() && future.is_empty() { compose_forget(mut s, key); return }
+    if cut is .Some(span) {
+        let (a, b) = span
+        let keep: Vec<Mention> = []
+        for mark in s.mentions.marks.remove(key) ?? [] {
+            if mark.start < b && mark.end > a { continue }
+            keep.push(Mention { start: delivery_offset(mark.start, a, b), end: delivery_offset(mark.end, a, b), person: mark.person.clone() })
+        }
+        if !keep.is_empty() { s.mentions.marks.insert(key.clone(), move keep) }
+    }
+    if !editing { return }
+    s.composer.field.set(if past.is_empty() { rest.clone() } else { past[past.len() - 1].clone() })
+    for i in 1..past.len() { delivery_replay(mut s.composer.field, past[past.len() - 1 - i]) }
+    delivery_replay(mut s.composer.field, rest)
+    for next in future { delivery_replay(mut s.composer.field, next) }
+    for _ in 0..future.len() { let _ = delivery_history(mut s.composer.field, .Undo) }
+    if cut is .Some(span) {
+        let (a, b) = span
+        s.composer.field.select(delivery_offset(selection.anchor, a, b), delivery_offset(selection.caret, a, b))
+        if s.composer.start >= b { s.composer.start = delivery_offset(s.composer.start, a, b) }
+        else if s.composer.start >= a || selection.caret > a { s.composer.rows = [] }
+    } else { s.composer.field.select(selection.anchor, selection.caret) }
+}

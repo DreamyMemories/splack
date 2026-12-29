@@ -1,0 +1,259 @@
+namespace splack
+
+/// Two rooms with the same people, and an open thread when testing replies.
+priv fn delivery_live(reply: bool) -> State {
+    let s = queue_live()
+    s.mentions.people = [Person { id: "U12", name: "Sam Lee" }, Person { id: "W3", name: "Sam Lee" }, Person { id: "U45", name: "Zoë" }]
+    if reply {
+        s.history.insert("C1", [queue_post("1", "root")])
+        queue_do(mut s, .Thread(.Open(0)))
+        queue_answer(mut s, "replies", "C1", Reply { messages: [queue_post("1", "root")] })
+    }
+    move s
+}
+
+/// Replace `lo..hi` of the draft that is open, the way the editor reports it.
+priv fn delivery_put(mut s: State, reply: bool, lo: u64, hi: u64, text: str) {
+    let operation = if text.is_empty() { ui.FieldOperation.Cut } else { ui.FieldOperation.Paste }
+    compose_change(mut s, compose_key(s, reply), reply, ui.FieldChange { operation, text: text.clone(), selection: ui.doc.Selection { anchor: lo, caret: hi } })
+}
+
+priv fn delivery_undo(mut s: State, reply: bool, operation: ui.FieldOperation) {
+    compose_change(mut s, compose_key(s, reply), reply, ui.FieldChange { operation, selection: s.composer.field.selection })
+}
+
+priv fn delivery_text(s: State, reply: bool) -> str {
+    if reply { s.threads.drafts.lookup("C1/1") ?? "" } else { s.drafts.lookup("C1") ?? "" }
+}
+
+priv fn delivery_send(mut s: State, reply: bool) {
+    queue_do(mut s, if reply { .Thread(.Send) } else { .Send })
+}
+
+test "text added during a send is all that remains, in rooms and threads, here or elsewhere" {
+    for reply in [false, true] {
+        for away in [false, true] {
+            let verb = if reply { "reply" } else { "send" }
+            let s = delivery_live(reply)
+            mention_type(mut s, "Hi @Sam", reply)
+            compose_pick(mut s, "W3")
+            delivery_send(mut s, reply)
+            mention_type(mut s, "ask @zo", reply)
+            compose_pick(mut s, "U45")
+            // Return does nothing until the first message is confirmed.
+            delivery_send(mut s, reply)
+            let writes: u64 = 0
+            for r in s.work { if changes_server(r.verb) { writes += 1 } }
+            assert writes == 1
+            let serial = queue_serial(s, verb, "C1")
+            if away {
+                queue_do(mut s, .Open(1))
+                mention_type(mut s, "Hi for two", false)
+            }
+            receive(mut s, serial, Reply {})
+            assert delivery_text(s, reply) == "ask @Zoë "
+            if away { assert s.drafts.lookup("C2") == .Some("Hi for two") && current(s) == "C2" }
+            // A second answer to the same request has nothing left to remove.
+            receive(mut s, serial, Reply {})
+            assert delivery_text(s, reply) == "ask @Zoë "
+            if away {
+                if reply { queue_do(mut s, .Thread(.Jump(0))) } else { queue_do(mut s, .Open(0)) }
+            }
+            delivery_send(mut s, reply)
+            let .Some(at) = s.work.find_index(|r| r.verb == verb) else { assert false; return }
+            assert s.work[at].id == "C1" && s.work[at].body == "ask @Zoë " && s.work[at].wire == "ask <@U45> "
+            assert (if reply { s.work[at].extra } else { s.work[at].argument }) == "--mentions=U45"
+            if reply { assert s.work[at].argument == "1" }
+        }
+    }
+}
+
+test "Undo and Redo keep the new words and never bring back the delivered ones" {
+    for reply in [false, true] {
+        let s = delivery_live(reply)
+        delivery_put(mut s, reply, 0, 0, "hel")
+        delivery_put(mut s, reply, 3, 3, "lo")
+        delivery_send(mut s, reply)
+        delivery_put(mut s, reply, 5, 5, " one")
+        delivery_put(mut s, reply, 9, 9, " two")
+        delivery_put(mut s, reply, 13, 13, " three")
+        delivery_undo(mut s, reply, .Undo)
+        s.composer.field.select(7, 9)
+        let rev = s.composer.field.rev
+        queue_answer(mut s, if reply { "reply" } else { "send" }, "C1", Reply {})
+        assert delivery_text(s, reply) == " one two" && s.composer.field.value == " one two"
+        assert s.composer.field.selection.anchor == 2 && s.composer.field.selection.caret == 4
+        // An event for the old text must not land in the new one.
+        assert s.composer.field.rev > rev
+        delivery_undo(mut s, reply, .Redo)
+        assert delivery_text(s, reply) == " one two three"
+        for expected in [" one two", " one", "", "", ""] {
+            delivery_undo(mut s, reply, .Undo)
+            assert delivery_text(s, reply) == expected
+        }
+        for expected in [" one", " one two", " one two three", " one two three"] {
+            delivery_undo(mut s, reply, .Redo)
+            assert delivery_text(s, reply) == expected
+        }
+    }
+}
+
+test "one run of typing across a send can still be undone" {
+    let s = delivery_live(false)
+    for text in ["h", "i", " ", "x"] {
+        let at = delivery_text(s, false).len()
+        compose_change(mut s, "C1", false, ui.FieldChange { operation: .Type, text: text.clone(), time_ns: 1_000_000 * (at + 1), selection: ui.doc.Selection { anchor: at, caret: at } })
+        if text == "i" { delivery_send(mut s, false) }
+    }
+    queue_answer(mut s, "send", "C1", Reply {})
+    assert delivery_text(s, false) == " x"
+    delivery_undo(mut s, false, .Undo)
+    assert delivery_text(s, false).is_empty()
+    delivery_undo(mut s, false, .Redo)
+    assert delivery_text(s, false) == " x"
+}
+
+test "text added before a pending message keeps its mention and position" {
+    let s = delivery_live(false)
+    mention_type(mut s, "done", false)
+    delivery_send(mut s, false)
+    delivery_put(mut s, false, 0, 0, "@zo")
+    s.composer.field.select(3, 3)
+    compose_suggest(mut s)
+    assert s.composer.rows.is_empty()
+    delivery_put(mut s, false, 3, 3, " ")
+    delivery_put(mut s, false, 0, 4, "@ then ")
+    s.composer.field.select(1, 1)
+    compose_suggest(mut s)
+    compose_pick(mut s, "U45")
+    assert delivery_text(s, false) == "@Zoë then done"
+    queue_answer(mut s, "send", "C1", Reply {})
+    let (wire, _) = mention_payload(s, "C1", delivery_text(s, false))
+    assert delivery_text(s, false) == "@Zoë then " && wire == "<@U45> then "
+}
+
+test "a corrected or rewritten draft stays whole after the send" {
+    let s = delivery_live(false)
+    for sample in [("helo", 3u64, 3u64, "l", "hello"), ("a", 0, 1, "apple", "apple"), ("ok", 1, 2, "kay then", "okay then"), ("👍", 0, 4, "👎", "👎")] {
+        let (sent, lo, hi, text, expected) = sample
+        queue_do(mut s, .Edit(""))
+        mention_type(mut s, sent, false)
+        delivery_send(mut s, false)
+        delivery_put(mut s, false, lo, hi, text)
+        queue_answer(mut s, "send", "C1", Reply {})
+        assert delivery_text(s, false) == expected
+        s.work = []
+    }
+}
+
+test "restoring the sent words during a send does not queue them again" {
+    for undo in [false, true] {
+        let s = delivery_live(false)
+        mention_type(mut s, "hello", false)
+        delivery_send(mut s, false)
+        if undo {
+            mention_type(mut s, " there", false)
+            delivery_put(mut s, false, 0, 11, "")
+            assert delivery_text(s, false).is_empty()
+            delivery_undo(mut s, false, .Undo)
+        } else {
+            delivery_put(mut s, false, 3, 5, "")
+            mention_type(mut s, "lo there", false)
+        }
+        assert delivery_text(s, false) == "hello there"
+        queue_answer(mut s, "send", "C1", Reply {})
+        assert delivery_text(s, false) == " there"
+    }
+}
+
+test "clearing a draft during a send does not leave the delivered text in Undo" {
+    let s = delivery_live(false)
+    mention_type(mut s, "hello", false)
+    delivery_send(mut s, false)
+    mention_type(mut s, " there", false)
+    delivery_put(mut s, false, 0, 11, "")
+    queue_answer(mut s, "send", "C1", Reply {})
+    assert delivery_text(s, false).is_empty()
+    delivery_undo(mut s, false, .Undo)
+    assert delivery_text(s, false) == " there"
+}
+
+test "the same words typed again after a pending message are a second message" {
+    let s = delivery_live(false)
+    mention_type(mut s, "ha", false)
+    delivery_send(mut s, false)
+    mention_type(mut s, "ha", false)
+    queue_answer(mut s, "send", "C1", Reply {})
+    assert delivery_text(s, false) == "ha"
+    delivery_send(mut s, false)
+    queue_answer(mut s, "send", "C1", Reply {})
+    assert !s.drafts.contains("C1")
+}
+
+test "a failed send changes nothing, and its retry is confirmed separately" {
+    for reply in [false, true] {
+        let verb = if reply { "reply" } else { "send" }
+        let s = delivery_live(reply)
+        mention_type(mut s, "Hi @Sam", reply)
+        compose_pick(mut s, "W3")
+        delivery_send(mut s, reply)
+        let first = queue_serial(s, verb, "C1")
+        mention_type(mut s, "again", reply)
+        receive(mut s, first, Reply { error: "offline" })
+        let key = if reply { "C1/1" } else { "C1" }
+        assert delivery_text(s, reply) == "Hi @Sam Lee again" && s.mentions.marks.contains(key) && s.failures.contains(key)
+        delivery_send(mut s, reply)
+        let .Some(at) = s.work.find_index(|r| r.verb == verb) else { assert false; return }
+        assert s.work[at].wire == "Hi <@W3> again"
+        mention_type(mut s, "!", reply)
+        // The first request is over, so a late answer to it cannot confirm the retry.
+        receive(mut s, first, Reply {})
+        assert delivery_text(s, reply) == "Hi @Sam Lee again!" && waiting(s, verb, "C1")
+        queue_answer(mut s, verb, "C1", Reply {})
+        assert delivery_text(s, reply) == "!" && !s.failures.contains(key) && !s.mentions.marks.contains(key)
+    }
+}
+
+test "a reply is confirmed even when its thread was forgotten" {
+    let s = delivery_live(true)
+    mention_type(mut s, "done", true)
+    delivery_send(mut s, true)
+    queue_do(mut s, .Open(1))
+    s.threads.items = []
+    queue_answer(mut s, "reply", "C1", Reply {})
+    assert !s.threads.drafts.contains("C1/1")
+}
+
+test "a reply Google delivered outside its thread is reported but not kept for sending" {
+    for away in [false, true] {
+        let s = delivery_live(true)
+        s.host = "google"
+        mention_type(mut s, "done", true)
+        delivery_send(mut s, true)
+        mention_type(mut s, " next", true)
+        if away { queue_do(mut s, .Open(1)) }
+        queue_answer(mut s, "reply", "C1", Reply { error: "message sent, but Google did not put it in the thread; do not resend" })
+        assert delivery_text(s, true) == " next" && s.failures.contains("C1/1")
+        if away { assert s.error == "Check the reply you sent in one." }
+    }
+}
+
+test "an answer for another account leaves this one's draft alone" {
+    let s = delivery_live(false)
+    mention_type(mut s, "hello", false)
+    delivery_send(mut s, false)
+    s.account = "99992222333344445555666677778888"
+    queue_answer(mut s, "send", "C1", Reply {})
+    assert delivery_text(s, false) == "hello" && s.failures.len() == 0
+}
+
+test "a draft with line breaks is confirmed after the editor joins its lines" {
+    let s = delivery_live(false)
+    queue_do(mut s, .Edit("one\r\ntwo"))
+    delivery_send(mut s, false)
+    assert s.work[0].body == "one\r\ntwo"
+    delivery_put(mut s, false, 7, 7, " three")
+    assert delivery_text(s, false) == "one two three"
+    queue_answer(mut s, "send", "C1", Reply {})
+    assert delivery_text(s, false) == " three"
+}
