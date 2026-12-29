@@ -1,12 +1,12 @@
 # Themes
 
-`themes.blood` holds OpenCode's built-in TUI themes, generated from
+`src/generated/themes.blood` holds OpenCode's built-in TUI themes, generated from
 [anomalyco/opencode](https://github.com/anomalyco/opencode) at commit
 `32db84ebf43ebc1ff76cfed6befc461e0f50f9cd`. OpenCode is MIT licensed; its notice is in
-[`LICENSE.opencode`](LICENSE.opencode). Thanks to the original palette designers,
+[`LICENSE.opencode`](../notices/LICENSE.opencode). Thanks to the original palette designers,
 including [Catppuccin](https://catppuccin.com), [Dracula](https://draculatheme.com),
 [Nord](https://www.nordtheme.com) and [Solarized](https://ethanschoonover.com/solarized/).
-See [third-party notices](notices/README.md).
+See [third-party notices](../notices/README.md).
 
 It covers all 34 entries in OpenCode's list, except the `system` theme, which OpenCode
 builds from the terminal's colors at run time. That makes 63 palettes: 29 themes with dark
@@ -43,5 +43,5 @@ Orng themes.
 With an OpenCode checkout at that commit:
 
 ```sh
-python3 -I gen_themes.py path/to/opencode/packages/tui/src/theme/assets > themes.blood
+python3 -I scripts/gen_themes.py path/to/opencode/packages/tui/src/theme/assets > src/generated/themes.blood
 ```

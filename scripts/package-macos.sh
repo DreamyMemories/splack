@@ -1,15 +1,15 @@
 #!/bin/sh
 # Build a release archive, optionally labelled with the Git commit for CI.
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 suffix=${1:-}
 case "$suffix" in
     *[!0-9a-f]*) echo "Expected a Git commit in hexadecimal" >&2; exit 2 ;;
 esac
 
-sh test-helpers.sh
+sh scripts/test-helpers.sh
 sh build.sh
-version=$(plutil -extract CFBundleShortVersionString raw Info.plist)
+version=$(plutil -extract CFBundleShortVersionString raw resources/Info.plist)
 name="Splack-$version${suffix:+-$suffix}-macos-arm64.zip"
 mkdir -p dist
 stage=$(mktemp -d .build/archive.XXXXXXXX)

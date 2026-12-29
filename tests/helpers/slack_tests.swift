@@ -1,9 +1,7 @@
-// Offline tests for slack.swift. HTTP, the Keychain, the browser and the cache folder are all stand-ins,
+// Offline tests for Slack. HTTP, the Keychain, the browser and the cache folder are all stand-ins,
 // so no account, credential or saved name is read or changed. Only the sign-in callback uses a loopback socket.
 //
-//   d=$(mktemp -d) && sed '/^let output = await run/,$d' slack.swift > "$d/main.swift" \
-//     && cat slack_tests.swift >> "$d/main.swift" \
-//     && swiftc -D SLACK_TESTS "$d/main.swift" slack_features.swift -o "$d/tests" && "$d/tests"
+// Run with sh scripts/test-helpers.sh.
 
 #if SLACK_TESTS
 final class Stub: URLProtocol {

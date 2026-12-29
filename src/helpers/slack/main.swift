@@ -1,5 +1,4 @@
-// slack: minimal Slack Web API helper. See SLACK.md.
-// Build: swiftc -O slack.swift -o slack
+// Slack Web API helper. See docs/SLACK.md and scripts/build-helpers.sh.
 import AppKit
 import CryptoKit
 import Foundation
@@ -1628,7 +1627,7 @@ enum OAuth {
         "search:read", "files:read", "files:write",
     ]
 
-    /// Same content as manifest.json, so the app can be created from a link.
+    /// Same content as resources/manifest.json, so the app can be created from a link.
     static let manifest = """
         {"display_information":{"name":"Splack"},\
         "oauth_config":{"redirect_urls":["\(redirect)"],\
@@ -2203,6 +2202,7 @@ func runSignedIn(_ command: Command) async throws -> Output {
     }
 }
 
+#if !SLACK_TESTS
 let output = await run(Array(CommandLine.arguments.dropFirst()))
 let encoder = JSONEncoder()
 encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -2210,3 +2210,4 @@ var line = try encoder.encode(output)
 line.append(0x0A)
 try? FileHandle.standardOutput.write(contentsOf: line)
 exit(output.error.isEmpty ? 0 : 1)
+#endif

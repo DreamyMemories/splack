@@ -1,4 +1,4 @@
-// Search, files, profiles and small images for the slack helper. Built together with slack.swift; see SLACK.md.
+// Search, files, profiles and small images for the Slack helper. See docs/SLACK.md.
 import AppKit
 import CryptoKit
 import Foundation

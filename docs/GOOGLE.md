@@ -204,5 +204,5 @@ Every command is a new process, so each one opens a new connection to Google.
 The tests are offline: they use stubbed responses and a loopback socket, and never touch the Keychain, a browser or an account.
 
 ```sh
-sh test-helpers.sh
+sh scripts/test-helpers.sh
 ```

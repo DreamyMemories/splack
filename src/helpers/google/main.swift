@@ -1,6 +1,4 @@
-// google: minimal Google Chat helper with the same interface as slack. See GOOGLE.md.
-// Build: swiftc -O google.swift -o google
-// Test:  see google_tests.swift
+// Google Chat API helper. See docs/GOOGLE.md and scripts/build-helpers.sh.
 import AppKit
 import CryptoKit
 import Foundation

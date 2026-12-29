@@ -1,9 +1,7 @@
-// Offline tests for slack_features.swift. HTTP is stubbed, and files go to a temporary folder.
+// Offline tests for Slack features. HTTP is stubbed, and files go to a temporary folder.
 // They never touch the Keychain, the real cache, a token, a panel or the network.
 //
-//   d=$(mktemp -d) && sed '/^let output = await run/,$d' slack.swift > "$d/main.swift" \
-//     && cat slack_feature_tests.swift >> "$d/main.swift" \
-//     && swiftc -D SLACK_TESTS "$d/main.swift" slack_features.swift -o "$d/tests" && "$d/tests"
+// Run with sh scripts/test-helpers.sh.
 
 #if SLACK_TESTS
 import ImageIO

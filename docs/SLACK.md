@@ -7,7 +7,7 @@ Splack uses the official Slack Web API to read and send messages as you. The Mac
 You need a browser and permission to install an app in your workspace. Some teams require an admin to approve it. If a colleague already set up Splack, ask them for the public Client ID and skip steps 2 and 3.
 
 1. In Splack, open **Settings → Accounts** and choose **Connect** next to Slack.
-2. Choose **Create Slack app**. Slack opens with the settings from [`manifest.json`](manifest.json). Pick your workspace, review the permissions and confirm.
+2. Choose **Create Slack app**. Slack opens with the settings from [`manifest.json`](../resources/manifest.json). Pick your workspace, review the permissions and confirm.
 3. In **Basic Information → App Credentials**, copy the **Client ID**. Splack never needs the Client Secret.
 4. Paste the Client ID into Splack, choose **Continue in browser** and approve access. Return to Splack and choose **Open Splack**.
 
@@ -187,5 +187,5 @@ Every other successful command that changes something returns an empty `error` a
 From the repository root, run the offline suites with fake HTTP, session and cache data:
 
 ```sh
-sh test-helpers.sh
+sh scripts/test-helpers.sh
 ```

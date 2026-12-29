@@ -1,8 +1,7 @@
-// Offline tests for google.swift. HTTP is stubbed; only the sign-in callback uses a loopback socket.
+// Offline tests for Google Chat. HTTP is stubbed; only the sign-in callback uses a loopback socket.
 // They never touch the Keychain, the real cache, google.json, a browser or the network.
 //
-//   d=$(mktemp -d) && cat google.swift google_tests.swift > "$d/main.swift" \
-//     && swiftc -D GOOGLE_TESTS "$d/main.swift" -o "$d/tests" && "$d/tests"
+// Run with sh scripts/test-helpers.sh.
 
 #if GOOGLE_TESTS
 final class Stub: URLProtocol {
