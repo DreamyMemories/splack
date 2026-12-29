@@ -1,0 +1,79 @@
+namespace splack_mcp
+
+priv fn refused(args: Vec<str>) -> bool { (try { parse_args(args)? }) is .Err(_) }
+
+test "access is off until it is given" {
+    assert parse_args([])?.mode == .Off
+    assert parse_args([])?.rooms.is_empty()
+    let live = parse_args(["--allow", "slack:C0123456789", "--allow", "google:spaces/AAA_b-1", "--allow", "slack:C0123456789"])?
+    assert live.mode == .Live
+    assert live.rooms.len() == 2
+    assert live.interval == 30
+}
+
+test "the demo never mixes with real conversations" {
+    assert parse_args(["--demo"])?.mode == .Demo
+    assert refused(["--demo", "--allow", "slack:C0123456789"])
+    assert refused(["--allow", "slack:C0123456789", "--demo"])
+}
+
+test "bad options stop the server" {
+    for bad in ["slack:", "slack:general", "slack:--help", "slack:C1 2", "slack:*", "google:AAA", "google:spaces/", "google:spaces/A/B", "google:spaces/../x", "teams:C123", "C0123456789", ""] {
+        assert refused(["--allow", bad.clone()])
+    }
+    assert refused(["--allow"])
+    assert refused(["--yes"])
+    assert refused(["--interval", "5"])
+    assert refused(["--interval", "soon"])
+    assert parse_args(["--interval", "60"])?.interval == 60
+}
+
+test "at most twenty rooms" {
+    let args: Vec<str> = []
+    for i in 0..21u64 {
+        args.push("--allow")
+        args.push("slack:C$i$i$i")
+    }
+    assert refused(args)
+}
+
+test "threads belong to their room" {
+    assert valid_thread("slack", "C1", "1712345678.123456")
+    assert !valid_thread("slack", "C1", "1712345678")
+    assert !valid_thread("slack", "C1", "-1712345678.12345")
+    assert valid_thread("google", "spaces/A", "spaces/A/threads/B.c-_")
+    assert !valid_thread("google", "spaces/A", "spaces/B/threads/B")
+    assert !valid_thread("google", "spaces/A", "spaces/A/threads/B/messages/C")
+}
+
+test "hidden characters are removed from reads and refused in drafts" {
+    assert clean("a\u{202E}b\u{200B}c\u{E0041}\u{1b}[31m\nok 👩‍💻 é", 100) == "abc[31m\nok 👩‍💻 é"
+    assert clean("ééééé", 3) == "ééé…"
+    assert draft_problem("Hello 👩‍💻\n\tthere") == .None
+    assert draft_problem("  \n").is_some()
+    assert draft_problem("pay \u{202E}me").is_some()
+    assert draft_problem("x\u{E0041}").is_some()
+    let long: str = ""
+    for _ in 0..4000 { long.push("é") }
+    assert draft_problem(long) == .None
+    long.push("é")
+    assert draft_problem(long).is_some()
+}
+
+test "helper errors become fixed words" {
+    assert classify("") == ""
+    assert classify("rate limited by Slack (users.info); retry after 30s") == "rate_limited"
+    assert retry_after("rate limited by Slack (users.info); retry after 30s") == 30
+    assert retry_after("nothing") == 0
+    assert classify("not signed in; run `slack login`") == "signed_out"
+    assert classify("Slack error: channel_not_found") == "not_found"
+    assert classify("something about Maya Chen") == "provider_error"
+}
+
+test "only a clear yes counts as sent" {
+    assert verdict_of("{\"error\":\"\",\"sent\":true,\"cancelled\":false}").0 == .Sent
+    assert verdict_of("{\"error\":\"\",\"sent\":false,\"cancelled\":true}").0 == .Declined
+    for odd in ["", "ok", "{}", "{\"sent\":true}", "{\"error\":\"\",\"sent\":true,\"cancelled\":true}", "{\"error\":\"\",\"sent\":false,\"cancelled\":false}", "{\"error\":\"lost connection\",\"sent\":false,\"cancelled\":false}"] {
+        assert verdict_of(odd).0 == .Unconfirmed
+    }
+}

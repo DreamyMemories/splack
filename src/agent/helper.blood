@@ -1,0 +1,159 @@
+namespace splack_mcp
+
+@derive(std.Json) priv struct Reaction { name: str = "", count: u64 = 0 }
+@derive(std.Json) priv struct Attachment { name: str = "" }
+@derive(std.Json) priv struct Message {
+    author: str = "", user: str = "", ts: str = "", thread: str = "", time: str = "", date: str = "", text: str = ""
+    mine: bool = false, mentioned: bool = false, replies: u64 = 0
+    reactions: Vec<Reaction> = [], files: Vec<Attachment> = []
+}
+@derive(std.Json) priv struct RoomInfo { id: str = "", name: str = "", dm: bool = false }
+/// `error` has no default, so output that isn't a helper's reply is never read as success.
+@derive(std.Json) priv struct Reply { error: str, account: str = "", messages: Vec<Message> = [], rooms: Vec<RoomInfo> = [] }
+@derive(std.Json, Eq, Show) priv struct Reviewed { error: str, sent: bool, cancelled: bool }
+
+@derive(Copy, Eq, Show)
+priv enum Verdict { None, Sent, Declined, NotSent, Unconfirmed }
+
+@derive(std.Json) priv struct Health {
+    provider: str, helper_installed: bool, checked: bool = false, status: str = "not_checked", elapsed_ms: u64 = 0
+}
+
+/// `failure` is one of a few fixed words. A helper's own error text stays here: it is
+/// written for the person using Splack and could name people or conversations.
+priv struct Outcome {
+    failure: str = "", retry: u64 = 0, messages: Vec<Message> = [], rooms: Vec<(str, RoomInfo)> = []
+    health: Vec<Health> = [], review_installed: bool = false, verdict: Verdict = .None
+}
+
+priv struct Job {
+    serial: u64 = 0, verb: str, provider: str = "", room: str = "", thread: str = "", text: str = ""
+    providers: Vec<str> = [], check: bool = false, home: str = "", env: Vec<str> = []
+}
+
+priv struct Task { job: Job, cancelled: std.sync.Channel<bool> }
+
+priv fn classify(error: str) -> str {
+    if error.is_empty() { return "" }
+    let e = std.text.ascii_lower_str(error)
+    if e.contains("rate limited") { return "rate_limited" }
+    if e.contains("not signed in") || e.contains("invalid_auth") || e.contains("token_revoked") || e.contains("token_expired") || e.contains("invalid_grant") || e.contains("session is unreadable") { return "signed_out" }
+    if e.contains("keychain") || e.contains("cannot lock") { return "keychain" }
+    if e.contains("not_found") || e.contains("not_in_channel") { return "not_found" }
+    if e.contains("scope") || e.contains("permission") || e.contains("access") || e.contains("disabled") { return "permission" }
+    if e.contains("offline") || e.contains("network") || e.contains("connection") || e.contains("timed out") || e.contains("internet") { return "network" }
+    "provider_error"
+}
+
+priv fn retry_after(error: str) -> u64 {
+    let at = error.find("retry after ") catch { NotFound => return 0 }
+    let n: u64 = 0
+    for i in at + 12..error.len() {
+        let b = error.byte(i)
+        if b < '0' || b > '9' || n > 86_400 { break }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+/// The helper sees only what macOS needs to find this person's Keychain and caches.
+/// Tokens and loader settings in the client's environment never reach it.
+priv fn child_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+    for name in ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ", "__CF_USER_TEXT_ENCODING"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// `program` is always one of three fixed names beside this executable.
+priv fn exchange(job: Job, program: str, args: Vec<str>, body: str, cancelled: std.sync.Channel<bool>) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.path.join(job.home, program))
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let env = job.env.clone()
+    // Lets the review refuse a message that was cut short on its way.
+    if program == "splack-review" { env.push("SPLACK_REVIEW_BYTES=${body.len()}") }
+    cmd.env = .Some(move env)
+    cmd.cwd = "/"
+    std.sys.timeout(mut cmd, (if program == "splack-review" { 600u64 } else { 75u64 }) * 1_000_000_000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    // From here on the helper may have acted, so a failure is an unknown result, not an error to retry.
+    // One that didn't take the whole text is stopped, so nobody reviews half a message.
+    child.write_all(body) catch { std.sys.IoError { .. } => {
+        std.sys.IoChild.abort(move child)
+        return .None
+    } }
+    child.close_stdin()
+    loop {
+        if cancelled.is_closed() {
+            std.sys.IoChild.abort(move child)
+            return .None
+        }
+        let ready = child.wait_within(100_000_000) catch { std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            return .None
+        } }
+        if ready.is_some() { break }
+    }
+    let out = std.sys.IoChild.close(move child) catch { std.sys.IoError { .. } => return .None }
+    .Some(move out.stdout)
+}
+
+priv fn ask(job: Job, provider: str, args: Vec<str>, cancelled: std.sync.Channel<bool>) -> (str, u64, Reply) needs { std.sys.Process } {
+    let raw = exchange(job, provider, args, "", cancelled) catch { std.sys.IoError { .. } => return ("helper_missing", 0, Reply { error: "" }) }
+    let .Some(text) = raw else { return ("no_response", 0, Reply { error: "" }) }
+    let reply = std.json.decode<Reply>(text) catch { std.json.Bad { .. } => return ("bad_response", 0, Reply { error: "" }) }
+    (classify(reply.error), retry_after(reply.error), move reply)
+}
+
+/// Also returns why nothing was sent, as one of the words `explain` knows.
+priv fn verdict_of(text: str) -> (Verdict, str) {
+    let r = std.json.decode<Reviewed>(text) catch { std.json.Bad { .. } => return (.Unconfirmed, "") }
+    if r.sent && !r.cancelled && r.error.is_empty() { return (.Sent, "") }
+    if r.cancelled && !r.sent { return if r.error.is_empty() { (.Declined, "") } else { (.NotSent, r.error) } }
+    (.Unconfirmed, "")
+}
+
+priv fn run_job(move task: Task) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Task { job, cancelled } = move task
+    defer std.sync.Channel.release(move cancelled)
+    let out = Outcome {}
+    match job.verb {
+        "history" | "replies" => {
+            let args: Vec<str> = [job.verb.clone(), job.room.clone()]
+            if job.verb == "replies" { args.push(job.thread.clone()) }
+            let (failure, retry, reply) = ask(job, job.provider, args, cancelled)
+            out.failure = failure
+            out.retry = retry
+            out.messages = move reply.messages
+        }
+        "review" => {
+            let args: Vec<str> = [job.provider.clone(), job.room.clone()]
+            if !job.thread.is_empty() { args.push(job.thread.clone()) }
+            let raw = exchange(job, "splack-review", args, job.text, cancelled) catch { std.sys.IoError { .. } => {
+                out.failure = "review_missing"
+                out.verdict = .NotSent
+                return out
+            } }
+            let (verdict, failure) = match raw { .Some(text) => verdict_of(text), .None => (Verdict.Unconfirmed, "") }
+            out.verdict = verdict
+            out.failure = failure
+        }
+        _ => {
+            out.review_installed = std.sys.Fs.exists(std.path.join(job.home, "splack-review")) catch { std.sys.IoError { .. } => false }
+            for provider in job.providers {
+                let h = Health { provider: provider.clone(), helper_installed: std.sys.Fs.exists(std.path.join(job.home, provider)) catch { std.sys.IoError { .. } => false } }
+                if job.check {
+                    let start = std.sys.Clock.now()
+                    let (failure, _, reply) = ask(job, provider, ["list"], cancelled)
+                    h.checked = true
+                    h.elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+                    h.status = if failure.is_empty() { "ok" } else { failure }
+                    for room in move reply.rooms { out.rooms.push((provider.clone(), move room)) }
+                }
+                out.health.push(move h)
+            }
+        }
+    }
+    out
+}

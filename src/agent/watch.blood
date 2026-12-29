@@ -1,0 +1,195 @@
+namespace splack_mcp
+
+priv const MAX_LOG: u64 = 200
+priv const MAX_SEEN: u64 = 4_000
+priv const MAX_THREAD_READS: u64 = 3
+/// The helpers return at most this many messages and replies.
+priv const FULL_WINDOW: u64 = 40
+priv const FULL_THREAD: u64 = 199
+
+/// What a watch keeps about a message. The text is never stored.
+@derive(Eq, Show)
+priv struct Seen { id: str, thread: str, user: str, mine: bool, mentioned: bool, stamp: i64 }
+
+/// One new message. `anchor` is the newest top-level message handled at that point.
+@derive(Eq, Show)
+priv struct Note { seq: u64, message: Seen, reply: bool = false, anchor: str, durable: bool = false }
+
+priv struct Thread { root: str, count: u64, want: u64, known: bool = false }
+
+/// The shared state of one room, however many streams follow it.
+priv struct Watch {
+    room: Room
+    ready: bool = false, anchor: str = "", window: Vec<Seen> = [], seen: Vec<str> = [], threads: Vec<Thread> = []
+    log: Vec<Note> = [], next: u64 = 1, dropped: u64 = 0, gap: u64 = 0
+    due: u64 = 0, busy: bool = false, failures: u64 = 0, failure: str = ""
+}
+
+priv struct Replay { notes: Vec<Note> = [], truncated: bool = false }
+
+/// Milliseconds since 1970. Google gives only a local date and minute.
+priv fn stamp_of(provider: str, m: Message, offset: i64, now: i64) -> i64 {
+    if provider == "slack" {
+        return match slack_micros(m.ts) { .Some(us) => us / 1000, .None => now }
+    }
+    if m.date.len() != 10 || m.time.len() != 5 { return now }
+    let day = std.time.parse_rfc3339("${m.date}T${m.time}:00Z") catch { std.Malformed { .. } => return now }
+    // A minute is all we know, so never claim a time that hasn't come yet.
+    std.num.min(day.ns / 1_000_000 - offset * 1000, now)
+}
+
+priv fn seen_of(w: Watch, m: Message, offset: i64, now: i64) -> Seen {
+    Seen { id: m.ts.clone(), thread: m.thread.clone(), user: m.user.clone(), mine: m.mine, mentioned: m.mentioned, stamp: stamp_of(w.room.provider, m, offset, now) }
+}
+
+priv fn remember(mut w: Watch, id: str) {
+    if w.seen.contains(id) { return }
+    w.seen.push(id.clone())
+    if w.seen.len() > MAX_SEEN {
+        let keep = w.seen.slice(MAX_SEEN / 4, w.seen.len())
+        w.seen = move keep
+    }
+}
+
+priv fn record(mut w: Watch, message: Seen, reply: bool) {
+    remember(mut w, message.id)
+    if !reply { w.anchor = message.id.clone() }
+    if message.mine { return }
+    w.log.push(Note { seq: w.next, message: message.clone(), reply, anchor: w.anchor.clone() })
+    w.next += 1
+    if w.log.len() > MAX_LOG {
+        let extra = w.log.len() - MAX_LOG
+        w.dropped = w.log[extra - 1].seq
+        let keep = w.log.slice(extra, w.log.len())
+        w.log = move keep
+    }
+}
+
+/// Whether `id` was posted after `other`. Only Slack IDs can tell.
+priv fn newer(provider: str, id: str, other: str) -> bool {
+    if provider != "slack" { return true }
+    match (slack_micros(id), slack_micros(other)) { (.Some(a), .Some(b)) => a > b, _ => true }
+}
+
+/// Takes the latest top-level messages, oldest first. The first reading only sets the
+/// starting point. Returns false when a partial reading can't be used.
+priv fn read_history(mut w: Watch, messages: Vec<Message>, partial: bool, offset: i64, now: i64) -> bool {
+    if partial && messages.is_empty() { return false }
+    let start: u64 = 0
+    let overlap = false
+    for i in 0..messages.len() {
+        if w.seen.contains(messages[i].ts) {
+            start = i + 1
+            overlap = true
+        }
+    }
+    let gap = w.ready && !overlap && !w.anchor.is_empty() && messages.len() >= FULL_WINDOW
+    if w.ready && !overlap && !w.anchor.is_empty() && partial { return false }
+    let first = !w.ready
+    if gap { w.gap = w.next }
+    let window: Vec<Seen> = []
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if m.ts.is_empty() { continue }
+        let s = seen_of(w, m, offset, now)
+        window.push(s.clone())
+        // An older message slides back into view when a newer one is deleted.
+        let fresh = !first && i >= start && (w.anchor.is_empty() || newer(w.room.provider, m.ts, w.anchor))
+        let known = w.seen.contains(m.ts)
+        if fresh { record(mut w, s, false) }
+        else {
+            remember(mut w, m.ts)
+            if first { w.anchor = m.ts.clone() }
+        }
+        match w.threads.find_index(|t| t.root == m.ts) {
+            .Some(at) => {
+                w.threads[at].want = m.replies
+                if m.replies < w.threads[at].count { w.threads[at].count = m.replies }
+            }
+            .None => if m.replies > 0 {
+                let count = if fresh || (known && !first) { 0u64 } else { m.replies }
+                w.threads.push(Thread { root: m.ts.clone(), count, want: m.replies })
+            }
+        }
+    }
+    w.window = move window
+    w.threads.retain { t => messages.find_index(|m| m.ts == t.root) is .Some(_) }
+    w.ready = true
+    true
+}
+
+/// Threads in view that have replies this watch hasn't read.
+priv fn grown(w: Watch) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in w.threads { if t.want > t.count && out.len() < MAX_THREAD_READS { out.push(t.root.clone()) } }
+    out
+}
+
+priv fn read_thread(mut w: Watch, root: str, messages: Vec<Message>, partial: bool, offset: i64, now: i64) {
+    let .Some(at) = w.threads.find_index(|t| t.root == root) else { return }
+    let replies: Vec<Seen> = []
+    for m in messages { if m.ts != root && !m.ts.is_empty() { replies.push(seen_of(w, m, offset, now)) } }
+    if partial || replies.is_empty() { return }
+    let total = if replies.len() < FULL_THREAD { std.num.max(w.threads[at].want, replies.len()) } else { w.threads[at].want }
+    let added = total - std.num.min(total, w.threads[at].count)
+    let old = if w.threads[at].known { 0u64 } else { replies.len() - std.num.min(replies.len(), added) }
+    for i in 0..replies.len() {
+        if w.seen.contains(replies[i].id) { continue }
+        if i < old { remember(mut w, replies[i].id) } else { record(mut w, replies[i], true) }
+    }
+    w.threads[at].known = true
+    w.threads[at].count = total
+    w.threads[at].want = total
+}
+
+/// `1.RUN.SEQ.ANCHOR`. RUN and SEQ find the exact place while this server is running.
+/// ANCHOR, a message ID, still works after it restarts.
+priv fn cursor_at(run: str, seq: u64, anchor: str) -> str { "1.$run.$seq.$anchor" }
+
+priv fn cursor_now(w: Watch, run: str) -> str { cursor_at(run, w.next - 1, w.anchor) }
+
+priv fn note_cursor(n: Note, run: str) -> str {
+    if n.durable { cursor_at("0", 0, n.anchor) } else { cursor_at(run, n.seq, n.anchor) }
+}
+
+priv fn parse_cursor(text: str) -> Option<(str, u64, str)> {
+    if text.len() > 600 || !text.starts_with("1.") { return .None }
+    let a = text.find_from(".", 2) catch { NotFound => return .None }
+    let b = text.find_from(".", a + 1) catch { NotFound => return .None }
+    let seq = std.num.parse_u64(text[a + 1..b]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((text[2..a].clone(), seq, text[b + 1..text.len()].clone()))
+}
+
+/// What a returning stream missed. A cursor that can't be placed resumes from now and says so.
+priv fn replay(w: Watch, run: str, cursor: str, max_age: Option<i64>, now: i64) -> Replay {
+    let out = Replay {}
+    let .Some((from_run, seq, anchor)) = parse_cursor(cursor) else { return Replay { truncated: true } }
+    if from_run == run && seq < w.next {
+        out.truncated = seq < w.dropped || (w.gap > 0 && seq < w.gap)
+        for n in w.log { if n.seq > seq { out.notes.push(n.clone()) } }
+    } else {
+        let start: u64 = 0
+        if !anchor.is_empty() {
+            if w.window.find_index(|s| s.id == anchor) is .Some(at) { start = at + 1 }
+            else if w.room.provider == "slack" && slack_micros(anchor) is .Some(_) {
+                while start < w.window.len() && !newer("slack", w.window[start].id, anchor) { start += 1 }
+                out.truncated = start == 0 && !w.window.is_empty()
+            } else {
+                start = w.window.len()
+                out.truncated = true
+            }
+        }
+        for i in start..w.window.len() {
+            let s = w.window[i]
+            if !s.mine { out.notes.push(Note { seq: 0, message: s.clone(), anchor: s.id.clone(), durable: true }) }
+        }
+        // Replies noticed since this server started came after any cursor from an earlier run.
+        for n in w.log { if n.reply { out.notes.push(n.clone()) } }
+    }
+    if max_age is .Some(ms) {
+        let before = out.notes.len()
+        out.notes.retain { n => n.message.stamp >= now - ms }
+        if out.notes.len() < before { out.truncated = true }
+    }
+    out
+}

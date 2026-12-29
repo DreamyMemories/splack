@@ -1,0 +1,197 @@
+namespace splack_mcp
+
+priv fn tone(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn face(mut v: ui.View<ReviewMsg>, size: f32, rgb: u32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(tone(rgb)), font: ui.Font.sized(size, face) })
+}
+
+priv fn review_words(mut v: ui.View<ReviewMsg>, key: str, rows: Vec<Row>, style: ui.StyleId) {
+    for i in 0..rows.len() { v.text("$key$i", rows[i].text, style) }
+}
+
+priv struct Fact { label: str, value: str, detail: str }
+
+priv fn review_fact(mut v: ui.View<ReviewMsg>, fact: Fact) {
+    let Fact { label, value, detail } = fact
+    v.row(label, ui.Box { gap: 12.0 }) { mut v =>
+        v.text_box("label", label, .Fixed(90.0), .Hug, face(mut v, 13.0, 0x9a9ab0, ui.FACE_REGULAR))
+        v.col("value", ui.Box { gap: 2.0 }) { mut v =>
+            // Names can be long; every row is shown.
+            review_words(mut v, "part", review_rows(value), face(mut v, 13.0, 0xf2f2f7, ui.FACE_SEMIBOLD))
+            if !detail.is_empty() { review_words(mut v, "more", review_rows(detail), face(mut v, 12.0, 0x9a9ab0, ui.FACE_REGULAR)) }
+        }
+    }
+}
+
+priv fn review_button(mut v: ui.View<ReviewMsg>, key: str, label: str, primary: bool, on: bool, msg: ReviewMsg) {
+    let back = v.style(ui.Style {
+        bg: .Some(tone(if primary && on { 0x8ab4ff } else { 0x34344a })), radius: 8.0, pad: ui.Insets.xy(16.0, 8.0)
+    })
+    v.row(key, ui.Box { w: .Hug, style: back }) { mut v =>
+        v.text("label", label, face(mut v, 13.0, if !on { 0x77778c } else if primary { 0x10101a } else { 0xf2f2f7 }, ui.FACE_SEMIBOLD))
+    }
+    // While it is off, Send isn't a control at all.
+    if on { v.on_click(msg) }
+}
+
+/// Provider names come from this program, everything else from the provider.
+priv fn review_draw(s: Review, mut v: ui.View<ReviewMsg>) {
+    let page = v.style(ui.Style { bg: .Some(tone(0x1b1b28)) })
+    let paper = v.style(ui.Style { bg: .Some(tone(0x12121b)), radius: 8.0, border: .Some(tone(0x3a3a50)), border_w: 1.0, clip_children: true })
+    let provider = if s.job.provider == "slack" { "Slack" } else if s.job.provider == "google" { "Google Chat" } else { "Unknown" }
+    let known = s.found.failure.is_empty() && !s.found.account.is_empty()
+    v.col("review", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(20.0), style: page }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Cancel)
+        v.text("title", "An agent wants to send this message as you", face(mut v, 17.0, 0xf2f2f7, ui.FACE_SEMIBOLD))
+        v.describe_heading()
+        review_fact(mut v, Fact { label: "Provider", value: provider, detail: if known { "Your account signed in to Splack" } else { "" } })
+        let name = clean(s.found.name.replace("\n", " "), 200)
+        review_fact(mut v, Fact { label: "To", value: if !known { "Not confirmed" } else if s.found.dm { "Direct message: $name" } else { name }, detail: "ID: ${clean(s.job.room, 200)}" })
+        if s.job.thread.is_empty() { review_fact(mut v, Fact { label: "Type", value: "New message", detail: "" }) }
+        else {
+            let quote = clean(s.found.quote.replace("\n", " "), 120)
+            review_fact(mut v, Fact { label: "Type", value: "Reply in a thread", detail: if known { "Started by ${clean(s.found.author.replace("\n", " "), 80)}: $quote" } else { "" } })
+        }
+        v.scroll("text", ui.Box { h: .Fill, min_h: 80.0, style: paper, pad: ui.Insets.all(12.0) }) { mut v =>
+            let number = face(mut v, 13.0, 0x62627a, ui.FACE_MONO)
+            let words = face(mut v, 13.0, 0xf2f2f7, ui.FACE_MONO)
+            for i in 0..s.rows.len() {
+                let row = s.rows[i]
+                v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
+                    v.text_box("number", if row.number == 0 { " " } else { "${row.number}" }, .Fixed(28.0), .Hug, number)
+                    v.text_box("words", if row.text.is_empty() { " " } else { row.text }, .Hug, .Hug, words)
+                }
+            }
+            v.rect("end", ui.Box { h: .Fixed(1.0) })
+        }
+        let n = std.text.char_count(s.job.text)
+        v.text("size", "$n ${if n == 1 { "character" } else { "characters" }}. Line numbers aren't part of the message.${if s.job.provider == "slack" { " Slack may format it, such as *bold* or :emoji:." } else { "" }}", face(mut v, 12.0, 0x9a9ab0, ui.FACE_REGULAR))
+        v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("note", ui.Box {}) { mut v =>
+                review_words(mut v, "note", review_rows(review_note(s), 52), face(mut v, 13.0, if s.stage is .Refused | .Unsure { 0xffb86b } else { 0xc9c9d8 }, ui.FACE_REGULAR))
+            }
+            v.describe_live_polite()
+            match s.stage {
+                .Checking | .Ready => {
+                    review_button(mut v, "cancel", "Don't send", false, true, .Cancel)
+                    review_button(mut v, "send", "Send", true, can_send(s), .Send)
+                }
+                .Sending => {}
+                _ => review_button(mut v, "cancel", "Close", false, true, .Cancel)
+            }
+        }
+    }
+}
+
+/// True once the end of the text has been inside its box on screen.
+priv fn end_shown(scene: ui.Scene<ReviewMsg>) -> bool {
+    let area = ui.key("review").child("text")
+    let .Some(whole) = scene.rect_of(area) else { return false }
+    let .Some(end) = scene.rect_of(area.child("end")) else { return false }
+    end.y >= whole.y && end.y + end.h <= whole.y + whole.h + 1.0
+}
+
+/// Updates what only time and layout can change. Returns true if the window must be drawn again.
+priv fn review_tick(mut s: Review, scene: ui.Scene<ReviewMsg>, now: u64) -> bool {
+    let before = (s.seen, s.settled)
+    if s.stage is .Ready {
+        if end_shown(scene) { s.seen = true }
+        if now >= s.ready_at { s.settled = true }
+    }
+    if now >= s.deadline && !(s.stage is .Sending) {
+        if s.problem.is_empty() { s.problem = "timed_out" }
+        s.over = true
+    }
+    // The click can come just before the limit, and the last check and send take up to 150 seconds.
+    if s.stage is .Sending && now >= s.deadline + 160_000_000_000 {
+        s.stage = .Unsure
+        s.over = true
+    }
+    before != (s.seen, s.settled)
+}
+
+priv struct ReviewWorker { stop: std.sync.Sink<bool>, thread: std.sys.Thread<u64> }
+
+/// `running` holds the one check or send in progress.
+priv fn start_review(s: Review, news: std.sync.Channel<News>, running: std.sync.Channel<ReviewWorker>) needs { std.sys.Threads, std.sys.Process } {
+    let cancelled = std.sync.Channel.new<bool>(1)
+    let stop = cancelled.sink()
+    let expected: Option<Found> = if s.stage is .Sending { .Some(s.found.clone()) } else { .None }
+    match std.sys.Thread.spawn(ReviewTask { job: s.job.clone(), expected: move expected, cancelled: move cancelled, news: news.sink() }, std.sys.Thread.Options {}, run_review) {
+        .Ok(thread) => { if running.send(ReviewWorker { stop: move stop, thread: move thread }) is .Err(e) { match move e { .Full { item } | .Closed { item } => end_review(move item, true) } } }
+        .Err(e) => {
+            std.sync.Sink.release(move stop)
+            let ReviewTask { job: _, expected: _, cancelled, news: sink } = move e.arg
+            std.sync.Channel.release(move cancelled)
+            let _ = sink.send(.Stopped("no_response"))
+            std.sync.Sink.release(move sink)
+        }
+    }
+}
+
+priv fn end_review(move w: ReviewWorker, stop: bool) {
+    let ReviewWorker { stop: sink, thread } = move w
+    if stop { sink.close() }
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move sink)
+}
+
+/// `script` belongs to the test program in `review_probe.blood`; the shipped one has none.
+priv fn review_loop(mut window: ui.Window, mut s: Review, script: Option<Script>) needs { ui.WindowHost, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    let scene = ui.Scene.open<ReviewMsg>(256, 680.0, 600.0)
+    let news = std.sync.Channel.new<News>(2)
+    // A channel closes when its last sink goes, and the send comes after the first check has ended.
+    let open = news.sink()
+    let running = std.sync.Channel.new<ReviewWorker>(1)
+    if s.stage is .Checking { start_review(s, news, running) }
+    let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    s.deadline = std.sys.Clock.now() + REVIEW_LIMIT
+    while !s.over {
+        let now = std.sys.Clock.now()
+        if news.try_recv() is .Ok(item) {
+            if running.try_recv() is .Ok(w) { end_review(move w, false) }
+            hear(mut s, move item, now)
+            scene.invalidate()
+        }
+        let kind = scene.step_host_with(s, mut window, review_draw)
+        let active = scene.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || window.has_pending_submit() { let _ = window.present(mut scene, kind, active) }
+        if review_tick(mut s, scene, now) { scene.invalidate() }
+        let before = s.stage
+        if script is .Some(plan) { play(plan, mut s, mut scene, window, now) }
+        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+        if !window.poll_inputs_with(if active { 16 } else { 60 }, mut into, mut scene, mut s, ui.OutlineText {}, review_draw, review_step) {
+            if s.stage is .Sending { s.stop = true } else { s.over = true }
+        }
+        if s.stage is .Sending && !(before is .Sending) { start_review(s, news, running) }
+        if s.stage != before { scene.invalidate() }
+        if s.stop { break }
+    }
+    // Closed while something was running. A send that already started is allowed to finish.
+    std.sync.Channel.close_drain(move running) { move w => end_review(move w, true) }
+    if s.stage is .Sending && news.try_recv() is .Ok(item) { hear(mut s, move item, 0) }
+    std.sync.Sink.release(move open)
+    std.sync.Channel.close_drain(move news) { move _ => () }
+}
+
+pub fn review_begin(args: Vec<str>, action: str) -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let exe = std.sys.Fs.resolve(std.sys.Process.self_path() catch { std.sys.IoError { .. } => return 2 }) catch { std.sys.IoError { .. } => return 2 }
+    let script: Option<Script> = if action.is_empty() { .None } else { .Some(Script { action: action.clone(), picture: std.path.join(std.path.parent(exe) ?? "/", "review.png") }) }
+    // Text that is too long or isn't UTF-8 becomes an empty message, which is refused.
+    let raw: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(MAX_DRAFT * 4)
+    let body: Option<str> = match raw { .Some(bytes) => try bytes.to_str(), .None => .None }
+    let text = body ?? ""
+    let s = open_review(args, text, std.sys.Env.var("SPLACK_REVIEW_BYTES") ?? "", std.path.parent(exe) ?? "/", child_env())
+    // Nothing trustworthy to show, so there is no window to open.
+    if s.problem != "bad_request" {
+        let mode: ui.SurfaceMode = if script is .Some(_) { .Headless } else { .Standard { min_w_pt: 680.0, min_h_pt: 480.0 } }
+        let window = ui.Window.open(680.0, 600.0, "Splack review", .Dark, mode)
+        if window.is_open() {
+            review_loop(mut window, mut s, script)
+            window.close()
+        } else { s.problem = "no_window" }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(review_answer(s))}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

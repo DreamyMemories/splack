@@ -1,0 +1,208 @@
+namespace splack_mcp
+
+/// The window must stay open this long before Send works, so a click meant for something else can't approve.
+priv const SETTLE: u64 = 1_000_000_000
+/// Leaves time for the last check and the send before the server's own ten-minute limit.
+priv const REVIEW_LIMIT: u64 = 420_000_000_000
+priv const COLUMNS: u64 = 68
+
+@derive(Copy, Eq, Show)
+priv enum Stage { Checking, Ready, Sending, Refused, Unsure }
+
+@derive(Copy, Eq)
+priv enum ReviewMsg { Send, Cancel }
+
+/// Where the message would go, as the provider reports it. Names are written by other people.
+@derive(Eq, Show)
+priv struct Found { failure: str = "", account: str = "", name: str = "", dm: bool = false, author: str = "", quote: str = "" }
+
+priv enum News { Found { found: Found }, Stopped { failure: str }, Sent, Unsure }
+
+/// A line of text as shown. `number` is 0 when it continues the line above.
+@derive(Eq, Show)
+priv struct Row { number: u64, text: str }
+
+priv struct Review {
+    job: Job, rows: Vec<Row> = [], found: Found = Found {}, stage: Stage = .Checking
+    problem: str = "", sent: bool = false, over: bool = false, stop: bool = false
+    seen: bool = false, settled: bool = false, ready_at: u64 = 0, deadline: u64 = 0
+}
+
+priv struct ReviewTask { job: Job, expected: Option<Found>, cancelled: std.sync.Channel<bool>, news: std.sync.Sink<News> }
+
+/// `bytes` is the length the sender declared. Without it a message cut short can't be noticed.
+priv fn open_review(args: [str], text: str, bytes: str, home: str, env: Vec<str>) -> Review {
+    let job = Job { verb: "review", home: home.clone(), env: env.clone(), text: text.clone() }
+    if args.len() == 2 || args.len() == 3 {
+        job.provider = args[0].clone()
+        job.room = args[1].clone()
+        if args.len() == 3 { job.thread = args[2].clone() }
+    }
+    let s = Review { job: move job }
+    if !valid_room(s.job.provider, s.job.room) || (args.len() == 3 && !valid_thread(s.job.provider, s.job.room, s.job.thread)) || bytes != "${text.len()}" || draft_problem(text) is .Some(_) {
+        s.stage = .Refused
+        s.problem = "bad_request"
+        return s
+    }
+    s.rows = review_rows(text)
+    s.problem = rewritten(s.job.provider, text)
+    if !s.problem.is_empty() { s.stage = .Refused }
+    s
+}
+
+/// Splits text into rows without dropping a character, except that tabs become spaces.
+priv fn review_rows(text: str, columns: u64 = COLUMNS) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let number: u64 = 0
+    for line in std.text.split(text, "\n") {
+        number += 1
+        let label = number
+        let row: str = ""
+        let cols: u64 = 0
+        let space: u64 = 0
+        let joined = false
+        for c in line.chars() {
+            let code: u32 = c
+            let wide = if code == 9 { 4u64 } else { std.text.char_width(c) }
+            // Keep an emoji whole where possible, but never let a row grow past the space for it.
+            let together = wide == 0 || joined || (code >= 0x1F3FB && code <= 0x1F3FF)
+            if cols + wide > columns && (!together || cols >= columns + 6) {
+                let cut = if space > 0 { space } else { row.len() }
+                rows.push(Row { number: label, text: row[0..cut].clone() })
+                label = 0
+                row = row[cut..row.len()].clone()
+                cols = 0
+                for kept in row.chars() { cols += std.text.char_width(kept) }
+                space = 0
+            }
+            if code == 9 { row.push("    ") } else { std.text.push_char(mut row, c) }
+            cols += wide
+            if code == 32 || code == 9 { space = row.len() }
+            joined = code == 0x200D
+        }
+        rows.push(Row { number: label, text: row })
+    }
+    rows
+}
+
+/// Anything short of a complete, unambiguous answer is a failure.
+priv fn find_room(job: Job, cancelled: std.sync.Channel<bool>) -> Found needs { std.sys.Process } {
+    let (failure, _, reply) = ask(job, job.provider, ["list"], cancelled)
+    if !failure.is_empty() { return Found { failure } }
+    if reply.account.is_empty() { return Found { failure: "no_account" } }
+    let out = Found { failure: "not_found", account: reply.account.clone() }
+    let matches: u64 = 0
+    for room in reply.rooms {
+        if room.id != job.room { continue }
+        matches += 1
+        out.name = room.name.clone()
+        out.dm = room.dm
+    }
+    if matches == 1 && !clean(out.name, 1).trim().is_empty() { out.failure = "" }
+    out
+}
+
+priv fn find_place(job: Job, cancelled: std.sync.Channel<bool>) -> Found needs { std.sys.Process } {
+    let out = find_room(job, cancelled)
+    if !out.failure.is_empty() || job.thread.is_empty() { return out }
+    let (failure, _, reply) = ask(job, job.provider, ["replies", job.room.clone(), job.thread.clone()], cancelled)
+    out.failure = failure
+    if !out.failure.is_empty() { return out }
+    out.failure = "not_found"
+    if reply.messages.is_empty() { return out }
+    let first = reply.messages[0]
+    // Slack names a thread after its first message; Google gives every message its thread.
+    if (if job.provider == "slack" { first.ts.clone() } else { first.thread.clone() }) != job.thread { return out }
+    out.failure = ""
+    out.author = first.author.clone()
+    out.quote = first.text.clone()
+    out
+}
+
+/// Runs after the click. The last look at the account and room comes right before the send.
+priv fn deliver_reviewed(job: Job, expected: Found, cancelled: std.sync.Channel<bool>) -> News needs { std.sys.Process } {
+    let now = find_room(job, cancelled)
+    if cancelled.is_closed() { return .Stopped("") }
+    if !now.failure.is_empty() { return .Stopped(now.failure) }
+    if now.account != expected.account || now.name != expected.name || now.dm != expected.dm { return .Stopped("changed") }
+    let args: Vec<str> = if job.thread.is_empty() { ["send", job.room.clone()] } else { ["reply", job.room.clone(), job.thread.clone()] }
+    // Closing the window no longer stops it: a send cut off halfway would have an unknown result.
+    let never = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move never)
+    let raw = exchange(job, job.provider, args, job.text, never) catch { std.sys.IoError { .. } => return .Stopped("helper_missing") }
+    let .Some(text) = raw else { return .Unsure }
+    let reply = std.json.decode<Reply>(text) catch { std.json.Bad { .. } => return .Unsure }
+    if reply.error.is_empty() { .Sent } else { .Unsure }
+}
+
+priv fn run_review(move task: ReviewTask) -> u64 needs { std.sys.Process } {
+    let ReviewTask { job, expected, cancelled, news } = move task
+    let out: News = match expected { .Some(found) => deliver_reviewed(job, found, cancelled), .None => .Found(find_place(job, cancelled)) }
+    let _ = news.send(move out)
+    std.sync.Sink.release(move news)
+    std.sync.Channel.release(move cancelled)
+    0
+}
+
+priv fn hear(mut s: Review, move news: News, now: u64) {
+    match move news {
+        .Found(found) => {
+            s.problem = found.failure.clone()
+            s.stage = if s.problem.is_empty() { .Ready } else { .Refused }
+            s.found = move found
+            s.ready_at = now + SETTLE
+        }
+        .Stopped(failure) => {
+            s.problem = failure
+            if s.problem.is_empty() { s.over = true } else { s.stage = .Refused }
+        }
+        .Sent => {
+            s.sent = true
+            s.over = true
+        }
+        .Unsure => s.stage = .Unsure
+    }
+}
+
+priv fn can_send(s: Review) -> bool { s.stage is .Ready && s.seen && s.settled && !s.over }
+
+priv fn review_on(mut s: Review, msg: ReviewMsg) {
+    match msg {
+        .Send => if can_send(s) { s.stage = .Sending }
+        .Cancel => if s.stage is .Sending { s.stop = true } else { s.over = true }
+    }
+}
+
+priv fn review_step(mut s: Review, move msg: ReviewMsg, move c: ui.Cmds<ReviewMsg>) -> ui.Cmds<ReviewMsg> {
+    review_on(mut s, msg)
+    move c
+}
+
+/// `cancelled` means nothing was sent; `error` then says why, unless the person simply declined.
+priv fn review_answer(s: Review) -> Reviewed {
+    if s.sent { return Reviewed { error: "", sent: true, cancelled: false } }
+    if s.stage is .Unsure { return Reviewed { error: "unconfirmed", sent: false, cancelled: false } }
+    Reviewed { error: s.problem.clone(), sent: false, cancelled: true }
+}
+
+priv fn review_note(s: Review) -> str {
+    match s.stage {
+        .Checking => "Checking the account and conversation…"
+        .Ready => if !s.seen { "Scroll to the end of the message to continue." } else { "Nothing is sent until you click Send." }
+        .Sending => "Checking once more, then sending…"
+        .Unsure => "Splack couldn't confirm whether this was sent. Check the conversation before trying again."
+        .Refused => match s.problem {
+            "mentions" => "Not sent. Google Chat could turn an @name in this message into a notification."
+            "emoji_codes" => "Not sent. Google Chat could turn a :name: code in this message into an emoji."
+            "changed" => "Not sent. The signed-in account or the conversation changed while you were reviewing."
+            "no_account" => "Not sent. Splack couldn't tell which account is signed in."
+            "not_found" => "Not sent. This conversation or thread wasn't found in the signed-in account."
+            "signed_out" => "Not sent. Sign in with Splack first."
+            "keychain" => "Not sent. Open Splack to allow access to your saved sign-in."
+            "rate_limited" => "Not sent. The provider is limiting requests. Try again in a minute."
+            "network" => "Not sent. The provider couldn't be reached."
+            "bad_request" => "Not sent. The request was incomplete or can't be shown safely."
+            _ => "Not sent. Splack couldn't fully check where this message would go."
+        }
+    }
+}

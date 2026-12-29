@@ -1,0 +1,86 @@
+namespace splack_mcp
+
+priv const MAX_ROOMS: u64 = 20
+priv const USAGE: str = "usage: splack-mcp [--demo | --allow slack:ROOM | --allow google:spaces/ROOM ...] [--interval SECONDS]"
+
+@derive(Copy, Eq, Show)
+priv enum Mode { Off, Demo, Live }
+
+@derive(Eq, Show)
+priv struct Room { provider: str, id: str }
+
+@derive(Eq, Show)
+priv struct Config { mode: Mode = .Off, rooms: Vec<Room> = [], interval: u64 = 30 }
+
+@derive(Eq, Show)
+priv struct BadArgs { message: str }
+
+/// Access comes only from the command line, so nothing a client or a message says can widen it.
+priv fn parse_args(args: [str]) -> Config fails { BadArgs } {
+    let c = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--demo" {
+            c.mode = .Demo
+            continue
+        }
+        if flag != "--allow" && flag != "--interval" { fail BadArgs { message: "unknown option: $flag" } }
+        if i >= args.len() { fail BadArgs { message: "$flag needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        if flag == "--interval" {
+            let n = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            if n < 15 || n > 3600 { fail BadArgs { message: "--interval must be from 15 to 3600 seconds" } }
+            c.interval = n
+        } else {
+            let at = value.find(":") catch { NotFound => fail BadArgs { message: "--allow needs slack:ROOM or google:spaces/ROOM" } }
+            let room = Room { provider: value[0..at].clone(), id: value[at + 1..value.len()].clone() }
+            if !valid_room(room.provider, room.id) { fail BadArgs { message: "not a conversation ID: $value" } }
+            if !c.rooms.contains(room) { c.rooms.push(room) }
+        }
+    }
+    if c.rooms.len() > MAX_ROOMS { fail BadArgs { message: "at most $MAX_ROOMS conversations can be allowed" } }
+    if !c.rooms.is_empty() {
+        if c.mode is .Demo { fail BadArgs { message: "--demo cannot be combined with --allow" } }
+        c.mode = .Live
+    }
+    if c.mode is .Demo { c.rooms = demo_rooms() }
+    c
+}
+
+priv fn word(text: str, extra: str) -> bool {
+    if text.is_empty() || text.len() > 200 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !alnum(b) && std.bytes.find_byte(extra, 0, extra.len(), b) == extra.len() { return false }
+    }
+    true
+}
+
+/// IDs become helper arguments, so only their exact shapes are accepted.
+priv fn valid_room(provider: str, id: str) -> bool {
+    match provider {
+        "slack" => id.len() >= 3 && (id.starts_with("C") || id.starts_with("D") || id.starts_with("G")) && word(id, "")
+        "google" => id.starts_with("spaces/") && word(id[7..id.len()], "_-")
+        _ => false
+    }
+}
+
+priv fn valid_thread(provider: str, room: str, thread: str) -> bool {
+    if provider == "slack" { return slack_micros(thread) is .Some(_) }
+    // A Google thread names its room, so it must be a thread of this one.
+    let prefix = "$room/threads/"
+    thread.starts_with(prefix) && word(thread[prefix.len()..thread.len()], "_-.")
+}
+
+/// Slack message IDs are timestamps: seconds, a dot and six digits.
+priv fn slack_micros(ts: str) -> Option<i64> {
+    let dot = ts.find(".") catch { NotFound => return .None }
+    if dot == 0 || dot > 11 || ts.len() != dot + 7 { return .None }
+    for i in 0..ts.len() { if i != dot && (ts.byte(i) < '0' || ts.byte(i) > '9') { return .None } }
+    let seconds = std.num.parse_i64(ts[0..dot]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let micros = std.num.parse_i64(ts[dot + 1..ts.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(seconds * 1_000_000 + micros)
+}

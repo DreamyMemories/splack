@@ -13,6 +13,6 @@ For a quick change, run `blood test`. Run Blood commands one at a time in a chec
 - Start at `src/main.blood`. Keep the UI in Blood under `src/chat/`, `src/sidebar/` and `src/settings/`. Add regression tests in `tests/`. Regenerate `src/generated/` with the scripts in `scripts/`.
 - `src/providers.blood` builds requests and `src/runtime.blood` manages background work. Keep each request tied to its original account, room and thread. Bound caches and keep network calls off the UI thread.
 - The Swift helpers in `src/helpers/` own OAuth, Keychain and the official APIs. Keep credentials, personal identifiers, logs and live screenshots out of Git. Use fixtures for tests. Get explicit permission before a real send, edit, reaction, upload or deletion.
-- Keep optional MCP tools separate from the app build and never register them automatically.
+- [Optional MCP tools](src/agent/AGENT.md) live in a separate package under `src/agent/`. Keep them out of the app build and never register them automatically.
 
 `sh scripts/package-macos.sh` builds and checks a ZIP in `dist/`. Pushes to `main` run the same checks in [GitHub Actions](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml). Publish a release separately.

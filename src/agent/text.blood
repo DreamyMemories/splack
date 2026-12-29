@@ -1,0 +1,77 @@
+namespace splack_mcp
+
+priv const MAX_DRAFT: u64 = 4_000
+priv const MAX_LINES: u64 = 200
+
+/// Characters that are invisible or reorder text: they can hide instructions from a
+/// person while a model still reads them.
+priv fn hidden(c: u32) -> bool {
+    (c < 32 && c != 9 && c != 10) || (c >= 127 && c < 160) || c == 0xAD || c == 0x61C || c == 0x115F || c == 0x1160
+        || c == 0x180E || c == 0x200B || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F) || c == 0x2800 || c == 0x3164 || c == 0xFEFF || c == 0xFFA0
+        || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// Removes hidden characters from text that came from a conversation, and shortens it.
+priv fn clean(text: str, limit: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        if hidden(code) { continue }
+        if n == limit {
+            out.push("…")
+            break
+        }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+/// Outgoing text is refused rather than repaired, so what was reviewed is what is sent.
+priv fn draft_problem(text: str) -> Option<str> {
+    if text.trim().is_empty() { return .Some("The message is empty.") }
+    if std.text.char_count(text) > MAX_DRAFT { return .Some("The message is longer than $MAX_DRAFT characters, which is too long to review.") }
+    let lines: u64 = 1
+    let marks: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        if hidden(code) { return .Some("The message contains hidden control characters, so it can't be reviewed. Remove them and try again.") }
+        if code == 10 { lines += 1 }
+        marks = if code != 9 && code != 10 && std.text.char_width(c) == 0 { marks + 1 } else { 0 }
+        if marks > 8 { return .Some("The message stacks too many combining marks to be readable in a review.") }
+    }
+    if lines > MAX_LINES { return .Some("The message has more than $MAX_LINES lines, which is too long to review.") }
+    .None
+}
+
+/// Google's helper turns `@Name` into a real mention and `:name:` into an emoji while sending, so
+/// what goes out could differ from what was reviewed. Such text is refused. This errs on the side
+/// of refusing: it doesn't know who is in the room, and `@` inside code counts too.
+priv fn rewritten(provider: str, text: str) -> str {
+    if provider != "google" { return "" }
+    if std.text.ascii_lower_str(text).contains("<users/") { return "mentions" }
+    let colon = false
+    let letters: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '@' && i + 1 < text.len() {
+            let next = text.byte(i + 1)
+            let joined = i > 0 && alnum(text.byte(i - 1))
+            if !joined && next != ' ' && next != '\t' && next != '\n' { return "mentions" }
+        }
+        if b == ':' {
+            if colon && letters > 0 { return "emoji_codes" }
+            colon = true
+            letters = 0
+        } else if b >= 'a' && b <= 'z' { letters += 1 }
+        else if !alnum(b) && b != '_' && b != '-' && b != '+' {
+            colon = false
+            letters = 0
+        }
+    }
+    ""
+}
+
+priv fn alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }

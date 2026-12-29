@@ -1,0 +1,188 @@
+namespace splack_mcp
+
+priv const MAX_HELPERS: u64 = 4
+
+priv enum Input { Line { bytes: Vec<u8> }, TooLong, Finished { serial: u64 }, End }
+
+priv struct Worker { serial: u64, verb: str, stop: std.sync.Sink<bool>, job: std.sys.Thread<Outcome> }
+
+priv struct Errand { task: Task, done: std.sync.Sink<Input> }
+
+priv fn read_lines(move sink: std.sync.Sink<Input>) -> u64 needs { std.sys.Stdio } {
+    defer std.sync.Sink.release(move sink)
+    let framer = mcp.LineFramer.new(MAX_LINE) catch { mcp.Error { .. } => return 1 }
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in_max(mut chunk, 65_536) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 {
+            if framer.finish_into(mut line) is .Line { let _ = sink.send(.Line(line.view_of().to_vec())) }
+            let _ = sink.send(.End)
+            return 0
+        }
+        let at: u64 = 0
+        while at < chunk.len() {
+            match framer.feed(chunk.view_range(at, chunk.len()), mut line) {
+                .Line(used) => {
+                    at += used
+                    if sink.send(.Line(line.view_of().to_vec())) is .Err(_) { return 0 }
+                }
+                .TooLong(used) => {
+                    at += used
+                    if sink.send(.TooLong) is .Err(_) { return 0 }
+                }
+                .NeedMore => break
+            }
+        }
+    }
+}
+
+priv fn run_errand(move e: Errand) -> Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Errand { task, done } = move e
+    let serial = task.job.serial
+    let out = run_job(move task)
+    let _ = done.send(.Finished(serial))
+    std.sync.Sink.release(move done)
+    out
+}
+
+priv fn moment() -> Moment needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(wall) catch { std.sys.IoError { .. } => 0i64 }
+    Moment { now: std.sys.Clock.now(), wall: wall.ns / 1_000_000, offset }
+}
+
+priv fn start(mut a: App, move job: Job, jobs: std.sync.Channel<Worker>, input: std.sync.Channel<Input>) needs { std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let serial = job.serial
+    let verb = job.verb.clone()
+    let cancelled = std.sync.Channel.new<bool>(1)
+    let stop = cancelled.sink()
+    let errand = Errand { task: Task { job, cancelled: move cancelled }, done: input.sink() }
+    match std.sys.Thread.spawn(move errand, std.sys.Thread.Options {}, run_errand) {
+        .Ok(thread) => { if jobs.send(Worker { serial, verb, stop: move stop, job: move thread }) is .Err(e) { match move e { .Full { item } | .Closed { item } => end_worker(move item) } } }
+        .Err(e) => {
+            std.sync.Sink.release(move stop)
+            let Errand { task, done } = move e.arg
+            std.sync.Channel.release(move task.cancelled)
+            std.sync.Sink.release(move done)
+            finish(mut a, serial, Outcome { failure: "helper_missing", verdict: .NotSent }, moment())
+        }
+    }
+}
+
+priv fn end_worker(move w: Worker) {
+    let Worker { serial: _, verb: _, stop, job } = move w
+    stop.close()
+    std.sync.Sink.release(move stop)
+    let _ = std.sys.Thread.join(move job)
+}
+
+/// Collects finished helpers and starts waiting ones. A review can stay open for
+/// minutes, so it doesn't use up a place.
+priv fn advance(mut a: App, jobs: std.sync.Channel<Worker>, input: std.sync.Channel<Input>, mut done: Vec<u64>) needs { std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let running: u64 = 0
+    for _ in 0..jobs.len() {
+        let .Ok(w) = jobs.try_recv() else { break }
+        if done.contains(w.serial) {
+            let Worker { serial, verb: _, stop, job } = move w
+            std.sync.Sink.release(move stop)
+            finish(mut a, serial, std.sys.Thread.join(move job), moment())
+            continue
+        }
+        if a.stops.contains(w.serial) { w.stop.close() }
+        if w.verb != "review" { running += 1 }
+        if jobs.send(move w) is .Err(e) { match move e { .Full { item } | .Closed { item } => end_worker(move item) } }
+    }
+    a.stops.clear()
+    done.clear()
+    let i: u64 = 0
+    while i < a.queue.len() {
+        if a.queue[i].verb != "review" && running >= MAX_HELPERS {
+            i += 1
+            continue
+        }
+        let .Some(job) = a.queue.try_remove(i) else { break }
+        if job.verb != "review" { running += 1 }
+        start(mut a, move job, jobs, input)
+    }
+}
+
+priv fn serve(mut a: App) needs { std.sys.Stdio, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let input = std.sync.Channel.new<Input>(64)
+    let jobs = std.sync.Channel.unbounded<Worker>()
+    let begun = moment().wall / 1000
+    let polls: Vec<u64> = Vec.filled(a.watches.len(), 0u64)
+    let reader = std.sys.Thread.spawn(input.sink(), std.sys.Thread.Options {}, read_lines)
+    let open = reader is .Ok(_)
+    let done: Vec<u64> = []
+    while open {
+        tick(mut a, moment())
+        if a.config.mode is .Demo {
+            while a.queue.try_remove(0) is .Some(job) {
+                let count: u64 = 0
+                if a.work.find_index(|w| w.serial == job.serial) is .Some(at) {
+                    if a.work[at].purpose is .History(i) {
+                        count = polls[i]
+                        polls[i] += 1
+                    }
+                }
+                let serial = job.serial
+                finish(mut a, serial, demo_outcome(job, begun, count), moment())
+            }
+        } else { advance(mut a, jobs, input, mut done) }
+        for frame in move std.mem.take(mut a.out) {
+            frame.push_byte('\n')
+            // A client that stopped listening has gone. Its helpers are stopped below.
+            std.sys.Stdio.write_out_no_sigpipe(frame.view_of()) catch { std.sys.IoError { .. } => {
+                open = false
+                break
+            } }
+        }
+        if !open { break }
+        let now = std.sys.Clock.now()
+        let due = next_due(a, now)
+        match input.recv_timeout(if due > now { due - now } else { 1u64 }) {
+            .Ok(.Line(bytes)) => feed(mut a, bytes, moment())
+            .Ok(.TooLong) => {
+                a.session.reject_oversized()
+                drain(mut a)
+            }
+            .Ok(.Finished(serial)) => done.push(serial)
+            .Ok(.End) => open = false
+            .Err(.Timeout) => {}
+            .Err(.Closed) => open = false
+        }
+    }
+    std.sync.Channel.close(input)
+    std.sync.Channel.close_drain(move jobs) { move w => end_worker(move w) }
+    // The reader may still be waiting for input that will never come.
+    std.sys.Process.exit(0)
+    match move reader { .Ok(thread) => { let _ = std.sys.Thread.join(move thread) }, .Err(e) => std.sync.Sink.release(move e.arg) }
+    std.sync.Channel.release(move input)
+}
+
+priv fn begin(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "--version") {
+        std.sys.Stdio.eprintln(if args[0] == "--help" { USAGE } else { "splack-mcp $VERSION" })
+        return 0
+    }
+    let config = parse_args(args) catch { BadArgs { message } => {
+        std.sys.Stdio.eprintln("splack-mcp: $message\n$USAGE")
+        return 2
+    } }
+    // Follow links, so the helpers are always the ones installed beside the real program.
+    let exe = std.sys.Fs.resolve(std.sys.Process.self_path() catch { std.sys.IoError { .. } => return 2 }) catch { std.sys.IoError { .. } => return 2 }
+    let run = std.text.fmt_hex_u64(std.sys.Clock.wall().ns.to_u64(), 16)
+    let demo = config.mode is .Demo
+    let app = open_app(move config, std.path.parent(exe) ?? "/", child_env(), run) catch { mcp.Error { message, .. } => {
+        std.sys.Stdio.eprintln("splack-mcp: $message")
+        return 2
+    } }
+    if demo { provide { NoPrograms } { serve(mut app) } } else { serve(mut app) }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } { begin(std.os.args()) }
+}

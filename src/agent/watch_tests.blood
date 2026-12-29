@@ -1,0 +1,195 @@
+namespace splack_mcp
+
+priv const NOW: i64 = 1_767_045_600_000
+
+/// Message `n` of a Slack room, one second apart.
+priv fn slack(n: u64) -> Message {
+    let ts = "${1_767_045_000 + n}.000100"
+    Message { ts: ts.clone(), thread: ts, user: "U2", author: "Maya", text: "secret" }
+}
+
+priv fn google(n: u64) -> Message { Message { ts: "spaces/A/messages/M$n", thread: "spaces/A/threads/M$n", user: "users/2", date: "2025-12-29", time: "21:30" } }
+
+priv fn slack_watch() -> Watch { Watch { room: Room { provider: "slack", id: "C1" } } }
+
+priv fn span(a: u64, b: u64) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for i in a..b { out.push(slack(i)) }
+    out
+}
+
+test "the first reading is never news" {
+    let w = slack_watch()
+    assert read_history(mut w, span(0, 5), false, 0, NOW)
+    assert w.log.is_empty()
+    assert w.anchor == slack(4).ts
+    assert read_history(mut w, span(0, 7), false, 0, NOW)
+    assert w.log.len() == 2
+    assert w.log[0].message.id == slack(5).ts
+    assert read_history(mut w, span(0, 7), false, 0, NOW)
+    assert w.log.len() == 2
+}
+
+test "our own messages are not news" {
+    let w = slack_watch()
+    let _ = read_history(mut w, span(0, 1), false, 0, NOW)
+    let mine = slack(1)
+    mine.mine = true
+    let _ = read_history(mut w, [slack(0), move mine], false, 0, NOW)
+    assert w.log.is_empty()
+    assert w.anchor == slack(1).ts
+}
+
+test "deleting a message doesn't make an old one new" {
+    let w = slack_watch()
+    let _ = read_history(mut w, span(10, 50), false, 0, NOW)
+    let shifted = span(9, 49)
+    shifted[0].replies = 3
+    let _ = read_history(mut w, shifted, false, 0, NOW)
+    assert w.log.is_empty()
+    assert grown(w).is_empty()
+    let g = Watch { room: Room { provider: "google", id: "spaces/A" } }
+    let _ = read_history(mut g, [google(5), google(6)], false, 0, NOW)
+    let _ = read_history(mut g, [google(4), google(5)], false, 0, NOW)
+    assert g.log.is_empty()
+    // Everything known is gone; Slack's IDs still show that these are older.
+    let _ = read_history(mut w, span(0, 3), false, 0, NOW)
+    assert w.log.is_empty()
+}
+
+test "a flood is reported as a gap" {
+    let w = slack_watch()
+    let _ = read_history(mut w, span(0, 40), false, 0, NOW)
+    let _ = read_history(mut w, span(100, 140), false, 0, NOW)
+    assert w.gap == 1
+    assert w.log.len() == 40
+    let r = replay(w, "r", "1.r.0.${slack(39).ts}", .None, NOW)
+    assert r.truncated
+    assert r.notes.len() == 40
+}
+
+test "a partial reading is used only when it connects" {
+    let w = slack_watch()
+    assert !read_history(mut w, [], true, 0, NOW)
+    assert !w.ready
+    let _ = read_history(mut w, span(0, 5), false, 0, NOW)
+    assert !read_history(mut w, span(9, 12), true, 0, NOW)
+    assert read_history(mut w, span(4, 6), true, 0, NOW)
+    assert w.log.len() == 1
+}
+
+test "an empty room starts with its first message" {
+    let w = slack_watch()
+    let _ = read_history(mut w, [], false, 0, NOW)
+    assert w.ready
+    let _ = read_history(mut w, span(0, 1), false, 0, NOW)
+    assert w.log.len() == 1
+}
+
+test "new replies are found through the reply count" {
+    let w = slack_watch()
+    let base = span(0, 3)
+    base[1].replies = 2
+    let _ = read_history(mut w, base, false, 0, NOW)
+    assert grown(w).is_empty()
+    base[1].replies = 3
+    base[2].replies = 1
+    let _ = read_history(mut w, base, false, 0, NOW)
+    let want: Vec<str> = [slack(1).ts, slack(2).ts]
+    assert grown(w) == want
+    let r3 = slack(33)
+    r3.mentioned = true
+    r3.thread = slack(1).ts
+    read_thread(mut w, slack(1).ts, [slack(1), slack(31), slack(32), r3.clone()], false, 0, NOW)
+    assert w.log.len() == 1
+    assert w.log[0].reply
+    assert w.log[0].message.mentioned
+    read_thread(mut w, slack(2).ts, [], true, 0, NOW)
+    assert grown(w).len() == 1
+    read_thread(mut w, slack(2).ts, [slack(2), slack(40)], false, 0, NOW)
+    assert w.log.len() == 2
+    assert grown(w).is_empty()
+    // A deleted reply and a new one in its place.
+    base[1].replies = 2
+    let _ = read_history(mut w, base, false, 0, NOW)
+    base[1].replies = 3
+    let _ = read_history(mut w, base, false, 0, NOW)
+    read_thread(mut w, slack(1).ts, [slack(1), slack(31), r3.clone(), slack(50)], false, 0, NOW)
+    assert w.log.len() == 3
+    assert w.log[2].message.id == slack(50).ts
+}
+
+test "a reply that lands between two reads isn't lost" {
+    let w = slack_watch()
+    let base = span(0, 1)
+    base[0].replies = 1
+    let _ = read_history(mut w, base, false, 0, NOW)
+    base[0].replies = 2
+    let _ = read_history(mut w, base, false, 0, NOW)
+    read_thread(mut w, slack(0).ts, [slack(0), slack(1), slack(2), slack(3)], false, 0, NOW)
+    assert w.log.len() == 2
+}
+
+test "a cursor resumes in the same run and after a restart" {
+    let w = slack_watch()
+    let _ = read_history(mut w, span(0, 5), false, 0, NOW)
+    let saved = cursor_now(w, "run1")
+    let _ = read_history(mut w, span(0, 7), false, 0, NOW)
+    let same = replay(w, "run1", saved, .None, NOW)
+    assert same.notes.len() == 2
+    assert !same.truncated
+    assert replay(w, "run1", note_cursor(same.notes[0], "run1"), .None, NOW).notes.len() == 1
+    let later = slack_watch()
+    let _ = read_history(mut later, span(2, 8), false, 0, NOW)
+    let next = replay(later, "run2", saved, .None, NOW)
+    assert next.notes.len() == 3
+    assert !next.truncated
+    assert replay(later, "run2", note_cursor(next.notes[1], "run2"), .None, NOW).notes.len() == 1
+}
+
+test "a cursor that can't be placed says so" {
+    let w = slack_watch()
+    let _ = read_history(mut w, span(10, 20), false, 0, NOW)
+    for bad in ["", "junk", "1.x", "1.a.b.c", "2.r.0.x"] {
+        let r = replay(w, "r", bad, .None, NOW)
+        assert r.truncated
+        assert r.notes.is_empty()
+    }
+    let old = replay(w, "r", "1.old.3.${slack(1).ts}", .None, NOW)
+    assert old.truncated
+    assert old.notes.len() == 10
+    // The message it names was deleted, but the ones around it are still there.
+    let hole = replay(w, "r", "1.old.3.1767045012.500000", .None, NOW)
+    assert !hole.truncated
+    assert hole.notes.len() == 7
+    let g = Watch { room: Room { provider: "google", id: "spaces/A" } }
+    let _ = read_history(mut g, [google(1), google(2)], false, 0, NOW)
+    let lost = replay(g, "r", "1.old.3.spaces/A/messages/gone", .None, NOW)
+    assert lost.truncated
+    assert lost.notes.is_empty()
+    assert replay(g, "r", "1.old.3.${google(1).ts}", .None, NOW).notes.len() == 1
+}
+
+test "old messages are left out of a replay by age" {
+    let w = slack_watch()
+    let _ = read_history(mut w, span(0, 20), false, 0, NOW)
+    let r = replay(w, "r", "1.old.0.${slack(0).ts}", .Some(590_500), NOW)
+    assert r.truncated
+    assert r.notes.len() == 10
+}
+
+test "times come from the message" {
+    assert stamp_of("slack", slack(0), 0, NOW) == 1_767_045_000_000
+    assert std.time.format_rfc3339(std.time.Timestamp { ns: stamp_of("google", google(1), 3600, NOW) * 1_000_000 }).starts_with("2025-12-29T20:30:00")
+    assert stamp_of("google", Message {}, 0, NOW) == NOW
+}
+
+test "memory stays bounded" {
+    let w = slack_watch()
+    let _ = read_history(mut w, span(0, 40), false, 0, NOW)
+    for i in 1..200u64 { let _ = read_history(mut w, span(i * 30, i * 30 + 40), false, 0, NOW) }
+    assert w.log.len() == MAX_LOG
+    assert w.seen.len() <= MAX_SEEN
+    assert w.dropped + 1 == w.log[0].seq
+    assert replay(w, "r", "1.r.5.x", .None, NOW).truncated
+}

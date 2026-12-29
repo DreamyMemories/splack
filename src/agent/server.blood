@@ -1,0 +1,470 @@
+namespace splack_mcp
+
+priv const VERSION: str = "0.1.0"
+priv const EVENTS: str = "io.modelcontextprotocol/events"
+priv const SUBSCRIPTION: str = "io.modelcontextprotocol/subscriptionId"
+priv const MAX_LINE: u64 = 1_048_576
+priv const MAX_STREAMS: u64 = 64
+priv const HEARTBEAT_MS: u64 = 30_000
+priv const HEARTBEAT_AFTER: u64 = 20_000_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+/// `now` is monotonic nanoseconds; `wall` is milliseconds since 1970; `offset` is seconds east of UTC.
+@derive(Copy)
+priv struct Moment { now: u64, wall: i64, offset: i64 }
+
+priv struct Stream {
+    id: jsonrpc.Id, watch: u64, mentions: bool, cursor: Option<str> = .None, max_age: Option<i64> = .None
+    since: Option<i64> = .None, live: bool = false, beat: u64 = 0
+}
+
+priv enum Purpose { Call { call: mcp.CallId, tool: str, args: Args }, History { watch: u64 }, Replies { watch: u64, root: str } }
+
+priv struct Work { serial: u64, purpose: Purpose }
+
+/// The whole server without any I/O: lines and helper results go in, lines and jobs come out.
+priv struct App {
+    config: Config, home: str, env: Vec<str>, run: str, session: mcp.Session
+    watches: Vec<Watch> = [], streams: Vec<Stream> = [], names: Vec<(str, str, str)> = []
+    work: Vec<Work> = [], queue: Vec<Job> = [], stops: Vec<u64> = [], out: Vec<std.bytes.Bytes> = [], serial: u64 = 0
+}
+
+priv fn open_app(move config: Config, home: str, env: Vec<str>, run: str) -> App fails { mcp.Error } {
+    let settings = mcp.Session.Config.new("splack", VERSION.clone())
+    settings.max_message_bytes = MAX_LINE
+    settings.max_in_flight = 16
+    if !(config.mode is .Off) { settings.instructions = .Some(INSTRUCTIONS) }
+    let session = mcp.Session.new(move settings, catalog(config.mode)?)?
+    let watches: Vec<Watch> = []
+    for room in config.rooms { watches.push(Watch { room: room.clone() }) }
+    App { config, home: home.clone(), env: env.clone(), run: run.clone(), session: move session, watches: move watches }
+}
+
+priv fn providers(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in a.config.rooms { if !out.contains(r.provider) { out.push(r.provider.clone()) } }
+    out
+}
+
+priv fn submit(mut a: App, move job: Job, move purpose: Purpose) {
+    a.serial += 1
+    job.serial = a.serial
+    job.home = a.home.clone()
+    job.env = a.env.clone()
+    // People wait on calls; background checks don't mind.
+    let ready = if purpose is .Call { std.mem.take(mut a.queue) } else { [] }
+    a.work.push(Work { serial: a.serial, purpose: move purpose })
+    a.queue.push(move job)
+    for later in move ready { a.queue.push(move later) }
+}
+
+priv fn abandon(mut a: App, serial: u64) {
+    a.work.retain { w => w.serial != serial }
+    let waiting = a.queue.len()
+    a.queue.retain { j => j.serial != serial }
+    if a.queue.len() == waiting { a.stops.push(serial) }
+}
+
+// ---- Lines from the client
+
+priv fn feed(mut a: App, line: [u8], t: Moment) {
+    let options = jsonrpc.Options { max_payload_bytes: MAX_LINE, max_batch_len: 0 }
+    let request: Option<jsonrpc.Request> = match try jsonrpc.parse_incoming_bytes_with(line, options) {
+        .Ok(incoming) => match move incoming { .Single(item) => match move item { .Request(req) => .Some(req), _ => .None }, _ => .None }
+        .Err(_) => .None
+    }
+    if request is .Some(req) {
+        if a.streams.find_index(|s| s.id == req.id) is .Some(_) {
+            push_error(mut a, req.id, jsonrpc.RpcError.invalid_request_msg("duplicate in-flight request id"))
+            return
+        }
+        if req.method == "server/discover" { return discover(mut a, line) }
+        if (req.method == "events/list" || req.method == "events/stream") && !(a.config.mode is .Off) { return events(mut a, line, req, t) }
+    }
+    if a.session.feed(line) is .Some(event) {
+        match move event {
+            .CallTool(call) => begin_call(mut a, move call, t)
+            .Cancelled { call, request_id, .. } => {
+                a.streams.retain { s => s.id != request_id }
+                if call is .Some(id) {
+                    let at = a.work.find_index(|w| w.purpose is .Call { call: c, .. } && c == id)
+                    if at is .Some(i) { abandon(mut a, a.work[i].serial) }
+                    let _ = a.session.reply_error(id, jsonrpc.RpcError.internal_error("cancelled"))
+                }
+                quiet(mut a)
+            }
+            _ => {}
+        }
+    }
+    drain(mut a)
+}
+
+priv fn drain(mut a: App) { for m in move a.session.take_outbound() { a.out.push(move m.bytes) } }
+
+priv fn push_error(mut a: App, id: jsonrpc.Id, error: jsonrpc.RpcError) {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, error, mut out)
+    a.out.push(move out)
+}
+
+priv fn push_result(mut a: App, id: jsonrpc.Id, result: str) {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(id, result, mut out) catch { jsonrpc.Error { .. } => return }
+    a.out.push(move out)
+}
+
+/// The released `mcp` package has no way to declare extensions, so ours is added to its answer.
+priv fn discover(mut a: App, line: [u8]) {
+    let _ = a.session.feed(line)
+    let plain = "\"capabilities\":{\"tools\":{}"
+    for m in move a.session.take_outbound() {
+        let text = m.bytes.into_str_lossy()
+        if !(a.config.mode is .Off) { text = text.replace(plain, "$plain,\"extensions\":{\"$EVENTS\":{}}") }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(text)
+        a.out.push(move bytes)
+    }
+}
+
+priv fn events(mut a: App, line: [u8], req: jsonrpc.Request, t: Moment) {
+    // The session checks the request's version and metadata. For a method it doesn't know,
+    // a request that passes every check ends in "method not found".
+    let _ = a.session.feed(line)
+    let checked = false
+    for m in move a.session.take_outbound() {
+        let text = m.bytes.into_str_lossy()
+        let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => continue }
+        let code = match doc.root().get("error") { .Some(e) => match e.get("code") { .Some(c) => c.as_i64() ?? 0, .None => 0i64 }, .None => 0i64 }
+        if code == -32601 && modern(req) { checked = true }
+        else {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(text)
+            a.out.push(move bytes)
+        }
+    }
+    if !checked { return }
+    if req.method == "events/list" { push_result(mut a, req.id, event_types(a)) } else { subscribe(mut a, req, t) }
+}
+
+priv fn modern(req: jsonrpc.Request) -> bool {
+    let .Some(raw) = req.params else { return false }
+    let doc = std.json.Doc.parse(raw) catch { std.json.Bad { .. } => return false }
+    let .Some(meta) = doc.root().get("_meta") else { return false }
+    meta.get("io.modelcontextprotocol/protocolVersion") is .Some(_)
+}
+
+// ---- Events
+
+priv fn event_types(a: App) -> str {
+    let ids: Vec<str> = []
+    for r in a.config.rooms { ids.push(std.json.encode(r.id)) }
+    let kinds: Vec<str> = []
+    for p in providers(a) { kinds.push(std.json.encode(p)) }
+    let input = "{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[${std.text.join(kinds, ",")}]},\"room\":{\"type\":\"string\",\"enum\":[${std.text.join(ids, ",")}]}},\"required\":[\"provider\",\"room\"],\"additionalProperties\":false}"
+    let payload = "{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\"},\"room\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"thread\":{\"type\":\"string\"},\"author_id\":{\"type\":\"string\"},\"is_reply\":{\"type\":\"boolean\"},\"mentions_user\":{\"type\":\"boolean\"}},\"required\":[\"provider\",\"room\",\"message\",\"thread\",\"author_id\",\"is_reply\",\"mentions_user\"]}"
+    let shared = "\"delivery\":[\"push\"],\"inputSchema\":$input,\"payloadSchema\":$payload"
+    let first = "{\"name\":\"message.received\",\"title\":\"Message received\",\"description\":\"Someone else posted in one allowed conversation. Carries IDs only; use read_history or read_thread for the text.\",$shared}"
+    let second = "{\"name\":\"mention.received\",\"title\":\"Mention received\",\"description\":\"Someone else mentioned the user in one allowed conversation. Carries IDs only; use read_history or read_thread for the text.\",$shared}"
+    "{\"resultType\":\"complete\",\"events\":[$first,$second]}"
+}
+
+priv fn subscribe(mut a: App, req: jsonrpc.Request, t: Moment) {
+    let doc = std.json.Doc.parse(req.params ?? "{}") catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let name = match root.get("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+    if name != "message.received" && name != "mention.received" {
+        return push_error(mut a, req.id, jsonrpc.RpcError.new(-32023, "unknown event type"))
+    }
+    let provider: str = ""
+    let room: str = ""
+    let extra = false
+    if root.get("arguments") is .Some(args) {
+        let it = args.fields()
+        while it.next(args) is .Some(f) {
+            if f.key_eq("provider") { provider = f.value.as_str() ?? "" }
+            else if f.key_eq("room") { room = f.value.as_str() ?? "" }
+            else { extra = true }
+        }
+    }
+    if extra || provider.is_empty() || room.is_empty() {
+        return push_error(mut a, req.id, jsonrpc.RpcError.invalid_params("arguments must be exactly provider and room"))
+    }
+    let .Some(watch) = a.watches.find_index(|w| w.room.provider == provider && w.room.id == room) else {
+        return push_error(mut a, req.id, jsonrpc.RpcError.new(-32024, "the user hasn't allowed that conversation"))
+    }
+    if a.streams.len() >= MAX_STREAMS { return push_error(mut a, req.id, jsonrpc.RpcError.new(-32025, "too many event streams")) }
+    let cursor: Option<str> = match root.get("cursor") {
+        .Some(c) => if c.is_null() { .None } else {
+            let .Some(text) = c.as_str() else { return push_error(mut a, req.id, jsonrpc.RpcError.invalid_params("cursor must be a string or null")) }
+            .Some(text)
+        }
+        .None => .None
+    }
+    let max_age: Option<i64> = match root.get("maxAgeMs") {
+        .Some(m) => if m.is_null() { .None } else {
+            let n = m.as_i64() ?? -1
+            if n < 0 { return push_error(mut a, req.id, jsonrpc.RpcError.invalid_params("maxAgeMs must be a whole number of milliseconds")) }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let since: Option<i64> = if cursor.is_none() { .Some(t.wall) } else { .None }
+    a.streams.push(Stream { id: req.id.clone(), watch, mentions: name == "mention.received", cursor, max_age, since, beat: t.now })
+    // The first check sets the starting point, so the stream turns active only after it.
+    if a.watches[watch].failures == 0 { a.watches[watch].due = t.now }
+}
+
+priv fn notify(mut a: App, at: u64, kind: str, fields: str, now: u64) {
+    let id = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(a.streams[at].id, mut id)
+    let comma = if fields.is_empty() { "" } else { "," }
+    let params = "{$fields$comma\"_meta\":{\"$SUBSCRIPTION\":${id.into_str_lossy()}}}"
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into("notifications/events/$kind", .Some(params), mut out) catch { jsonrpc.Error { .. } => return }
+    a.out.push(move out)
+    a.streams[at].beat = now
+}
+
+@derive(std.Json) priv struct Payload { provider: str, room: str, message: str, thread: str, author_id: str, is_reply: bool, mentions_user: bool }
+
+priv fn active(mut a: App, at: u64, cursor: str, truncated: bool, now: u64) {
+    notify(mut a, at, "active", "\"cursor\":${std.json.encode(cursor)},\"truncated\":$truncated,\"heartbeatMs\":$HEARTBEAT_MS", now)
+}
+
+priv fn deliver(mut a: App, at: u64, n: Note, now: u64) {
+    let s = a.streams[at]
+    if s.mentions && !n.message.mentioned { return }
+    // A minute of slack, because Google's times have no seconds.
+    if s.since is .Some(start) && n.message.stamp + 60_000 <= start { return }
+    let room = a.watches[s.watch].room.clone()
+    let name = if s.mentions { "mention.received" } else { "message.received" }
+    let m = n.message
+    let data = Payload {
+        provider: room.provider.clone(), room: room.id.clone(), message: clean(m.id, 300), thread: clean(m.thread, 300)
+        author_id: clean(m.user, 200), is_reply: n.reply, mentions_user: m.mentioned
+    }
+    // The same message always has the same event ID, so a replay can be recognised.
+    let id = "$name:${room.provider}:${room.id}:${data.message}"
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: m.stamp * 1_000_000 })
+    notify(mut a, at, "event", "\"eventId\":${std.json.encode(id)},\"name\":\"$name\",\"timestamp\":\"$stamp\",\"data\":${std.json.encode(data)},\"cursor\":${std.json.encode(note_cursor(n, a.run))}", now)
+}
+
+/// Sends what a reading found to its streams, then starts the ones waiting for it.
+priv fn publish(mut a: App, watch: u64, before: u64, gap: bool, t: Moment) {
+    let fresh: Vec<Note> = []
+    for n in a.watches[watch].log { if n.seq >= before { fresh.push(n.clone()) } }
+    let cursor = cursor_now(a.watches[watch], a.run)
+    for i in 0..a.streams.len() {
+        if a.streams[i].watch != watch { continue }
+        if a.streams[i].live {
+            if gap { active(mut a, i, if fresh.is_empty() { cursor } else { note_cursor(fresh[0], a.run) }, true, t.now) }
+            for n in fresh { deliver(mut a, i, n, t.now) }
+            continue
+        }
+        a.streams[i].live = true
+        let saved = std.mem.take(mut a.streams[i].cursor)
+        match saved {
+            .Some(from) => {
+                let missed = replay(a.watches[watch], a.run, from, a.streams[i].max_age, t.wall)
+                active(mut a, i, from, missed.truncated, t.now)
+                for n in missed.notes { deliver(mut a, i, n, t.now) }
+            }
+            .None => active(mut a, i, cursor, false, t.now)
+        }
+    }
+}
+
+/// Stops checking rooms nobody follows.
+priv fn quiet(mut a: App) {
+    for i in 0..a.watches.len() {
+        if !a.watches[i].busy || a.streams.find_index(|s| s.watch == i) is .Some(_) { continue }
+        let gone: Vec<u64> = []
+        for w in a.work {
+            let ours = match w.purpose { .History(n) => n == i, .Replies { watch, .. } => watch == i, .Call { .. } => false }
+            if ours { gone.push(w.serial) }
+        }
+        for serial in gone { abandon(mut a, serial) }
+        a.watches[i].busy = false
+    }
+}
+
+/// Runs whatever is due: one check per followed room, and heartbeats.
+priv fn tick(mut a: App, t: Moment) {
+    for i in 0..a.watches.len() {
+        let w = a.watches[i]
+        if w.busy || w.due > t.now || a.streams.find_index(|s| s.watch == i) is .None { continue }
+        let job = Job { verb: "history", provider: w.room.provider.clone(), room: w.room.id.clone() }
+        a.watches[i].busy = true
+        submit(mut a, move job, .History(i))
+    }
+    for i in 0..a.streams.len() {
+        if t.now < a.streams[i].beat + HEARTBEAT_AFTER { continue }
+        let cursor: Option<str> = if a.streams[i].live { .Some(cursor_now(a.watches[a.streams[i].watch], a.run)) } else { a.streams[i].cursor.clone() }
+        notify(mut a, i, "heartbeat", "\"cursor\":${std.json.encode(cursor)}", t.now)
+    }
+}
+
+priv fn next_due(a: App, now: u64) -> u64 {
+    let next = now + 3_600 * SECOND
+    for i in 0..a.watches.len() {
+        if !a.watches[i].busy && a.streams.find_index(|s| s.watch == i) is .Some(_) { next = std.num.min(next, a.watches[i].due) }
+    }
+    for s in a.streams { next = std.num.min(next, s.beat + HEARTBEAT_AFTER) }
+    next
+}
+
+// ---- Tools
+
+priv fn answer(mut a: App, call: mcp.CallId, move result: mcp.Tool.Result) { let _ = a.session.reply_tool(call, move result) }
+
+priv fn begin_call(mut a: App, move call: mcp.Tool.Call, t: Moment) {
+    let id = call.id
+    let args = read_args(call.name, call.arguments_raw) catch { BadCall { message } => return answer(mut a, id, mcp.Tool.Result.error(message)) }
+    let tool = call.name.clone()
+    if tool != "diagnostics" && tool != "list_rooms" {
+        if check_place(a.config.rooms, args) is .Some(problem) { return answer(mut a, id, mcp.Tool.Result.error(problem)) }
+        if (tool == "read_thread" || tool == "reply_in_thread") && args.thread.is_empty() { return answer(mut a, id, mcp.Tool.Result.error("thread is required.")) }
+    }
+    let writes = tool == "send_message" || tool == "reply_in_thread"
+    if writes || tool == "draft_message" {
+        if draft_problem(args.text) is .Some(problem) { return answer(mut a, id, mcp.Tool.Result.error(problem)) }
+        // The review would refuse it too; saying so now saves the user a pointless window.
+        let changed = rewritten(args.provider, args.text)
+        if !changed.is_empty() { return answer(mut a, id, mcp.Tool.Result.error(explain(changed))) }
+    }
+    if tool == "draft_message" {
+        let name: str = ""
+        for n in a.names { if n.0 == args.provider && n.1 == args.room { name = n.2.clone() } }
+        return answer(mut a, id, structured(Draft {
+            sent: false, provider: args.provider.clone(), room: args.room.clone(), room_name: name, thread: args.thread.clone(), text: args.text.clone()
+            characters: std.text.char_count(args.text), next: if args.thread.is_empty() { "send_message asks the user to review and send this." } else { "reply_in_thread asks the user to review and send this." }
+        }))
+    }
+    if writes {
+        if a.config.mode is .Demo { return answer(mut a, id, show_sending(args, .None, true, "")) }
+        if a.work.find_index(|w| w.purpose is .Call { tool: other, .. } && (other == "send_message" || other == "reply_in_thread")) is .Some(_) {
+            return answer(mut a, id, mcp.Tool.Result.error("Another message is still waiting for the user's review. Nothing was sent."))
+        }
+    }
+    if a.config.mode is .Off { return answer(mut a, id, report(a, Outcome {})) }
+    let verb = match tool { "read_history" => "history", "read_thread" => "replies", "send_message" | "reply_in_thread" => "review", _ => "status" }
+    let job = Job { verb, provider: args.provider.clone(), room: args.room.clone(), thread: args.thread.clone(), text: args.text.clone(), providers: providers(a), check: args.check || tool == "list_rooms" }
+    let _ = t
+    submit(mut a, move job, .Call { call: id, tool, args })
+}
+
+priv fn report(a: App, o: Outcome) -> mcp.Tool.Result {
+    let watches: Vec<WatchHealth> = []
+    for i in 0..a.watches.len() {
+        let w = a.watches[i]
+        let streams: u64 = 0
+        for s in a.streams { if s.watch == i { streams += 1 } }
+        if streams == 0 { continue }
+        let status = if !w.failure.is_empty() { w.failure.clone() } else if w.ready { "ok" } else { "starting" }
+        watches.push(WatchHealth { provider: w.room.provider.clone(), room: w.room.id.clone(), streams, status, failures: w.failures })
+    }
+    let help = match a.config.mode {
+        .Off => "Access is off. The user must start splack-mcp with --allow slack:ROOM or --allow google:spaces/ROOM, or try --demo."
+        .Demo => "Demo mode: every conversation is invented and nothing can be sent."
+        .Live => "Statuses other than ok are fixed categories. The user can find details in Splack."
+    }
+    let health: Vec<Health> = []
+    for h in o.health { health.push(h.clone()) }
+    structured(Report {
+        version: VERSION, mode: match a.config.mode { .Off => "off", .Demo => "demo", .Live => "live" }, allowed_rooms: a.config.rooms.len()
+        poll_seconds: a.config.interval, review_helper_installed: o.review_installed, providers: move health, watches: move watches, help
+    })
+}
+
+priv fn show_rooms(mut a: App, o: Outcome) -> mcp.Tool.Result {
+    let rooms: Vec<ShownRoom> = []
+    for r in a.config.rooms {
+        let shown = ShownRoom { provider: r.provider.clone(), room: r.id.clone(), name: "", direct_message: false, found: false }
+        // Only allowed rooms leave this function; the helper's list has every room.
+        for item in o.rooms {
+            if item.0 == r.provider && item.1.id == r.id {
+                shown.name = clean(item.1.name, 200)
+                shown.direct_message = item.1.dm
+                shown.found = true
+            }
+        }
+        if shown.found {
+            a.names.retain { n => n.0 != shown.provider || n.1 != shown.room }
+            a.names.push((shown.provider.clone(), shown.room.clone(), shown.name.clone()))
+        }
+        rooms.push(move shown)
+    }
+    let down: Vec<Health> = []
+    for h in o.health { if h.status != "ok" && h.status != "demo" { down.push(h.clone()) } }
+    structured(ShownRooms { notice: NOTICE, rooms: move rooms, unavailable: move down })
+}
+
+// ---- Results from helpers
+
+priv fn finish(mut a: App, serial: u64, move o: Outcome, t: Moment) {
+    let .Some(at) = a.work.find_index(|w| w.serial == serial) else { return }
+    let .Some(work) = a.work.try_remove(at) else { return }
+    match move work.purpose {
+        .Call { call, tool, args } => {
+            let result = match tool {
+                "read_history" | "read_thread" => show_messages(args, std.mem.take(mut o.messages), o.failure)
+                "send_message" | "reply_in_thread" => show_sending(args, o.verdict, false, o.failure)
+                "list_rooms" => show_rooms(mut a, o)
+                _ => report(a, o)
+            }
+            answer(mut a, call, move result)
+        }
+        .History(i) => {
+            let before = a.watches[i].next
+            let gap = a.watches[i].gap
+            if !read_history(mut a.watches[i], o.messages, !o.failure.is_empty(), t.offset, t.wall) {
+                return failed(mut a, i, o, t)
+            }
+            publish(mut a, i, before, a.watches[i].gap != gap, t)
+            a.watches[i].failures = 0
+            a.watches[i].failure = o.failure.clone()
+            more_threads(mut a, i, grown(a.watches[i]), t)
+        }
+        .Replies { watch: i, root } => {
+            let before = a.watches[i].next
+            read_thread(mut a.watches[i], root, o.messages, !o.failure.is_empty(), t.offset, t.wall)
+            publish(mut a, i, before, false, t)
+            if !o.failure.is_empty() { a.watches[i].failure = o.failure.clone() }
+            settle(mut a, i, t)
+        }
+    }
+    drain(mut a)
+}
+
+priv fn more_threads(mut a: App, i: u64, roots: Vec<str>, t: Moment) {
+    for root in roots {
+        let r = a.watches[i].room.clone()
+        let at = a.watches[i].window.find_index(|s| s.id == root) ?? 0
+        let thread = a.watches[i].window[at].thread.clone()
+        if !valid_thread(r.provider, r.id, thread) { continue }
+        submit(mut a, Job { verb: "replies", provider: r.provider.clone(), room: r.id.clone(), thread }, .Replies { watch: i, root: root.clone() })
+    }
+    settle(mut a, i, t)
+}
+
+/// Ends a check once its thread readings are done.
+priv fn settle(mut a: App, i: u64, t: Moment) {
+    if a.work.find_index(|w| w.purpose is .Replies { watch, .. } && watch == i) is .Some(_) { return }
+    a.watches[i].busy = false
+    a.watches[i].due = t.now + (if a.config.mode is .Demo { 2u64 } else { a.config.interval }) * SECOND
+}
+
+priv fn failed(mut a: App, i: u64, o: Outcome, t: Moment) {
+    let reason = if o.failure.is_empty() { "provider_error" } else { o.failure.clone() }
+    a.watches[i].busy = false
+    a.watches[i].failure = reason.clone()
+    a.watches[i].failures += 1
+    // Wait longer after each failure, up to ten minutes, and never less than the provider asked.
+    let wait = std.num.min(a.config.interval << std.num.min(a.watches[i].failures, 5u64), 600u64)
+    a.watches[i].due = t.now + std.num.max(wait, std.num.min(o.retry, 3_600u64)) * SECOND
+    let message = std.json.encode(explain(reason))
+    for s in 0..a.streams.len() {
+        if a.streams[s].watch == i { notify(mut a, s, "error", "\"error\":{\"code\":-32603,\"message\":$message,\"data\":{\"reason\":\"$reason\"}}", t.now) }
+    }
+    drain(mut a)
+}

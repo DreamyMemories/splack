@@ -1,0 +1,145 @@
+namespace splack_mcp
+
+priv fn draft(provider: str, text: str) -> Review {
+    open_review([provider.clone(), if provider == "slack" { "C123" } else { "spaces/A" }], text, "${text.len()}", "/nowhere", [])
+}
+
+priv fn ready(text: str) -> Review {
+    let s = draft("slack", text)
+    s.deadline = 1_000_000_000_000
+    hear(mut s, .Found(Found { account: "a1", name: "support" }), 0)
+    s
+}
+
+priv fn press(mut scene: ui.Scene<ReviewMsg>, mut s: Review, button: str) -> bool {
+    let .Some(r) = scene.rect_of(ui.key("review").child("actions").child(button)) else { return false }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    scene.input_with(mut s, .Down { x, y }, review_draw, review_step)
+    scene.input_with(mut s, .Up { x, y }, review_draw, review_step)
+    true
+}
+
+priv fn show(mut scene: ui.Scene<ReviewMsg>, mut s: Review, now: u64) {
+    let shell = ui.FakeShell {}
+    for _ in 0..3 {
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, review_draw)
+        let _ = review_tick(mut s, scene, now)
+    }
+}
+
+test "every character of the message is shown" {
+    let long = "word ".repeat(40)
+    let solid = "x".repeat(300)
+    let zwj = "a\u{200D}".repeat(200)
+    for text in ["Hi", "a\n\n  b  \n", long, solid, zwj, "👩‍💻".repeat(50), "你好".repeat(60), "🇬🇧".repeat(60)] {
+        let back: str = ""
+        for row in review_rows(text) {
+            if row.number > 1 { back.push("\n") }
+            back.push(row.text)
+            let cols: u64 = 0
+            for c in row.text.chars() { cols += std.text.char_width(c) }
+            assert cols <= COLUMNS + 8
+        }
+        assert back == text
+    }
+    let rows = review_rows("one\n${"y".repeat(100)}\n\nlast")
+    let numbers: Vec<u64> = []
+    for row in rows { numbers.push(row.number) }
+    assert numbers == [1, 2, 0, 3, 4]
+}
+
+test "text that Google would change is refused" {
+    for text in ["@Maya hi", "hi @all", "(@Maya)", "é@Maya", "`@Maya`", "<users/123>", "<USERS/all>", "x\n@here"] { assert rewritten("google", text) == "mentions" }
+    for text in ["ship :rocket:", ":white_check_mark:", "a:b:c :+1x:"] { assert rewritten("google", text) == "emoji_codes" }
+    for text in ["maya@example.com", "at 10:30:45", "a @ b", "Note: this: that", "ends with @", "a::b"] { assert rewritten("google", text) == "" }
+    assert rewritten("slack", "@Maya :rocket:") == ""
+    let s = draft("google", "@Maya hi")
+    assert s.stage is .Refused && review_answer(s) == Reviewed { error: "mentions", sent: false, cancelled: true }
+}
+
+test "bad or incomplete requests are refused" {
+    let ok: Vec<str> = ["slack", "C123"]
+    assert open_review(ok, "Hi", "2", "/", []).stage is .Checking
+    for bytes in ["", "3", "1", "02", "x"] { assert open_review(ok, "Hi", bytes, "/", []).problem == "bad_request" }
+    let none: Vec<str> = []
+    assert open_review(none, "Hi", "2", "/", []).problem == "bad_request"
+    let wrong: Vec<Vec<str>> = [["slack"], ["slack", "general"], ["other", "C123"], ["slack", "C123", "--yes"], ["google", "spaces/A", "spaces/B/threads/T"], ["slack", "C123", "1.000001", "x"]]
+    for args in wrong {
+        assert open_review(args, "Hi", "2", "/", []).problem == "bad_request"
+    }
+    for text in ["", " \n", "a\u{202E}b", "a\u{AD}b", "a\u{3164}b", "${"\n".repeat(200)}x", "e${"\u{301}".repeat(9)}"] {
+        assert open_review(ok, text, "${text.len()}", "/", []).problem == "bad_request"
+    }
+}
+
+test "send needs the settled window, the whole text and a click" {
+    let s = ready("Hello")
+    let scene = ui.Scene.open<ReviewMsg>(256, 680.0, 600.0)
+    show(mut scene, mut s, SETTLE - 1)
+    assert s.seen && !can_send(s)
+    let _ = press(mut scene, mut s, "send")
+    assert s.stage is .Ready
+    show(mut scene, mut s, SETTLE)
+    assert can_send(s)
+    for key in [ui.KeyIn.Enter, ui.KeyIn.Char { ch: ' ' }] {
+        scene.input_with(mut s, .Key { key }, review_draw, review_step)
+        assert s.stage is .Ready
+    }
+    assert press(mut scene, mut s, "send")
+    assert s.stage is .Sending && !s.over
+}
+
+test "a long message must be scrolled to its end" {
+    let s = ready("${"line\n".repeat(120)}the end")
+    let scene = ui.Scene.open<ReviewMsg>(256, 680.0, 600.0)
+    show(mut scene, mut s, SETTLE * 2)
+    assert !s.seen && !can_send(s)
+    let _ = press(mut scene, mut s, "send")
+    review_on(mut s, .Send)
+    assert s.stage is .Ready
+    let .Some(r) = scene.rect_of(ui.key("review").child("text")) else { assert false; return }
+    for _ in 0..60 { scene.input_with(mut s, .Wheel { x: r.x + 30.0, y: r.y + 30.0, dy: 200.0 }, review_draw, review_step) }
+    show(mut scene, mut s, SETTLE * 2)
+    assert can_send(s)
+    assert press(mut scene, mut s, "send")
+    assert s.stage is .Sending
+}
+
+test "escape, the button and the time limit all decline" {
+    let s = ready("Hello")
+    let scene = ui.Scene.open<ReviewMsg>(256, 680.0, 600.0)
+    show(mut scene, mut s, SETTLE)
+    scene.input_with(mut s, .Key { key: .Escape }, review_draw, review_step)
+    assert s.over && review_answer(s) == Reviewed { error: "", sent: false, cancelled: true }
+    let s = ready("Hello")
+    show(mut scene, mut s, SETTLE)
+    assert press(mut scene, mut s, "cancel") && s.over && !s.sent
+    let s = ready("Hello")
+    show(mut scene, mut s, s.deadline)
+    assert s.over && review_answer(s).error == "timed_out"
+    // After the click the answer is unknown, never "not sent".
+    let s = ready("Hello")
+    s.stage = .Sending
+    show(mut scene, mut s, s.deadline)
+    assert !s.over
+    show(mut scene, mut s, s.deadline + 160_000_000_000)
+    assert s.over && review_answer(s) == Reviewed { error: "unconfirmed", sent: false, cancelled: false }
+}
+
+test "only a confirmed send is reported as sent" {
+    let s = ready("Hello")
+    hear(mut s, .Stopped("changed"), 0)
+    assert s.stage is .Refused && !s.over && !can_send(s) && review_answer(s).cancelled
+    assert verdict_of(std.json.encode(review_answer(s))) == (Verdict.NotSent, "changed")
+    let s = ready("Hello")
+    hear(mut s, .Unsure, 0)
+    assert verdict_of(std.json.encode(review_answer(s))).0 == .Unconfirmed
+    let s = ready("Hello")
+    hear(mut s, .Sent, 0)
+    assert s.over && verdict_of(std.json.encode(review_answer(s))).0 == .Sent
+    let s = draft("slack", "Hello")
+    hear(mut s, .Found(Found { failure: "not_found" }), 0)
+    assert s.stage is .Refused && review_answer(s).error == "not_found"
+}
