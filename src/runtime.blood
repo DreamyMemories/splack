@@ -5,6 +5,22 @@ namespace splack
 priv const MAX_WORKERS: u64 = 4
 priv const SYNC_INTERVAL: u64 = 20_000_000_000
 
+/// Delivery problems stay with the draft even if a later background read succeeds.
+priv struct SendFailure { room: str, reply: bool, reason: str }
+
+priv fn send_failure(s: State, id: str) -> Option<str> {
+    if s.failures.len() == 0 { return .None }
+    if s.threads.selected is .Some(i) {
+        let key = thread_draft_key(s.threads.items[i])
+        if s.failures.contains(key) { return .Some(key) }
+    }
+    if s.failures.contains(id) { return .Some(id.clone()) }
+    for key in s.failures.keys_view() {
+        if s.failures.get_view(key) is .Some(item) && item.room == id { return .Some(key.clone()) }
+    }
+    .None
+}
+
 priv struct Task {
     req: Request
     cancelled: std.sync.Channel<bool>
@@ -145,6 +161,14 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     let here = current(s)
     if r.verb == "send" || r.verb == "reply" {
         let key = if r.verb == "send" { r.id.clone() } else { "${r.id}/${r.argument}" }
+        if reply.error.is_empty() { let _ = s.failures.remove(key) }
+        else {
+            s.failures.insert(key.clone(), SendFailure { room: r.id.clone(), reply: r.verb == "reply", reason: reply.error.clone() })
+            if r.id != here {
+                if nav_find(s, r.id) is .Some(i) { s.error = "Check the unsent draft in ${s.rooms[i].name}." }
+                return
+            }
+        }
         let (wire, _) = mention_payload(s, key, r.body)
         // A new selection can have the same label but a different recipient.
         if wire != r.wire { r.body = "" }
