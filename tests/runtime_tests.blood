@@ -1,0 +1,218 @@
+namespace splack
+
+/// Three Slack rooms with nothing loaded or queued.
+priv fn queue_live() -> State {
+    State {
+        live: true, host: "slack", account: "11112222333344445555666677778888", helper: "/helpers/slack", generation: 3
+        rooms: [Room { id: "C1", name: "one" }, Room { id: "C2", name: "two" }, Room { id: "C3", name: "three" }]
+    }
+}
+
+priv fn queue_post(ts: str, text: str) -> Post { Post { author: "Ana", time: "09:00", ts: ts.clone(), thread: ts.clone(), text: text.clone() } }
+
+/// Handle input the way `on` does, without a window.
+priv fn queue_do(mut s: State, move msg: Msg) {
+    update(mut s, move msg)
+    capture_request(mut s)
+}
+
+/// The serial of a queued request, or 0.
+priv fn queue_serial(s: State, verb: str, id: str) -> u64 {
+    for r in s.work { if r.verb == verb && r.id == id { return r.serial } }
+    0
+}
+
+priv fn queue_answer(mut s: State, verb: str, id: str, move reply: Reply) {
+    let serial = queue_serial(s, verb, id)
+    assert serial != 0
+    receive(mut s, serial, move reply)
+}
+
+priv fn queue_text(s: State, id: str) -> str {
+    let out = ""
+    for post in s.history.lookup(id) ?? [] { out.push("${post.text};") }
+    move out
+}
+
+test "quick switching keeps the newest two reads and files a late one under its own room" {
+    let s = queue_live()
+    queue_do(mut s, .Refresh)
+    let first = queue_serial(s, "history", "C1")
+    queue_do(mut s, .Open(1))
+    queue_do(mut s, .Open(1))
+    assert s.work.len() == 2
+    queue_do(mut s, .Open(2))
+    assert s.work.len() == 2 && queue_serial(s, "history", "C1") == 0
+    receive(mut s, first, Reply { messages: [queue_post("1", "cancelled")] })
+    assert !s.history.contains("C1") && s.work.len() == 2
+    queue_answer(mut s, "history", "C3", Reply { messages: [queue_post("3", "three")] })
+    // Neither a late page nor a late failure of another room touches the open one.
+    queue_answer(mut s, "history", "C2", Reply { messages: [queue_post("2", "two")] })
+    queue_do(mut s, .Open(0))
+    queue_do(mut s, .Open(2))
+    queue_answer(mut s, "history", "C1", Reply { error: "offline" })
+    assert current(s) == "C3" && queue_text(s, "C3") == "three;" && queue_text(s, "C2") == "two;"
+    assert s.error.is_empty() && !s.paused
+}
+
+test "a send acknowledged from another room drops only the reads it made stale" {
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("1", "old")])
+    queue_do(mut s, .Refresh)
+    let stale = queue_serial(s, "history", "C1")
+    queue_do(mut s, .Edit("hello"))
+    queue_do(mut s, .Send)
+    queue_do(mut s, .Open(1))
+    queue_do(mut s, .Edit("for two"))
+    assert s.work[1].verb == "send" && s.work[1].id == "C1" && s.work[1].body == "hello"
+    queue_answer(mut s, "send", "C1", Reply {})
+    assert s.work.len() == 1 && queue_serial(s, "history", "C2") != 0
+    assert !s.drafts.contains("C1") && s.drafts.lookup("C2") == .Some("for two") && !s.history.contains("C1")
+    receive(mut s, stale, Reply { messages: [queue_post("1", "old")] })
+    assert !s.history.contains("C1")
+    queue_do(mut s, .Open(0))
+    assert queue_serial(s, "history", "C1") > stale
+}
+
+test "a send from another room keeps a newer draft, and a failed one keeps its own" {
+    for error in ["", "offline"] {
+        let s = queue_live()
+        queue_do(mut s, .Edit("first"))
+        queue_do(mut s, .Send)
+        if error.is_empty() { queue_do(mut s, .Edit("second")) }
+        queue_do(mut s, .Open(1))
+        // The same words in another room are a different draft.
+        queue_do(mut s, .Edit("first"))
+        queue_answer(mut s, "send", "C1", Reply { error: error.clone() })
+        assert s.drafts.lookup("C1") == .Some(if error.is_empty() { "second" } else { "first" })
+        assert s.drafts.lookup("C2") == .Some("first") && current(s) == "C2" && s.error == error
+        assert queue_serial(s, "history", "C2") != 0 && queue_serial(s, "send", "C2") == 0
+    }
+}
+
+test "a thread reply stays with its thread after switching rooms" {
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("1", "root")])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", "C1", Reply { messages: [queue_post("1", "root")] })
+    queue_do(mut s, .Thread(.Edit("done")))
+    queue_do(mut s, .Thread(.Send))
+    queue_do(mut s, .Open(1))
+    queue_do(mut s, .Edit("for two"))
+    queue_answer(mut s, "reply", "C1", Reply {})
+    assert !s.threads.drafts.contains("C1/1") && s.drafts.lookup("C2") == .Some("for two")
+    assert s.work.len() == 2 && queue_serial(s, "history", "C2") != 0
+    let .Some(at) = s.work.find_index(|r| r.verb == "replies") else { assert false; return }
+    assert s.work[at].id == "C1" && s.work[at].argument == "1"
+}
+
+test "a failed refresh keeps the messages and waits for the person to try again" {
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("1", "kept")])
+    queue_do(mut s, .Edit("unsent"))
+    queue_do(mut s, .Sync(3))
+    assert s.work.len() == 1 && s.work[0].background
+    queue_answer(mut s, "history", "C1", Reply { error: "offline" })
+    assert s.error == "offline" && s.paused && queue_text(s, "C1") == "kept;"
+    queue_do(mut s, .Sync(3))
+    assert s.work.is_empty()
+    queue_do(mut s, .Refresh)
+    assert s.work.len() == 1 && s.error.is_empty()
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("2", "new")] })
+    assert !s.paused && queue_text(s, "C1") == "new;" && s.drafts.lookup("C1") == .Some("unsent")
+    queue_do(mut s, .Sync(2))
+    assert s.work.is_empty()
+    queue_do(mut s, .Sync(3))
+    assert s.work.len() == 1
+}
+
+test "switching accounts waits for writes, drops reads and brings drafts back" {
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("1", "root")])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_do(mut s, .Thread(.Edit("reply draft")))
+    queue_do(mut s, .Edit("room draft"))
+    queue_do(mut s, .Refresh)
+    let read = queue_serial(s, "history", "C1")
+    queue_do(mut s, .Upload)
+    switch_provider(mut s, "google")
+    assert s.host == "slack" && !s.error.is_empty()
+    queue_answer(mut s, "upload", "C1", Reply { error: "upload cancelled" })
+    switch_provider(mut s, "google")
+    capture_request(mut s)
+    assert s.host == "google" && s.drafts.len() == 0 && s.work.len() == 1
+    // Both services use the same room ID here, so only the serial tells the answers apart.
+    queue_answer(mut s, "list", "", Reply { rooms: [Room { id: "C1", name: "other" }] })
+    receive(mut s, read, Reply { messages: [queue_post("9", "from Slack")] })
+    assert s.live && !s.history.contains("C1") && queue_serial(s, "history", "C1") > read
+    queue_do(mut s, .Edit("Google draft"))
+    queue_do(mut s, .Provider("slack"))
+    assert s.drafts.lookup("C1") == .Some("room draft") && s.threads.drafts.lookup("C1/1") == .Some("reply draft")
+    queue_do(mut s, .Provider("google"))
+    assert s.drafts.lookup("C1") == .Some("Google draft") && s.threads.drafts.len() == 0
+}
+
+test "sidebar preferences need a confirmed account" {
+    let s = queue_live()
+    s.prefs = "/prefs/theme"
+    assert sidebar_file(s) == "/prefs/theme.slack.11112222333344445555666677778888.rooms"
+    for account in ["", "1111", "../../../../../../../../etc/pass", "1111222233334444555566667777888g"] {
+        s.account = account.clone()
+        assert sidebar_file(s).is_empty()
+    }
+    s.account = "11112222333344445555666677778888"
+    s.host = "demo"
+    assert sidebar_file(s).is_empty()
+    s.host = "slack"
+    s.live = false
+    assert sidebar_file(s).is_empty()
+}
+
+test "each account keeps its own sidebar and a damaged file is only replaced by a change" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let s = queue_live()
+        s.prefs = "/prefs/theme"
+        sidebar_sync(mut s)
+        let slack = s.nav_file.clone()
+        assert !std.sys.Fs.exists(slack)?
+        queue_do(mut s, .Edit("private words"))
+        queue_do(mut s, .Nav(.Pin("C2")))
+        sidebar_sync(mut s)
+        let saved: str = std.sys.Fs.read_text(slack)?
+        assert std.json.decode<RoomPrefs>(saved)?.pins == ["C2"] && !saved.contains("private")
+        switch_provider(mut s, "google")
+        sidebar_sync(mut s)
+        assert s.nav_file.is_empty()
+        capture_request(mut s)
+        queue_answer(mut s, "list", "", Reply { account: "88887777666655554444333322221111", rooms: [Room { id: "C2", name: "other" }] })
+        let google = sidebar_file(s)
+        std.sys.write_text(google, "{broken")?
+        sidebar_sync(mut s)
+        assert s.nav_file == google && google != slack && s.nav.prefs.pins.is_empty()
+        assert std.sys.Fs.read_text(google)? == "{broken"
+        queue_do(mut s, .Nav(.Hide("C2")))
+        sidebar_sync(mut s)
+        assert std.json.decode<RoomPrefs>(std.sys.Fs.read_text(google)?)?.hidden == ["C2"]
+        assert std.sys.Fs.read_text(slack)? == saved
+        s.work = []
+        queue_do(mut s, .Provider("slack"))
+        sidebar_sync(mut s)
+        assert s.nav.prefs.pins == ["C2"] && s.nav.prefs.hidden.is_empty()
+    }
+}
+
+test "the saved place names a room but never the draft in it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let s = queue_live()
+        s.prefs = "/prefs/theme"
+        queue_do(mut s, .Edit("private words"))
+        queue_do(mut s, .Open(1))
+        save_prefs(mut s, s.theme, s.layout, true, "C1")
+        let saved: str = std.sys.Fs.read_text("/prefs/theme.place")?
+        let place = std.json.decode<Place>(saved)?
+        assert place.host == "slack" && place.room == "C2" && !saved.contains("private")
+        assert !std.sys.Fs.exists("/prefs/theme")? && !std.sys.Fs.exists("/prefs/theme.layout")?
+    }
+}

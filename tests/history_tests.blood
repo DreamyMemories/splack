@@ -1,0 +1,157 @@
+namespace splack
+
+/// Messages numbered from `from` up to, not including, `to`.
+priv fn page_posts(from: u64, to: u64) -> Vec<Post> {
+    let posts: Vec<Post> = []
+    for i in from..to { posts.push(Post { author: "Ana", time: "09:00", date: "2026-12-29", text: "message $i", ts: "$i", thread: "$i" }) }
+    move posts
+}
+
+priv fn page_live(from: u64, to: u64) -> State {
+    let s = State { live: true, host: "slack", generation: 3, rooms: [Room { id: "C1", name: "one" }, Room { id: "C2", name: "two" }] }
+    s.history.insert("C1", page_posts(from, to))
+    s.more.insert("C1", true)
+    move s
+}
+
+/// Whether a room holds exactly the numbered messages, in order.
+priv fn page_is(s: State, id: str, from: u64, to: u64) -> bool {
+    let posts = s.history.lookup(id) ?? []
+    if posts.len() != to - from { return false }
+    for i in 0..posts.len() { if posts[i].ts != "${from + i}" { return false } }
+    true
+}
+
+/// Open message `ts` of C1 from workspace search results.
+priv fn page_jump(mut s: State, ts: str, thread: str) {
+    s.search.open = true
+    s.search.query = "message"
+    s.search.remote = true
+    s.search.generation = s.generation
+    s.search.hits = [search_hit(Post { author: "Ana", time: "09:00", text: "message", room: "C1", ts: ts.clone(), thread: thread.clone() }, ts != thread, ["message"])]
+    queue_do(mut s, .Search(.Pick(0)))
+}
+
+test "older pages join without repeats and survive an overlapping refresh" {
+    let s = page_live(20, 60)
+    queue_do(mut s, .Earlier)
+    queue_do(mut s, .Earlier)
+    assert s.work.len() == 1 && s.work[0].argument == "--before=20"
+    queue_answer(mut s, "earlier", "C1", Reply { messages: page_posts(0, 22), hasMore: true })
+    assert page_is(s, "C1", 0, 60) && timeline_has_older(s, "C1")
+    // The newest page is the truth from its first message on: edits and deletions included.
+    let latest = page_posts(25, 65)
+    latest[0].text = "edited"
+    let _ = latest.try_remove(1)
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: move latest })
+    let posts = s.history.lookup("C1") ?? []
+    assert posts.len() == 64 && posts[24].ts == "24" && posts[25].text == "edited" && posts[26].ts == "27"
+    assert timeline_has_older(s, "C1")
+    // With no message in common there would be a silent gap, so the older pages go.
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: page_posts(100, 140), hasMore: true })
+    assert page_is(s, "C1", 100, 140)
+}
+
+test "a long conversation stays bounded next to its newest messages and shrinks when left" {
+    let s = page_live(200, 380)
+    queue_do(mut s, .Earlier)
+    queue_answer(mut s, "earlier", "C1", Reply { messages: page_posts(150, 200), hasMore: true })
+    assert page_is(s, "C1", 180, 380) && !timeline_has_older(s, "C1")
+    queue_do(mut s, .Earlier)
+    assert s.work.is_empty()
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: page_posts(341, 381), hasMore: true })
+    assert page_is(s, "C1", 181, 381)
+    queue_do(mut s, .Open(1))
+    assert page_is(s, "C1", 341, 381)
+    queue_do(mut s, .Open(0))
+    assert timeline_has_older(s, "C1")
+}
+
+test "an older page is dropped once its place in the conversation is gone" {
+    let s = page_live(20, 60)
+    queue_do(mut s, .Earlier)
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: page_posts(21, 61), hasMore: true })
+    queue_answer(mut s, "earlier", "C1", Reply { messages: page_posts(0, 20) })
+    assert page_is(s, "C1", 21, 61) && s.error.is_empty()
+    queue_do(mut s, .Earlier)
+    let old = queue_serial(s, "earlier", "C1")
+    assert s.work[0].argument == "--before=21"
+    // Leaving cancels it, even after coming back to the same room.
+    queue_do(mut s, .Open(1))
+    queue_do(mut s, .Open(0))
+    receive(mut s, old, Reply { messages: page_posts(0, 21) })
+    assert page_is(s, "C1", 21, 61)
+}
+
+test "a failed older page changes nothing and can be asked for again" {
+    let s = page_live(20, 60)
+    queue_do(mut s, .Earlier)
+    queue_answer(mut s, "earlier", "C1", Reply { error: "offline" })
+    assert s.error == "offline" && page_is(s, "C1", 20, 60) && !s.paused
+    queue_do(mut s, .Earlier)
+    queue_answer(mut s, "earlier", "C1", Reply { messages: page_posts(0, 20) })
+    assert s.error.is_empty() && page_is(s, "C1", 0, 60) && !timeline_has_older(s, "C1")
+}
+
+test "a search result opens its place in history until the latest is asked for" {
+    let s = page_live(100, 140)
+    queue_do(mut s, .Open(1))
+    queue_do(mut s, .Refresh)
+    page_jump(mut s, "20", "20")
+    assert current(s) == "C1" && !s.search.open && s.work.len() == 2
+    assert queue_serial(s, "history", "C2") != 0 && queue_serial(s, "history", "C1") == 0
+    let .Some(at) = s.work.find_index(|r| r.verb == "around") else { assert false; return }
+    assert s.work[at].argument == "--around=20"
+    queue_answer(mut s, "around", "C1", Reply { messages: page_posts(0, 40), hasMore: true })
+    assert page_is(s, "C1", 0, 40) && s.found.is_none() && s.context == "20"
+    assert s.timeline.held && s.timeline.ts == "21"
+    // A background refresh would pull the reader back to the present.
+    queue_do(mut s, .Sync(3))
+    assert queue_serial(s, "history", "C1") == 0
+    queue_do(mut s, .Refresh)
+    assert s.context.is_empty() && !s.history.contains("C1") && !s.timeline.held
+    queue_answer(mut s, "history", "C1", Reply { messages: page_posts(101, 141) })
+    assert page_is(s, "C1", 101, 141)
+}
+
+test "a found reply is looked up by its thread" {
+    let s = page_live(100, 140)
+    page_jump(mut s, "25", "20")
+    let .Some(at) = s.threads.selected else { assert false; return }
+    assert s.threads.items[at].id == "20" && s.context == "20"
+    queue_answer(mut s, "around", "C1", Reply { messages: page_posts(0, 40) })
+    assert s.timeline.held && s.timeline.ts == "21" && s.found.is_none()
+}
+
+test "only the newest search jump lands, and leaving its room cancels it" {
+    let s = page_live(100, 140)
+    page_jump(mut s, "20", "20")
+    let first = queue_serial(s, "around", "C1")
+    page_jump(mut s, "60", "60")
+    receive(mut s, first, Reply { messages: page_posts(0, 40) })
+    assert s.context == "60" && !page_is(s, "C1", 0, 40)
+    let second = queue_serial(s, "around", "C1")
+    assert second > first
+    queue_do(mut s, .Open(1))
+    assert s.context.is_empty() && queue_serial(s, "around", "C1") == 0
+    receive(mut s, second, Reply { messages: page_posts(40, 80) })
+    assert current(s) == "C2" && !s.history.contains("C1") && s.found.is_none()
+}
+
+test "a search jump that fails keeps the loaded messages and Refresh recovers" {
+    for error in ["", "offline"] {
+        let s = page_live(100, 140)
+        page_jump(mut s, "20", "20")
+        // Without the message itself the page is not the place that was asked for.
+        queue_answer(mut s, "around", "C1", Reply { error: error.clone(), messages: if error.is_empty() { page_posts(0, 10) } else { [] } })
+        assert page_is(s, "C1", 100, 140) && !s.error.is_empty()
+        queue_do(mut s, .Refresh)
+        assert s.context.is_empty() && s.found.is_none()
+        queue_answer(mut s, "history", "C1", Reply { messages: page_posts(100, 140) })
+        assert s.error.is_empty() && page_is(s, "C1", 100, 140)
+    }
+}
