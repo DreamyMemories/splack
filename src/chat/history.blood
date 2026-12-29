@@ -3,6 +3,61 @@ namespace splack
 /// Only the open conversation can grow beyond the most recent page.
 priv const HISTORY_LIMIT: u64 = 200
 
+/// Only history reads are retried. The clock advances on the normal sync
+/// interval, so reconnecting never needs its own timer or a busy render loop.
+@derive(Copy)
+priv struct HistoryRetry {
+    failures: u64 = 0
+    skip: u64 = 0
+    limited: bool = false
+}
+
+priv fn history_retry(error: str, previous: HistoryRetry) -> HistoryRetry {
+    let limited = error.starts_with("rate limited")
+    let temporary = limited || error.starts_with("network error") || error.contains("offline") ||
+        error.contains("timed out") || error.contains("didn’t respond") || error.contains("HTTP 5") ||
+        error.contains("UNAVAILABLE") || error.contains("DEADLINE_EXCEEDED")
+    if !temporary { return HistoryRetry {} }
+    let failures = std.num.min(5u64, previous.failures + 1)
+    let skip = match failures { 1 => 1u64, 2 => 2u64, 3 => 4u64, 4 => 8u64, _ => 14u64 }
+    if limited {
+        let seconds = 60u64
+        let parts = error.split("retry after ")
+        if parts.len() == 2 && parts[1].ends_with("s") {
+            let parsed: Option<u64> = try std.num.parse_u64(parts[1][0..parts[1].len() - 1])
+            seconds = parsed ?? 60u64
+        }
+        // A failure can arrive just before the next tick. Skip that one too.
+        let interval = SYNC_INTERVAL / 1_000_000_000
+        skip = std.num.max(skip, seconds / interval + (if seconds % interval == 0 { 0u64 } else { 1u64 }))
+    }
+    HistoryRetry { failures, skip, limited }
+}
+
+priv fn history_tick(mut s: State) {
+    if s.retry.failures == 0 || s.locked || s.expired { return }
+    if s.retry.skip > 0 { s.retry.skip -= 1; return }
+    s.retry.limited = false
+    s.paused = false
+}
+
+priv fn history_receive(mut s: State, move reply: Reply, background: bool) {
+    let failed = !reply.error.is_empty() && reply.messages.is_empty()
+    // A sync that finishes behind an action must not erase that action's error.
+    if !background || s.error.is_empty() || s.error == s.history_error { s.error = reply.error.clone() }
+    s.history_error = move reply.error
+    s.paused = failed || s.locked || s.expired
+    if failed {
+        s.retry = history_retry(s.history_error, s.retry)
+        return
+    }
+    s.retry = HistoryRetry {}
+    let room = current(s)
+    history_page(mut s, room, move reply.messages, reply.hasMore)
+    reveal_match(mut s)
+    thread_sync(mut s)
+}
+
 priv fn timeline_has_older(s: State, id: str) -> bool {
     if !s.live || s.host != "slack" || !(s.more.lookup(id) ?? false) { return false }
     let .Some(posts) = s.history.get_view(id) else { return false }

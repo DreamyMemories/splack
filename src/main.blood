@@ -85,6 +85,8 @@ priv struct State {
     work: Vec<Request> = []
     background_sync: bool = false
     paused: bool = false
+    retry: HistoryRetry = HistoryRetry {}
+    history_error: str = ""
     accounts: Map<str, Account> = Map.new()
     rosters: Map<str, RosterClock> = Map.new()
     /// A refreshed list waits for any menu or dialog referring to the old one.
@@ -205,7 +207,8 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         return
     }
     let verb = std.mem.take(mut s.pending)
-    s.background_sync = false
+    let background = std.mem.replace(mut s.background_sync, false)
+    if verb == "history" { history_receive(mut s, move reply, background); return }
     if verb == "edit" || verb == "delete" {
         actions_reply(mut s, verb, move reply)
         return
@@ -231,7 +234,6 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
     if s.error == "upload cancelled" || s.error == "download cancelled" { s.error = ""; return }
     if verb != "logout" && !s.error.is_empty() && reply.rooms.is_empty() && reply.messages.is_empty() {
         setup_failure(mut s, verb, reply.error)
-        if verb == "history" { s.paused = true }
         if verb == "react" || verb == "unreact" {
             s.threads.target = ""
             s.threads.target_room = ""
@@ -265,6 +267,8 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.locked = false
         s.expired = false
         s.account = move reply.account
+        s.retry = HistoryRetry {}
+        s.history_error = ""
         s.roster = .None
         s.work.retain { r => r.verb != "roster" }
         roster_wait(mut s, reply.error.is_empty())
@@ -302,16 +306,9 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
             s.settings = false
             s.pending = "history"
         }
-    } else {
-        let id = current(s)
-        if verb == "send" {
-            timeline_update(mut s, .Latest)
-            s.pending = "history"
-        } else {
-            history_page(mut s, id, move reply.messages, reply.hasMore)
-            reveal_match(mut s)
-            s.paused = !s.error.is_empty()
-        }
+    } else if verb == "send" {
+        timeline_update(mut s, .Latest)
+        s.pending = "history"
     }
     thread_sync(mut s)
 }
@@ -360,7 +357,8 @@ priv fn open_room(mut s: State, i: u64) {
     leave_context(mut s)
     if thread_open(s) { thread_update(mut s, .Close) }
     if emoji_open(s) { emoji_close(mut s) }
-    s.paused = false
+    s.paused = s.locked || s.expired || s.retry.limited
+    if !s.retry.limited { s.retry = HistoryRetry {}; s.history_error = "" }
     s.background_sync = false
     let latest = s.rooms[i].active.clone()
     roster_seen(mut s, i, latest)
@@ -415,6 +413,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Setup(action) => setup_update(mut s, move action)
         .Link(url) => if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { s.url = move url }
         .Sync(generation) => if s.generation == generation {
+            history_tick(mut s)
             roster_tick(mut s)
             roster_request(mut s, false)
             if s.live && !s.locked && !s.expired && !setup_visible(s) && !s.settings && !s.switching && !s.paused && s.pending.is_empty() && !id.is_empty() && s.context.is_empty() && !waiting(s, "history", id) && !waiting(s, "earlier", id) {
@@ -546,7 +545,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Refresh => {
             if s.live && s.pending.is_empty() {
                 if !s.context.is_empty() { leave_context(mut s); s.found = .None; timeline_update(mut s, .Latest) }
-                s.paused = false
+                s.paused = s.locked || s.expired || s.retry.limited
                 roster_request(mut s, true)
                 s.pending = if id.is_empty() { "list" } else { "history" }
             }
@@ -1082,7 +1081,9 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
                     v.text_box("reason", "$what: ${thread_cut(failure.reason, 180)}", .Fill, .Hug, hint)
                     control(mut v, p, "Dismiss", false, .DismissFailure(key.clone()))
                 }
-            } else if !s.error.is_empty() { v.text("error", s.error, hint) }
+            } else if s.paused && s.retry.failures > 0 && (s.error.is_empty() || s.error == s.history_error) {
+                v.text("retry", if s.retry.limited { "Refresh limit reached. Splack will retry automatically." } else { "Couldn’t refresh. Splack will retry automatically." }, hint)
+            } else if !s.error.is_empty() { v.text_box("error", s.error, .Fill, .Hug, hint) }
             let busy = activity(s, id)
             if !busy.is_empty() {
                 v.text("pending", busy, hint)

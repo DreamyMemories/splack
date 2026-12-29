@@ -133,7 +133,7 @@ test "a thread reply stays with its thread after switching rooms" {
     assert s.work[at].id == "C1" && s.work[at].argument == "1"
 }
 
-test "a failed refresh keeps the messages and waits for the person to try again" {
+test "a failed refresh keeps the messages and allows an early manual retry" {
     let s = queue_live()
     s.history.insert("C1", [queue_post("1", "kept")])
     queue_do(mut s, .Edit("unsent"))
@@ -151,6 +151,28 @@ test "a failed refresh keeps the messages and waits for the person to try again"
     assert s.work.is_empty()
     queue_do(mut s, .Sync(3))
     assert s.work.len() == 1
+}
+
+test "background reads retry after transient failures, respect provider limits and keep unrelated errors" {
+    let s = queue_live()
+    queue_do(mut s, .Sync(3))
+    queue_answer(mut s, "history", "C1", Reply { error: "network error (history): offline" })
+    queue_do(mut s, .Sync(3))
+    assert s.work.is_empty()
+    queue_do(mut s, .Sync(3))
+    assert waiting(s, "history", "C1")
+    queue_answer(mut s, "history", "C1", Reply { error: "rate limited by Slack (conversations.history); retry after 65s" })
+    queue_do(mut s, .Refresh)
+    for _ in 0..4u64 { queue_do(mut s, .Sync(3)) }
+    assert s.work.is_empty() && s.retry.limited
+    queue_do(mut s, .Sync(3))
+    s.error = "File could not be downloaded."
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("8", "new")] })
+    assert !s.paused && s.retry.failures == 0 && queue_text(s, "C1") == "new;"
+    assert s.error == "File could not be downloaded."
+    queue_do(mut s, .Sync(3))
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("9", "partial")], error: "missing name" })
+    assert !s.paused && queue_text(s, "C1") == "partial;"
 }
 
 test "switching accounts waits for writes, drops reads and brings drafts back" {
