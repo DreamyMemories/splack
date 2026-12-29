@@ -64,7 +64,7 @@ priv enum NavMsg {
     Step { room: str, down: bool, view: f32 }
     Menu { room: str, view: f32 }
     MenuStep(bool)
-    CloseMenu
+    CloseMenu, DismissMenu, ToggleRail
     Press { room: str, top: f32, view: f32 }
     Drag(f32)
     /// `inside` says whether the pointer was still over the pressed row.
@@ -369,6 +369,11 @@ priv fn nav_toggle(mut list: Vec<str>, id: str) {
 }
 
 priv fn room_nav_update(mut s: State, move action: NavMsg) {
+    if action is .ToggleRail {
+        s.layout.expanded = !s.layout.expanded
+        s.nav.focus = .Some(ui.Id.none())
+        return
+    }
     // Messages name the room, so a list that changed since it was drawn cannot open another one.
     if action is .Open(id) {
         s.nav.drag = .None
@@ -386,7 +391,7 @@ priv fn room_nav_update(mut s: State, move action: NavMsg) {
 priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64> {
     if nav.built != .Some(nav_stamp(s, nav)) { nav_build(s, mut nav, "") }
     match move action {
-        .Open(_) => {}
+        .Open(_) | .ToggleRail => {}
         .Scroll { dy, view } => {
             nav_settle(s, mut nav, view)
             nav.menu = .None
@@ -456,6 +461,10 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
         .CloseMenu => if nav.menu is .Some(menu) {
             nav.focus = .Some(nav_row_id(menu.room))
             nav.menu = .None
+        }
+        .DismissMenu => {
+            nav.menu = .None
+            nav.focus = .Some(ui.Id.none())
         }
         .Press { room, top, view } => {
             nav_settle(s, mut nav, view)
@@ -638,6 +647,9 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
         v.describe_label("${if room.group { "Group chat" } else if room.dm { "Direct message" } else { "Channel" }}: ${room.name}${if room.unread { ", unread" } else { "" }}${if draft { ", draft" } else { "" }}")
         v.on_key(.Down, ui.Mods {}, .Nav(.Step { room: room.id.clone(), down: true, view }))
         v.on_key(.Up, ui.Mods {}, .Nav(.Step { room: room.id.clone(), down: false, view }))
+        // A window shortcut switches Blood to keyboard focus. Release the
+        // clicked row on rail changes without disturbing drafts in either pane.
+        v.on_key(.Char { ch: '/' }, ui.Mods { cmd: true }, .Nav(.ToggleRail))
         v.on_key(.Down, ui.Mods { opt: true }, .Nav(.Move { room: room.id.clone(), down: true, view }))
         v.on_key(.Up, ui.Mods { opt: true }, .Nav(.Move { room: room.id.clone(), down: false, view }))
         v.on_key(.F { n: 10 }, ui.Mods { shift: true }, .Nav(.Menu { room: room.id.clone(), view }))
@@ -652,12 +664,17 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
         }
         let pill = v.style(ui.Style {
             bg: .Some(if lifted { ink(p.panel) } else if selected { ink(p.selected) } else { ui.Color.clear() })
-            hover_bg: .Some(hover), inherit_hover: true, focus_for: v.scope_id(), radius: 15.0
+            hover_bg: .Some(hover), inherit_hover: true, radius: 15.0
+            pad: ui.Insets.all(4.0)
             border: if lifted { .Some(ink(p.border)) } else { .None }, border_w: if lifted { 1.0 } else { 0.0 }
             shadow_blur: if lifted { 12.0 } else { 0.0 }, shadow_dy: if lifted { 4.0 } else { 0.0 }, shadow_alpha: if lifted { 0.25 } else { 0.0 }
         })
+        let owner = v.scope_id()
         v.stack("pill", ui.Box { style: pill, h: .Fill }) { mut v =>
-            v.row("content", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0, right: 12.0 } }) { mut v =>
+            // Blood draws the keyboard ring 3.5 pt outside its anchor. Keep it
+            // inside the clipped list and out of neighbouring rows.
+            let content = v.style(ui.Style { focus_for: owner, radius: 11.0, pad: ui.Insets { left: 4.0, right: 8.0 } })
+            v.row("content", ui.Box { style: content, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
                 v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
                     if room.group { v.icon("group", "person.2", ui.Size { w: 20.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) }) }
                     else if room.dm { art_avatar(s.art, mut v, "avatar", room.user, room.name, 22.0) }
@@ -671,7 +688,7 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
                 if room.unread { v.text("unread", "●", type_style(mut v, 9.0, p.accent, true)) }
             }
             if !lifted {
-                v.row("tools", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: 3.0 } }) { mut v =>
+                v.row("tools", ui.Box { h: .Fill, align: .Center }) { mut v =>
                     v.space()
                     // Covers the end of the row while the pointer is over it.
                     let more = v.style(ui.Style { radius: 12.0, hover_bg: .Some(hover), pressed_bg: .Some(ink(p.border)), inherit_hover: true })
@@ -719,8 +736,8 @@ priv fn nav_menu(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
     })
     v.stack("roomMenu", ui.Box { style: layer, h: .Fill }) { mut v =>
         v.rect("backdrop", ui.Box.fill())
-        v.on_click(.Nav(.CloseMenu))
-        v.on_right_click(.Nav(.CloseMenu))
+        v.on_click(.Nav(.DismissMenu))
+        v.on_right_click(.Nav(.DismissMenu))
         v.describe_label("Close menu")
         v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
             v.col("panel", ui.Box { style: panel, w: .Fixed(212.0) }) { mut v =>
