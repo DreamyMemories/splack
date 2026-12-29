@@ -366,6 +366,15 @@ priv fn rich_split(s: State, mut names: RichNames, mut pieces: Vec<RichRun>, wor
     if to > start { pieces.push(RichRun { text: word[start..to].clone() }) }
 }
 
+/// The code point of the character `text[at..end]`.
+priv fn rich_point(text: str, at: u64, end: u64) -> u32 {
+    let n = end - at
+    let code = text.byte(at).to_u32()
+    if n > 1 { code = code & (if n == 2 { 0x1fu32 } else if n == 3 { 0x0fu32 } else { 0x07u32 }) }
+    for i in at + 1..end { code = (code << 6u32) | (text.byte(i).to_u32() & 0x3fu32) }
+    code
+}
+
 /// The end of the visible character at `at`: an emoji with its skin tone and joined parts, a flag,
 /// or a letter with its accents.
 priv fn rich_next(text: str, at: u64) -> u64 {
@@ -373,17 +382,18 @@ priv fn rich_next(text: str, at: u64) -> u64 {
     while !text.is_char_boundary(end) { end += 1 }
     // Most text is plain ASCII.
     if end >= text.len() || text.byte(end) < 128 { return end }
-    let flag = text.byte(at) == 240 && text[at..end] >= "🇦" && text[at..end] <= "🇿"
+    let first = rich_point(text, at, end)
+    let flag = first >= 0x1f1e6 && first <= 0x1f1ff
     while end < text.len() && text.byte(end) >= 128 {
         let next = end + 1
         while !text.is_char_boundary(next) { next += 1 }
-        let c: str = text[end..next].clone()
-        if c == "\u{200d}" && next < text.len() {
+        let c = rich_point(text, end, next)
+        if c == 0x200d && next < text.len() {
             // A joiner also takes the character after it.
             next += 1
             while !text.is_char_boundary(next) { next += 1 }
-        } else if flag && c >= "🇦" && c <= "🇿" { flag = false }
-        else if !(c >= "🏻" && c <= "🏿") && c != "\u{fe0f}" && c != "\u{20e3}" && !(c >= "\u{300}" && c <= "\u{36f}") { return end }
+        } else if flag && c >= 0x1f1e6 && c <= 0x1f1ff { flag = false }
+        else if !(c >= 0x1f3fb && c <= 0x1f3ff) && c != 0xfe0f && c != 0x20e3 && !(c >= 0x300 && c <= 0x36f) { return end }
         end = next
     }
     end
@@ -416,82 +426,132 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
     let blank = v.measure_text(" ", regular)
     let lines: Vec<Vec<RichRun>> = []
     if text.is_empty() { return move lines }
-    let clean = text.replace("\t", "    ")
-    let code = rich_code(clean)
+    if text.contains("\t") { return rich_lines(s, mut v, mut names, text.replace("\t", "    "), size, width, reserve, most) }
+    let code = rich_code(text)
+    // Widths of ASCII characters, once they are known.
+    let ascii: [f32; 128] = [-1.0f32; 128]
+    // Plain words on the last line that are not in `lines` yet: `text[from..to]`, after `lead` spaces.
+    let from: u64 = 0
+    let to: u64 = 0
+    let lead: u64 = 0
+    lines.push([])
+    let x: f32 = 0.0
+    let gaps: u64 = 0
     let at: u64 = 0
-    for paragraph in clean.split("\n") {
-        lines.push([])
-        let x: f32 = 0.0
-        let gaps: u64 = 0
-        let started = false
-        for word in paragraph.split(" ") {
-            let place = at
-            at += word.len() + 1
-            if started { gaps += 1 }
-            started = true
-            if word.is_empty() { continue }
-            if lines.len() > most { return move lines }
-            let pieces = rich_pieces(s, mut names, word, place, code)
-            let widths: Vec<f32> = []
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == ' ' { gaps += 1; at += 1; continue }
+        if c == '\n' {
+            if to > from { rich_put(mut lines, .Plain, text, from, to, "", lead, blank); from = to }
+            lines.push([])
+            x = 0.0
+            gaps = 0
+            at += 1
+            continue
+        }
+        if lines.len() > most { break }
+        let place = at
+        let colons: u64 = 0
+        let special = c == '@'
+        while at < text.len() && text.byte(at) != ' ' && text.byte(at) != '\n' {
+            if text.byte(at) == ':' { colons += 1; if at + 1 < text.len() && text.byte(at + 1) == '/' { special = true } }
+            at += 1
+        }
+        let word = text[place..at]
+        let room = if lines.len() == 1 { width - reserve } else { width }
+        // Most words are only text that fits. One colon alone is no emoji and no address.
+        if !special && colons < 2 && gaps <= 16 {
             let w: f32 = 0.0
-            for piece in pieces {
-                let one = match piece.kind {
-                    .Mention => rich_measure(mut v, piece.text, bold) + 6.0
-                    .Image => rich_image_width(s, piece.target, size + 4.0)
-                    _ => rich_measure(mut v, piece.text, regular)
-                }
-                widths.push(one)
+            let end = x + gaps.to_f32() * blank
+            let gap = end
+            let k: u64 = 0
+            while k < word.len() {
+                let next = rich_next(word, k)
+                let b = word.byte(k)
+                let one: f32 = 0.0
+                if b < 128 && next == k + 1 {
+                    one = ascii[b.to_u64()]
+                    if one < 0.0 { one = v.measure_text(word[k..next], regular); ascii[b.to_u64()] = one }
+                } else { one = v.measure_text(word[k..next], regular) }
                 w += one
+                end += one
+                k = next
             }
-            let room = if lines.len() == 1 { width - reserve } else { width }
-            if x > 0.0 && w <= width && x + gaps.to_f32() * blank + w > room { lines.push([]); x = 0.0; gaps = 0 }
-            // Deep indentation must not push text out of view.
-            gaps = std.num.min(gaps, 16u64)
-            for k in 0..pieces.len() {
-                let piece = pieces[k]
-                x += gaps.to_f32() * blank
-                if piece.kind == .Mention || piece.kind == .Image {
-                    let full = if lines.len() == 1 { width - reserve } else { width }
-                    if x > 0.0 && x + widths[k] > full { lines.push([]); x = 0.0; gaps = 0 }
-                    rich_put(mut lines, piece, 0, piece.text.len(), gaps, blank)
-                    x += widths[k]
-                    gaps = 0
-                    continue
+            let wraps = x > 0.0 && w <= width && gap + w > room
+            if wraps || end <= room {
+                if wraps || to == from {
+                    if to > from { rich_put(mut lines, .Plain, text, from, to, "", lead, blank) }
+                    if wraps { lines.push([]); gaps = 0; end = w }
+                    from = place
+                    lead = gaps
                 }
-                // A piece wider than the line is broken wherever the line is full.
-                let from: u64 = 0
-                let start: u64 = 0
-                while start < piece.text.len() {
-                    let end = rich_next(piece.text, start)
-                    let c = v.measure_text(piece.text[start..end], regular)
-                    let full = if lines.len() == 1 { width - reserve } else { width }
-                    if x > 0.0 && x + c > full {
-                        if start > from { rich_put(mut lines, piece, from, start, gaps, blank) }
-                        lines.push([])
-                        x = 0.0
-                        gaps = 0
-                        from = start
-                    }
-                    x += c
-                    start = end
-                }
-                rich_put(mut lines, piece, from, piece.text.len(), gaps, blank)
+                to = at
+                x = end
                 gaps = 0
+                continue
             }
         }
+        if to > from { rich_put(mut lines, .Plain, text, from, to, "", lead, blank); from = to }
+        let whole: str = word.clone()
+        let pieces = rich_pieces(s, mut names, whole, place, code)
+        let widths: Vec<f32> = []
+        let w: f32 = 0.0
+        for piece in pieces {
+            let one = match piece.kind {
+                .Mention => rich_measure(mut v, piece.text, bold) + 6.0
+                .Image => rich_image_width(s, piece.target, size + 4.0)
+                _ => rich_measure(mut v, piece.text, regular)
+            }
+            widths.push(one)
+            w += one
+        }
+        if x > 0.0 && w <= width && x + gaps.to_f32() * blank + w > room { lines.push([]); x = 0.0; gaps = 0 }
+        // Deep indentation must not push text out of view.
+        gaps = std.num.min(gaps, 16u64)
+        for k in 0..pieces.len() {
+            let piece = pieces[k]
+            x += gaps.to_f32() * blank
+            if piece.kind == .Mention || piece.kind == .Image {
+                let full = if lines.len() == 1 { width - reserve } else { width }
+                if x > 0.0 && x + widths[k] > full { lines.push([]); x = 0.0; gaps = 0 }
+                rich_put(mut lines, piece.kind, piece.text, 0, piece.text.len(), piece.target, gaps, blank)
+                x += widths[k]
+                gaps = 0
+                continue
+            }
+            // A piece wider than the line is broken wherever the line is full.
+            let begin: u64 = 0
+            let start: u64 = 0
+            while start < piece.text.len() {
+                let end = rich_next(piece.text, start)
+                let c = v.measure_text(piece.text[start..end], regular)
+                let full = if lines.len() == 1 { width - reserve } else { width }
+                if x > 0.0 && x + c > full {
+                    if start > begin { rich_put(mut lines, piece.kind, piece.text, begin, start, piece.target, gaps, blank) }
+                    lines.push([])
+                    x = 0.0
+                    gaps = 0
+                    begin = start
+                }
+                x += c
+                start = end
+            }
+            rich_put(mut lines, piece.kind, piece.text, begin, piece.text.len(), piece.target, gaps, blank)
+            gaps = 0
+        }
     }
+    if to > from { rich_put(mut lines, .Plain, text, from, to, "", lead, blank) }
     move lines
 }
 
-/// Add part of a piece to the last line, after `gaps` spaces. Plain text joins the plain text before it.
-priv fn rich_put(mut lines: Vec<Vec<RichRun>>, piece: RichRun, from: u64, to: u64, gaps: u64, blank: f32) {
+/// Add `text[from..to]`, part of a piece, to the last line, after `gaps` spaces. Plain text joins the plain text before it.
+priv fn rich_put(mut lines: Vec<Vec<RichRun>>, kind: RichKind, text: str, from: u64, to: u64, target: str, gaps: u64, blank: f32) {
     let row = lines.len() - 1
     let n = lines[row].len()
-    let part: str = piece.text[from..to].clone()
-    if n > 0 && piece.kind == .Plain && lines[row][n - 1].kind == .Plain {
+    if n > 0 && kind == .Plain && lines[row][n - 1].kind == .Plain {
         for _ in 0..gaps { lines[row][n - 1].text.push(" ") }
-        lines[row][n - 1].text.push(part)
-    } else { lines[row].push(RichRun { text: part, kind: piece.kind, target: piece.target.clone(), space: gaps.to_f32() * blank }) }
+        lines[row][n - 1].text.push(text[from..to])
+    } else { lines[row].push(RichRun { text: text[from..to].clone(), kind, target: target.clone(), space: gaps.to_f32() * blank }) }
 }
 
 priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRun>>, size: f32, rgb: u32, p: Palette) {
@@ -506,7 +566,7 @@ priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRu
                     let run = lines[i][j]
                     if run.space > 0.0 { v.spacer("space$j", .Fixed(run.space), .Fixed(1.0)) }
                     match run.kind {
-                        .Plain => v.text_box("run$j", run.text, .Hug, .Hug, plain)
+                        .Plain => if j == 0 { v.text_box("run0", run.text, .Hug, .Hug, plain) } else { v.text_box("run$j", run.text, .Hug, .Hug, plain) }
                         .Link => {
                             v.text_box("link$j", run.text, .Hug, .Hug, link)
                             v.on_click(.Link(run.target.clone()))
@@ -542,10 +602,10 @@ priv fn rich_text(s: State, mut v: ui.View<Msg>, key: str, text: str, size: f32,
 // ---- content
 
 priv fn timeline_minutes(time: str) -> Option<u64> {
-    let parts = time.split(":")
-    if parts.len() != 2 { return .None }
-    let hours: Option<u64> = (try std.num.parse_u64(parts[0])).ok()
-    let minutes: Option<u64> = (try std.num.parse_u64(parts[1])).ok()
+    let colon = time.find(":") ?? time.len()
+    if colon == time.len() { return .None }
+    let hours: Option<u64> = (try std.num.parse_u64(time[0..colon])).ok()
+    let minutes: Option<u64> = (try std.num.parse_u64(time[colon + 1..time.len()])).ok()
     if hours is .Some(h) { if minutes is .Some(m) { return .Some(h * 60 + m) } }
     .None
 }
@@ -680,7 +740,7 @@ priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, 
     let room = std.num.max(100.0, window - TIMELINE_CHROME - (if s.pending.is_empty() && s.error.is_empty() { 0.0 } else { 90.0 }))
     // Something more may be shown above or below the list.
     if s.timeline.room == id && s.timeline.view > 0.0 { room = std.num.min(room, s.timeline.view) }
-    let m = TimelineRows { rows: [], width }
+    let m = TimelineRows { rows: Vec.with_capacity(n), width }
     for _ in 0..n { m.rows.push(.None) }
 
     // Leave no space above the first message, or else below the last.
