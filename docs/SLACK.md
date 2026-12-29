@@ -36,6 +36,10 @@ Enabling PKCE marks the Slack app as a public client. Slack does not let you tur
 
 The token and Client ID are saved together in your login Keychain, under the service name `splack.slack-cli`. The token can read your private messages and post as you.
 
+After a successful sign-in, the app also saves the public Client ID in `~/Library/Preferences/local.splack.theme.slack-client`, so you can leave the field blank next time. It stays there after you sign out. Delete the file to forget it. To use another Client ID, choose **Change Client ID** while Splack waits for the browser.
+
+If Slack ends the session, choose **Settings → Accounts → Reconnect**. Signing in to the same account keeps your unsent drafts. Signing in to another account removes them.
+
 An ad-hoc rebuild can change the helper’s identity. If access needs approval, Splack pauses sync. Choose **Settings → Accounts → Reconnect → Review Keychain access**. Only grant ongoing access if you trust the build. Background refreshes cannot open the approval dialog.
 
 The manifest leaves token rotation off, so you stay signed in. If you turn it on, the helper refreshes the token itself, but you must sign in again after 30 days without use.

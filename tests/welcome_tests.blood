@@ -88,7 +88,7 @@ test "Google setup uses stdin for the chosen path, and Back discards a late repl
 
 test "launch and retries do not open a browser or a Keychain prompt" {
     let s = demo()
-    s.slack_config = true
+    s.slack_client = "1.2"
     start_account(mut s, Place { host: "slack", room: "C2" }, "")
     s.setup.page = .Restoring
     capture_request(mut s)
@@ -156,4 +156,174 @@ test "cancelling a second account restores the first with its draft and selectio
     receive(mut s, login, account_reply())
     assert s.host == "slack" && s.live && current(s) == "C2" && s.drafts.lookup("C2") == .Some("work in progress")
     assert s.setup.page == .Welcome && s.settings
+}
+
+priv fn setup_live(host: str) -> State {
+    let s = setup_fixture(host)
+    receive(mut s, s.serial, account_reply())
+    update(mut s, .Setup(.Continue))
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply { messages: [Post { author: "Sam", time: "09:00", text: "hello", ts: "1.1" }] })
+    move s
+}
+
+test "only an explicit cancel stops a sign-in, a restore or a Keychain request" {
+    for (page, verb) in [(SetupPage.Waiting, "login"), (SetupPage.Restoring, "list"), (SetupPage.Unlocking, "unlock")] {
+        let s = setup_fixture("slack")
+        s.work = []
+        s.slack_client = "1.2"
+        s.setup.page = page
+        s.pending = verb.clone()
+        capture_request(mut s)
+        let serial = s.serial
+        let away: Vec<Msg> = [.Close, .Channels, .Settings, .Shortcuts(true), .Shortcuts(false), .Switch, .Refresh, .Setup(.Show), .Setup(.Continue), .Setup(.Find)]
+        for msg in away {
+            s.error = ""
+            update(mut s, msg.clone())
+            capture_request(mut s)
+            assert s.setup.page == page && s.host == "slack" && !s.error.is_empty()
+            assert s.work.len() == 1 && s.work[0].serial == serial
+        }
+        update(mut s, .Setup(.Back))
+        assert s.work.is_empty() && s.setup.page == .Welcome && s.error.is_empty()
+    }
+}
+
+test "Done and Escape keep a pending sign-in on screen and Cancel ends it" {
+    let s = setup_fixture("slack")
+    s.slack_client = "1.2"
+    receive(mut s, s.serial, Reply { error: "not signed in" })
+    assert waiting(s, "login", "1.2")
+    let b = nav_bench(move s, 820.0, 520.0)
+    let settings = ui.key("window").child("root").child("settings")
+    nav_input(mut b, .Activate { id: settings.child("header").child("Done") })
+    nav_input(mut b, .Key { key: .Escape, mods: ui.Mods {} })
+    nav_input(mut b, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } })
+    assert waiting(b.s, "login", "1.2") && b.s.setup.page == .Waiting
+    nav_input(mut b, .Activate { id: settings.child("onboarding").child("Finish signing in").child("busy").child("cancel") })
+    assert b.s.work.is_empty() && b.s.setup.page == .Welcome
+}
+
+test "a Client ID is saved only after Slack accepts it and is used again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        std.sys.write_text("/prefs/shared", "111.222\n")?
+        std.sys.write_text("/prefs/bad", "not an id")?
+        assert slack_client_load("/prefs/theme", "/prefs/shared") == "111.222"
+        assert slack_client_load("/prefs/theme", "/prefs/bad").is_empty()
+        let s = setup_fixture("slack")
+        s.prefs = "/prefs/theme"
+        receive(mut s, s.serial, Reply { error: "not signed in" })
+        update(mut s, .Setup(.Client(" 12.34 ")))
+        update(mut s, .Setup(.Authorize))
+        capture_request(mut s)
+        receive(mut s, s.serial, Reply { error: "Slack did not approve the sign-in" })
+        slack_client_sync(mut s, "")
+        assert s.slack_client.is_empty() && !std.sys.Fs.exists("/prefs/theme.slack-client")?
+        update(mut s, .Setup(.Authorize))
+        capture_request(mut s)
+        // What the user types meanwhile is not what Slack accepted.
+        update(mut s, .Setup(.Client("99.99")))
+        receive(mut s, s.serial, Reply {})
+        slack_client_sync(mut s, "")
+        assert std.sys.Fs.read_text("/prefs/theme.slack-client")? == "12.34"
+        assert slack_client_load("/prefs/theme", "/prefs/shared") == "12.34"
+        receive(mut s, s.serial, account_reply())
+        update(mut s, .Setup(.Show))
+        update(mut s, .Setup(.Disconnect("slack")))
+        update(mut s, .Setup(.Confirm))
+        capture_request(mut s)
+        receive(mut s, s.serial, Reply {})
+        assert !s.live && s.slack_client == "12.34"
+        update(mut s, .Setup(.Connect("slack")))
+        capture_request(mut s)
+        receive(mut s, s.serial, Reply { error: "not signed in" })
+        assert waiting(s, "login", "12.34")
+        // A saved ID for the wrong app must stay replaceable.
+        let old = s.serial
+        update(mut s, .Setup(.SignIn))
+        assert s.work.is_empty() && s.setup.page == .Slack
+        update(mut s, .Setup(.Client("56.78")))
+        update(mut s, .Setup(.Authorize))
+        capture_request(mut s)
+        receive(mut s, old, Reply {})
+        assert waiting(s, "login", "56.78") && s.slack_client == "12.34"
+    }
+}
+
+test "only an ended session asks for a new sign-in" {
+    for reason in ["Slack conversations.list: token_expired", "account_inactive", "not_authed", "invalid_refresh_token", "UNAUTHENTICATED", "invalid_token", "invalid_grant", "not signed in"] {
+        let s = setup_live("google")
+        update(mut s, .Refresh)
+        capture_request(mut s)
+        receive(mut s, s.serial, Reply { error: reason.clone() })
+        assert s.expired && s.paused
+        update(mut s, .Sync(s.generation))
+        assert s.pending.is_empty()
+    }
+    for reason in ["Slack: timed out", "missing_scope; run `slack login`", "rate limited"] {
+        let s = setup_live("slack")
+        update(mut s, .Refresh)
+        capture_request(mut s)
+        receive(mut s, s.serial, Reply { error: reason.clone() })
+        assert !s.expired
+        let t = setup_fixture("slack")
+        t.slack_client = "1.2"
+        receive(mut t, t.serial, Reply { error: reason.clone() })
+        assert t.setup.page == .Problem && t.work.is_empty()
+        update(mut t, .Setup(.SignIn))
+        assert t.setup.page == .Slack && t.pending.is_empty()
+    }
+}
+
+test "signing in again keeps drafts for the same account only" {
+    for account in ["11112222333344445555666677778888", "", "99992222333344445555666677778888"] {
+        let s = setup_live("slack")
+        s.slack_client = "1.2"
+        s.nav_file = "/prefs/old.rooms"
+        update(mut s, .Open(1))
+        capture_request(mut s)
+        update(mut s, .Edit("unsent"))
+        receive(mut s, s.serial, Reply { error: "token_revoked" })
+        update(mut s, .Setup(.Show))
+        update(mut s, .Setup(.Connect("slack")))
+        capture_request(mut s)
+        receive(mut s, s.serial, Reply { error: "token_revoked" })
+        assert waiting(s, "login", "1.2") && s.drafts.lookup("C2") == .Some("unsent")
+        receive(mut s, s.serial, Reply {})
+        let rooms: Vec<Room> = [Room { id: "C2", name: "general" }, Room { id: "D1", name: "Sam", dm: true }]
+        receive(mut s, s.serial, Reply { account: account.clone(), rooms: move rooms })
+        if account.is_empty() {
+            assert s.setup.page == .Problem && s.drafts.lookup("C2") == .Some("unsent") && s.expired
+            continue
+        }
+        assert s.setup.page == .Ready && !s.expired && s.live && s.account == account
+        if account.starts_with("1") { assert current(s) == "C2" && s.drafts.lookup("C2") == .Some("unsent") }
+        else { assert s.drafts.len() == 0 && s.nav_file.is_empty() }
+    }
+}
+
+test "denied Keychain access still offers a new sign-in, and a late read cannot hide it" {
+    let s = setup_live("slack")
+    s.slack_client = "1.2"
+    update(mut s, .Edit("unsent"))
+    update(mut s, .Refresh)
+    capture_request(mut s)
+    let read = s.serial
+    s.locked = true
+    update(mut s, .Setup(.Show))
+    update(mut s, .Setup(.Connect("slack")))
+    update(mut s, .Setup(.Unlock))
+    capture_request(mut s)
+    receive(mut s, read, Reply { needsApproval: true })
+    assert s.setup.page == .Unlocking && waiting(s, "unlock", "")
+    receive(mut s, s.serial, Reply { needsApproval: true })
+    assert s.setup.page == .Keychain && s.locked
+    update(mut s, .Setup(.SignIn))
+    update(mut s, .Setup(.Authorize))
+    capture_request(mut s)
+    assert waiting(s, "login", "1.2")
+    receive(mut s, s.serial, Reply {})
+    receive(mut s, s.serial, account_reply())
+    assert s.setup.page == .Ready && !s.locked && s.drafts.lookup("D1") == .Some("unsent")
 }

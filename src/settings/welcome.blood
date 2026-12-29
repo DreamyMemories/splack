@@ -15,10 +15,48 @@ priv struct Setup {
 
 priv enum SetupMsg {
     Show, Back, Connect(str), Demo, Continue, Find, Help, CreateSlack
-    Client(str), Authorize, ChooseGoogle, Retry, Disconnect(str), Confirm, Unlock
+    Client(str), Authorize, ChooseGoogle, Retry, Disconnect(str), Confirm, Unlock, SignIn
 }
 
 priv fn setup_visible(s: State) -> bool { s.setup.page != .Hidden }
+
+/// Account work the user is waiting for. Only its Cancel button may stop it.
+priv fn setup_busy(s: State) -> bool {
+    match s.setup.page {
+        .Waiting | .Restoring | .Unlocking | .SigningOut => true
+        _ => false
+    }
+}
+
+/// Whether handling `msg` would leave account work behind. Those messages come from Done, the
+/// Settings tabs and shortcuts, which are easy to hit when returning from the browser.
+priv fn setup_holds(mut s: State, msg: Msg) -> bool {
+    if !setup_busy(s) { return false }
+    let leaves = match msg {
+        .Close | .Channels | .Settings | .Shortcuts(_) | .Switch | .Choose | .Open(_) | .Provider(_) | .Refresh => true
+        .Search(.Open) | .Setup(.Show) | .Setup(.Continue) | .Setup(.Find) => true
+        _ => false
+    }
+    if leaves {
+        s.error = match s.setup.page {
+            .SigningOut => "Splack is still signing out."
+            .Unlocking => "Answer the Keychain request, or choose Cancel."
+            _ => "Splack is still connecting. Choose Cancel to stop."
+        }
+    }
+    leaves
+}
+
+/// The helpers' words for a session that only a new sign-in can replace. Network and
+/// permission errors are not among them.
+priv fn signed_out(reason: str) -> bool {
+    for code in ["not signed in", "session is unreadable", "invalid_auth", "not_authed", "token_expired", "token_revoked", "account_inactive", "invalid_refresh_token", "UNAUTHENTICATED", "invalid_grant", "invalid_token"] {
+        if reason.contains(code) { return true }
+    }
+    false
+}
+
+priv fn setup_form(s: State) -> SetupPage { if s.host == "google" { .Google } else { .Slack } }
 
 priv fn setup_connected(s: State, host: str) -> bool {
     (s.live && s.host == host) || s.accounts.contains(host)
@@ -28,20 +66,22 @@ priv fn setup_connect(mut s: State, host: str) {
     if (host != "slack" && host != "google") || changing_account(s) { return }
     if writes_pending(s) { s.error = "Please wait for your changes to finish."; return }
     let previous = if s.live { s.host.clone() } else { s.setup.previous.clone() }
+    let client_id = s.setup.client_id.clone()
     if s.host != host { switch_provider(mut s, host) }
+    if s.host != host { return }
     if s.locked {
         s.pending = ""
         s.settings = true
-        s.setup = Setup { page: .Keychain, previous }
+        s.setup = Setup { page: .Keychain, previous, client_id }
         return
     }
-    if s.live {
+    if s.live && !s.expired {
         s.setup = Setup {}
         s.settings = false
         if s.pending.is_empty() && !s.history.contains(current(s)) { s.pending = "history" }
         return
     }
-    s.setup = Setup { page: .Waiting, previous }
+    s.setup = Setup { page: .Waiting, previous, client_id }
     s.settings = true
     // Look for a usable Keychain session first. A browser opens only when needed.
     s.pending = "list"
@@ -51,13 +91,14 @@ priv fn setup_connect(mut s: State, host: str) {
 priv fn setup_back(mut s: State) {
     if s.setup.page == .SigningOut { return }
     let previous = s.setup.previous.clone()
+    let client_id = s.setup.client_id.clone()
     s.work.retain { r => r.verb != "login" && r.verb != "list" && r.verb != "setup" && r.verb != "unlock" }
     s.pending = ""
     s.error = ""
     if !s.live && !previous.is_empty() && s.accounts.contains(previous) {
         switch_provider(mut s, previous)
     } else if !s.live { reset_demo(mut s) }
-    s.setup = Setup { page: .Welcome, previous: if s.live { s.host.clone() } else { "" } }
+    s.setup = Setup { page: .Welcome, previous: if s.live { s.host.clone() } else { "" }, client_id }
     s.settings = true
 }
 
@@ -103,6 +144,69 @@ priv fn setup_logged_out(mut s: State, error: str) {
     s.error = error.clone()
 }
 
+/// A new sign-in to the account that is already open keeps its drafts, chosen mentions and
+/// threads. Returns false when the list belongs to another account and must replace everything.
+priv fn setup_resume(mut s: State, mut reply: Reply) -> bool {
+    if !s.live || s.setup.page != .Waiting || s.account.is_empty() || reply.rooms.is_empty() { return false }
+    if reply.account.is_empty() && (s.drafts.len() > 0 || s.threads.drafts.len() > 0) {
+        s.setup.page = .Problem
+        s.error = "Couldn’t confirm this is the same account. Your drafts are still here."
+        return true
+    }
+    if reply.account != s.account { return false }
+    let here = current(s)
+    s.rooms = std.mem.take(mut reply.rooms)
+    s.mentions.people = std.mem.take(mut reply.people)
+    s.active = 0
+    if s.rooms.find_index(|r| r.id == here) is .Some(i) { s.active = i }
+    if current(s) != here { s.threads.selected = .None }
+    s.history = Map.new()
+    s.more = Map.new()
+    s.context = ""
+    s.found = .None
+    s.generation += 1
+    s.locked = false
+    s.expired = false
+    s.paused = false
+    s.setup.page = .Ready
+    true
+}
+
+/// Nothing of the previous account may reach the next one, including the file its
+/// conversation order is saved in.
+priv fn setup_replace(mut s: State) {
+    s.work.retain { r => changes_server(r.verb) }
+    s.nav = RoomNav {}
+    s.nav_file = ""
+    s.nav_saved = 0
+    s.more = Map.new()
+    s.search = Search {}
+    s.profile = .None
+    s.found = .None
+    s.context = ""
+    s.emoji_loaded = false
+}
+
+/// The Client ID of the last successful sign-in, or else the one a team put in `shared`.
+/// It is public, unlike the tokens, which only the helper sees.
+priv fn slack_client_load(prefs: str, shared: str) -> str needs { std.sys.Fs } {
+    for path in ["$prefs.slack-client", shared.clone()] {
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        if text is .Some(id) && slack_client_id(id) { return id.trim() }
+    }
+    ""
+}
+
+priv fn slack_client_sync(mut s: State, saved: str) needs { std.sys.Fs } {
+    if s.prefs.is_empty() || s.slack_client == saved || !slack_client_id(s.slack_client) { return }
+    std.sys.Fs.write_atomic("${s.prefs}.slack-client", s.slack_client) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the Slack Client ID." }
+}
+
+/// What a Slack sign-in uses: the ID in the field, or else the saved one.
+priv fn slack_client_choice(s: State) -> str {
+    if slack_client_id(s.setup.client_id) { s.setup.client_id.trim() } else { s.slack_client.clone() }
+}
+
 priv fn slack_client_id(text: str) -> bool {
     let halves = text.trim().split(".")
     if halves.len() != 2 { return false }
@@ -133,6 +237,14 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
             s.error = ""
         }
         .Back => setup_back(mut s)
+        .SignIn => {
+            // From a sign-in that is waiting for the browser, this goes back to its client.
+            let signing = s.setup.page == .Waiting && waiting(s, "login", "")
+            if signing { s.work.retain { r => r.verb != "login" } }
+            else if changing_account(s) || !(s.setup.page == .Problem || s.setup.page == .Keychain) { return }
+            s.setup.page = setup_form(s)
+            s.error = ""
+        }
         .Disconnect(host) => if setup_connected(s, host) && s.setup.page == .Welcome {
             s.setup.page = .Disconnect
             s.setup.leaving = move host
@@ -154,7 +266,7 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
         }
         .Authorize => {
             if changing_account(s) || !(s.setup.page == .Slack || s.setup.page == .Google) { return }
-            if s.host == "slack" && !slack_client_id(s.setup.client_id) && (!s.slack_config || !s.setup.client_id.is_empty()) {
+            if s.host == "slack" && !slack_client_id(s.setup.client_id) && (s.slack_client.is_empty() || !s.setup.client_id.is_empty()) {
                 s.error = "Enter the numeric Client ID from Basic Information."
                 return
             }
@@ -181,20 +293,20 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
 /// after a failed room list must never re-install the app or discard a session.
 priv fn setup_failure(mut s: State, verb: str, reason: str) {
     if !setup_visible(s) { return }
-    let signed_out = reason.contains("not signed in") || reason.contains("invalid_auth") || reason.contains("token_revoked") || reason.contains("invalid_grant")
-    if verb == "list" && !signed_out {
+    let ended = signed_out(reason)
+    if verb == "list" && !ended {
         s.setup.page = .Problem
         return
     }
-    if verb == "login" || (verb == "list" && signed_out) {
-        let saved = if s.host == "google" { s.google_config } else { s.slack_config }
+    if verb == "login" || verb == "list" {
+        let saved = if s.host == "google" { s.google_config } else { !slack_client_choice(s).is_empty() }
         if verb == "list" && saved && !s.setup.signed_in && s.setup.page == .Waiting {
             s.pending = "login"
             s.error = ""
             return
         }
-        s.setup.page = if s.host == "google" { .Google } else { .Slack }
-        if signed_out { s.error = "" }
+        s.setup.page = setup_form(s)
+        if verb == "list" { s.error = "" }
         if reason.contains("cancelled") || reason.contains("access_denied") { s.error = "Sign-in cancelled. You can try again whenever you’re ready." }
     }
 }
@@ -231,19 +343,21 @@ priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, host: str) {
     let name = provider_name(host)
     let connected = setup_connected(s, host)
     let locked = if s.host == host { s.locked } else if s.accounts.get_view(host) is .Some(saved) { saved.locked } else { false }
+    let expired = if s.host == host { s.expired } else if s.accounts.get_view(host) is .Some(saved) { saved.expired } else { false }
+    let stopped = locked || expired
     let color = if host == "slack" { if thread_dark(p) { 0xd0b7fb } else { 0x78479d } } else { if thread_dark(p) { 0x89dfc2 } else { 0x1a745b } }
     let bg = v.style(ui.Style { hover_bg: .Some(ink(p.selected).with_alpha(0.3)), radius: 11.0, pad: ui.Insets.xy(16.0, 0.0) })
     let icon = v.style(ui.Style { bg: .Some(ink(color).with_alpha(0.13)), radius: 11.0 })
     v.row(host, ui.Box { style: bg, align: .Center, h: .Fixed(74.0), gap: 14.0 }) { mut v =>
         v.on_click(.Setup(.Connect(host.clone())))
-        v.describe_label(if locked { "Reconnect $name" } else if connected { "Open $name" } else { "Connect $name" })
+        v.describe_label(if stopped { "Reconnect $name" } else if connected { "Open $name" } else { "Connect $name" })
         v.col("icon", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: icon }) { mut v =>
             v.icon("service", if host == "slack" { "number" } else { "bubble.left.and.bubble.right.fill" }, ui.Size { w: 21.0, h: 21.0 }, ui.IconSpec { tint: .Color(ink(color)) })
         }
         v.col("details", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
             v.text_box("name", name, .Hug, .Hug, type_style(mut v, 15.0, p.text, true))
-            let line = if locked { "Sync paused" } else if connected { "Connected" } else if host == "slack" { "Channels and direct messages" } else { "Spaces and group chats" }
-            v.text_box("summary", line, .Hug, .Hug, type_style(mut v, 13.0, if connected && !locked { p.green } else { p.muted }, false))
+            let line = if locked { "Sync paused" } else if expired { "Sign-in expired" } else if connected { "Connected" } else if host == "slack" { "Channels and direct messages" } else { "Spaces and group chats" }
+            v.text_box("summary", line, .Hug, .Hug, type_style(mut v, 13.0, if connected && !stopped { p.green } else { p.muted }, false))
         }
         v.space()
         if connected {
@@ -256,7 +370,7 @@ priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, host: str) {
         }
         let right = v.style(ui.Style { bg: .Some(ink(p.accent).with_alpha(0.08)), radius: 8.0, pad: ui.Insets.xy(13.0, 7.0) })
         v.row("go", ui.Box { style: right, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
-            v.text("label", if locked { "Reconnect" } else if connected { "Open" } else { "Connect" }, type_style(mut v, 13.0, p.link, true))
+            v.text("label", if stopped { "Reconnect" } else if connected { "Open" } else { "Connect" }, type_style(mut v, 13.0, p.link, true))
         }
     }
 }
@@ -277,9 +391,9 @@ priv fn setup_slack(s: State, mut v: ui.View<Msg>, p: Palette) {
     let field = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 10.0, border: .Some(ink(p.border)), border_w: 1.0, pad: ui.Insets.xy(12.0, 9.0), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)) })
     v.col("client", ui.Box { gap: 9.0 }) { mut v =>
         v.text("label", "Client ID", type_style(mut v, 12.0, p.muted, true))
-        v.field("id", if s.slack_config { "Use saved client" } else { "1234567890.1234567890" }, s.setup.client_id, ui.FieldSpec { h: .Fixed(42.0), style: field }, |move text| .Setup(.Client(move text)))
+        v.field("id", if !s.slack_client.is_empty() { "Use saved Client ID" } else { "1234567890.1234567890" }, s.setup.client_id, ui.FieldSpec { h: .Fixed(42.0), style: field }, |move text| .Setup(.Client(move text)))
         v.on_key(.Enter, ui.Mods {}, .Setup(.Authorize))
-        v.text("hint", "Find it under Basic Information → App Credentials.", label)
+        v.text("hint", if s.slack_client.is_empty() { "Find it under Basic Information → App Credentials." } else { "Saved: ${s.slack_client}" }, label)
     }
     v.row("options", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
         setup_button(mut v, p, "create", "Create Slack app", false, .CreateSlack)
@@ -327,11 +441,12 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
     }
     let detail = match page {
         .Welcome => if s.live { "Switch accounts or connect another one." } else { "Bring Slack and Google Chat together on your Mac." }
+        .Slack | .Google if s.expired => "Your sign-in expired. Use the same account to keep your drafts."
         .Slack => "Use your team’s Splack client or create a Slack app."
         .Google => "Use a Google Workspace account with Chat enabled."
         .Restoring => "Restoring your last conversation…"
         .Waiting => if signing { "Approve Splack in your browser, then come back here." } else { "Checking your saved sign-in…" }
-        .Problem => "Try again or choose another account."
+        .Problem => "Try again, or sign in again if that doesn’t help."
         .Keychain => "macOS needs permission to use your saved sign-in."
         .Unlocking => "Review the request from the ${s.host} helper on your Mac."
         .Disconnect => "Unsent drafts for this account will be removed."
@@ -343,7 +458,8 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
     let next = v.style(ui.Style { fade_enter: true, enter_dy: 6.0 })
     v.col("onboarding", ui.Box { style: bg, h: .Fill, align: .Center }) { mut v =>
         v.row("toolbar", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
-            if page != .Welcome && page != .Ready && page != .SigningOut {
+            if setup_busy(s) { v.key(.Escape, ui.Mods {}, .Close) }
+            else if page != .Welcome && page != .Ready {
                 icon_button(mut v, p, "chevron.left", "Back to accounts", .Setup(.Back))
                 v.key(.Escape, ui.Mods {}, .Setup(.Back))
             } else if s.live { v.key(.Escape, ui.Mods {}, .Setup(.Continue)) }
@@ -374,11 +490,15 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
                     }
                     v.text_box("shortcut", "Press ⌘K to jump straight to a conversation.", .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
                 }
-                .Problem => setup_button(mut v, p, "retry", "Try again", true, .Retry)
+                .Problem => v.row("problem", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+                    setup_button(mut v, p, "signin", "Sign in again", false, .SignIn)
+                    setup_button(mut v, p, "retry", "Try again", true, .Retry)
+                }
                 .Keychain => {
                     v.text_box("why", "After an update, macOS may ask again. Choose Always Allow only if you trust this build of Splack.", .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.text)) }))
                     v.row("keychain", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
                         setup_button(mut v, p, "cancel", "Not now", false, .Back)
+                        setup_button(mut v, p, "signin", "Sign in again", false, .SignIn)
                         setup_button(mut v, p, "unlock", "Review Keychain access", true, .Unlock)
                     }
                 }
@@ -391,7 +511,10 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
                         setup_button(mut v, p, "disconnect", "Sign out", true, .Confirm)
                     }
                 }
-                .Waiting | .Restoring | .Unlocking => setup_button(mut v, p, "cancel", "Cancel", false, .Back)
+                .Waiting | .Restoring | .Unlocking => v.row("busy", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+                    if waiting(s, "login", "") { setup_button(mut v, p, "signin", if s.host == "google" { "Change JSON file" } else { "Change Client ID" }, false, .SignIn) }
+                    setup_button(mut v, p, "cancel", "Cancel", false, .Back)
+                }
                 .Hidden | .SigningOut => {}
             }
             if !s.error.is_empty() {

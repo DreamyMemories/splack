@@ -53,7 +53,7 @@ priv struct State {
     destination: str = ""
     prefill: str = ""
     setup: Setup = Setup {}
-    slack_config: bool = false
+    slack_client: str = ""
     google_config: bool = false
     mark: ui.ImageId = ui.ImageId.none()
     url: str = ""
@@ -84,6 +84,8 @@ priv struct State {
     accounts: Map<str, Account> = Map.new()
     live: bool = false
     locked: bool = false
+    /// The provider ended this session. Only a new sign-in brings it back.
+    expired: bool = false
     theme: u64 = 0
     fonts: Fonts = Fonts {}
     prefs: str = ""
@@ -157,10 +159,12 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.threads.target = ""
         s.threads.target_room = ""
         s.threads.submitted = ""
-        if setup_visible(s) || !s.live {
+        // A background read must not replace the page of a sign-in that is still running.
+        let asked = verb == "list" || verb == "login" || verb == "unlock" || verb == "logout"
+        if asked && (setup_visible(s) || !s.live) {
             s.setup.page = .Keychain
             s.settings = true
-            s.error = if verb == "unlock" { "Access wasn’t granted. Your saved sign-in is unchanged." } else { "" }
+            s.error = if verb == "list" { "" } else { "Access wasn’t granted. Your saved sign-in is unchanged." }
         }
         return
     }
@@ -168,8 +172,8 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.pending = ""
         if !reply.error.is_empty() {
             s.error = reply.error.clone()
-            if reply.error.contains("not signed in") {
-                s.setup.page = if s.host == "google" { .Google } else { .Slack }
+            if signed_out(reply.error) {
+                s.setup.page = setup_form(s)
                 s.error = ""
             } else { s.setup.page = .Keychain }
             return
@@ -241,10 +245,18 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.setup.signed_in = true
         s.setup.google_file = ""
         s.setup.client_id = ""
+        // Reads that began with the old session say nothing about the new one.
+        s.work.retain { r => changes_server(r.verb) }
+        for i in 0..s.threads.items.len() { s.threads.items[i].asked = false }
+        s.search.submitted = ""
         s.pending = "list"
+    } else if verb == "list" && setup_resume(mut s, mut reply) {
+        // The same account is open again with its drafts.
     } else if verb == "list" {
+        if s.live && reply.account != s.account { setup_replace(mut s) }
         s.live = !reply.rooms.is_empty()
         s.locked = false
+        s.expired = false
         s.account = move reply.account
         s.history = Map.new()
         s.drafts = Map.new()
@@ -354,6 +366,7 @@ priv fn open_room(mut s: State, i: u64) {
 }
 
 priv fn update(mut s: State, move msg: Msg) {
+    if setup_holds(mut s, msg) { return }
     let id = current(s)
     let switching = s.switching
     let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_))
@@ -391,7 +404,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Setup(action) => setup_update(mut s, move action)
         .Link(url) => if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { s.url = move url }
         .Sync(generation) => if s.generation == generation {
-            if s.live && !s.locked && !setup_visible(s) && !s.settings && !s.switching && !s.paused && s.pending.is_empty() && !id.is_empty() && s.context.is_empty() && !waiting(s, "history", id) && !waiting(s, "earlier", id) {
+            if s.live && !s.locked && !s.expired && !setup_visible(s) && !s.settings && !s.switching && !s.paused && s.pending.is_empty() && !id.is_empty() && s.context.is_empty() && !waiting(s, "history", id) && !waiting(s, "earlier", id) {
                 s.pending = "history"
                 s.background_sync = true
             }
@@ -1043,9 +1056,9 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
                 }
             }
             conversation(s, mut v, id, p)
-            if s.locked {
+            if s.locked || s.expired {
                 v.row("paused", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                    v.text("note", "Sync paused. Keychain access is needed.", hint)
+                    v.text("note", if s.locked { "Sync paused. Keychain access is needed." } else { "Your sign-in expired. Reconnect in Settings → Accounts." }, hint)
                     v.space()
                     control(mut v, p, "Settings", false, .Setup(.Show))
                 }
@@ -1087,7 +1100,7 @@ pub fn main() -> u8 {
         if std.sys.Env.var("HOME") is .Some(home) {
             state.prefs = std.path.join(home, "Library/Preferences/local.splack.theme")
             let local = std.path.join(home, "Library/Application Support/Splack")
-            state.slack_config = std.sys.Fs.exists("$local/slack-client-id") ?? false
+            state.slack_client = slack_client_load(state.prefs, "$local/slack-client-id")
             state.google_config = std.sys.Fs.exists("$local/google.json") ?? false
             let stored: Option<str> = try std.sys.Fs.read_text("${state.prefs}.layout")
             if stored is .Some(json) {
@@ -1103,6 +1116,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.contains("--headless-render") || args.contains("--demo") {
             state.prefs = ""
+            state.slack_client = ""
             state.layout = Layout { expanded: args.contains("--expanded") }
             state.theme = 0
             if args.contains("--thread") { thread_update(mut state, .Open(0)) }
@@ -1118,7 +1132,7 @@ pub fn main() -> u8 {
             if args.contains("--vim") { state.layout.vim = true }
             if args.contains("--emoji") { emoji_show(mut state, "") }
             if args.contains("--welcome") { state.setup.page = .Welcome }
-            if args.contains("--setup-slack") { state.setup.page = .Slack; state.host = "slack"; state.slack_config = false }
+            if args.contains("--setup-slack") { state.setup.page = .Slack; state.host = "slack" }
             if args.contains("--setup-google") { state.setup.page = .Google; state.host = "google"; state.google_config = false }
             if args.contains("--locked") { state.setup.page = .Keychain; state.host = "slack"; state.locked = true }
         } else if args.len() >= 1 && args[0] == "--compose" {
