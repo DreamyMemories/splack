@@ -138,12 +138,13 @@ private struct PresenceReply: Decodable { var presence: String? }
 // MARK: - Entry point
 
 /// Runs a verb from this file. Returns nil for any other verb, so the caller can try its own.
-func slackFeature(_ arguments: [String]) async throws -> Output? {
+func slackFeature(_ command: AccountCommand) async throws -> Output? {
+    let arguments = command.arguments
     guard let verb = arguments.first else { return nil }
     switch (verb, arguments.count) {
     case ("search", 1):
         let query = try readQuery()
-        let access = try await currentAccess()
+        let access = try await command.access()
         return try await search(query, client: Client(token: access.token), cache: Cache(key: access.cacheKey))
     case ("upload", 2), ("upload", 3):
         guard isSlackID(arguments[1], kinds: "CDG") else {
@@ -153,21 +154,21 @@ func slackFeature(_ arguments: [String]) async throws -> Output? {
         if let thread, !isTimestamp(thread) {
             throw SlackError.usage("THREAD must be a `thread` value from `slack history`")
         }
-        return try await upload(room: arguments[1], thread: thread, access: try await currentAccess())
+        return try await upload(room: arguments[1], thread: thread, access: try await command.access())
     case ("download", 2):
         guard isSlackID(arguments[1], kinds: "F") else {
             throw SlackError.usage("FILE_ID must be a file ID from `slack history`")
         }
-        return try await download(arguments[1], access: try await currentAccess())
+        return try await download(arguments[1], access: try await command.access())
     case ("art", 1):
         let request = try readArtRequest()
-        let access = try await currentAccess()
+        let access = try await command.access()
         return await art(request, access: access)
     case ("profile", 2):
         guard isSlackID(arguments[1], kinds: "UW") else {
             throw SlackError.usage("USER_ID must be a user ID from `slack history`")
         }
-        return try await profile(arguments[1], client: Client(token: try await currentAccess().token))
+        return try await profile(arguments[1], client: Client(token: try await command.access().token))
     case ("search", _), ("upload", _), ("download", _), ("art", _), ("profile", _):
         throw SlackError.usage(
             "usage: slack search | upload ROOM [THREAD] | download FILE_ID | art | profile USER_ID")

@@ -83,6 +83,7 @@ struct Output: Encodable, Sendable {
     var messages: [Message] = []
     var account: String?
     var needsApproval: Bool?
+    var accountChanged: Bool?
 }
 
 // MARK: - Errors
@@ -832,11 +833,14 @@ func fanOut<Item: Sendable, Value: Sendable>(
     return (values, failure)
 }
 
+func accountKey(_ me: String) -> String? {
+    guard me.hasPrefix("users/"), !me.dropFirst(6).isEmpty,
+          me.dropFirst(6).allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+    return SHA256.hash(data: Data(me.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+}
+
 func list(me: String, unread: Bool = true, client: Client, cache: inout Cache) async -> Output {
-    var output = Output()
-    if me.hasPrefix("users/"), !me.dropFirst(6).isEmpty, me.dropFirst(6).allSatisfy({ $0.isASCII && $0.isNumber }) {
-        output.account = SHA256.hash(data: Data(me.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
-    }
+    var output = Output(account: accountKey(me))
     var spaces: [Space] = []
     var token = ""
     do {
@@ -1942,8 +1946,20 @@ enum Command {
     }
 }
 
-func run(_ arguments: [String]) async -> Output {
+extension AccountCommand {
+    func session() async throws -> Session {
+        let session = try await currentSession()
+        try check(accountKey(session.me))
+        return session
+    }
+
+    func signedIn() async throws -> Client { Client(token: try await session().accessToken) }
+}
+
+func run(_ input: [String]) async -> Output {
     do {
+        let request = try AccountCommand(input)
+        let arguments = request.arguments
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
         if arguments == ["unlock"] {
@@ -1974,17 +1990,17 @@ func run(_ arguments: [String]) async -> Output {
             try await logout()
             return Output()
         case .upload(let room, let thread):
-            _ = try await signedIn()  // before asking for a file
-            return try await upload(try await chooseUpload(), room: room, thread: thread, client: signedIn)
+            _ = try await request.signedIn()  // before asking for a file
+            return try await upload(try await chooseUpload(), room: room, thread: thread, client: request.signedIn)
         case .download(let id):
-            return try await download(id, client: signedIn, choose: chooseDestination)
+            return try await download(id, client: request.signedIn, choose: chooseDestination)
         case .send, .reply, .edit:
             text = try readMessage()
         default:
             break
         }
 
-        let session = try await currentSession()
+        let session = try await request.session()
         let before = Cache.load(account: session.me)
         var cache = before
         defer {
@@ -1996,14 +2012,14 @@ func run(_ arguments: [String]) async -> Output {
         return try await perform(
             command, text: text, me: session.me, unread: session.readState,
             client: Client(token: session.accessToken), cache: &cache)
+    } catch is AccountCommand.Changed {
+        return Output(error: AccountCommand.Changed.message, accountChanged: true)
     } catch is KeychainPolicy.ApprovalRequired {
         return Output(error: "Google Chat needs Keychain access. Open Settings → Accounts to reconnect.", needsApproval: true)
     } catch {
         return Output(error: describe(error))
     }
 }
-
-func signedIn() async throws -> Client { Client(token: try await currentSession().accessToken) }
 
 /// Every command that uses the cache.
 func perform(

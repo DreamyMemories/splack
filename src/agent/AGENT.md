@@ -76,7 +76,7 @@ The window shows the provider, the room's current name and ID, the thread it rep
 - you have reached the end of the text, and
 - the window has been ready for a second, so a stray click can't approve.
 
-Return does nothing by default. Escape, **Don't send** or closing the window declines. After you click **Send**, the account and room are looked up again. If either changed, nothing is sent.
+Return does nothing by default. Escape, **Don't send** or closing the window declines. After you click **Send**, the account and room are looked up again. The provider helper also checks the account key against the session it will use. A changed or unconfirmed account stops the send.
 
 These are refused rather than sent:
 
@@ -101,7 +101,6 @@ Events carry IDs and flags, never names or text. Older messages aren't reported 
 - **Reading isn't reviewed.** What the agent reads goes to its model provider, and a message can try to steer it. Allow only rooms you would trust it with.
 - **The review protects against the agent's tools, not your whole Mac.** A program that can run commands as you, or control your screen, can use the helpers or click **Send** itself.
 - **The window can't name the account.** The helpers report only an anonymous key for it. If you use several accounts, check in Splack first.
-- **A small gap remains** between the last check and the send. The helpers can't yet be told which account to use, so a switch in that moment isn't caught.
 - **Time:** a review closes after 7 minutes. If the client cancels or quits during a send, the message may still arrive.
 
 ## `splack-review` contract

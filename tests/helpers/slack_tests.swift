@@ -372,6 +372,26 @@ Stub.answer(workspace)
 output = await slack("history", "C1")
 check(output.account == nil, "only list has an account key")
 
+// A queued change must use the same sign-in that supplied the room list.
+Stub.answer { _ in ok() }
+output = await slack("--account=" + expectedKey, "send", "C1", "--mentions=", text: "verified")
+check(output.error.isEmpty && Stub.methods == ["chat.postMessage"], "matching cached identity sends once")
+Stub.answer { _ in ok() }
+let otherKey = String(repeating: "0", count: 32)
+output = await slack("--account=" + otherKey, "reply", "C1", ts, text: "wrong account")
+check(output.accountChanged == true && !output.error.isEmpty && Stub.calls.isEmpty, "a switched session cannot reply")
+output = await slack("--account=" + otherKey, "history", "C1")
+check(output.accountChanged == true && Stub.calls.isEmpty, "a switched session cannot supply history")
+for bad in ["", "a", String(repeating: "g", count: 32), expectedKey + "x"] {
+    output = await slack("--account=" + bad, "send", "C1", text: "malformed")
+    check(output.accountChanged == true && Stub.calls.isEmpty, "malformed account key")
+}
+setenv("SLACK_TOKEN", "xoxp-unidentified", 1)
+Stub.answer { _ in refused("invalid_auth") }
+output = await slack("--account=" + expectedKey, "send", "C1", text: "unknown")
+check(output.accountChanged == true && Stub.methods == ["auth.test"], "missing identity stops before a write")
+setenv("SLACK_TOKEN", "xoxp-test", 1)
+
 // Older messages and context. The stub pages like Slack: newest first, and partial pages carry a cursor.
 let base = 1_712_345_000
 func stamp(_ index: Int) -> String { "\(base + index * 60).000100" }

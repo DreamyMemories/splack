@@ -110,6 +110,20 @@ Stub.answer { call in
 }
 var result = await list(me: me, unread: false, client: api, cache: &cache)
 check(result.account?.count == 32 && result.account?.allSatisfy(\.isHexDigit) == true, "stable account preference key")
+if let key = result.account {
+    let request = try AccountCommand(["--account=" + key, "send", "spaces/A", "--mentions="])
+    check(request.arguments == ["send", "spaces/A", "--mentions="], "account binding keeps the mention policy")
+    try request.check(accountKey(me))
+    for other in ["users/2", "users/", "", "users/me"] {
+        do {
+            try request.check(accountKey(other))
+            check(false, "a changed or unconfirmed Google identity cannot send")
+        } catch is AccountCommand.Changed {}
+    }
+    for command in ["unlock", "login", "logout", "list", "setup"] {
+        check((try? AccountCommand(["--account=" + key, command])) == nil, "account flag excluded on \(command)")
+    }
+}
 check(result.error.isEmpty, "list error: \(result.error)")
 check(result.rooms.map(\.name) == ["alpha", "zoo", "Bea", "Bea, Cy, +1", "Direct message", "Lunch"], "names \(result.rooms.map(\.name))")
 check(result.rooms.map(\.dm) == [false, false, true, true, true, true], "spaces are not dm, group chats are")

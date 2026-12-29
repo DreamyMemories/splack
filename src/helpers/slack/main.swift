@@ -84,6 +84,7 @@ struct Output: Encodable, Sendable {
     var people: [Person]?  // only from `list`, and only when there are any
     var account: String?  // only from `list`: a key for preferences that belong to one account
     var needsApproval: Bool?
+    var accountChanged: Bool?
     var profile: Profile?
     var art: [Art]?
     var hasMore: Bool?  // only from `history`: whether there are older messages, when known
@@ -2133,15 +2134,30 @@ enum Command {
     }
 }
 
-func run(_ arguments: [String]) async -> Output {
+extension AccountCommand {
+    func access() async throws -> Access {
+        let access = try await currentAccess()
+        if account != nil {
+            let cached = Cache(key: access.cacheKey).people.identity
+            let identity = await identify(client: Client(token: access.token), cached: cached)
+            guard case .success(let me) = identity else { throw Changed() }
+            try check(accountKey(me))
+        }
+        return access
+    }
+}
+
+func run(_ input: [String]) async -> Output {
     do {
+        let request = try AccountCommand(input)
+        let arguments = request.arguments
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
         if arguments == ["unlock"] {
             guard try Keychain.load() != nil else { throw SlackError.usage("not signed in; run `slack login`") }
             return Output()
         }
-        if let result = try await slackFeature(arguments) { return result }
+        if let result = try await slackFeature(request) { return result }
         let command = try Command(arguments)
         switch command {
         case .setup:
@@ -2154,8 +2170,10 @@ func run(_ arguments: [String]) async -> Output {
             try await logout()
             return Output()
         default:
-            return try await runSignedIn(command)
+            return try await runSignedIn(command, request: request)
         }
+    } catch is AccountCommand.Changed {
+        return Output(error: AccountCommand.Changed.message, accountChanged: true)
     } catch is KeychainPolicy.ApprovalRequired {
         return Output(error: "Slack needs Keychain access. Open Settings → Accounts to reconnect.", needsApproval: true)
     } catch {
@@ -2163,7 +2181,7 @@ func run(_ arguments: [String]) async -> Output {
     }
 }
 
-func runSignedIn(_ command: Command) async throws -> Output {
+func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Output {
     // Reject bad input before touching the Keychain or the network.
     var text = ""
     switch command {
@@ -2171,7 +2189,7 @@ func runSignedIn(_ command: Command) async throws -> Output {
     case .edit: text = try readMessage(limit: Limit.editCharacters)
     default: break
     }
-    let access = try await currentAccess()
+    let access = try await request.access()
     let client = Client(token: access.token)
     var cache: Cache { Cache(key: access.cacheKey) }
 

@@ -12,15 +12,18 @@ import json, sys, time
 from pathlib import Path
 home = Path(sys.argv[0]).resolve().parent
 name, args, text = Path(sys.argv[0]).name, sys.argv[1:], sys.stdin.read()
+account = args.pop(0) if args and args[0].startswith("--account=") else None
 plan = json.loads((home / "plan.json").read_text())
 log = home / "log"
 lists = log.read_text().count('"list"') if log.exists() else 0
-with open(log, "a") as f: f.write(json.dumps([name, args, text]) + "\n")
+with open(log, "a") as f: f.write(json.dumps([name, args, text, account]) + "\n")
 reply = {"error": ""}
 if args[0] == "list":
-    reply.update({"account": "aaaa", "rooms": [{"id": "C123", "name": "support", "dm": False}, {"id": "spaces/A", "name": "Team", "dm": False}]})
+    reply.update({"account": "a" * 32, "rooms": [{"id": "C123", "name": "support", "dm": False}, {"id": "spaces/A", "name": "Team", "dm": False}]})
     reply.update(plan.get("list", {}))
     if lists: time.sleep(plan.get("slow_check", 0)); reply.update(plan.get("second", {}))
+elif account != "--account=" + "a" * 32 or (plan.get("switch_at_send") and args[0] in ("reply", "send")):
+    reply.update({"error": "account changed", "accountChanged": True})
 elif args[0] == "replies":
     reply["messages"] = plan.get("messages", [])
 else:
@@ -63,7 +66,9 @@ def run(home, real):
         if want == "refused": assert isinstance(r, str) and reason in r, r
         else: assert r["status"] == want and r["sent"] is (want == "sent") and reason in r["message"], r
         assert len(calls) == sends, calls
-        if sends: assert calls == [[provider, ["reply", room, thread] if thread else ["send", room], text]], calls
+        if sends:
+            command = ["reply", room, thread] if thread else ["send", room]
+            assert calls == [[provider, command + ["--mentions="], text, "--account=" + "a" * 32]], calls
         return log()
 
     calls = attempt("approved: checked, checked again, then sent exactly once", "sent", sends=1, text='Hi $(id) "é" 👩‍💻\n<@U1> --x ')
@@ -81,6 +86,7 @@ def run(home, real):
         attempt(f"Google would rewrite {text!r}", "refused", provider="google", text=text, reason="nothing was sent")
         assert not log(), "no helper should start"
     attempt("another account at the last check", "not_sent", second={"account": "bbbb"}, reason="changed")
+    attempt("account changes inside the helper after the last check", "not_sent", switch_at_send=True, sends=1, reason="changed")
     attempt("a renamed room at the last check", "not_sent", second={"rooms": [{"id": "C123", "name": "general", "dm": False}]}, reason="changed")
     attempt("signed out at the last check", "not_sent", second={"error": "not signed in", "rooms": []})
     attempt("an unknown room", "not_sent", list={"rooms": []}, reason="couldn't find")
