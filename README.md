@@ -36,7 +36,7 @@ sh build.sh
 open Splack.app
 ```
 
-See [AGENTS.md](AGENTS.md) for development and tests. Each push to `main` produces a [test build](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml) you can download for 14 days with a GitHub account.
+Run `blood test` for quick checks and `sh scripts/test-helpers.sh` for the offline Slack and Google fixtures. We run [GitHub Actions](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml) manually when preparing a release. See [AGENTS.md](AGENTS.md) for packaging instructions.
 
 ## Credits
 
