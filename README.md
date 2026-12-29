@@ -2,12 +2,9 @@
 
 Slack and Google Chat in one native Mac app. Because replying “cheers” shouldn’t require a RAM upgrade.
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="media/splack.png">
-  <img alt="Splack demo: jumping to a chat, reading a thread, picking emoji and switching themes" src="media/intro.webp" width="960">
-</picture>
+https://github.com/user-attachments/assets/5b4b7e44-460b-469a-a4b9-6eb2d0415ece
 
-[Watch the 16-second intro in 1080p](https://raw.githubusercontent.com/DreamyMemories/splack/main/media/splack.mp4) · [View a still screenshot](media/splack.png)
+[Download the 16-second intro (1080p)](https://raw.githubusercontent.com/DreamyMemories/splack/main/media/splack.mp4) · [Looping preview](media/intro.webp) · [Still screenshot](media/splack.png)
 
 [Blood](https://github.com/anomalyco/blood) draws the window, lays out the messages and handles the keyboard. It compiles to native code, so there’s no copy of Chromium coming along for the biscuits.
 
