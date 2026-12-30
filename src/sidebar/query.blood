@@ -22,6 +22,8 @@ priv struct QueryNames {
     names: Vec<str> = []
     /// Where the conversations of the other accounts start in `places`.
     away: u64 = 0
+    /// The slots that were read, and the account each one had. The open one has an empty slot.
+    owners: Vec<(str, str)> = []
 }
 
 /// A parsed query. Repeated from: or in: filters widen the search. The others narrow it.
@@ -167,16 +169,23 @@ priv fn query_person(mut out: QueryNames, mut seen: Set<str>, name: str) {
     if seen.insert(std.text.lower(name)) { out.people.push(name.clone()) }
 }
 
-priv fn query_people(mut out: QueryNames, mut seen: Set<str>, people: Vec<Person>, rooms: Vec<Room>, history: Map<str, Vec<Post>>, threads: Vec<Thread>) {
+/// The directory, then whoever wrote in a conversation that is still listed.
+priv fn query_people(mut out: QueryNames, mut seen: Set<str>, s: State, source: u64, people: Vec<Person>) {
+    let rooms = search_roster(s, source)
+    let history = search_history(s, source)
+    let places = search_places(s, source)
     for person in people { query_person(mut out, mut seen, person.name) }
-    for room in rooms { if room.dm && !room.group { query_person(mut out, mut seen, room.name) } }
+    for room in rooms { if room.dm && !room.group && !room.gone { query_person(mut out, mut seen, room.name) } }
     // Neighbors often share an author. Skip the lookup when they do.
     let last = ""
-    for posts in history.values_view() {
+    for id in history.keys_view() {
+        if (places.lookup(id) ?? rooms.len()) == rooms.len() { continue }
+        let .Some(posts) = history.get_view(id) else { continue }
         for post in posts { if post.author != last { last = post.author.clone(); query_person(mut out, mut seen, post.author) } }
     }
-    for t in threads {
-        if t.root.author != last { last = t.root.author.clone(); query_person(mut out, mut seen, t.root.author) }
+    for t in search_threads(s, source) {
+        if (places.lookup(t.room) ?? rooms.len()) == rooms.len() { continue }
+        if !thread_unknown(t) && t.root.author != last { last = t.root.author.clone(); query_person(mut out, mut seen, t.root.author) }
         for post in t.replies { if post.author != last { last = post.author.clone(); query_person(mut out, mut seen, post.author) } }
     }
 }
@@ -187,7 +196,8 @@ priv fn query_names(s: State, away: bool) -> QueryNames {
     let out = QueryNames { ready: true }
     let seen: Set<str> = Set.new()
     if !s.locked && !s.expired {
-        query_people(mut out, mut seen, s.mentions.people, s.rooms, s.history, s.threads.items)
+        out.owners.push(("", s.account.clone()))
+        query_people(mut out, mut seen, s, 0, s.mentions.people)
         for i in 0..s.rooms.len() {
             let room = s.rooms[i]
             if room.gone { continue }
@@ -197,10 +207,12 @@ priv fn query_names(s: State, away: bool) -> QueryNames {
     }
     out.away = out.places.len()
     if !away || !s.live { return move out }
-    for slot in s.accounts.keys_view() {
+    for source in search_sources(s, true) {
+        if source == 0 { continue }
+        let slot = search_slot(s, source)
         let .Some(a) = s.accounts.get_view(slot) else { continue }
-        if a.locked || a.expired { continue }
-        query_people(mut out, mut seen, a.mentions.people, a.rooms, a.history, a.threads.items)
+        out.owners.push((slot.clone(), a.account.clone()))
+        query_people(mut out, mut seen, s, source, a.mentions.people)
         for i in 0..a.rooms.len() {
             let room = a.rooms[i]
             if room.gone { continue }
@@ -211,15 +223,24 @@ priv fn query_names(s: State, away: bool) -> QueryNames {
     move out
 }
 
-/// Whether every place can still be opened. One pass, without searching any list.
+/// Whether every account and place can still be opened. One pass, without searching any list.
 priv fn query_current(s: State, names: QueryNames) -> bool {
+    // An account can have given names of people without having any place.
+    for (slot, account) in names.owners {
+        if slot.is_empty() {
+            if s.locked || s.expired || s.account != account { return false }
+            continue
+        }
+        let .Some(a) = s.accounts.get_view(slot) else { return false }
+        if a.locked || a.expired || a.account != account { return false }
+    }
     for place in names.places {
         if place.slot.is_empty() {
-            if s.locked || s.expired || !query_listed(s.rooms, place) { return false }
+            if !query_listed(s.rooms, place) { return false }
             continue
         }
         let .Some(a) = s.accounts.get_view(place.slot) else { return false }
-        if a.locked || a.expired || a.account != place.account || !query_listed(a.rooms, place) { return false }
+        if !query_listed(a.rooms, place) { return false }
     }
     true
 }

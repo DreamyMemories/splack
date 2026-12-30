@@ -1,0 +1,139 @@
+namespace splack
+
+/// A thread of the Google room `spaces/G` whose first message was never loaded. The stand-in has the
+/// author of a reply, as the inbox and sync make it.
+priv fn ps_thread(name: str, who: str, replies: Vec<Post>) -> Thread {
+    let id = "$GU/threads/$name"
+    let root = Post { author: who.clone(), time: "14:33", date: "2026-12-30", ..thread_stand_in("google", id) }
+    Thread { id, room: GU, count: 1, fresh: true, replies: replies.clone(), root: move root }
+}
+
+/// Google in front or parked behind Slack, with a thread that has replies and one that has none.
+priv fn ps_state(away: bool) -> State {
+    let s = queue_live()
+    s.today = "2026-12-30"
+    s.threads = Threads { seeded: true }
+    let other = people_account("google-one", [gu_room()])
+    other.rooms[0].unread = true
+    let newest = gu_post("T.S", "T", "15:00:00", true)
+    newest.author = "Bo"
+    other.threads.items = [ps_thread("T", "Standin", [gu_post("T.R", "T", "14:33:00", true), newest]), ps_thread("E", "Standin", [])]
+    s.accounts.insert("google", move other)
+    if !away {
+        switch_provider(mut s, "google")
+        s.pending = ""
+        s.work = []
+        // Switching read the open conversation. Forget that, so its threads are unread here too.
+        s.inbox.books = Map.new()
+        for i in 0..2u64 { s.threads.items[i].fresh = true }
+    }
+    move s
+}
+
+priv fn ps_book(mut s: State, account: str) {
+    let post = gu_post("E.R", "E", "16:00:00", true)
+    let book = InboxBook { account: account.clone() }
+    book.items = [inbox_item(gu_room(), "$GU/threads/E", post, inbox_at(post))]
+    s.inbox.books.insert("google", move book)
+}
+
+priv fn ps_tab(mut s: State, query: str) -> Vec<str> {
+    if !s.switching { update(mut s, .Pane(.NewTab)); update(mut s, .SwitchTab(.Threads)) }
+    update(mut s, .Filter(query.clone()))
+    [ps_line(hit) for hit in s.quick.messages]
+}
+
+priv fn ps_line(hit: SearchHit) -> str { "${hit.post.author}|${hit.before}${hit.found}${hit.after}" }
+
+test "a stand-in for a Google parent is never a message result, and its replies still are" {
+    for away in [false, true] {
+        for old in [false, true] {
+            let s = ps_state(away)
+            // Version 0.2.0 named the stand-in after its thread.
+            if old {
+                if away { let _ = s.accounts.modify("google", { mut a => for i in 0..2u64 { a.threads.items[i].root.ts = a.threads.items[i].id.clone() } }) }
+                else { for i in 0..2u64 { s.threads.items[i].root.ts = s.threads.items[i].id.clone() } }
+            }
+            let both = "$GU/messages/T.S $GU/messages/T.R"
+            for query in ["loading original", "standin", "from:standin"] { assert query_find(mut s, query).is_empty() }
+            assert query_find(mut s, "is:unread") == both && query_find(mut s, "is:thread") == both && query_find(mut s, "text") == both
+            assert query_find(mut s, "from:bo") == "$GU/messages/T.S"
+            update(mut s, .SwitchTab(.All))
+            for query in ["loading original", "standin"] { assert query_find(mut s, query).is_empty() }
+            assert query_find(mut s, "text T.S") == "$GU/messages/T.S"
+            if !away {
+                s.switching = false
+                update(mut s, .Search(.Open))
+                for query in ["loading original", "standin"] { update(mut s, .Search(.Edit(query.clone()))); assert s.search.hits.is_empty() }
+                update(mut s, .Search(.Edit("is:unread")))
+                assert s.search.hits.len() == 2
+            }
+        }
+    }
+}
+
+test "a new tab offers a thread without its parent by a reply of the same account, and opens it" {
+    for away in [false, true] {
+        let s = ps_state(away)
+        // Nothing but a title is known, or the inbox is of an account that had the slot before.
+        ps_book(mut s, "google-two")
+        let bare = ps_tab(mut s, "")
+        assert bare.len() == 2 && bare.contains("Bo|text T.S") && bare.contains("|Reply from Standin")
+        assert ps_tab(mut s, "loading").is_empty() && ps_tab(mut s, "E.R").is_empty()
+        ps_book(mut s, "google-one")
+        assert ps_tab(mut s, "").contains("Ana Lee|text E.R") && ps_tab(mut s, "trip").len() == 2
+        // An older reply still finds the thread.
+        assert ps_tab(mut s, "T.R") == ["Bo|text T.S"]
+        assert ps_tab(mut s, "E.R") == ["Ana Lee|text E.R"]
+        assert s.quick.messages[0].slot == (if away { "google" } else { "" }) && s.quick.messages[0].account == "google-one"
+        let .Some(at) = s.quick.rows.find_index(|row| row.item == .Message(0)) else { assert false; return }
+        update(mut s, .SwitchPick { index: at, revision: s.quick.revision })
+        assert !s.switching && tabbed(s) && s.host == "google" && thread_arg(s) == "$GU/threads/E"
+    }
+}
+
+test "a deleted newest reply and a restored draft are not what a thread is offered by" {
+    let s = ps_state(false)
+    s.threads.items[0].replies[1].text = ACTIONS_GONE
+    s.threads.items[1].root = Post { text: "Unsent reply", author: "Draft", time: "", thread: "$GU/threads/E" }
+    let shown = ps_tab(mut s, "")
+    assert shown.len() == 2 && shown.contains("Ana Lee|text T.R") && shown.contains("|Reply in a thread")
+    assert !query_names(s, true).people.contains("Draft")
+}
+
+/// Names in a removed room, in one that isn't listed, in an open one and in the directory.
+priv fn ps_fill(mut rooms: Vec<Room>, mut history: Map<str, Vec<Post>>, mut threads: Threads, mut mentions: Mentions) {
+    rooms.push(Room { id: "spaces/X", name: "Gone Friend", dm: true, gone: true })
+    history.insert("spaces/X", [Post { author: "Gone Writer", time: "", text: "a" }, Post { author: "Cy", time: "", text: "b" }])
+    history.insert("spaces/Unlisted", [Post { author: "Unlisted Writer", time: "", text: "a" }])
+    history.insert(GU.clone(), [Post { author: "Cy", time: "", text: "c" }])
+    threads.items.push(Thread { id: "x", room: "spaces/X", root: Post { author: "Gone Asker", time: "", text: "a" }, replies: [Post { author: "Dee", time: "", text: "b" }] })
+    mentions.people = [Person { id: "users/9", name: "Dee" }]
+}
+
+test "people come from the directory and from conversations that are still open to you" {
+    for away in [false, true] {
+        let s = ps_state(away)
+        if away { let _ = s.accounts.modify("google", { mut a => ps_fill(mut a.rooms, mut a.history, mut a.threads, mut a.mentions) }) }
+        else { ps_fill(mut s.rooms, mut s.history, mut s.threads, mut s.mentions) }
+        let people = query_names(s, true).people
+        people.sort()
+        assert people == ["Ana Lee", "Bo", "Cy", "Dee"]
+    }
+}
+
+test "an account without conversations takes its people along when it closes" {
+    for end in [AccessEnd.Locked, .Expired, .Replaced, .Closed] {
+        let s = ps_state(true)
+        let _ = s.accounts.modify("google", { mut a => a.rooms = []; a.mentions.people = [Person { id: "users/9", name: "Dee" }] })
+        update(mut s, .Switch)
+        update(mut s, .Filter("from:de"))
+        assert query_labels(s) == "Dee"
+        if end == .Replaced { let _ = s.accounts.modify("google", { mut a => a.account = "google-two"; a.mentions.people = [] }) }
+        else if end == .Closed { let _ = s.accounts.remove("google") }
+        else { let _ = s.accounts.modify("google", { mut a => if end == .Locked { a.locked = true } else { a.expired = true } }) }
+        update(mut s, .Filter("from:dee"))
+        update(mut s, .Filter("from:de"))
+        assert query_labels(s).is_empty()
+    }
+}
