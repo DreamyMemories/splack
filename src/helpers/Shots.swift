@@ -119,7 +119,7 @@ struct Shots {
         switch (arguments.dropFirst().first, arguments.count) {
         case ("add-files", 2):
             sweep(root)
-            guard let paths = try? JSONDecoder().decode([String].self, from: read(input, limit: Limit.requestBytes)) else {
+            guard let paths = try? ShotCoding.decoder.decode([String].self, from: read(input, limit: Limit.requestBytes)) else {
                 throw Failure("unreadable list of files")
             }
             return try shots.add(paths: paths)
@@ -127,7 +127,7 @@ struct Shots {
             sweep(root)
             return [try shots.add(image: try read(input, limit: Limit.imageBytes))]
         case ("edit", 3):
-            guard let edits = try? JSONDecoder().decode(ShotEdits.self, from: read(input, limit: Limit.requestBytes)) else {
+            guard let edits = try? ShotCoding.decoder.decode(ShotEdits.self, from: read(input, limit: Limit.requestBytes)) else {
                 throw Failure("unreadable image edits")
             }
             return [try shots.edit(arguments[2], edits)]
@@ -205,14 +205,11 @@ struct Shots {
 
     func add(image data: Data) throws -> Shot {
         try room(for: data.count)
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+        guard let source = CGImageSourceCreateWithData(data as CFData, ShotCoding.sourceOptions),
               CGImageSourceGetType(source) as String? == UTType.png.identifier, Self.size(of: source) != nil else {
             throw Failure("the clipboard does not hold a readable image")
         }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        return try store("Screenshot \(formatter.string(from: Date())).png") { try data.write(to: $0) }
+        return try store("Screenshot \(ShotCoding.screenshotName.string(from: Date())).png") { try data.write(to: $0) }
     }
 
     private func room(for size: Int) throws {
@@ -260,13 +257,13 @@ struct Shots {
 
     private func save(_ record: Record, _ id: String) throws {
         let target = file(id, "json")
-        try JSONEncoder().encode(record).write(to: target, options: .atomic)
+        try ShotCoding.encoder.encode(record).write(to: target, options: .atomic)
         guard chmod(target.path, 0o600) == 0 else { throw CocoaError(.fileWriteNoPermission) }
     }
 
     private func record(_ id: String) throws -> Record {
         guard Self.isID(id), let data = try? Data(contentsOf: file(id, "json")),
-              let record = try? JSONDecoder().decode(Record.self, from: data) else {
+              let record = try? ShotCoding.decoder.decode(Record.self, from: data) else {
             throw Failure("an attachment is no longer available; remove it and attach it again")
         }
         return record
@@ -287,12 +284,24 @@ struct Shots {
         return (url, record.outName ?? record.name)
     }
 
+    /// The stored fields and outgoing file, read from one record instead of looking it up twice.
+    private func base(_ id: String, record: Record) throws -> (shot: Shot, url: URL) {
+        let url = file(id, record.outName == nil ? "src" : "out")
+        guard FileManager.default.isReadableFile(atPath: url.path) else {
+            throw Failure("an attachment is no longer available; remove it and attach it again")
+        }
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        let shot = Shot(
+            id: id, name: record.outName ?? record.name, size: UInt(max(0, bytes)),
+            editable: record.editable, edited: record.outName != nil)
+        return (shot, url)
+    }
+
     private func describe(_ id: String) throws -> Shot {
         let record = try record(id)
-        let (url, name) = try outgoing(id)
-        let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        var shot = Shot(id: id, name: name, size: UInt(max(0, bytes)), editable: record.editable, edited: record.outName != nil)
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil), let size = Self.size(of: source),
+        var (shot, url) = try base(id, record: record)
+        if let source = CGImageSourceCreateWithURL(url as CFURL, ShotCoding.sourceOptions),
+           let size = Self.size(of: source),
            let thumb = Self.shrink(source, to: Limit.thumbPixels), let png = Self.encode(thumb, .png) {
             shot.width = UInt(size.width)
             shot.height = UInt(size.height)
@@ -332,8 +341,9 @@ struct Shots {
 
     /// The upright original, small enough to draw on. Edits stay in the app until they are applied.
     func view(_ id: String) throws -> Shot {
-        var shot = try describe(id)
-        guard shot.editable, let source = CGImageSourceCreateWithURL(file(id, "src") as CFURL, nil),
+        let record = try record(id)
+        var (shot, _) = try base(id, record: record)
+        guard record.editable, let source = CGImageSourceCreateWithURL(file(id, "src") as CFURL, ShotCoding.sourceOptions),
               let size = Self.size(of: source) else { throw Failure("this file cannot be edited") }
         shot.width = UInt(size.width)
         shot.height = UInt(size.height)
@@ -354,12 +364,13 @@ struct Shots {
         guard record.editable else { throw Failure("this file cannot be edited") }
         let out = file(id, "out")
         guard !edits.crop.isEmpty || !edits.marks.isEmpty else {
+            let changed = record.outName != nil
             record.outName = nil
-            try? save(record, id)
+            if changed { try? save(record, id) }
             try? FileManager.default.removeItem(at: out)
             return try describe(id)
         }
-        guard let source = CGImageSourceCreateWithURL(file(id, "src") as CFURL, nil),
+        guard let source = CGImageSourceCreateWithURL(file(id, "src") as CFURL, ShotCoding.sourceOptions),
               let size = Self.size(of: source),
               let image = Self.shrink(source, to: max(size.width, size.height)),
               let drawn = Self.draw(edits, on: image) else { throw Failure("cannot edit this image") }
@@ -383,14 +394,13 @@ struct Shots {
 
     private static func isEditable(_ file: URL) -> Bool {
         // More than one picture means an animation or several pages, which editing would lose.
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(source) == 1 else { return false }
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, ShotCoding.sourceOptions), CGImageSourceGetCount(source) == 1 else { return false }
         return size(of: source) != nil
     }
 
     /// Upright pixels, or nil for something that is not a picture or is unreasonably large.
     private static func size(of source: CGImageSource) -> (width: Int, height: Int)? {
-        let types = [UTType.png, .jpeg, .gif, .webP, .heic, .tiff, .bmp].map(\.identifier)
-        guard let type = CGImageSourceGetType(source) as String?, types.contains(type),
+        guard let type = CGImageSourceGetType(source) as String?, ShotCoding.imageTypes.contains(type),
               let values = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = values[kCGImagePropertyPixelWidth] as? Int, let height = values[kCGImagePropertyPixelHeight] as? Int,
               (1...30_000).contains(width), (1...30_000).contains(height), width * height <= Limit.imagePixels else { return nil }
@@ -403,6 +413,7 @@ struct Shots {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false,
             kCGImageSourceThumbnailMaxPixelSize: pixels,
         ] as CFDictionary)
     }
@@ -414,7 +425,7 @@ struct Shots {
     private static func encode(_ image: CGImage, _ type: UTType) -> Data? {
         let data = NSMutableData()
         guard let output = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(output, image, [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+        CGImageDestinationAddImage(output, image, ShotCoding.encodeOptions)
         return CGImageDestinationFinalize(output) ? data as Data : nil
     }
 
@@ -513,4 +524,21 @@ struct ShareCommand {
         post[0] = index == 2 ? "send" : "reply"
         self.post = post
     }
+}
+
+private enum ShotCoding {
+    static let decoder = JSONDecoder()
+    static let encoder = JSONEncoder()
+    static let screenshotName: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        return formatter
+    }()
+    static let sourceOptions = [
+        kCGImageSourceShouldCache: false,
+        kCGImageSourceShouldCacheImmediately: false,
+    ] as CFDictionary
+    static let encodeOptions = [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary
+    static let imageTypes = [UTType.png, .jpeg, .gif, .webP, .heic, .tiff, .bmp].map(\.identifier)
 }

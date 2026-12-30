@@ -4,15 +4,19 @@ enum SyncLimit {
     static let newRooms = 10
 }
 
+private let googleTimePattern = #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z/#
+
 func isGoogleTime(_ text: String) -> Bool {
-    text.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z/#) != nil
+    text.wholeMatch(of: googleTimePattern) != nil
 }
 
 /// All nine fractional digits, so that times of any precision compare as text.
 func precise(_ time: String) -> String {
-    let parts = time.dropLast().split(separator: ".", maxSplits: 1)
-    let fraction = parts.count > 1 ? String(parts[1]) : ""
-    return "\(parts.first ?? "").\(fraction.padding(toLength: 9, withPad: "0", startingAt: 0))"
+    let trimmed = time.dropLast()
+    guard let dot = trimmed.firstIndex(of: ".") else { return trimmed + ".000000000" }
+    let fraction = trimmed[trimmed.index(after: dot)...]
+    if fraction.count >= 9 { return trimmed[..<dot] + "." + fraction.prefix(9) }
+    return trimmed[..<dot] + "." + fraction + String(repeating: "0", count: 9 - fraction.count)
 }
 
 /// One request says when each conversation was last active, thread replies included. Only those that
@@ -36,8 +40,9 @@ func sync(_ plan: SyncRequest, me: String, client: Client, cache: inout Cache) a
     var active: [String: String] = [:]
     for space in spaces { if let time = space.lastActiveTime, isGoogleTime(time) { active[space.name] = time } }
     let known = Set(plan.rooms.map(\.id))
+    let epoch = precise(plan.epoch)
     let strangers = Array(spaces.filter { space in
-        !known.contains(space.name) && active[space.name].map { precise($0) > precise(plan.epoch) } == true
+        !known.contains(space.name) && active[space.name].map { precise($0) > epoch } == true
     }.prefix(SyncLimit.newRooms))
     let changed = strangers.map { SyncRequest.Room(id: $0.name, after: plan.epoch, active: "") } + plan.rooms.filter { room in
         guard let time = active[room.id] else { return false }
