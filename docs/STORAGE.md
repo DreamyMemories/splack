@@ -4,14 +4,15 @@ Splack saves drafts for connected accounts on this Mac. You can quit with a half
 
 ## What comes back
 
-- Unsent messages and replies, including the people you explicitly chose to mention. If a send was still in progress when Splack closed, check the conversation before trying again. Reopening never sends a draft.
+- Unsent messages and replies, including the people you explicitly chose to mention. Two panes on the same conversation can keep separate drafts. If the layout can’t be restored and there are two drafts, open the conversation and split it to see the other draft. If a send was still in progress when Splack closed, check the conversation before trying again. Reopening never sends a draft.
+- Up to 20 saved searches per account, each at most 1,024 UTF-8 bytes. Searches live in encrypted history. When the list fills up, saving another search replaces the least recently used one.
 - Recent messages from up to 12 conversations. The open conversation can hold 200 top-level messages. Other conversations normally keep the most recent 40.
-- Up to 100 threads, the open thread or My threads view, the selected filter, followed threads, expanded messages and reading positions. The open thread can keep 200 replies; inactive threads keep up to 20 each.
+- Up to 100 threads, the open thread or My threads view, the selected filter, followed threads, expanded messages and reading positions. While Splack runs, threads open in any pane can keep 200 replies each. On reopening, Splack restores up to 200 replies in the selected thread and 20 in each other thread.
 - Inbox: up to 200 recent direct messages, mentions and thread replies per account, and what you have read or marked unread. This read state stays on this Mac. Splack never changes it in Slack or Google Chat, though reading in Google Chat elsewhere also marks messages read here.
 
 If a conversation is missing from the list at launch, Splack keeps its draft out of view. A later refresh can bring it back. Opening a draft with `--compose` also checks access. If a saved draft already exists, that draft takes precedence.
 
-The demo uses fictional conversations. Launching with `--demo` or `--headless-render` skips saved accounts and preferences.
+The demo uses fictional conversations. Launching with `--demo` or `--headless-render` skips saved accounts and preferences and disables sign-in. Open Splack normally to connect an account.
 
 ## What is encrypted
 
@@ -33,10 +34,10 @@ Each account has 2 MiB for drafts and 8 MiB for history, including encoded metad
 
 | Location | Contents |
 | --- | --- |
-| `~/Library/Preferences/local.splack.theme` and companion files | Theme, font, panel widths, Vim preference, changed keyboard shortcuts, last provider and conversation IDs, sidebar order, pins, hidden conversations, collapsed sections and the public Slack Client ID |
-| `~/Library/Preferences/local.splack.theme.panes` | Split layout, active pane, opaque account keys, conversation and thread IDs. Splack confirms membership before showing a conversation. |
+| `~/Library/Preferences/local.splack.theme` and companion files | Theme, message font, app zoom, panel widths, arrow editing, Vim navigation, changed keyboard shortcuts, last provider and conversation IDs, sidebar order, pins, hidden conversations, collapsed sections and the public Slack Client ID |
+| `~/Library/Preferences/local.splack.theme.panes` | Split layout, active pane, opaque account keys, conversation and thread IDs and which pane uses each draft. Draft text stays encrypted. Splack confirms membership before showing a conversation. |
 | `~/Library/Preferences/local.splack.theme.updates` | Whether to check for and download updates automatically |
-| `~/Library/Application Support/Splack/updates/` | A downloaded update, its signed details, the time of the last check and the result of the last installation. During installation it also holds the previous version. [How updates work](UPDATES.md) |
+| `~/Library/Application Support/Splack/updates/` | The time and signed details of the last update check, any downloaded update with its signature, and the result of the last installation. During installation it also holds the previous version. [How updates work](UPDATES.md) |
 | `~/Library/Preferences/local.splack.theme.links` | Link preview mode and whether GitHub and Linear are connected. [Keys are in the Keychain and previews stay in memory](LINKS.md#privacy). |
 | `~/Library/Preferences/local.splack.theme.notify` | [Notification settings](NOTIFICATIONS.md), names of imported sounds, and the account and conversation IDs you muted |
 | `~/Library/Sounds/Splack-*` | Copies of the sounds you chose for notifications |

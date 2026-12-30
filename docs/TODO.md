@@ -1,11 +1,15 @@
 # Next up
 
-- [x] **First run.** Connect Slack or Google Chat in Settings, restore the last conversation and handle cancelled sign-in.
+- [x] **First run.** Preview keyboard options, choose preferences, connect Slack or Google Chat, restore the last conversation and handle cancelled sign-in.
 - [x] **Sidebar.** Drag to reorder, pin favourites, collapse groups and restore hidden conversations.
 - [x] **Keyboard.** Offer Vim navigation for conversations, messages and threads.
 - [x] **Panes.** Split, resize, rearrange and restore conversations from both services.
 - [x] **Performance.** Publish [reproducible macOS measurements](PERFORMANCE.md).
-- [ ] **Messaging.** Confirm a live Google Chat send and threaded reply with a consenting recipient. Verify Slack thread replies and file transfers in a test workspace.
+- [x] **Slack messaging.** Confirm replies, edits, reactions, uploads, downloads and cleanup in a self-DM.
+- [ ] **Google Chat.** Confirm a live send and threaded reply with a consenting recipient.
+- [x] **Notifications.** Check permission, sound output and delivery to Notification Center on a Mac.
+- [ ] **Banner replies.** Confirm the visible banner and reply to a local test notification.
+- [ ] **Private links.** Check authenticated GitHub and Linear previews with test credentials.
 - [ ] **Updates.** Create the release key, pin it and [publish the first signed update](UPDATES.md#set-up-signing-once).
 - [ ] **Distribution.** Sign with Developer ID and notarize the app.
 - [ ] **Agent access.** Check the [optional MCP prototype](../src/agent/AGENT.md) in each target client. The review window and account checks have offline coverage.

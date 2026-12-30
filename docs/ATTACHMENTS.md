@@ -8,12 +8,12 @@ Click the paperclip or press **⌘U** to choose one or more files. You can also 
 
 Covering an area replaces its pixels in the copy that is sent. The original stays on your Mac.
 
-Pasting ordinary text works as before. If the clipboard offers both text and a picture, as spreadsheets do, Splack pastes the text. To change **⌘U**, find **Attach files** in **Settings → Shortcuts**.
+Pasting ordinary text works as before. If the clipboard offers both text and a picture, as spreadsheets do, Splack pastes the text. To change **⌘U**, find **Attach files** in **Settings → Keyboard shortcuts**.
 
 ## Limits
 
-- 10 attachments per message, 60 across all drafts, 200 MB per file and 1 GB waiting in total. A pasted picture can be up to 64 MB.
-- Attachments belong to one account, conversation and thread. They stay there while you switch, but not after you quit or sign out. Text drafts are still saved.
+- 10 attachments per message, 60 across all drafts, 200 MiB per file and 1 GiB waiting in total. A pasted picture can be up to 64 MiB.
+- Attachments follow their own draft, including in two panes showing the same room or thread. They stay there while you switch, but not after you quit or sign out. Text drafts are still saved.
 - Folders, apps and empty files are refused. If one file in a selection is refused, none of that selection is attached.
 - macOS may ask once for access to Desktop, Documents or Downloads when you attach a file from there.
 

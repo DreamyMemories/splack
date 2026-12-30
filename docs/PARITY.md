@@ -1,6 +1,8 @@
-# What the 0.1.0 preview supports
+# What the 0.2.0 development build supports
 
-Splack connects up to eight accounts: any mix of Slack workspaces and Google Chat accounts. One is open at a time. Switch between them from the workspace rail or **⌘K**. Manage sign-ins under **Settings → Accounts**.
+For the published version, see [0.1.0](https://github.com/DreamyMemories/splack/blob/v0.1.0/docs/PARITY.md).
+
+Splack connects up to eight accounts: any mix of Slack workspaces and Google Chat accounts. Switch from the workspace rail or **⌘K**, or view several side by side. Manage sign-ins under **Settings → Accounts**.
 
 | Feature | Slack | Google Chat |
 | --- | --- | --- |
@@ -14,8 +16,19 @@ Splack connects up to eight accounts: any mix of Slack workspaces and Google Cha
 | Files | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread, download and preview supported images | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread and download Chat files. Open Drive links separately. |
 | People | Avatars, profiles and active or away indicators when available | Names where available. The Chat API does not expose other people’s availability. |
 | Link previews | GitHub pull requests and issues, and Linear issues, [when you ask for them](LINKS.md) | Same |
-| Unread activity | Local thread activity and mentions. No workspace-wide channel unread badges. | Approximate room badges from read times, with permission. Opening a room in Splack leaves Google’s read state unchanged. |
+| Unread activity | Local unread markers for conversations, mentions, DMs and threads. Slack’s API can’t give Splack complete unread counts for the workspace. | Local unread markers plus room badges from Google read times, with permission. Opening a room in Splack leaves Google’s read state unchanged. |
+| Notifications | Opt-in [macOS notifications](NOTIFICATIONS.md) with sound choices and inline replies | Same |
 | Calls | Open a Huddle in Slack or a browser | No calling controls |
+
+## Getting started
+
+Choose **Customize Splack** before signing in, or pick your preferences after connecting your first account. You can go straight to your messages with **Open Splack**. The welcome screen offers Mocha, Blood Red and Latte, app zoom, notifications and two independent keyboard options. Both keyboard options and notifications start off. In a short window, **More options** takes you to the controls below the previews.
+
+The blue preview shows how **↑** in an empty draft opens your last message for editing. Another **↑** skips other people’s messages, **↓** goes forward and **Esc** goes back to the draft. In a thread, these keys browse your replies. Once you change the text, press **Return** to save, **Esc** to keep the edit in memory or **Cancel** to discard it.
+
+The red preview shows how **Esc** leaves the composer, **k** and **j** select messages and **i** returns to typing. It follows your Vim bindings. Click either preview to play or pause, or focus it and press **←** or **→** to step through it. Both use fictional messages. With macOS Reduce Motion on, playback starts only when you ask and the keys stay in place.
+
+Revisit the previews under **Settings → Keyboard shortcuts → Preview keys**. Choose **Version** in the sidebar for the installed build and release highlights. [Updates](UPDATES.md) explains how newer releases are checked.
 
 ## Writing messages
 
@@ -27,16 +40,31 @@ Splack draws tables in columns where they fit. Narrow views can show each value 
 
 Each service has its own formatting rules. Splack uses Markdown for compatible messages and the provider’s chat syntax for explicit mentions and some other content. Pasting names or mass mentions into Splack does not select anyone. The [standalone Google helper](GOOGLE.md#mentions) has different defaults.
 
+## Search
+
+Open **⌘K** and start typing. Try `>` for actions, `@` for people and groups or `#` for channels and spaces. Use the arrows to select a result. **Tab** fills in the highlighted suggestion and leaves the palette open. When there’s nothing to complete, Tab changes section. **Shift-Tab** moves back. **Return** opens a result or runs a command.
+
+| Try | What it looks for |
+| --- | --- |
+| `from:mya` then **Tab**, then `has:link` | Links from a suggested sender. Small typos work for names, filters and actions. |
+| `in:design in:general is:unread` | Unread items in either conversation. Repeating `from:` also widens a search. |
+| `from:me has:image after:7d` | Images you sent after the date seven days ago. |
+| `is:thread before:today "release notes"` | Replies or threads containing the phrase before today. |
+
+`has:` accepts `file`, `link`, `image` or `reaction`. `is:` accepts `unread`, `mention`, `thread` or `dm`. Dates are exclusive. Use `YYYY-MM-DD`, `today`, `yesterday`, `3d` or `2w`. Message words themselves match literally.
+
+⌘K searches loaded messages across accessible accounts, with up to 50 message results. It labels the originating account. **⌘S** saves or removes a search for the current account. Saved searches appear in the palette. **⌘F** continues a search in the active workspace, where Slack also offers a provider search.
+
 ## Navigation and updates
 
-- **⌘K** searches conversations, loaded messages and actions. Use Tab or Shift-Tab to move between sections, arrows to select and Return to open. Start with `>` for actions, `@` for people and groups, or `#` for channels and spaces. Message search returns up to 50 results.
-- Narrow a message search with `from:`, `in:`, `has:` (file, link, image, reaction), `is:` (unread, mention, thread, dm), `before:` and `after:`. **Tab** completes the highlighted filter, name or action, and small typos are fine. With nothing to complete, Tab changes section. Dates are exclusive: use `YYYY-MM-DD`, `today`, `yesterday` or a count such as `3d` or `2w`. ⌘K searches messages already loaded in every connected account whose Keychain access is available, and labels each result. Typing never contacts a provider. **⌘S** saves or removes a search.
+- **⌘+** or **⌘=** enlarges the entire interface, **⌘−** makes it smaller and **⌘0** resets it. Splack remembers your zoom from 75% to 150% across accounts. **Settings → Appearance** lets you change app zoom and message font independently. On a small window, an open thread can fill the conversation area; close it to see the conversation again.
 - Drag the dividers to resize the conversation sidebar and thread panel. Double-click a divider to restore its automatic width. With a divider focused, use **←** or **→** to move it in 16-point steps. Escape cancels a drag. **⌘K → Reset panel widths** restores both defaults after a resize. Narrow windows temporarily hide the sidebar when a thread is open.
 - Split the window into up to six panes with **⌘D** and **⇧⌘D**. The outlined pane is the active one: the sidebar, search, shortcuts and composer apply to it. The others show their messages, open thread and draft, and scroll in place. The first click in one only makes it active. Drag a title onto the edge of another pane to move it there, or onto its middle to swap the two. Double-click the space between panes to make both sides equal. A window too small for the layout shows the active pane until there is room again.
-- Two panes with the same conversation share its draft. Moving to a pane of the other account waits for a message, edit or upload that is still being sent. Pictures and custom emoji load for the active account only. Splack refreshes the active pane's conversation; the others update when you choose them.
+- Two panes on the same room or thread keep separate drafts and attachments. Closing a pane keeps a single unsent draft. If closing would combine drafts, Splack asks you to send or clear one first. Switching accounts waits for pending writes. Pictures and custom emoji load for the active account only.
 - Pin, reorder, hide and restore conversations locally. The bookmark in a thread adds it to **My threads → Following** on this Mac. The inbox is built from loaded conversations and saved threads.
 - While Splack runs, it also checks other conversations and followed threads of every connected account in the background: about every 20 seconds for the open account, every minute for the others, and less often when the window is in the background. It stops for an account that needs you to reconnect, and never asks by itself.
-- Splack normally refreshes the active conversation every 20 seconds, the open thread about every minute and the conversation list about every five minutes. Provider limits and connection failures can extend those intervals. Desktop notifications and a real-time event stream are outside this preview.
+- Open **Inbox** with **⇧⌘A**. Keys **1–5** select All, Unread, Mentions, Direct messages or Thread replies. Press **j** or **k** to move, **u** to mark an item read or unread and **Return** to open it. **⌘J** jumps to the first unread message in a conversation. Your read markers stay local.
+- Splack normally refreshes the active conversation every 20 seconds, the open thread about every minute and the conversation list about every five minutes. Provider limits and connection failures can extend those intervals. Splack checks periodically while running; quitting stops notifications and sync.
 
 ## Verification
 
@@ -44,6 +72,8 @@ Live checks covered browser sign-in, returning to a saved conversation, channels
 
 Offline paste checks used 32 generated responses with 31 tables, including multilingual text, escaped pipes, nested code fences and a 300-row example. Both composers preserved the text after line-ending normalization. The previews matched after local conversion to the outgoing format. These checks cover Splack’s rendering; the receiving app can still display the message differently.
 
-Automated fixtures cover Google writes, Slack thread replies, edits, deletion, reactions and file transfers. Those paths still need live verification. Complex Slack app cards, forwarded content and broadcast replies can differ from the official client.
+A separate Slack self-DM check verified a parent and reply, edits, reactions, files shared together with a caption, downloads, image thumbnails and deletion of those test items. A connected Slack window also passed read-only checks for Inbox, palette sections, nested splits, maximizing a pane and restoring the original view.
+
+On macOS we verified notification permission, audio output during a sound preview and delivery of a local test to Notification Center. Banner appearance and a real inline reply still need a manual check. Google writes and authenticated private previews have offline coverage only. Complex Slack app cards, forwarded content and broadcast replies can differ from the official client.
 
 See [local storage and recovery](STORAGE.md), [performance measurements](PERFORMANCE.md), [Slack limits](SLACK.md#limits) and [Google Chat limits](GOOGLE.md#limits).

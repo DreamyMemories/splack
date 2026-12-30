@@ -1,6 +1,6 @@
 # Notifications
 
-Notifications are off until you turn them on in **Settings → Notifications**. That switch is the only thing that makes macOS ask for permission. Focus and Do Not Disturb apply as they do for any other app.
+Notifications are off by default. Only turning on the **Notifications** switch during setup or in **Settings → Notifications** can make macOS ask for permission. Focus and Do Not Disturb apply as they do for any other app.
 
 Once macOS allows notifications, click **Test notification**. It uses your direct message sound. Try **Reply** on that banner to check the entire interaction locally. Splack discards the text and shows the result in Settings. No one receives a message.
 

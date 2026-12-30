@@ -6,6 +6,7 @@ Splack updates itself from [GitHub Releases](https://github.com/DreamyMemories/s
 
 ## Using it
 
+- **Settings → Version** shows the installed version, build number and What’s new list offline. When Splack finds a newer signed release, it appears first. Splack keeps the signed details from the last check so you can read them again before downloading. If the release has no highlights, the list stays labelled with the installed version.
 - Splack checks once a day and downloads a newer version. Turn this off under **Settings → Updates**. **Check for updates** still works.
 - When a download is ready, **Update ready** appears under your conversations. Nothing is installed until you choose **Install & Restart**.
 - Splack first saves your drafts and confirms that they are on disk. It waits for pending work and refuses to restart if a draft can’t be saved. Send or remove any attachments and resolve unconfirmed notification replies before restarting.
@@ -17,7 +18,7 @@ After an update, macOS may ask about Keychain access again because the app’s a
 
 ## What is checked
 
-The updater is a separate helper with no access to accounts, messages or the Keychain. It sends no identifier beyond an ordinary web request to GitHub.
+The updater is a separate helper with no access to accounts, messages or the Keychain. It sends no identifier beyond an ordinary web request to GitHub. It verifies cached release details again before showing them. Those details alone can’t start an installation.
 
 1. **Address.** HTTPS only, limited to this repository’s releases on `github.com` and GitHub’s two release file hosts. Every redirect is checked.
 2. **Signature.** Ed25519, checked with Apple CryptoKit against the pinned key. This happens before anything in the file is used.
@@ -55,7 +56,7 @@ Do this on a Mac you trust. The private key is stored in that Mac’s login Keyc
 
 ## Sign each release
 
-1. Raise `CFBundleShortVersionString` and `CFBundleVersion` in `resources/Info.plist`. Versions have three numbers, such as `0.3.0`.
+1. Raise `CFBundleShortVersionString` and `CFBundleVersion` in `resources/Info.plist`. Set `version` in `resources/WhatsNew.json` to the same three-part version, such as `0.3.0`, and replace the highlights. Use 1–12 plain-text entries, each with a title of up to 60 UTF-8 bytes and a detail of up to 240 bytes. The build adds the build number. The signer takes the highlights from the packaged app.
 2. Build with `sh scripts/package-macos.sh`, or download the ZIP from the release workflow and check its commit and checksum.
 3. Sign the final ZIP. Don’t rebuild or rename it afterwards:
 
@@ -71,7 +72,8 @@ Do this on a Mac you trust. The private key is stored in that Mac’s login Keyc
    sh scripts/sign-release.sh verify dist/splack-update.json dist/Splack-0.3.0-macos-arm64.zip
    ```
 
-5. Create a **draft** release tagged `v0.3.0`. Upload the ZIP, disk image, checksums and `splack-update.json`, then publish it as the latest release. A draft keeps Splack from finding the release before every file is there.
+5. Create a **draft** release tagged `v0.3.0`. Put the changelog and any upgrade instructions in the release notes. Upload the ZIP, disk image, checksums and `splack-update.json`, then publish it as the latest release. A draft keeps Splack from finding the release before every file is there.
+6. Update the README’s download, checksum and release notes links to point to the published tag.
 
 Splack reads only the release GitHub marks as **latest**. If that release has no `splack-update.json`, a check says so and nothing changes. To stop offering a bad release, mark an earlier one as latest. That does not remove copies people already downloaded, so publish a fixed version with a higher number.
 
@@ -92,6 +94,6 @@ Sign the app with `SPLACK_SIGN_IDENTITY`, then pass the team identifier: `sh scr
 
 ## Tests
 
-`sh scripts/test-updater.sh` runs offline with temporary keys, stubbed downloads and small stand-in apps. It covers refusals, installation and rollback. `blood test` covers the Settings tab and the rules for drafts and pending work. Neither uses the Keychain, `/Applications` or a real release.
+`sh scripts/test-updater.sh` runs offline with temporary keys, stubbed downloads and small stand-in apps. It covers refusals, signed release notes, installation and rollback. `blood test` covers the Version and Updates pages and the rules for drafts and pending work. Neither uses the Keychain, `/Applications` or a real release.
 
 To see the page without installing anything, run `open -n Splack.app --args --demo --updates --update-ready`.

@@ -42,6 +42,6 @@ Splack checks the key with the service before saving it. **Disconnect** removes 
 - Automatic mode refreshes a card after ten minutes and waits longer after each failure. If a service reports a rate limit, Splack stops asking it until the limit ends.
 - After installing a different build, macOS may ask about the saved key. Choose **Allow Keychain access** in Settings when it appears.
 
-The lookups have offline tests only. They have not been tried with a real GitHub or Linear account.
+Live checks covered public GitHub issues and pull requests. Private GitHub and Linear previews have offline coverage only.
 
 To see the cards with fictional data, run `open -n Splack.app --args --demo --cards`.
