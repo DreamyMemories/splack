@@ -22,3 +22,4 @@ done
 cat src/helpers/links/main.swift tests/helpers/links_tests.swift > "$dir/main.swift"
 swiftc -D LINKS_TESTS "$dir/main.swift" src/helpers/KeychainPolicy.swift -o "$dir/test"
 "$dir/test"
+sh scripts/test-updater.sh

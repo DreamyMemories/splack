@@ -83,6 +83,7 @@ priv enum Msg {
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str, ui.Id), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg), Panel(PanelMsg)
     Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg)
+    Updates(UpdateMsg)
 }
 @derive(Copy, Eq, std.Json)
 priv struct Layout {
@@ -155,6 +156,7 @@ priv struct State {
     settings: bool = false
     shortcuts: bool = false
     keys: Keymap = Keymap {}
+    updates: Updates = Updates {}
     layout: Layout = Layout {}
     panel_drag: Option<PanelDrag> = .None
     panes: Panes = Panes {}
@@ -462,6 +464,7 @@ priv fn open_room(mut s: State, i: u64) {
 }
 
 priv fn update(mut s: State, move msg: Msg) {
+    if update_closing(s) { return }
     // The image editor covers the window. Nothing under it may move, or its image could be left behind.
     if s.shots.editor.is_some() && !(msg is .Shot(_)) && !(msg is .Sync(_)) {
         if msg is .Close || msg is .Thread(.Back) { shot_close(mut s) }
@@ -471,7 +474,8 @@ priv fn update(mut s: State, move msg: Msg) {
     if (s.locked || s.expired) && (msg is .Send || msg is .Thread(.Send) || msg is .Upload || msg is .Thread(.Upload)) { return }
     let id = current(s)
     let switching = s.switching
-    let other = msg is .Shortcuts(_) || msg is .Notify(.Show)
+    let other = msg is .Shortcuts(_) || msg is .Notify(.Show) || msg is .Updates(.Show) || msg is .Updates(.Find)
+    if msg is .Card(.Page) || msg is .Notify(.Show) { s.updates.open = false }
     let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_)) || msg is .Pane(.Scroll { .. })
     if !passive && !(msg is .Panel(_)) { s.panel_drag = .None }
     if msg is .Close || msg is .Channels || msg is .Switch || msg is .Search(.Open) || msg is .Settings ||
@@ -522,6 +526,7 @@ priv fn update(mut s: State, move msg: Msg) {
         }
         .Provider(slot) => if setup_available(s, slot) { s.inbox.open = false; setup_connect(mut s, slot) }
         .Setup(action) => setup_update(mut s, move action)
+        .Updates(action) => update_update(mut s, action)
         .Link(url) => if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { s.url = move url }
         .Sync(generation) => if s.generation == generation {
             history_tick(mut s)
@@ -605,6 +610,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Shortcuts(show) => {
             if setup_visible(s) { setup_leave(mut s) }
             s.settings = true
+            s.updates.open = false
             s.shortcuts = show
             s.notify.page = false
             s.filter = ""
@@ -681,9 +687,10 @@ priv fn update(mut s: State, move msg: Msg) {
     if s.inbox.visit.due { inbox_watch(mut s) }
     if switching && !s.switching { s.quick = SwitchResults {}; s.switch_field = ui.TextField {} }
     cards_settle(mut s, other)
-    if !s.settings || setup_visible(s) || s.cards.page || s.shortcuts { s.notify.page = false }
+    if !s.settings || setup_visible(s) { s.updates.open = false }
+    if !s.settings || setup_visible(s) || s.cards.page || s.shortcuts || s.updates.open { s.notify.page = false }
     if !s.notify.page { s.notify.menu = .None }
-    if s.fonts.open && (!s.settings || setup_visible(s) || s.shortcuts || s.notify.page || s.cards.page) { font_update(mut s.fonts, .Close) }
+    if s.fonts.open && (!s.settings || setup_visible(s) || s.shortcuts || s.notify.page || s.cards.page || s.updates.open) { font_update(mut s.fonts, .Close) }
 }
 
 priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -744,7 +751,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         cmds.focus(font_focus())
     } else if (search_shortcuts || was_switching) && s.settings && s.shortcuts && !setup_visible(s) {
         cmds.focus(shortcut_filter_id())
-    } else if was_switching && s.settings && !setup_visible(s) && !s.notify.page && !s.cards.page {
+    } else if was_switching && s.settings && !setup_visible(s) && !s.notify.page && !s.cards.page && !s.updates.open {
         cmds.focus(ui.key("window").child("root").child("settings").child("filter"))
     } else if s.switching && (!was_switching || palette_tab) {
         cmds.focus(switch_focus())
@@ -920,6 +927,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
             search_button(mut v, p)
         }
         room_nav(s, mut v, p)
+        update_notice(s, mut v, p)
         if !s.layout.expanded && !s.live && s.pending.is_empty() && !changing_account(s) {
             icon_action(mut v, p, IconAction { key: "Settings", label: "Settings", symbol: "gearshape", icon: 18.0, tint: p.muted, pressed: p.border }, .Settings)
         }
@@ -1010,10 +1018,11 @@ priv fn settings_page(s: State, mut v: ui.View<Msg>, theme: Palette, surface: ui
             if v.width() >= 970.0 { v.text("title", "Settings", type_style(mut v, 13.0, p.text, true)) }
             v.space()
             settings_tab(mut v, p, "Accounts", setup_visible(s), .Setup(.Show))
-            settings_tab(mut v, p, "Appearance", !s.shortcuts && !s.cards.page && !s.notify.page && !setup_visible(s), .Shortcuts(false))
+            settings_tab(mut v, p, "Appearance", !s.shortcuts && !s.cards.page && !s.notify.page && !s.updates.open && !setup_visible(s), .Shortcuts(false))
             settings_tab(mut v, p, "Notifications", notify_page_open(s), .Notify(.Show))
             settings_tab(mut v, p, "Keyboard shortcuts", s.shortcuts && !setup_visible(s), .Shortcuts(true))
             settings_tab(mut v, p, "Link previews", s.cards.page && !setup_visible(s), .Card(.Page))
+            settings_tab(mut v, p, "Updates", s.updates.open && !setup_visible(s), .Updates(.Show))
             v.space()
             if v.width() >= 970.0 { v.spacer("balance", .Fixed(72.0), .Fixed(1.0)) }
             control(mut v, p, "Done", false, .Close)
@@ -1021,6 +1030,8 @@ priv fn settings_page(s: State, mut v: ui.View<Msg>, theme: Palette, surface: ui
         v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
         if setup_visible(s) {
             setup_view(s, mut v, p)
+        } else if s.updates.open {
+            update_page(s, mut v, p)
         } else if s.cards.page {
             cards_settings(s, mut v, p)
         } else if s.shortcuts {
@@ -1312,7 +1323,15 @@ pub fn main() -> u8 {
             }
         }
         state.helper = std.path.join(std.path.parent(exe) ?? ".", "slack")
-        if !preview { notification_load(mut state) }
+        if !preview && !state.prefs.is_empty() {
+            notification_load(mut state)
+            state.updates.helper = std.path.join(std.path.parent(exe) ?? ".", "updater")
+            if (try std.sys.Fs.read_regular_bounded_nofollow("${state.prefs}.updates", 1024)) is .Ok(data) &&
+               (try data.to_str()) is .Ok(json) && (try std.json.decode<UpdatePrefs>(json)) is .Ok(prefs) {
+                state.updates.prefs = prefs
+                state.updates.saved = prefs
+            }
+        }
         if preview {
             state.prefs = ""
             state.slack_client = ""
@@ -1342,6 +1361,8 @@ pub fn main() -> u8 {
             if args.contains("--notifications") { update(mut state, .Notify(.Show)) }
             if args.contains("--sounds") { update(mut state, .Notify(.Show)); update(mut state, .Notify(.Menu(.Mention))) }
             if args.contains("--shortcuts") { update(mut state, .Shortcuts(true)) }
+            if args.contains("--update-ready") { state.updates.reply = UpdateReply { current: "0.2.0", version: "0.3.0", ready: true } }
+            if args.contains("--updates") { update(mut state, .Updates(.Show)) }
             if args.contains("--vim") { state.layout.vim = true }
             if args.contains("--emoji") { emoji_show(mut state, "") }
             if args.contains("--accounts") { demo_accounts(mut state) }

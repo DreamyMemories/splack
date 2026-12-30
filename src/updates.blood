@@ -1,0 +1,268 @@
+namespace splack
+
+/// Updates have their own worker. They are not account work: signing out, switching accounts
+/// and the account request limit never touch them. The helper does every check that matters
+/// for security, see src/helpers/updater and docs/UPDATES.md.
+priv const UPDATE_FIRST: u64 = 1_500_000_000
+priv const UPDATE_SETTLE: u64 = 20_000_000_000
+/// The helper contacts GitHub at most once a day. Asking it more often covers a Mac that sleeps.
+priv const UPDATE_EVERY: u64 = 21_600_000_000_000
+
+@derive(Copy, Eq)
+priv enum UpdatePhase { Idle, Checking, Downloading, Saving, Preparing, Leaving }
+
+@derive(Copy, Eq, std.Json)
+priv struct UpdatePrefs { automatic: bool = true }
+
+/// The helper's reply. See Output in Updater.swift.
+@derive(Eq, std.Json)
+priv struct UpdateReply {
+    error: str = "", configured: bool = true, current: str = ""
+    version: str = "", ready: bool = false, latest: bool = false
+    blocked: str = "", outcome: str = "", checked: str = "", leaving: bool = false
+}
+
+priv struct Updates {
+    /// Empty in the demo and in previews, which never start the helper.
+    helper: str = ""
+    open: bool = false
+    prefs: UpdatePrefs = UpdatePrefs {}
+    saved: UpdatePrefs = UpdatePrefs {}
+    phase: UpdatePhase = .Idle
+    /// The next helper command, and when an automatic one is due.
+    queued: str = ""
+    due: u64 = 0
+    /// Whether the helper has described this build.
+    known: bool = false
+    flush: bool = false
+    reply: UpdateReply = UpdateReply {}
+    error: str = ""
+}
+
+@derive(Copy)
+priv enum UpdateMsg { Show, Find, Check, Download, Install, Reveal, Toggle, Releases }
+
+priv struct UpdateTask { req: Request, cancelled: std.sync.Channel<bool>, window: u64, done: std.sync.Sink<bool> }
+priv struct UpdateWorker { verb: str, stop: std.sync.Sink<bool>, done: std.sync.Channel<bool>, job: std.sys.Thread<UpdateReply> }
+
+/// From here the window only waits. Nothing may change a draft that was just saved.
+priv fn update_closing(s: State) -> bool {
+    match s.updates.phase { .Saving | .Preparing | .Leaving => true, _ => false }
+}
+
+priv fn update_ready(s: State) -> bool { s.updates.reply.ready && !s.updates.reply.version.is_empty() }
+
+priv fn update_ask(mut u: Updates, verb: str, phase: UpdatePhase) {
+    if u.helper.is_empty() || u.phase != .Idle || !u.reply.configured { return }
+    u.queued = verb.clone()
+    u.phase = phase
+    u.error = ""
+}
+
+priv fn update_update(mut s: State, msg: UpdateMsg) {
+    match msg {
+        .Show => update_show(mut s)
+        .Find => { update_show(mut s); if !update_ready(s) { update_ask(mut s.updates, "check", .Checking) } }
+        .Check => update_ask(mut s.updates, "check", .Checking)
+        .Download => update_ask(mut s.updates, "download", .Downloading)
+        .Reveal => if update_ready(s) { update_ask(mut s.updates, "reveal", .Idle) }
+        .Toggle => {
+            s.updates.prefs.automatic = !s.updates.prefs.automatic
+            // Turning it on is a request to look now.
+            if s.updates.known { s.updates.due = if s.updates.prefs.automatic { 1 } else { std.u64.MAX } }
+        }
+        .Install => {
+            if !update_ready(s) || !s.updates.reply.blocked.is_empty() || s.updates.phase != .Idle || s.updates.helper.is_empty() { return }
+            s.updates.error = update_objection(s)
+            if s.updates.error.is_empty() { s.updates.phase = .Saving; s.updates.flush = true }
+        }
+        .Releases => s.url = if s.updates.reply.version.is_empty() { "https://github.com/DreamyMemories/splack/releases" }
+            else { "https://github.com/DreamyMemories/splack/releases/tag/v${s.updates.reply.version}" }
+    }
+}
+
+priv fn update_show(mut s: State) {
+    if setup_visible(s) { setup_leave(mut s) }
+    s.settings = true
+    s.shortcuts = false
+    s.updates.open = true
+    s.switching = false
+    s.search.open = false
+    s.profile = .None
+    s.filter = ""
+    if emoji_open(s) { emoji_close(mut s) }
+}
+
+/// Work that quitting would lose. Drafts are saved first, but these can only be finished.
+priv fn update_objection(s: State) -> str {
+    if setup_busy(s) || changing_account(s) { return "Wait for your account to finish connecting, then try again." }
+    if writes_pending(s) || changes_server(s.pending) { return "Wait for your changes to finish sending, then try again." }
+    if waiting(s, "download", "") { return "Wait for your file to finish downloading, then try again." }
+    if waiting(s, "shots", "") || s.shots.editor.is_some() { return "Finish preparing your attachments, then try again." }
+    for tray in s.shots.trays.values_view() {
+        if !tray.items.is_empty() { return "Send or remove your draft attachments before restarting. They’re only kept while Splack is open." }
+    }
+    if !s.arrivals.failures.is_empty() { return "Copy or dismiss the unconfirmed notification replies before restarting." }
+    if cards_signing(s.cards) { return "Wait for your link preview account to finish connecting, then try again." }
+    if s.actions.stage == .Edit || s.actions.kept.is_some() || s.actions.sent.is_some() { return "Save or cancel your message edit first." }
+    if !s.prefill.is_empty() { return "Open the conversation for your new draft first." }
+    ""
+}
+
+@derive(Copy, Eq)
+priv enum DraftSafety { Waiting, Saved, Unsaved }
+
+/// `text` is whether the account has any draft. An unchanged file is safe with or without one.
+priv fn update_file(file: LocalFile, text: bool, writable: bool) -> DraftSafety {
+    if file.failed { return .Unsaved }
+    if !file.changed && file.due == 0 { return if file.revision.is_empty() && text { .Unsaved } else { .Saved } }
+    if file.revision.is_empty() { return if text { .Unsaved } else { .Saved } }
+    if writable { .Waiting } else { .Unsaved }
+}
+
+/// Whether every connected account's drafts are on disk. `busy` means a save is running now.
+priv fn update_drafts(s: State, busy: bool) -> DraftSafety {
+    for save in s.saves {
+        if save.document is .Drafts(_) && save.retry_at != 0 { return .Unsaved }
+    }
+    if s.live {
+        let here = update_file(s.storage.drafts, !s.drafts.is_empty() || !s.threads.drafts.is_empty() || !s.storage.deferred.is_empty(), !s.locked && !s.prefs.is_empty())
+        if here != .Saved { return here }
+    }
+    for host in s.accounts.keys_view() {
+        if s.accounts.get_view(host) is .Some(a) &&
+           update_file(a.storage.drafts, !a.drafts.is_empty() || !a.threads.drafts.is_empty() || !a.storage.deferred.is_empty(), false) != .Saved { return .Unsaved }
+    }
+    if busy || s.saves.find_index(|save| save.document is .Drafts(_)).is_some() { .Waiting } else { .Saved }
+}
+
+/// Move an installation on when its saves are done. Any doubt stops it with the window still open.
+priv fn update_step(mut s: State, now: u64, busy: bool) -> bool {
+    if s.updates.phase != .Saving { return false }
+    if std.mem.replace(mut s.updates.flush, false) { local_queue(mut s, now, true) }
+    let reason = update_objection(s)
+    match update_drafts(s, busy) {
+        .Waiting if reason.is_empty() => return false
+        .Saved if reason.is_empty() => { s.updates.phase = .Preparing; s.updates.queued = "install" }
+        _ => {
+            s.updates.phase = .Idle
+            s.updates.error = if reason.is_empty() { "Your drafts couldn’t be saved, so Splack didn’t close. Copy them or reconnect, then try again." } else { reason }
+        }
+    }
+    true
+}
+
+/// A background check can answer while an installation is being prepared. Only the reply to the
+/// command that the current phase waits for may end it.
+priv fn update_receive(mut s: State, verb: str, move reply: UpdateReply, now: u64) {
+    let expected = match s.updates.phase { .Checking => "check", .Downloading => "download", .Preparing => "install", _ => "" }
+    let mine = verb == expected
+    if mine { s.updates.phase = .Idle }
+    // The page already explains a build without a release key.
+    if s.updates.phase == .Idle { s.updates.error = if reply.configured { reply.error.clone() } else { "" } }
+    let leaving = verb == "install" && reply.leaving && reply.error.is_empty()
+    // A helper that could not run says nothing about this build or the downloaded update.
+    if !reply.current.is_empty() || !reply.configured { s.updates.reply = move reply }
+    if verb == "status" { s.updates.known = true }
+    let u = s.updates.reply
+    let looking = u.configured && s.updates.prefs.automatic
+    s.updates.due = if !looking { std.u64.MAX } else if verb == "status" { now + UPDATE_SETTLE } else { now + UPDATE_EVERY }
+    if verb == "install" && mine {
+        // The installer is waiting for this process. Input has been held since the drafts were saved.
+        if leaving { s.updates.phase = .Leaving }
+        else if s.updates.error.is_empty() { s.updates.error = "The update couldn’t be prepared. Nothing changed." }
+    }
+    if verb == "check" && looking && !u.version.is_empty() && !u.ready { update_ask(mut s.updates, "download", .Downloading) }
+}
+
+/// Decide what to run next. There is one command at a time.
+priv fn update_next(mut s: State, now: u64) {
+    if s.updates.helper.is_empty() { return }
+    if s.updates.due == 0 { s.updates.due = now + UPDATE_FIRST }
+    if s.updates.phase != .Idle || !s.updates.queued.is_empty() || s.updates.due > now { return }
+    // The first command also tells an installer that this version started.
+    s.updates.queued = if s.updates.known { "automatic" } else { "status" }
+    s.updates.due = now + UPDATE_EVERY
+}
+
+priv fn update_wait(s: State, now: u64, wait: u64, busy: bool) -> u64 {
+    if s.updates.helper.is_empty() { return wait }
+    if busy { return std.num.min(wait, 1500u64) }
+    if !s.updates.queued.is_empty() || s.updates.due <= now { return 0 }
+    let ms = if s.updates.due == std.u64.MAX { wait } else { std.num.min(wait, (s.updates.due - now + 999_999) / 1_000_000) }
+    if s.updates.phase == .Saving { std.num.min(ms, 50u64) } else { ms }
+}
+
+priv fn update_fetch(req: Request, cancelled: std.sync.Channel<bool>) -> UpdateReply needs { std.sys.Process } {
+    let data = exchange(req, cancelled) catch { std.sys.IoError { .. } => return UpdateReply { error: "Couldn’t start the updater." } }
+    std.json.decode<UpdateReply>(data) catch { std.json.Bad { .. } => UpdateReply { error: "The updater didn’t respond. Try again." } }
+}
+
+priv fn update_run(move task: UpdateTask) -> UpdateReply needs { std.sys.Process, WindowInbox } {
+    let UpdateTask { req, cancelled, window, done } = move task
+    defer std.sync.Channel.release(move cancelled)
+    let reply = update_fetch(req, cancelled)
+    std.sync.Sink.release(move done)
+    let _ = WindowInbox.post_event(window, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+    move reply
+}
+
+priv fn update_start(verb: str, helper: str, window: u64) -> Option<UpdateWorker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+    let cancelled = std.sync.Channel.new<bool>(1)
+    let stop = cancelled.sink()
+    let done = std.sync.Channel.new<bool>(1)
+    let req = Request { helper: helper.clone(), verb: verb.clone(), id: "", body: "" }
+    match std.sys.Thread.spawn(UpdateTask { req: move req, cancelled: move cancelled, window, done: done.sink() }, std.sys.Thread.Options {}, update_run) {
+        .Ok(job) => .Some(UpdateWorker { verb: verb.clone(), stop: move stop, done: move done, job: move job })
+        .Err(err) => {
+            std.sync.Sink.release(move stop)
+            std.sync.Channel.release(move err.arg.cancelled)
+            std.sync.Sink.release(move err.arg.done)
+            std.sync.Channel.release(move done)
+            .None
+        }
+    }
+}
+
+/// Stops a download when Splack quits. An installer that already answered runs on its own.
+priv fn update_stop(move worker: UpdateWorker) -> UpdateReply {
+    let UpdateWorker { verb: _, stop, done, job } = move worker
+    stop.close()
+    std.sync.Sink.release(move stop)
+    std.sync.Channel.release(move done)
+    std.sys.Thread.join(move job)
+}
+
+priv fn update_keep(jobs: std.sync.Channel<UpdateWorker>, move worker: UpdateWorker) {
+    if jobs.try_send(move worker) is .Err(err) {
+        let _ = update_stop(match move err { .Full { item } => move item, .Closed { item } => move item })
+    }
+}
+
+/// Returns whether to draw. `saving` is whether the draft writer is busy.
+priv fn update_advance(mut s: State, jobs: std.sync.Channel<UpdateWorker>, window: u64, now: u64, saving: bool) -> bool needs { std.sys.Threads, std.sys.Process, std.sys.Fs, WindowInbox } {
+    if s.updates.helper.is_empty() { return false }
+    let dirty = false
+    if s.updates.prefs != s.updates.saved {
+        s.updates.saved = s.updates.prefs
+        std.sys.Fs.write_atomic("${s.prefs}.updates", std.json.encode(s.updates.prefs)) catch { std.sys.IoError { .. } => s.updates.error = "Couldn’t save this setting." }
+        dirty = true
+    }
+    if jobs.try_recv() is .Ok(item) {
+        if item.done.is_closed() || item.job.is_finished() {
+            let verb = item.verb.clone()
+            let reply = update_stop(move item)
+            update_receive(mut s, verb, move reply, now)
+            dirty = true
+        } else { update_keep(jobs, move item) }
+    }
+    if update_step(mut s, now, saving) { dirty = true }
+    update_next(mut s, now)
+    if jobs.len() == 0 && !s.updates.queued.is_empty() {
+        let verb = std.mem.take(mut s.updates.queued)
+        if update_start(verb, s.updates.helper, window) is .Some(worker) { update_keep(jobs, move worker) }
+        else { update_receive(mut s, verb, UpdateReply { error: "Couldn’t start the updater." }, now) }
+        dirty = true
+    }
+    dirty
+}

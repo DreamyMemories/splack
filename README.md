@@ -75,6 +75,10 @@ Splack encrypts drafts and recent history with Apple CryptoKit (AES-256-GCM). Ea
 
 Preferences, conversation IDs and caches of names, avatars and emoji are stored separately. Private Slack image previews stay in memory. [Storage details and recovery](docs/STORAGE.md)
 
+## Updates
+
+Builds with a release key can check GitHub once a day and download a signed update. Splack installs it only when you choose **Settings → Updates → Install & Restart**. You can turn off automatic downloads there. **0.1.0 has no updater**, so replace that version by hand. [How updates are checked and installed](docs/UPDATES.md)
+
 ## Preview limits
 
 We tested sign-in, channels or spaces, DMs, groups, threads and local drafts on both services. We also sent a Slack DM. Google writes, Slack thread replies, edits, reactions and full file transfers have offline tests only. Splack refreshes the active conversation about every 20 seconds. Slack unread badges and desktop notifications aren’t available yet. Huddles open in Slack or your browser. [Feature coverage and limits](docs/PARITY.md)

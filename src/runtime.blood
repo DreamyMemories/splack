@@ -75,7 +75,7 @@ priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { s
     let cmd = std.sys.command(r.helper)
     for arg in helper_args(r) { std.sys.arg(mut cmd, arg) }
     let seconds: u64 = if !r.files.is_empty() && (r.verb == "send" || r.verb == "reply") { 3700 }
-        else { match r.verb { "login" | "unlock" => 360, "upload" | "download" => 3700, "state-load" | "state-save" => 4, "card" => 30, _ => 75 } }
+        else { match r.verb { "login" | "unlock" => 360, "upload" | "download" | "automatic" => 3700, "state-load" | "state-save" => 4, "card" => 30, _ => 75 } }
     std.sys.timeout(mut cmd, seconds * 1_000_000_000)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let posting = r.verb == "send" || r.verb == "reply" || inline_write(r.verb)
@@ -652,6 +652,8 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
     defer std.sync.Channel.close_drain(move cards) { move item => card_stop(move item) }
     let writer = std.sync.Channel.new<LocalWorker>(1)
     defer std.sync.Channel.close_drain(move writer) { move item => let _ = local_join(move item) }
+    let updater = std.sync.Channel.new<UpdateWorker>(1)
+    defer std.sync.Channel.close_drain(move updater) { move item => let _ = update_stop(move item) }
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let next = std.sys.Clock.now() + SYNC_INTERVAL
     let animating = false
@@ -717,6 +719,8 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         pane_save(mut s)
         if roster_apply(mut s) { scene.invalidate() }
         if local_advance(mut s, writer, window.host_handle(), now) { scene.invalidate() }
+        if update_advance(mut s, updater, window.host_handle(), now, writer.len() != 0) { scene.invalidate() }
+        if s.updates.phase == .Leaving { break }
         nav_reveal(mut s)
         save_prefs(mut s, theme, layout, connected, room, provider)
         accounts_sync(mut s)
@@ -782,6 +786,7 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         // the native event inbox happened to be full at completion.
         if jobs.len() > 0 { wait = std.num.min(wait, 1500u64) }
         wait = cards_wait(s, time, local_wait(s, time, wait, writer.len() != 0), cards.len())
+        wait = update_wait(s, time, wait, updater.len() != 0)
         wait = hint_wait(s.hint, time, caret_wait(caret, time, wait))
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
         if !window_inputs(mut window, wait, mut into, mut scene, mut s) { break }

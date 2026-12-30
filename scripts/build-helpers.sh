@@ -17,3 +17,12 @@ for helper in slack google links; do
     done
     cp ".build/helpers/$helper" "$bin/$helper"
 done
+# The updater shares nothing with the account helpers.
+for source in scripts/build-helpers.sh src/helpers/updater/*.swift; do
+    if [ ! -x .build/helpers/updater ] || [ "$source" -nt .build/helpers/updater ]; then
+        swiftc -swift-version 6 -target arm64-apple-macosx15.0 -O src/helpers/updater/*.swift -o .build/helpers/updater.new
+        mv .build/helpers/updater.new .build/helpers/updater
+        break
+    fi
+done
+cp .build/helpers/updater "$bin/updater"

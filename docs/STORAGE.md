@@ -35,6 +35,8 @@ Each account has 2 MiB for drafts and 8 MiB for history, including encoded metad
 | --- | --- |
 | `~/Library/Preferences/local.splack.theme` and companion files | Theme, font, panel widths, Vim preference, changed keyboard shortcuts, last provider and conversation IDs, sidebar order, pins, hidden conversations, collapsed sections and the public Slack Client ID |
 | `~/Library/Preferences/local.splack.theme.panes` | Split layout, active pane, opaque account keys, conversation and thread IDs. Splack confirms membership before showing a conversation. |
+| `~/Library/Preferences/local.splack.theme.updates` | Whether to check for and download updates automatically |
+| `~/Library/Application Support/Splack/updates/` | A downloaded update, its signed details, the time of the last check and the result of the last installation. During installation it also holds the previous version. [How updates work](UPDATES.md) |
 | `~/Library/Preferences/local.splack.theme.links` | Link preview mode and whether GitHub and Linear are connected. [Keys are in the Keychain and previews stay in memory](LINKS.md#privacy). |
 | `~/Library/Preferences/local.splack.theme.notify` | [Notification settings](NOTIFICATIONS.md), names of imported sounds, and the account and conversation IDs you muted |
 | `~/Library/Sounds/Splack-*` | Copies of the sounds you chose for notifications |
