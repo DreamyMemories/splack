@@ -1,0 +1,132 @@
+namespace splack
+
+/// How a conversation of another account is opened.
+@derive(Copy, Eq)
+priv enum JumpWay { Palette, Message, Inbox, Notice }
+
+priv const JUMP_WAYS: [JumpWay; 4] = [JumpWay.Palette, .Message, .Inbox, .Notice]
+
+/// The provider behind the open account, and whether its conversations are group chats.
+priv const JUMP_KINDS: [(str, bool); 3] = [("google", false), ("google", true), ("slack:2", false)]
+
+priv fn jump_post(host: str, room: str, n: u64) -> Post {
+    let post = Post { author: "Bo", user: "U9", time: "10:00", date: "2026-12-30", text: "$room $n", ts: "${1798588800 + n}.000100" }
+    if host == "google" {
+        post.ts = "$room/messages/$n"
+        post.thread = "$room/threads/$n"
+        post.created = "2026-12-30T00:00:0$n.000100"
+    }
+    move post
+}
+
+/// Slack in front. The account behind it was last in "spaces/A", and both of its conversations
+/// have had one message since they were read.
+priv fn jump_state(slot: str, group: bool) -> State {
+    let s = storage_live()
+    let host = slot_host(slot)
+    let rooms: Vec<Room> = []
+    let history: Map<str, Vec<Post>> = Map.new()
+    for id in ["spaces/A", "spaces/B"] {
+        rooms.push(Room { id: id.clone(), name: if id == "spaces/A" { "Previous" } else { "Wanted" }, dm: true, group })
+        history.insert(id.clone(), [jump_post(host, id, 1)])
+    }
+    let other = people_account(INBOX_GOOGLE, rooms.clone())
+    other.history = move history
+    other.storage.history.revision = "empty"
+    s.accounts.insert(slot.clone(), move other)
+    for room in rooms { inbox_arrived(mut s, slot, INBOX_GOOGLE, room, "", jump_post(host, room.id, 2)) }
+    assert inbox_badge(s) == 2
+    move s
+}
+
+priv fn jump_key(slot: str, room: str) -> str { search_key_in(room, jump_post(slot_host(slot), room, 2)) }
+
+priv fn jump_open(mut s: State, way: JumpWay, slot: str, room: str) {
+    match way {
+        .Palette => {
+            update(mut s, .Switch)
+            update(mut s, .SwitchTab(.Conversations))
+            update(mut s, .Filter(if room == "spaces/A" { "Previous" } else { "Wanted" }))
+            queue_do(mut s, .Choose)
+        }
+        .Message => {
+            update(mut s, .Switch)
+            update(mut s, .SwitchTab(.Messages))
+            update(mut s, .Filter(room.clone()))
+            assert s.quick.rows.len() == 1 && s.quick.messages[0].slot == slot
+            queue_do(mut s, .Choose)
+        }
+        .Inbox => queue_do(mut s, .Inbox(.Open { slot: slot.clone(), key: jump_key(slot, room) }))
+        .Notice => notice_open(mut s, NoticeAddress { slot: slot.clone(), account: INBOX_GOOGLE, room: room.clone(), post: jump_post(slot_host(slot), room, 2).ts })
+    }
+}
+
+priv fn jump_unread(s: State, slot: str, room: str) -> bool {
+    inbox_unread(s, slot, room, "", jump_post(slot_host(slot), room, 2))
+}
+
+test "opening a conversation of another account leaves the one last open there unread" {
+    for (slot, group) in JUMP_KINDS {
+        for way in JUMP_WAYS {
+            let s = jump_state(slot, group)
+            let mark: Option<u64> = if s.inbox.books.get_view(slot) is .Some(book) { book.marks.get_cloned("spaces/A") } else { .None }
+            assert mark.is_some()
+            jump_open(mut s, way, slot, "spaces/B")
+            assert active_slot(s) == slot && current(s) == "spaces/B" && s.inbox.visit.room == "spaces/B"
+            assert !jump_unread(s, slot, "spaces/B") && !s.rooms[1].unread
+            assert jump_unread(s, slot, "spaces/A") && s.rooms[0].unread && inbox_badge(s) == 1
+            assert if s.inbox.books.get_view(slot) is .Some(book) { book.marks.get_cloned("spaces/A") == mark } else { false }
+            // It is read once it is really opened.
+            s.pending = ""
+            update(mut s, .Open(0))
+            assert !jump_unread(s, slot, "spaces/A") && !s.rooms[0].unread && inbox_badge(s) == 0
+        }
+    }
+}
+
+test "opening the conversation last open in another account, or only that account, reads it" {
+    for (slot, group) in JUMP_KINDS {
+        for way in JUMP_WAYS {
+            let s = jump_state(slot, group)
+            jump_open(mut s, way, slot, "spaces/A")
+            assert active_slot(s) == slot && current(s) == "spaces/A"
+            assert !jump_unread(s, slot, "spaces/A") && jump_unread(s, slot, "spaces/B") && inbox_badge(s) == 1
+        }
+        let s = jump_state(slot, group)
+        queue_do(mut s, .Provider(slot.clone()))
+        assert active_slot(s) == slot && current(s) == "spaces/A" && s.inbox.visit.room == "spaces/A"
+        assert !jump_unread(s, slot, "spaces/A") && jump_unread(s, slot, "spaces/B") && inbox_badge(s) == 1
+    }
+}
+
+test "a notification for an account that is no longer connected opens nothing" {
+    let s = jump_state("google", false)
+    let _ = s.accounts.remove("google")
+    assert !room_gone(s, "google", "spaces/B")
+    notification_respond(mut s, NoticeAddress { slot: "google", account: INBOX_GOOGLE, room: "spaces/B", post: "spaces/B/messages/2" }, "")
+    assert active_slot(s) == "slack" && current(s) == "C1" && !s.error.is_empty()
+}
+
+test "a conversation kept only for its draft is not opened from another account, but its sidebar row still is" {
+    for (slot, group) in JUMP_KINDS {
+        for way in JUMP_WAYS {
+            let s = jump_state(slot, group)
+            let _ = s.accounts.modify(slot, { mut a => a.rooms[1].gone = true; a.drafts.insert("spaces/B", "unsent") })
+            jump_open(mut s, way, slot, "spaces/B")
+            assert active_slot(s) == "slack" && current(s) == "C1" && s.work.is_empty() && inbox_badge(s) == 2
+            let palette = way == .Palette || way == .Message
+            let problem = if palette { s.quick.problem.clone() } else { s.error.clone() }
+            assert problem == ROOM_GONE && s.switching == palette
+            s.switching = false
+            queue_do(mut s, .Provider(slot.clone()))
+            s.pending = ""
+            // Nor from within its own account.
+            if !palette {
+                jump_open(mut s, way, slot, "spaces/B")
+                assert current(s) == "spaces/A" && s.error == ROOM_GONE
+            }
+            update(mut s, .Open(1))
+            assert current(s) == "spaces/B" && s.drafts.lookup("spaces/B") == .Some("unsent")
+        }
+    }
+}
