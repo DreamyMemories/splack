@@ -1,0 +1,878 @@
+namespace splack
+
+/// What a piece of code is. `code_ink` finds its color while drawing, so a
+/// new theme shows at once.
+@derive(Copy, Eq, Show)
+priv enum CodeTone { Plain, Comment, Keyword, Function, String, Number, Type, Symbol, Property, Punctuation, Added, Removed }
+
+@derive(Copy, Eq, Show)
+priv enum CodeLang { Plain, Script, Python, Json, Shell, Console, Swift, Blood, Rust, Go, C, Java, Css, Scss, Html, Sql, Yaml, Toml, Diff }
+
+/// Strings and comments in code in strings, this many deep. Deeper ones keep the color of the outer string.
+priv const CODE_DEPTH: u64 = 8
+/// Colored runs in one code block, and in one line of it. Code after that has one color.
+priv const CODE_RUNS: u64 = 4096
+priv const CODE_ROW: u64 = 64
+/// How far to look for what decides the color of a word.
+priv const CODE_AHEAD: u64 = 256
+
+/// A string or comment that is open. `close` ends it.
+priv struct CodeSpan {
+    close: str
+    tone: CodeTone = .String
+    escape: bool = true
+    /// May go on in the next line.
+    lines: bool = false
+    /// `/*` in it opens another comment.
+    nest: bool = false
+    /// Code can follow: `$` for `${`, `(` for `$(` and `\` for `\(`.
+    code: u8 = 0
+    /// Open brackets in that code, or comments in this one.
+    depth: u64 = 0
+}
+
+/// Reads code a line at a time. It only guesses at grammar: unknown code stays plain, and
+/// every byte of it is returned in order.
+priv struct CodeLexer {
+    lang: CodeLang = .Plain
+    /// Runs that may still be colored.
+    left: u64 = CODE_RUNS
+    spans: Vec<CodeSpan> = []
+    /// In the text of the last span, and not in code inside it.
+    within: bool = false
+    /// The last byte that was not blank, and whether it ended a keyword.
+    prev: u8 = 0
+    word: bool = false
+    /// The next word is a name: of a function, or of a tag in HTML.
+    named: bool = false
+    /// Quotes that have no end on this line. Looking again for each one takes too long.
+    dead: u8 = 0
+    /// Blanks at the start of the line.
+    indent: u64 = 0
+    /// The next word is a command in a shell, or a key in YAML.
+    first: bool = true
+    /// In a tag in HTML, or in the value of a property in CSS.
+    inner: bool = false
+    /// HTML: the end of the script or style that is being read, or that starts after this tag.
+    embed: str = ""
+    /// Shell: the line that ends the text after `<<`, which starts on the next line.
+    doc: str = ""
+    docs: bool = false
+    /// YAML: open brackets, and the indent of the key of a text block.
+    flow: u64 = 0
+    block: Option<u64> = .None
+    /// Diff: lines left in this part of the old and the new file.
+    old: u64 = 0
+    new: u64 = 0
+}
+
+/// The language named after the marks of a fence, such as `ts`, `{.python}`, `rust,ignore` or `main.go`.
+priv fn code_lang(info: str) -> CodeLang {
+    let from: u64 = 0
+    while from < info.len() && (info.byte(from) == ' ' || info.byte(from) == '{' || info.byte(from) == '.') { from += 1 }
+    let to = from
+    while to < info.len() && to - from <= 32 {
+        let c = info.byte(to)
+        if c == ' ' || c == ',' || c == '{' || c == '}' || c == ':' || c == ';' { break }
+        if c == '.' && to + 1 < info.len() { from = to + 1 }
+        to += 1
+    }
+    if to - from > 32 || !info.is_char_boundary(to) { return .Plain }
+    match info[from..to].lower() {
+        "js" | "jsx" | "mjs" | "cjs" | "javascript" | "node" | "ts" | "tsx" | "mts" | "cts" | "typescript" | "typescriptreact" | "javascriptreact" => .Script
+        "py" | "py3" | "pyi" | "python" | "python3" | "ipython" => .Python
+        "json" | "json5" | "jsonc" | "jsonl" | "ndjson" => .Json
+        "sh" | "bash" | "zsh" | "ksh" | "fish" | "shell" | "shellscript" => .Shell
+        "console" | "terminal" | "shell-session" | "shellsession" | "sh-session" | "bash-session" => .Console
+        "swift" => .Swift
+        "blood" => .Blood
+        "rs" | "rust" => .Rust
+        "go" | "golang" => .Go
+        "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "h++" | "m" | "mm" | "objc" | "objective-c" | "objectivec" | "objective-c++" => .C
+        "java" | "kt" | "kts" | "kotlin" | "cs" | "csharp" | "c#" | "scala" | "dart" | "groovy" => .Java
+        "css" => .Css
+        "scss" | "sass" | "less" => .Scss
+        "html" | "htm" | "xhtml" | "xml" | "svg" | "plist" | "vue" | "svelte" | "astro" => .Html
+        "sql" | "psql" | "postgres" | "postgresql" | "mysql" | "sqlite" | "plpgsql" => .Sql
+        "yaml" | "yml" => .Yaml
+        "toml" | "ini" | "cfg" | "conf" | "properties" | "env" | "dotenv" => .Toml
+        "diff" | "patch" | "udiff" => .Diff
+        _ => .Plain
+    }
+}
+
+/// Slack doesn't keep the language of a block. Only a first line that can hardly be
+/// anything else gives one to `text[start..]`.
+priv fn code_guess(text: str, start: u64) -> CodeLang {
+    let from = std.num.min(start, text.len())
+    if code_has(text, from, "diff --git ") || code_has(text, from, "@@ -") { return .Diff }
+    if code_has(text, from, "#!") {
+        let line = text[from..text.find_from("\n", from) ?? text.len()]
+        return if line.contains("python") { .Python } else if line.contains("node") || line.contains("bun") || line.contains("deno") { .Script }
+            else if line.ends_with("sh") || line.contains("sh ") { .Shell } else { .Plain }
+    }
+    let at = from
+    while at < text.len() && at - from < 64 && (text.byte(at) == '{' || text.byte(at) == '[' || std.text.is_ascii_space(text.byte(at))) { at += 1 }
+    if at == from || text.byte(from) == ' ' || at >= text.len() || text.byte(at) != '"' || !text[from..at].contains("{") { return .Plain }
+    let end = at + 1
+    while end < text.len() && end - at < CODE_AHEAD && text.byte(end) != '"' && text.byte(end) != '\n' { end += 1 }
+    if code_after(text, end + 1) == ':' { .Json } else { .Plain }
+}
+
+// ---- bytes
+
+/// Whether `part` is at `at`, also if that is inside a character.
+priv fn code_has(text: str, at: u64, part: str) -> bool {
+    if at + part.len() > text.len() { return false }
+    for i in 0..part.len() { if text.byte(at + i) != part.byte(i) { return false } }
+    true
+}
+
+priv fn code_byte(text: str, at: u64) -> u8 { if at < text.len() { text.byte(at) } else { 0 } }
+
+priv fn code_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// The first byte from `at` on that is not blank.
+priv fn code_after(text: str, at: u64) -> u8 {
+    let i = at
+    while i < text.len() && i - at < CODE_AHEAD && code_blank(text.byte(i)) { i += 1 }
+    code_byte(text, i)
+}
+
+/// The next `mark` nearby, or the end of the text.
+priv fn code_find(text: str, at: u64, mark: u8) -> u64 {
+    let i = at
+    while i < text.len() && i - at < CODE_AHEAD { if text.byte(i) == mark { return i }; i += 1 }
+    text.len()
+}
+
+/// The end of the word at `at`. `extra` is one more byte that words can have.
+priv fn code_word_end(text: str, at: u64, extra: u8) -> u64 {
+    let i = at
+    while i < text.len() && (md_word(text.byte(i)) || text.byte(i) == '_' || text.byte(i) == extra) { i += 1 }
+    i
+}
+
+/// The end of the text at `at` that has no blanks or brackets.
+priv fn code_solid_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let c = text.byte(i)
+        if code_blank(c) || c == ',' || c == '[' || c == ']' || c == '{' || c == '}' { break }
+        i += 1
+    }
+    i
+}
+
+priv fn code_number_end(lang: CodeLang, text: str, at: u64) -> u64 {
+    let hex = text.byte(at) == '0' && (code_byte(text, at + 1) | 32u8) == 'x'
+    let i = at + 1
+    while i < text.len() {
+        let c = text.byte(i)
+        let digit = std.text.is_ascii_digit(code_byte(text, i + 1))
+        let power = (c == '+' || c == '-') && !hex && (text.byte(i - 1) | 32u8) == 'e' && digit
+        if !std.text.is_ascii_alnum(c) && c != '_' && !(c == '.' && digit && !hex) && !power && !(c == '\'' && lang == .C && digit) { break }
+        i += 1
+    }
+    if (lang == .Css || lang == .Scss) && code_byte(text, i) == '%' { i += 1 }
+    i
+}
+
+// ---- words
+
+/// Keywords, basic types and constants. `w` is in small letters for SQL.
+priv fn code_known(lang: CodeLang, w: str) -> CodeTone {
+    match w {
+        "true" | "false" | "null" => return .Number
+        "nil" | "None" | "True" | "False" | "undefined" | "NaN" | "Infinity" | "NULL" | "nullptr" | "YES" | "NO" => if lang != .Json && lang != .Sql && lang != .Toml { return .Number }
+        _ => {}
+    }
+    match lang {
+        .Script => match w {
+            "abstract" | "as" | "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "declare" | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" | "finally" | "for" | "from" | "function" | "get" | "if" | "implements" | "import" | "in" | "infer" | "instanceof" | "interface" | "is" | "keyof" | "let" | "namespace" | "new" | "of" | "override" | "private" | "protected" | "public" | "readonly" | "return" | "satisfies" | "set" | "static" | "super" | "switch" | "this" | "throw" | "try" | "type" | "typeof" | "using" | "var" | "void" | "while" | "with" | "yield" => .Keyword
+            "any" | "bigint" | "boolean" | "never" | "number" | "object" | "string" | "symbol" | "unknown" => .Type
+            _ => .Plain
+        }
+        .Python => match w {
+            "and" | "as" | "assert" | "async" | "await" | "break" | "case" | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally" | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "match" | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield" => .Keyword
+            "bool" | "bytes" | "dict" | "float" | "frozenset" | "int" | "list" | "object" | "set" | "str" | "tuple" => .Type
+            _ => .Plain
+        }
+        .Swift => match w {
+            "actor" | "any" | "as" | "associatedtype" | "async" | "await" | "break" | "case" | "catch" | "class" | "continue" | "default" | "defer" | "deinit" | "do" | "else" | "enum" | "extension" | "fallthrough" | "fileprivate" | "final" | "for" | "func" | "guard" | "if" | "import" | "in" | "indirect" | "init" | "inout" | "internal" | "is" | "lazy" | "let" | "mutating" | "nonisolated" | "open" | "override" | "private" | "protocol" | "public" | "repeat" | "rethrows" | "return" | "self" | "Self" | "some" | "static" | "struct" | "subscript" | "super" | "switch" | "throw" | "throws" | "try" | "typealias" | "unowned" | "var" | "weak" | "where" | "while" => .Keyword
+            _ => .Plain
+        }
+        .Blood => match w {
+            "ambient" | "as" | "break" | "catch" | "const" | "continue" | "defer" | "else" | "ensures" | "enum" | "errdefer" | "extern" | "fail" | "fails" | "fn" | "for" | "if" | "impl" | "in" | "is" | "layer" | "let" | "linear" | "loop" | "match" | "move" | "mut" | "namespace" | "needs" | "priv" | "provide" | "pub" | "recur" | "region" | "requires" | "return" | "self" | "Self" | "service" | "struct" | "test" | "trait" | "try" | "type" | "view" | "where" | "while" => .Keyword
+            "bool" | "f32" | "f64" | "i8" | "i16" | "i32" | "i64" | "str" | "u8" | "u16" | "u32" | "u64" => .Type
+            _ => .Plain
+        }
+        .Rust => match w {
+            "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else" | "enum" | "extern" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super" | "trait" | "type" | "union" | "unsafe" | "use" | "where" | "while" | "yield" => .Keyword
+            "bool" | "char" | "f32" | "f64" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => .Type
+            _ => .Plain
+        }
+        .Go => match w {
+            "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else" | "fallthrough" | "for" | "func" | "go" | "goto" | "if" | "import" | "interface" | "map" | "package" | "range" | "return" | "select" | "struct" | "switch" | "type" | "var" => .Keyword
+            "any" | "bool" | "byte" | "complex64" | "complex128" | "error" | "float32" | "float64" | "int" | "int8" | "int16" | "int32" | "int64" | "rune" | "string" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr" => .Type
+            "iota" => .Number
+            _ => .Plain
+        }
+        .C => match w {
+            "alignas" | "alignof" | "auto" | "break" | "case" | "catch" | "class" | "concept" | "const" | "consteval" | "constexpr" | "constinit" | "continue" | "co_await" | "co_return" | "co_yield" | "decltype" | "default" | "delete" | "do" | "else" | "enum" | "explicit" | "extern" | "final" | "for" | "friend" | "goto" | "if" | "inline" | "mutable" | "namespace" | "new" | "noexcept" | "operator" | "override" | "private" | "protected" | "public" | "register" | "requires" | "restrict" | "return" | "self" | "sizeof" | "static" | "static_assert" | "struct" | "switch" | "template" | "this" | "throw" | "try" | "typedef" | "typename" | "union" | "using" | "virtual" | "volatile" | "while" => .Keyword
+            "bool" | "char" | "double" | "float" | "id" | "int" | "long" | "short" | "signed" | "unsigned" | "void" => .Type
+            _ => .Plain
+        }
+        .Java => match w {
+            "abstract" | "as" | "assert" | "async" | "await" | "break" | "by" | "case" | "catch" | "class" | "companion" | "const" | "continue" | "data" | "def" | "default" | "do" | "else" | "enum" | "export" | "extends" | "extension" | "final" | "finally" | "for" | "foreach" | "fun" | "get" | "goto" | "if" | "implements" | "import" | "in" | "init" | "instanceof" | "interface" | "internal" | "is" | "lateinit" | "late" | "library" | "lock" | "mixin" | "namespace" | "native" | "new" | "object" | "open" | "operator" | "out" | "override" | "package" | "partial" | "permits" | "private" | "protected" | "public" | "readonly" | "record" | "ref" | "required" | "return" | "sealed" | "set" | "static" | "struct" | "super" | "suspend" | "switch" | "synchronized" | "this" | "throw" | "throws" | "trait" | "transient" | "try" | "typealias" | "typeof" | "using" | "val" | "var" | "virtual" | "volatile" | "when" | "where" | "while" | "with" | "yield" => .Keyword
+            "bool" | "boolean" | "byte" | "char" | "decimal" | "double" | "dynamic" | "float" | "int" | "long" | "num" | "short" | "string" | "uint" | "ulong" | "void" => .Type
+            _ => .Plain
+        }
+        .Sql => match w {
+            "add" | "all" | "alter" | "analyze" | "and" | "any" | "as" | "asc" | "begin" | "between" | "by" | "cascade" | "case" | "check" | "column" | "commit" | "conflict" | "constraint" | "create" | "cross" | "database" | "default" | "delete" | "desc" | "distinct" | "do" | "drop" | "else" | "end" | "except" | "exists" | "explain" | "filter" | "foreign" | "from" | "full" | "function" | "grant" | "group" | "having" | "if" | "ilike" | "in" | "index" | "inner" | "insert" | "intersect" | "into" | "is" | "join" | "key" | "lateral" | "left" | "like" | "limit" | "materialized" | "not" | "nothing" | "offset" | "on" | "or" | "order" | "outer" | "over" | "partition" | "primary" | "recursive" | "references" | "returning" | "returns" | "revoke" | "right" | "rollback" | "schema" | "select" | "set" | "table" | "temporary" | "then" | "to" | "transaction" | "trigger" | "truncate" | "union" | "unique" | "update" | "using" | "values" | "view" | "when" | "where" | "window" | "with" => .Keyword
+            "bigint" | "bigserial" | "boolean" | "bytea" | "char" | "date" | "decimal" | "double" | "float" | "int" | "integer" | "interval" | "json" | "jsonb" | "numeric" | "real" | "serial" | "smallint" | "text" | "time" | "timestamp" | "timestamptz" | "uuid" | "varchar" => .Type
+            _ => .Plain
+        }
+        .Shell | .Console => match w {
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time" => .Keyword
+            "fi" | "for" | "in" | "done" | "case" | "esac" | "select" | "function" | "return" | "exit" | "break" | "continue" | "export" | "local" | "readonly" | "declare" | "set" | "unset" | "end" => .Keyword
+            _ => .Plain
+        }
+        _ => .Plain
+    }
+}
+
+/// The word `line[at..end]` in a language with functions and types.
+priv fn code_word(mut x: CodeLexer, line: str, at: u64, end: u64) -> CodeTone {
+    let lang = x.lang
+    let next = code_byte(line, end)
+    let named = x.named
+    x.named = false
+    if lang == .Toml && (code_after(line, end) == '=' || (next == '.' && at == x.indent)) { return .Property }
+    if end - at > 32 { return if next == '(' { .Function } else { .Plain } }
+    let w = line[at..end]
+    // A member, but not the end of a range or what `...` spreads.
+    if at > 0 && line.byte(at - 1) == '.' && (at < 2 || line.byte(at - 2) != '.') && lang != .Toml && lang != .Json {
+        if next == '(' { return .Function }
+        return if std.text.is_ascii_upper(line.byte(at)) { .Type } else { .Property }
+    }
+    let key = next == ':' && code_byte(line, end + 1) != ':'
+    if key && x.prev != '?' && (lang == .Script || lang == .Swift || lang == .Blood) && w != "default" { return .Property }
+    let known = if lang == .Sql { code_known(lang, w.lower()) } else { code_known(lang, w) }
+    if known != .Plain {
+        x.named = known == .Keyword && (w == "function" || w == "func" || w == "fn" || w == "def" || w == "fun") && lang != .Sql
+        return known
+    }
+    if key && (lang == .Rust || lang == .Go) { return .Property }
+    if lang == .Script {
+        // Tags and attributes in JSX.
+        if at > 0 && (line.byte(at - 1) == '<' || (line.byte(at - 1) == '/' && at > 1 && line.byte(at - 2) == '<')) { return .Type }
+        if next == '=' && (code_byte(line, end + 1) == '"' || code_byte(line, end + 1) == '{') { return .Property }
+    }
+    if named || (lang == .Rust && next == '!' && code_byte(line, end + 1) != '=') { return .Function }
+    if lang == .Json || lang == .Toml { return .Plain }
+    if std.text.is_ascii_upper(line.byte(at)) && lang != .Sql {
+        let caps = for i in at..end { if std.text.is_ascii_lower(line.byte(i)) { break false } } else { end - at > 1 }
+        if next == '(' && (caps || lang == .Go) { return .Function }
+        return if caps { .Number } else { .Type }
+    }
+    if next == '(' { return .Function }
+    if lang == .C && w.ends_with("_t") { .Type } else { .Plain }
+}
+
+// ---- strings and comments
+
+/// Read on in the last span. The token started at `begin`; what is before `at` is its opening quote.
+priv fn code_text(mut x: CodeLexer, line: str, at: u64, begin: u64) -> (u64, CodeTone) {
+    let last = x.spans.len() - 1
+    let close = x.spans[last].close.clone()
+    let tone = x.spans[last].tone
+    let escape = x.spans[last].escape
+    let nest = x.spans[last].nest
+    let code = if x.spans.len() < CODE_DEPTH { x.spans[last].code } else { 0u8 }
+    let i = at
+    while i < line.len() {
+        let c = line.byte(i)
+        let opens = match code {
+            '$' => c == '$' && code_byte(line, i + 1) == '{'
+            '(' => c == '$' && code_byte(line, i + 1) == '('
+            '\\' => c == '\\' && code_byte(line, i + 1) == '('
+            _ => false
+        }
+        if opens {
+            if i > begin { return (i, tone) }
+            x.within = false
+            x.first = true
+            return (i + 2, .Punctuation)
+        }
+        if escape && c == '\\' { i += 2; continue }
+        if c == close.byte(0) && code_has(line, i, close) {
+            i += close.len()
+            if x.spans[last].depth > 0 { x.spans[last].depth -= 1; continue }
+            x.spans.truncate(last)
+            x.within = false
+            return (i, tone)
+        }
+        if nest && c == '/' && code_byte(line, i + 1) == '*' { x.spans[last].depth += 1; i += 2; continue }
+        i += 1
+    }
+    (line.len(), tone)
+}
+
+/// Open `span` at `at`; its text starts at `from`. A quote that has no end on its line, such as an
+/// apostrophe, opens nothing unless the string can go on in the next line.
+priv fn code_open(mut x: CodeLexer, line: str, at: u64, from: u64, move span: CodeSpan) -> Option<(u64, CodeTone)> {
+    let n = x.spans.len()
+    let lines = span.lines
+    x.spans.push(move span)
+    x.within = true
+    let token = code_text(mut x, line, from, at)
+    if token.0 >= line.len() && x.within && x.spans.len() > n && !lines {
+        x.spans.truncate(n)
+        x.within = false
+        return .None
+    }
+    .Some(token)
+}
+
+/// A string that has no escapes, opened by `count` marks and a quote at `from`: `r#"` or `#"`.
+priv fn code_raw(mut x: CodeLexer, line: str, at: u64, from: u64) -> Option<(u64, CodeTone)> {
+    let i = from
+    while i < line.len() && line.byte(i) == '#' { i += 1 }
+    if code_byte(line, i) != '"' || i - from > 32 || x.dead & 16 != 0 { return .None }
+    let triple = x.lang == .Swift && code_has(line, i, "\"\"\"")
+    let close = "${if triple { "\"\"\"" } else { "\"" }}${"#".repeat(i - from)}"
+    let token = code_open(mut x, line, at, i + (if triple { 3 } else { 1 }), CodeSpan { close: move close, escape: false, lines: triple || x.lang != .Swift })
+    if token.is_none() { x.dead = x.dead | 16 }
+    token
+}
+
+/// The string or character that starts with the quote at `from`. `at` is before it if it has a prefix.
+priv fn code_quote(mut x: CodeLexer, line: str, at: u64, from: u64) -> Option<(u64, CodeTone)> {
+    let c = line.byte(from)
+    let bit: u8 = if c == '"' { 1 } else if c == '\'' { 2 } else { 4 }
+    let lang = x.lang
+    let mark: str = line[from..from + 1].clone()
+    let span = CodeSpan { close: mark.clone() }
+    let start = from + 1
+    let triple = code_byte(line, from + 1) == c && code_byte(line, from + 2) == c
+    match lang {
+        .Script => if c == '`' { span.lines = true; span.code = '$' }
+        .Python | .Java | .Toml | .Swift => {
+            if c == '`' || (lang == .Swift && c == '\'') { return .None }
+            if triple { span.close = mark.repeat(3); span.lines = true; start = from + 3 }
+            if lang == .Swift { span.code = '\\' }
+            if lang == .Toml && c == '\'' { span.escape = false }
+        }
+        .Rust | .Blood => {
+            if c == '`' { return .None }
+            if c == '\'' {
+                if code_byte(line, from + 1) != '\\' {
+                    let end = if from + 1 < line.len() { line.next_grapheme(from + 1) } else { line.len() }
+                    if code_byte(line, end) == '\'' { return .Some((end + 1, .String)) }
+                    // The name of a lifetime.
+                    let name = code_word_end(line, from + 1, 0)
+                    return if lang == .Rust && name > from + 1 { .Some((name, .Type)) } else { .None }
+                }
+            } else if lang == .Rust { span.lines = true }
+            else { span.code = '$' }
+        }
+        .Go => if c == '`' { span.lines = true; span.escape = false }
+        .Shell | .Console => {
+            if c == '`' { return .None }
+            // An apostrophe in a word is hardly the start of a long string.
+            span.lines = lang == .Shell && !(from > 0 && md_word(line.byte(from - 1)))
+            if c == '\'' { span.escape = from > 0 && line.byte(from - 1) == '$' } else { span.code = '(' }
+        }
+        .Sql => span.escape = false
+        .Yaml => { if c == '`' { return .None }; if c == '\'' { span.escape = false } }
+        _ => if c == '`' { return .None }
+    }
+    if x.dead & bit != 0 && !span.lines { return .None }
+    let token = code_open(mut x, line, at, start, move span)
+    if token.is_none() { x.dead = x.dead | bit }
+    let .Some((end, tone)) = token else { return .None }
+    // A key in quotes.
+    let key = match lang {
+        .Json => code_after(line, end) == ':'
+        .Script => code_byte(line, end) == ':' && (x.prev == '{' || x.prev == ',' || x.prev == 0)
+        .Yaml => code_after(line, end) == ':'
+        .Toml => code_after(line, end) == '='
+        _ => false
+    }
+    .Some((end, if key && !x.within { .Property } else { tone }))
+}
+
+/// The end of the regular expression at `at`, if there can be one there.
+priv fn code_regex(mut x: CodeLexer, line: str, at: u64) -> Option<u64> {
+    if x.dead & 8 != 0 || code_byte(line, at + 1) == '>' { return .None }
+    let opens = match x.prev {
+        0 | '(' | ',' | '=' | ':' | '[' | '!' | '&' | '|' | '?' | '{' | ';' | '+' | '~' => true
+        '>' => {
+            let i = at
+            while i > 0 && code_blank(line.byte(i - 1)) { i -= 1 }
+            i > 1 && line.byte(i - 2) == '='
+        }
+        _ => x.word
+    }
+    if !opens { return .None }
+    let set = false
+    let i = at + 1
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '[' { set = true } else if c == ']' { set = false }
+        else if c == '/' && !set { return .Some(code_word_end(line, i + 1, 0)) }
+        i += 1
+    }
+    x.dead = x.dead | 8
+    .None
+}
+
+/// Count a bracket in code in a string. The last one gives the string back.
+priv fn code_bracket(mut x: CodeLexer, c: u8) {
+    if x.spans.is_empty() || x.within { return }
+    let last = x.spans.len() - 1
+    let round = x.spans[last].code != '$'
+    if c == (if round { '(' } else { '{' }) { x.spans[last].depth += 1 }
+    else if c == (if round { ')' } else { '}' }) {
+        if x.spans[last].depth == 0 { x.within = true } else { x.spans[last].depth -= 1 }
+    }
+}
+
+priv fn code_mark(mut x: CodeLexer, c: u8) -> CodeTone {
+    code_bracket(mut x, c)
+    x.named = false
+    match c {
+        '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.' | ':' | '"' | '\'' | '\\' | '#' | '@' => .Punctuation
+        _ => .Symbol
+    }
+}
+
+// ---- languages
+
+priv fn code_program(mut x: CodeLexer, line: str, at: u64) -> (u64, CodeTone) {
+    let c = line.byte(at)
+    let next = code_byte(line, at + 1)
+    let lang = x.lang
+    if c == '/' && next == '*' && lang != .Python && lang != .Toml && lang != .Blood {
+        let span = CodeSpan { close: "*/", tone: .Comment, escape: false, lines: true, nest: lang == .Swift || lang == .Rust }
+        return code_open(mut x, line, at, at + 2, move span) ?? (line.len(), .Comment)
+    }
+    // Not in an address, which can be in the text of JSX.
+    let slashes = c == '/' && next == '/' && lang != .Python && lang != .Toml && lang != .Sql && lang != .Css
+    if slashes && !(at > 0 && line.byte(at - 1) == ':') { return (line.len(), .Comment) }
+    if c == '#' && (lang == .Python || lang == .Toml) { return (line.len(), .Comment) }
+    if c == '-' && next == '-' && lang == .Sql { return (line.len(), .Comment) }
+    if c == '"' || c == '\'' || c == '`' { return code_quote(mut x, line, at, at) ?? (at + 1, .Plain) }
+    if c == '/' && lang == .Script { if code_regex(mut x, line, at) is .Some(end) { return (end, .String) } }
+    if lang == .Css || lang == .Scss { return code_css(mut x, line, at) }
+    let start = at == x.indent
+    if lang == .Toml && start {
+        if c == ';' { return (line.len(), .Comment) }
+        if c == '[' && line.trim_end().ends_with("]") { return (line.len(), .Type) }
+    }
+    if c == '#' {
+        if lang == .Swift { if code_raw(mut x, line, at, at) is .Some(token) { return token } }
+        if start && (lang == .C || lang == .Swift || lang == .Java) {
+            let from = at + 1
+            while code_byte(line, from) == ' ' { from += 1 }
+            let end = code_word_end(line, from, 0)
+            if end > from { return (end, .Keyword) }
+        }
+        if lang == .Script { return (std.num.max(at + 1, code_word_end(line, at + 1, 0)), .Property) }
+    }
+    if c == '<' && lang == .C && (code_has(line, x.indent, "#include") || code_has(line, x.indent, "#import")) {
+        let end = code_find(line, at, '>')
+        if end < line.len() { return (end + 1, .String) }
+    }
+    if c == '@' {
+        if lang == .Java && next == '"' {
+            if code_open(mut x, line, at, at + 2, CodeSpan { close: "\"", escape: false }) is .Some(token) { return token }
+        }
+        let end = code_word_end(line, at + 1, '.')
+        if end > at + 1 && lang != .Sql && lang != .Toml && lang != .Json { return (end, .Keyword) }
+    }
+    if std.text.is_ascii_digit(c) || (c == '.' && std.text.is_ascii_digit(next) && !(at > 0 && (md_word(line.byte(at - 1)) || line.byte(at - 1) == '.'))) {
+        return (code_number_end(lang, line, at), .Number)
+    }
+    let extra: u8 = if lang == .Toml { '-' } else if lang == .Script || lang == .Java { '$' } else { '_' }
+    let end = code_word_end(line, at, extra)
+    if end == at { return (at + 1, code_mark(mut x, c)) }
+    // Prefixes of strings.
+    let quote = code_byte(line, end)
+    if end - at <= 2 && (quote == '"' || quote == '\'' || quote == '#') {
+        let raw = code_byte(line, end - 1) == 'r'
+        let token: Option<(u64, CodeTone)> = match lang {
+            .Python if quote != '#' => {
+                let marks = for i in at..end { let b = line.byte(i) | 32u8; if b != 'r' && b != 'b' && b != 'f' && b != 'u' && b != 't' { break false } } else { true }
+                if marks { code_quote(mut x, line, at, end) } else { .None }
+            }
+            .Rust | .Blood if raw && quote != '\'' => code_raw(mut x, line, at, end)
+            .Rust if (c == 'b' || c == 'c') && end == at + 1 && quote == '"' => code_quote(mut x, line, at, end)
+            .C if quote == '"' && line.byte(end - 1) == 'R' => {
+                let open = end + 1
+                while open < line.len() && open - end <= 17 && line.byte(open) != '(' && line.byte(open) < 128 { open += 1 }
+                if code_byte(line, open) != '(' { .None }
+                else { code_open(mut x, line, at, open + 1, CodeSpan { close: ")${line[end + 1..open]}\"", escape: false, lines: true }) }
+            }
+            .C if quote != '#' && (c == 'L' || c == 'u' || c == 'U') => code_quote(mut x, line, at, end)
+            _ => .None
+        }
+        if token is .Some(found) { return found }
+    }
+    (end, code_word(mut x, line, at, end))
+}
+
+/// Whether the word in CSS that ends at the colon at `at` is a property. It can also be a
+/// selector, as in `a:hover {`.
+priv fn code_declares(line: str, at: u64) -> bool {
+    if code_byte(line, at) != ':' || code_byte(line, at + 1) == ':' { return false }
+    if at + 1 == line.len() || code_blank(line.byte(at + 1)) { return true }
+    let i = at + 1
+    while i < line.len() && i - at < CODE_AHEAD && line.byte(i) != ';' && line.byte(i) != '}' {
+        if line.byte(i) == '{' || (line.byte(i) == ',' && code_after(line, i + 1) == 0) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn code_css(mut x: CodeLexer, line: str, at: u64) -> (u64, CodeTone) {
+    let c = line.byte(at)
+    let next = code_byte(line, at + 1)
+    if c == '{' || c == '}' || c == ';' { x.inner = false; return (at + 1, .Punctuation) }
+    if c == '@' || c == '!' {
+        let end = code_word_end(line, at + 1, '-')
+        if end > at + 1 { return (end, .Keyword) }
+    }
+    if c == '#' {
+        let end = code_word_end(line, at + 1, '-')
+        if end > at + 1 { return (end, if x.inner { .Number } else { .Type }) }
+    }
+    if c == '$' {
+        let end = code_word_end(line, at + 1, '-')
+        if end > at + 1 { return (end, .Property) }
+    }
+    if std.text.is_ascii_digit(c) || (c == '.' && std.text.is_ascii_digit(next)) { return (code_number_end(x.lang, line, at), .Number) }
+    if md_word(c) || c == '_' || (c == '-' && (std.text.is_ascii_alpha(next) || next == '-')) {
+        let end = code_word_end(line, at, '-')
+        if !x.inner && code_declares(line, end) { x.inner = true; return (end, .Property) }
+        if code_has(line, at, "--") { return (end, .Property) }
+        if code_byte(line, end) == '(' { return (end, .Function) }
+        if x.inner { return (end, .Plain) }
+        return (end, if x.prev == '.' { .Type } else if x.prev == ':' { .Function } else { .Keyword })
+    }
+    (at + 1, code_mark(mut x, c))
+}
+
+priv fn code_html(mut x: CodeLexer, line: str, at: u64) -> (u64, CodeTone) {
+    let c = line.byte(at)
+    let next = code_byte(line, at + 1)
+    let opens = c == '<' && (std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?')
+    if code_has(line, at, "<!--") {
+        return code_open(mut x, line, at, at + 4, CodeSpan { close: "-->", tone: .Comment, escape: false, lines: true }) ?? (line.len(), .Comment)
+    }
+    if opens {
+        x.inner = true
+        x.named = true
+        x.embed = ""
+        return (at + (if next == '/' || next == '!' || next == '?' { 2 } else { 1 }), .Punctuation)
+    }
+    if !x.inner { return (std.num.min(line.find_from("<", at + 1) ?? line.len(), line.len()), .Plain) }
+    if c == '>' {
+        x.inner = false
+        x.named = false
+        if x.prev == '/' { x.embed = "" }
+        if !x.embed.is_empty() { x.lang = if x.embed == "</style" { .Css } else { .Script } }
+        return (at + 1, .Punctuation)
+    }
+    if c == '"' || c == '\'' { return code_quote(mut x, line, at, at) ?? (at + 1, .Plain) }
+    let end = at
+    while end < line.len() {
+        let b = line.byte(end)
+        if !md_word(b) && b != '-' && b != '_' && b != ':' && b != '@' && b != '.' && b != '#' { break }
+        end += 1
+    }
+    if end == at { return (at + 1, if c == '=' { .Symbol } else { .Punctuation }) }
+    if !x.named { return (end, if x.prev == '=' { .String } else { .Property }) }
+    x.named = false
+    let opening = at > 0 && line.byte(at - 1) == '<'
+    if opening && end - at == 6 && code_has(line, at, "script") { x.embed = "</script" }
+    if opening && end - at == 5 && code_has(line, at, "style") { x.embed = "</style" }
+    (end, .Keyword)
+}
+
+/// Whether what follows `at` opens a text in a shell, up to a line with only the returned word.
+priv fn code_heredoc(line: str, at: u64) -> str {
+    if at > 0 && line.byte(at - 1) == '<' || !code_has(line, at, "<<") || code_byte(line, at + 2) == '<' { return "" }
+    let from = at + 2
+    if code_byte(line, from) == '-' { from += 1 }
+    let quote = code_byte(line, from)
+    if quote == '"' || quote == '\'' || quote == '\\' { from += 1 }
+    let end = code_word_end(line, from, '_')
+    if end == from || end - from > 64 || std.text.is_ascii_digit(line.byte(from)) { return "" }
+    line[from..end].clone()
+}
+
+priv fn code_shell(mut x: CodeLexer, line: str, at: u64) -> (u64, CodeTone) {
+    let c = line.byte(at)
+    let next = code_byte(line, at + 1)
+    let before: u8 = if at > 0 { line.byte(at - 1) } else { ' ' }
+    let starts = code_blank(before) || before == ';' || before == '(' || before == '|' || before == '&' || before == '`'
+    if c == '#' && starts { return (line.len(), .Comment) }
+    if c == '"' || c == '\'' {
+        if before != '=' { x.first = false }
+        return code_quote(mut x, line, at, at) ?? (at + 1, .Plain)
+    }
+    if c == '$' {
+        if next == '(' { x.first = true; code_bracket(mut x, '('); return (at + 2, .Punctuation) }
+        if next == '\'' || next == '"' { return (at + 1, .Punctuation) }
+        if before != '=' { x.first = false }
+        if next == '{' {
+            let end = code_find(line, at, '}')
+            return if end < line.len() { (end + 1, .Property) } else { (at + 2, .Punctuation) }
+        }
+        let end = code_word_end(line, at + 1, 0)
+        if end > at + 1 { return (end, .Property) }
+        return if next == '?' || next == '@' || next == '*' || next == '#' || next == '!' || next == '$' { (at + 2, .Property) } else { (at + 1, .Plain) }
+    }
+    if c == '<' || c == '>' {
+        if c == '<' && x.doc.is_empty() { x.doc = code_heredoc(line, at) }
+        return (at + 1, .Symbol)
+    }
+    if c == '|' || c == '&' || c == ';' || c == '(' || c == '`' {
+        // Not in `2>&1`.
+        if before != '>' { x.first = true }
+        code_bracket(mut x, c)
+        return (at + 1, if c == '(' || c == ';' || c == '`' { .Punctuation } else { .Symbol })
+    }
+    if c == ')' { x.first = false; code_bracket(mut x, c); return (at + 1, .Punctuation) }
+    if c == '=' { return (at + 1, .Symbol) }
+    if (c == '{' || c == '}') && starts && (next == 0 || code_blank(next) || next == ';') { x.first = true; return (at + 1, .Punctuation) }
+    let name = code_word_end(line, at, 0)
+    if x.first && name > at && (code_byte(line, name) == '=' || code_has(line, name, "+=")) { return (name, .Property) }
+    let i = at
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' { i += 2; continue }
+        if code_blank(b) || b == '"' || b == '\'' || b == '$' || b == '`' || b == '|' || b == '&' || b == ';' || b == '<' || b == '>' || b == '(' || b == ')' { break }
+        i += 1
+    }
+    let end = std.num.min(i, line.len())
+    if before == '=' { return (end, .Plain) }
+    if c == '-' && starts { return (end, .Symbol) }
+    let digits = for j in at..end { if !std.text.is_ascii_digit(line.byte(j)) { break false } } else { true }
+    if digits { return (end, .Number) }
+    if !x.first || !starts || end - at > 32 {
+        let called = x.first && starts
+        x.first = false
+        return (end, if called { .Function } else { .Plain })
+    }
+    if !line.is_char_boundary(end) { x.first = false; return (end, .Function) }
+    let w = line[at..end]
+    if w == "[" || w == "[[" || w == "\\" { x.first = false; return (end, .Punctuation) }
+    let known = code_known(.Shell, w)
+    // A command follows these.
+    x.first = w == "if" || w == "then" || w == "elif" || w == "else" || w == "do" || w == "while" || w == "until" || w == "!" || w == "time" ||
+        w == "export" || w == "local" || w == "readonly"
+    (end, if known == .Plain { .Function } else { known })
+}
+
+priv fn code_yaml(mut x: CodeLexer, line: str, at: u64) -> (u64, CodeTone) {
+    let c = line.byte(at)
+    let next = code_byte(line, at + 1)
+    let apart = next == 0 || code_blank(next)
+    if c == '#' && (at == 0 || code_blank(line.byte(at - 1))) { return (line.len(), .Comment) }
+    if at == 0 && (code_has(line, 0, "---") || code_has(line, 0, "...")) { return (3, .Punctuation) }
+    if (c == '-' || c == '?') && apart && x.first { return (at + 1, .Punctuation) }
+    if c == ':' && apart { x.first = false; return (at + 1, .Punctuation) }
+    if c == '[' || c == '{' { x.flow += 1; x.first = true; return (at + 1, .Punctuation) }
+    if x.flow > 0 && (c == ']' || c == '}') { x.flow -= 1; return (at + 1, .Punctuation) }
+    if x.flow > 0 && c == ',' { x.first = true; return (at + 1, .Punctuation) }
+    if (c == '"' || c == '\'') && !(at > 0 && md_word(line.byte(at - 1))) { if code_quote(mut x, line, at, at) is .Some(token) { return token } }
+    if (c == '&' || c == '*' || c == '!') && !apart { return (code_solid_end(line, at + 1), .Type) }
+    if c == '|' || c == '>' {
+        let i = at + 1
+        while i < line.len() && (std.text.is_ascii_digit(line.byte(i)) || line.byte(i) == '+' || line.byte(i) == '-') { i += 1 }
+        let rest = code_after(line, i)
+        if rest == 0 || rest == '#' { x.block = .Some(x.indent); return (i, .Symbol) }
+    }
+    let i = at
+    while i < line.len() {
+        let b = line.byte(i)
+        if x.flow > 0 && (b == ',' || b == ']' || b == '}' || b == '{' || b == '[') { break }
+        if b == '#' && i > at && code_blank(line.byte(i - 1)) { break }
+        if b == ':' && x.first && (i + 1 == line.len() || code_blank(line.byte(i + 1))) { return (std.num.max(i, at + 1), .Property) }
+        i += 1
+    }
+    if i == at { return (at + 1, .Plain) }
+    x.first = false
+    let end = i
+    while end > at + 1 && code_blank(line.byte(end - 1)) { end -= 1 }
+    let digits = std.text.is_ascii_digit(c) || ((c == '-' || c == '.') && std.text.is_ascii_digit(next))
+    let number = digits && for j in at..end { if !std.text.is_ascii_alnum(line.byte(j)) && line.byte(j) != '.' && line.byte(j) != '-' && line.byte(j) != '_' && line.byte(j) != ':' { break false } } else { true }
+    if number { return (end, .Number) }
+    let constant = end - at <= 5 && line.is_char_boundary(end) && match line[at..end] { "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~" => true, _ => false }
+    (end, if constant { .Number } else { .String })
+}
+
+/// The number of lines in `12,3` at `at`, and where that ends. It is one if left out.
+priv fn code_size(line: str, at: u64) -> (u64, u64) {
+    let i = at
+    while std.text.is_ascii_digit(code_byte(line, i)) { i += 1 }
+    if code_byte(line, i) != ',' { return (1, i) }
+    let from = i + 1
+    let n: u64 = 0
+    i = from
+    while i - from < 9 && std.text.is_ascii_digit(code_byte(line, i)) { n = n * 10 + (line.byte(i) - '0').to_u64(); i += 1 }
+    (n, i)
+}
+
+/// Lines with one color. In a part of a diff, `--- x` is a removed line and not the name of a file.
+priv fn code_diff(mut x: CodeLexer, line: str) -> CodeTone {
+    let c = code_byte(line, 0)
+    if x.old > 0 || x.new > 0 {
+        let gone = c == '-'
+        let fresh = c == '+'
+        if gone || fresh || c == ' ' || c == 0 {
+            if !fresh { x.old -= std.num.min(x.old, 1u64) }
+            if !gone { x.new -= std.num.min(x.new, 1u64) }
+            return if gone { .Removed } else if fresh { .Added } else { .Plain }
+        }
+        if c == '\\' { return .Comment }
+        x.old = 0
+        x.new = 0
+    }
+    if code_has(line, 0, "@@ -") {
+        // `@@ -1,3 +1,4 @@`. A count that is left out is one.
+        let (gone, at) = code_size(line, 4)
+        if code_has(line, at, " +") { x.old = gone; x.new = code_size(line, at + 2).0 }
+        return .Function
+    }
+    if code_has(line, 0, "+++ ") || code_has(line, 0, "--- ") || code_has(line, 0, "diff ") { return .Keyword }
+    if code_has(line, 0, "index ") || c == '\\' { return .Comment }
+    if c == '+' { .Added } else if c == '-' { .Removed } else { .Plain }
+}
+
+// ---- lines
+
+/// The color of a whole line, if it has only one.
+priv fn code_whole(mut x: CodeLexer, line: str) -> Option<CodeTone> {
+    if x.lang == .Diff { return .Some(code_diff(mut x, line)) }
+    if x.docs {
+        if line.trim() != x.doc { return .Some(.String) }
+        x.doc = ""
+        x.docs = false
+        return .Some(.Symbol)
+    }
+    if x.lang == .Console && !code_has(line, 0, "$ ") && !code_has(line, 0, "% ") { return .Some(.Plain) }
+    if x.block is .Some(indent) {
+        if md_indent(line) == line.len() || md_indent(line) > indent { return .Some(.String) }
+        x.block = .None
+    }
+    .None
+}
+
+/// The end and the kind of the token at `at`, which is before the end of `line`.
+priv fn code_next(mut x: CodeLexer, line: str, at: u64) -> (u64, CodeTone) {
+    if at == 0 {
+        x.indent = md_indent(line)
+        if code_whole(mut x, line) is .Some(tone) { return (line.len(), tone) }
+    }
+    // A script ends with its tag, also in a string.
+    if !x.embed.is_empty() && x.lang != .Html && code_has(line, if at == 0 { x.indent } else { at }, x.embed) {
+        x.lang = .Html
+        x.embed = ""
+        x.spans = []
+        x.within = false
+        x.inner = false
+    }
+    let c = line.byte(at)
+    let token = if x.within { code_text(mut x, line, at, at) }
+        else if code_blank(c) {
+            let i = at + 1
+            while i < line.len() && code_blank(line.byte(i)) { i += 1 }
+            return (i, .Plain)
+        } else {
+            match x.lang {
+                .Html => code_html(mut x, line, at)
+                .Yaml => code_yaml(mut x, line, at)
+                .Shell => code_shell(mut x, line, at)
+                .Console => if at == 0 { (1u64, CodeTone.Symbol) } else { code_shell(mut x, line, at) }
+                _ => code_program(mut x, line, at)
+            }
+        }
+    let (end, tone) = token
+    end = std.num.min(std.num.max(end, at + 1), line.len())
+    while !line.is_char_boundary(end) { end += 1 }
+    // Accents stay with the character before them.
+    if end < line.len() && line.byte(end) >= 128 && line.byte(end - 1) < 128 { end = line.next_grapheme(end - 1) }
+    if tone != .Comment {
+        x.prev = line.byte(end - 1)
+        x.word = tone == .Keyword
+    }
+    (end, tone)
+}
+
+/// Get ready for the line after `line`. Only what can go on there stays open.
+priv fn code_newline(mut x: CodeLexer, line: str) {
+    if line.is_empty() && x.lang == .Diff { let _ = code_diff(mut x, line) }
+    x.dead = 0
+    x.named = false
+    x.first = !((x.lang == .Shell || x.lang == .Console) && line.ends_with("\\"))
+    if x.lang == .Shell && !x.doc.is_empty() { x.docs = true }
+    if x.lang == .Console { x.doc = "" }
+    let keep: u64 = 0
+    while keep < x.spans.len() && x.spans[keep].lines { keep += 1 }
+    if keep < x.spans.len() { x.spans.truncate(keep); x.within = false }
+}
+
+// ---- drawing
+
+/// Add `text[from..to]`, one line on the screen. `token` is the end and the kind of the last
+/// token, which can go on in the next line. Blanks join the token before them.
+priv fn code_row(mut out: Vec<RichRun>, mut x: CodeLexer, text: str, from: u64, to: u64, mut token: (u64, CodeTone), space: f32) {
+    let first = out.len()
+    let start = from
+    let at = from
+    let shown: Option<CodeTone> = .None
+    while at < to && x.left > 0 {
+        if token.0 <= at { token = code_next(mut x, text, at) }
+        let end = std.num.min(token.0, to)
+        let blank = for i in at..end { if !code_blank(text.byte(i)) { break false } } else { true }
+        let tone: CodeTone = if out.len() - first + 2 >= CODE_ROW { .Plain } else { token.1 }
+        if !blank && shown != .Some(tone) {
+            if shown is .Some(old) {
+                out.push(RichRun { text: text[start..at].clone(), kind: .Code, style: MdStyle { block: true, tone: old } })
+                x.left -= 1
+                start = at
+            }
+            shown = .Some(tone)
+        }
+        at = end
+    }
+    if x.left == 0 && at < to && start < at {
+        out.push(RichRun { text: text[start..at].clone(), kind: .Code, style: MdStyle { block: true, tone: shown ?? .Plain } })
+        start = at
+        shown = .None
+    }
+    out.push(RichRun { text: text[start..to].clone(), kind: .Code, style: MdStyle { block: true, tone: shown ?? .Plain } })
+    out[first].space = space
+}
+
+priv fn code_ink(p: Palette, tone: CodeTone) -> u32 {
+    match tone {
+        .Plain => p.syntax.plain
+        .Comment => p.syntax.comment
+        .Keyword => p.syntax.keyword
+        .Function => p.syntax.function
+        .String => p.syntax.string
+        .Number => p.syntax.number
+        .Type => p.syntax.typename
+        .Symbol => p.syntax.symbol
+        .Property => p.syntax.property
+        .Punctuation => p.syntax.punctuation
+        .Added => p.syntax.added
+        .Removed => p.syntax.removed
+    }
+}
