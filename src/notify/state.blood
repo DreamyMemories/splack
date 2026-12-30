@@ -7,6 +7,9 @@ priv enum NotifyKind { Direct, Mention, Thread }
 @derive(Copy, Eq)
 priv enum NotifyAccess { Unknown, Ask, Denied, Allowed, Refused, Unavailable }
 
+@derive(Copy, Eq)
+priv enum NotifyTest { Idle, Sending, Accepted, Delivered, Opened, Replied }
+
 /// An imported sound: Splack's copy in ~/Library/Sounds and the name the user knows it by.
 @derive(Eq, std.Json)
 priv struct CustomSound { file: str, name: str }
@@ -50,6 +53,7 @@ priv struct Notify {
     menu: Option<NotifyKind> = .None
     popover: Popover = Popover {}
     error: str = ""
+    trial: NotifyTest = .Idle
     /// Whether Splack is the app in use.
     front: bool = false
     attached: bool = false
@@ -77,7 +81,7 @@ priv struct Notify {
 }
 
 priv enum NotifyMsg {
-    Show, Enable, Kind(NotifyKind), Names, Text, Badge, Mute(str)
+    Show, Enable, Test, Kind(NotifyKind), Names, Text, Badge, Mute(str)
     Menu(NotifyKind), CloseMenu, Sound(str), Preview(str), Import, Forget(str), System
 }
 
@@ -267,6 +271,17 @@ priv fn notification_event(mut s: State, kind: u32, id: u64, value: u32, text: s
         s.notify.hidden = (value / 32) % 2 == 1
         return
     }
+    if kind == NOTIFY_TEST {
+        if !s.notify.prefs.enabled { return }
+        // A fast click or reply can beat the delivery report.
+        if value == 3 { s.notify.trial = .Opened }
+        else if value == 4 { s.notify.trial = .Replied }
+        else if s.notify.trial == .Sending {
+            if value == 0 { s.notify.trial = .Idle; s.notify.refresh = true; s.notify.error = "macOS didn’t accept the test notification." }
+            else { s.notify.trial = if value == 2 { .Delivered } else { .Accepted } }
+        }
+        return
+    }
     if kind == NOTIFY_FAILED { s.notify.refresh = true; s.notify.error = "macOS didn’t accept the last notification."; return }
     if kind == NOTIFY_STALE_REPLY { notification_unsent(mut s, "That notification was from before Splack last opened."); return }
     let target: Option<NotifyTarget> = .None
@@ -367,6 +382,7 @@ priv fn notification_update(mut s: State, move msg: NotifyMsg) {
         .Enable => {
             let on = !s.notify.prefs.enabled
             s.notify.prefs.enabled = on
+            s.notify.trial = .Idle
             notify_change(mut s.notify)
             if on { s.notify.ask = !s.prefs.is_empty() }
             else {
@@ -376,6 +392,16 @@ priv fn notification_update(mut s: State, move msg: NotifyMsg) {
                 notify_retire(mut s.notify, gone)
                 s.notify.clear = true
             }
+        }
+        .Test => {
+            if !notify_page_open(s) || !notify_can_test(s) || s.notify.trial == .Sending { return }
+            s.notify.error = ""
+            s.notify.trial = .Sending
+            // Zero is reserved for this one local test. It never has a chat target.
+            s.notify.queue.push(NotifyNote {
+                id: 0, group: 0, title: "Test notification", body: "Try replying. Your reply stays on this Mac."
+                sound: s.notify.prefs.direct_sound.clone(), reply: true
+            })
         }
         .Kind(kind) => {
             match kind {

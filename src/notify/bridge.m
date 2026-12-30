@@ -15,13 +15,15 @@
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
 // Shared with `bridge.blood`.
-enum { EVENT_STATUS = 1, EVENT_OPEN = 2, EVENT_REPLY = 3, EVENT_STALE_REPLY = 4, EVENT_LONG_REPLY = 5, EVENT_FAILED = 6 };
+enum { EVENT_STATUS = 1, EVENT_OPEN = 2, EVENT_REPLY = 3, EVENT_STALE_REPLY = 4, EVENT_LONG_REPLY = 5, EVENT_FAILED = 6, EVENT_TEST = 7 };
+enum { TEST_FAILED, TEST_ACCEPTED, TEST_DELIVERED, TEST_OPENED, TEST_REPLIED };
 enum { ACCESS_ASK = 1, ACCESS_DENIED = 2, ACCESS_ALLOWED = 3, ACCESS_REFUSED = 4, ACCESS_SILENT = 16, ACCESS_HIDDEN = 32 };
 enum { SOUND_OK = 0, SOUND_MISSING = -1, SOUND_LONG = -2, SOUND_UNREADABLE = -3, SOUND_WRITE = -4 };
 enum { UI_TICK = 1, REPLY_BYTES = 32000, RECOVERY_BYTES = 262144 };
 
 static NSString *const kCategory = @"splack.message";
 static NSString *const kReply = @"splack.reply";
+static NSString *const kTest = @"splack.test";
 static const double kLongestSound = 30.0;
 
 @interface SplackNotifyEvent : NSObject
@@ -106,6 +108,16 @@ static void notify_show_window(void) {
 }
 
 static void notify_respond(NSString *name, NSString *action, NSString *text) {
+    // A test has no account or conversation, even after a relaunch. Discard the text here.
+    if ([name isEqualToString:kTest]) {
+        if ([action isEqualToString:UNNotificationDefaultActionIdentifier]) {
+            notify_show_window();
+            notify_push(EVENT_TEST, 0, TEST_OPENED, nil);
+        } else if ([action isEqualToString:kReply]) {
+            notify_push(EVENT_TEST, 0, TEST_REPLIED, nil);
+        }
+        return;
+    }
     uint64_t ident = notify_ident(name);
     if ([action isEqualToString:UNNotificationDefaultActionIdentifier]) {
         notify_show_window();
@@ -193,7 +205,7 @@ static uint32_t notify_access(UNNotificationSettings *settings) {
 /// Read the permission without asking for it.
 void splack_notify_status(void) {
     @autoreleasepool {
-        if (g_delegate == nil) return;
+        // Settings can read access before the user opts in, without attaching or asking.
         [notify_center() getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
             notify_push(EVENT_STATUS, 0, notify_access(settings), nil);
         }];
@@ -362,6 +374,18 @@ void splack_notify_forget(const uint8_t *file, uint64_t len) {
 
 // ---- Delivery ----
 
+static void notify_check_test(UNUserNotificationCenter *center) {
+    [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *all) {
+        for (UNNotification *item in all) {
+            if ([item.request.identifier isEqualToString:kTest]) {
+                notify_push(EVENT_TEST, 0, TEST_DELIVERED, nil);
+                return;
+            }
+        }
+        notify_push(EVENT_TEST, 0, TEST_ACCEPTED, nil);
+    }];
+}
+
 /// `group` stacks one conversation's notifications together. An empty `sound` is silent.
 int32_t splack_notify_post(uint64_t ident, uint64_t group, const uint8_t *title, uint64_t title_len,
                            const uint8_t *subtitle, uint64_t subtitle_len, const uint8_t *body, uint64_t body_len,
@@ -377,9 +401,19 @@ int32_t splack_notify_post(uint64_t ident, uint64_t group, const uint8_t *title,
         // The default level, so Focus and scheduled summaries hold it back like any other app's.
         content.interruptionLevel = UNNotificationInterruptionLevelActive;
         if (reply != 0) content.categoryIdentifier = kCategory;
-        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:notify_name(ident) content:content trigger:nil];
-        [notify_center() addNotificationRequest:request withCompletionHandler:^(NSError *error) {
-            if (error != nil) notify_push(EVENT_FAILED, ident, 0, nil);
+        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:ident == 0 ? kTest : notify_name(ident) content:content trigger:nil];
+        UNUserNotificationCenter *center = notify_center();
+        [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+            if (ident != 0) {
+                if (error != nil) notify_push(EVENT_FAILED, ident, 0, nil);
+            } else if (error != nil) {
+                notify_push(EVENT_TEST, 0, TEST_FAILED, nil);
+            } else {
+                // Acceptance alone does not mean the test is already in Notification Center.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    notify_check_test(notify_center());
+                });
+            }
         }];
         return 1;
     }

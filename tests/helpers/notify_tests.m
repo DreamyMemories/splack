@@ -25,6 +25,7 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
 @property NSSet<UNNotificationCategory *> *categories;
 @property NSMutableArray<UNNotificationRequest *> *added;
 @property NSMutableArray<NSString *> *removed;
+@property NSArray *delivered;
 @property NSError *error;
 @property int asked, cleared;
 @end
@@ -35,6 +36,7 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
 - (void)removePendingNotificationRequestsWithIdentifiers:(__unused NSArray *)names {}
 - (void)removeDeliveredNotificationsWithIdentifiers:(NSArray *)names { [self.removed addObjectsFromArray:names]; }
 - (void)getNotificationSettingsWithCompletionHandler:(void (^)(UNNotificationSettings *))done { done((UNNotificationSettings *)self.settings); }
+- (void)getDeliveredNotificationsWithCompletionHandler:(void (^)(NSArray<UNNotification *> *))done { done(self.delivered); }
 - (void)requestAuthorizationWithOptions:(__unused UNAuthorizationOptions)options completionHandler:(void (^)(BOOL, NSError *))done {
     self.asked++;
     done(self.error == nil, self.error);
@@ -125,6 +127,11 @@ int main(int argc, char **argv) {
         center.removed = [NSMutableArray array];
         g_test_center = center;
 
+        // Reading the setting while disabled does not opt in or disturb delivered banners.
+        splack_notify_status();
+        CHECK(next_event() != nil && kind == EVENT_STATUS && value == ACCESS_ASK);
+        CHECK(center.delegate == nil && center.asked == 0 && center.cleared == 0);
+
         // Attaching clears leftovers and offers replies, without asking for permission.
         CHECK(splack_notify_attach() == 1 && splack_notify_attach() == 1);
         CHECK(center.delegate != nil && center.cleared == 1 && center.asked == 0);
@@ -197,6 +204,26 @@ int main(int argc, char **argv) {
         center.error = [NSError errorWithDomain:UNErrorDomain code:UNErrorCodeNotificationsNotAllowed userInfo:nil];
         splack_notify_post(8, 8, TEXT("a"), TEXT(""), TEXT("b"), TEXT(""), 0);
         CHECK(next_event() != nil && kind == EVENT_FAILED && ident == 8);
+
+        // The local test can exercise Reply, but can never forward text or refer to an account.
+        CHECK(splack_notify_post(0, 0, TEXT("Test notification"), TEXT(""), TEXT("Test"), TEXT(""), 1) == 1);
+        CHECK(next_event() != nil && kind == EVENT_TEST && value == TEST_FAILED);
+        request = center.added.lastObject;
+        CHECK([request.identifier isEqualToString:kTest] && [request.content.categoryIdentifier isEqualToString:kCategory]);
+        CHECK(request.content.userInfo.count == 0);
+        center.error = nil;
+        FakeResponse *item = [FakeResponse new];
+        item.request = center.added.firstObject;
+        center.delivered = @[item];
+        notify_check_test(notify_center());
+        CHECK(next_event() != nil && kind == EVENT_TEST && value == TEST_ACCEPTED);
+        item.request = request;
+        notify_check_test(notify_center());
+        CHECK(next_event() != nil && kind == EVENT_TEST && value == TEST_DELIVERED);
+        respond(center, kTest, kReply, @"test reply, must be discarded");
+        CHECK([next_event() isEqualToString:@""] && kind == EVENT_TEST && value == TEST_REPLIED);
+        respond(center, kTest, UNNotificationDefaultActionIdentifier, nil);
+        CHECK([next_event() isEqualToString:@""] && kind == EVENT_TEST && value == TEST_OPENED && next_event() == nil);
 
         // Sounds: the bundled one, a Mac sound copied where macOS looks, and nothing outside those.
         CHECK(splack_notify_preview(TEXT("drop")) == SOUND_MISSING);
