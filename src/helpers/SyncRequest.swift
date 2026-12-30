@@ -14,7 +14,7 @@ struct SyncRequest: Decodable, Sendable {
         var after: String
     }
 
-    /// Messages up to here are old news. Empty on the first run, which only asks for the time.
+    /// Messages up to here are old news. Empty on the first run, which sets the clock without reading history.
     var epoch = ""
     /// Every known conversation, most important first. At most `take` of them are read.
     var rooms: [Room] = []
@@ -22,8 +22,9 @@ struct SyncRequest: Decodable, Sendable {
     /// Followed threads in the same way. Google needs none: its rooms include the replies.
     var threads: [Thread] = []
     var takeThreads = 0
-    /// Slack only: look for new direct messages, and let search point at mentions.
+    /// Slack only: look for new direct messages.
     var discover = false
+    /// Search for mentions and direct messages on Slack, or unread messages on Google Chat.
     var hints = false
 
     private enum Key: CodingKey { case epoch, rooms, take, threads, takeThreads, discover, hints }

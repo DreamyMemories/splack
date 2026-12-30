@@ -102,6 +102,9 @@ struct Output: Encodable, Sendable {
     var hasMore: Bool?
     var pages: [SyncPage]?  // only from `sync`
     var clock: String?  // only from the first `sync`: messages after this time are new
+    var googleUnread: [GoogleUnread]?  // only from `sync` with hints: what Google itself lists as unread, newest first
+    var googleUnreadComplete: Bool?  // all pages of Google's searchable unread messages were checked
+    var hintsFailed: Bool?  // only from `sync`: the unread search is unavailable or failed this time
     var savedDrafts: String?  // from `state-load` or a conflicting draft save
     var savedHistory: String?
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
@@ -2409,7 +2412,7 @@ func perform(
     case .list(let mode):
         return await list(me: me, unread: unread, mode, client: client, cache: &cache)
     case .sync:
-        return await sync(plan, me: me, client: client, cache: &cache)
+        return await sync(plan, me: me, readState: unread, client: client, cache: &cache)
     case .history(let room, let before):
         return await history(room: room, before: before, me: me, client: client, cache: &cache)
     case .replies(let room, let thread):

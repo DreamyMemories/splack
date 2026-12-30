@@ -455,7 +455,7 @@ Stub.answer { call in
     default: return (404, "{}")
     }
 }
-let baseline = await sync(SyncRequest(), me: me, client: api, cache: &syncCache)
+let baseline = await sync(SyncRequest(), me: me, readState: true, client: api, cache: &syncCache)
 check(baseline.clock == "2026-01-02T09:20:00Z" && baseline.pages == nil && Stub.calls.count == 1, "the newest activity is where news begins")
 let knownRooms = #""epoch":"2026-01-02T08:30:00Z","rooms":[{"id":"spaces/A","after":"2026-01-02T08:30:00Z","active":"2026-01-02T09:00:00.500Z"},{"id":"spaces/F","after":"2026-01-02T08:30:00Z","active":""},{"id":"spaces/B","after":"2026-01-02T09:05:00.25Z","active":"2026-01-02T09:05:00.25Z"},{"id":"spaces/C","after":"2026-01-02T08:30:00Z","active":""}]"#
 check(validPlan(syncPlan("{\(knownRooms)}")), "a real plan")
@@ -470,19 +470,159 @@ Stub.answer { call in
     default: return (404, "{}")
     }
 }
-var synced = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, client: api, cache: &syncCache)
+var synced = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, readState: true, client: api, cache: &syncCache)
 check(synced.error.isEmpty && synced.pages?.map(\.room) == ["spaces/D", "spaces/F", "spaces/B"], "only what changed: \(synced.pages?.map(\.room) ?? []) \(synced.error)")
 check(synced.pages?[1].gone == true && synced.pages?[2].active == "2026-01-02T09:10:00Z", "permission loss and the activity to remember")
 check(synced.pages?[2].messages.map(\.reply) == [nil, true] && synced.pages?[2].messages.first?.ts == "spaces/B/messages/M1", "oldest first, replies marked")
 check(synced.rooms.map(\.id) == ["spaces/D"] && synced.rooms.first?.name == "Bea" && synced.rooms.first?.user == "users/2", "a new direct message has its name")
 check(Stub.calls.first { $0.url.path == "/v1/spaces/B/messages" }?.query("filter") == #"createTime > "2026-01-02T09:05:00.25Z""#, "incremental")
-synced = await sync(syncPlan(#"{\#(knownRooms),"take":1}"#), me: me, client: api, cache: &syncCache)
+synced = await sync(syncPlan(#"{\#(knownRooms),"take":1}"#), me: me, readState: true, client: api, cache: &syncCache)
 check(synced.hasMore == true && synced.pages?.count == 1, "the budget holds and the rest is announced")
 Stub.answer { call in
     call.url.path == "/v1/spaces" ? (200, #"{"spaces":[\#(spacesNow)]}"#) : (429, #"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#)
 }
-synced = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, client: api, cache: &syncCache)
+synced = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, readState: true, client: api, cache: &syncCache)
 check(synced.error.hasPrefix("rate limited by Google (messages.list)") && Stub.calls.count == 2 && synced.rooms.isEmpty, "a quota stops the pass: \(synced.error)")
+
+// Unread search: what Google itself lists as unread, whatever the read position of the conversation says
+do {
+    let spaces = [space("AAQAgroup-1", "17:20:00", type: "GROUP_CHAT"), space("AAQAspace_2", "17:00:00"), space("dm3", "16:00:00", type: "DIRECT_MESSAGE")]
+    let listing = #"{"spaces":[\#(spaces.joined(separator: ","))]}"#
+    func hit(_ room: String, _ id: String, from: String = "2", thread: String? = nil, time: String = "2026-01-02T14:33:07.123456Z", text: String = "ping", extra: String = "") -> String {
+        let root = thread ?? "spaces/\(room)/threads/\(id.split(separator: ".").first ?? "")"
+        return #"{"message":{"name":"spaces/\#(room)/messages/\#(id)","sender":{"name":"users/\#(from)","type":"HUMAN"},"createTime":"\#(time)","text":"\#(text)","thread":{"name":"\#(root)"}\#(extra)}}"#
+    }
+    func results(_ hits: [String], next: String = "") -> Stub.Answer {
+        (200, #"{"results":[\#(hits.joined(separator: ","))]\#(next.isEmpty ? "" : #","nextPageToken":"\#(next)""#)}"#)
+    }
+    func searches() -> [Stub.Call] { Stub.calls.filter { $0.url.path.hasSuffix("messages:search") } }
+    /// `pages` answers the searches in turn; nil is a dropped connection.
+    func serve(_ pages: [Stub.Answer?], list: Stub.Answer? = nil, messages: Stub.Answer = (200, "{}")) {
+        Stub.answer { call in
+            if call.url.path == "/v1/spaces" { return list ?? (200, listing) }
+            guard call.url.path == "/v1/spaces/-/messages:search" else { return messages }
+            return pages[call.json["pageToken"] == nil ? 0 : 1]
+        }
+    }
+    var local = Cache(account: me)
+    local.users["users/2"] = "Bea"
+    local.reactions["spaces/AAQAgroup-1/messages/T1x.R1y"] = Cache.Reactions(summary: "👍=1", mine: ["👍"], at: Date())
+    let untouched = local
+    let first = #"{"hints":true}"#
+    // Everything in the plan is up to date, so only the listing and the search are asked for.
+    let quiet = #"{"epoch":"2026-01-02T18:00:00Z","hints":true,"take":5}"#
+
+    let mentioned = #","threadReply":true,"annotations":[{"userMention":{"user":{"name":"users/1"}}}]"#
+    let reply = hit("AAQAgroup-1", "T1x.R1y", extra: #","threadReply":true"#)
+    serve([results([
+        reply, reply, hit("AAQAspace_2", "T2.R2", from: "3", text: String(repeating: "a", count: 900), extra: mentioned + #","attachment":[{"contentName":"a.pdf"}]"#),
+        hit("dm3", "T3.T3", from: "1"), hit("dm3", "T4.T4", extra: #","attachment":[{"contentName":"b.pdf"}]"#), hit("left", "T5.T5"),
+    ])])
+    for (plan, why) in [(quiet, "a quiet pass"), (first, "the first pass")] {
+        let output = await sync(syncPlan(plan), me: me, readState: true, client: api, cache: &local)
+        let unread = output.googleUnread ?? []
+        check(output.error.isEmpty && output.googleUnreadComplete == true && output.hintsFailed == nil, "\(why): complete, and a room not listed does not count")
+        check(unread.map(\.post.ts) == ["spaces/AAQAgroup-1/messages/T1x.R1y", "spaces/AAQAspace_2/messages/T2.R2", "spaces/dm3/messages/T4.T4"],
+              "\(why): once each, not my own: \(unread.map(\.post.ts))")
+        check(unread.map(\.room) == ["spaces/AAQAgroup-1", "spaces/AAQAspace_2", "spaces/dm3"], "\(why): rooms")
+        if let post = unread.first?.post {
+            check(post.thread == "spaces/AAQAgroup-1/threads/T1x" && post.reply == true && !post.mentioned && !post.mine, "a group chat reply")
+            check(post.createTime == "2026-01-02T14:33:07.123456Z" && post.created == "2026-01-02T14:33:07.123" && !post.time.isEmpty && !post.date.isEmpty, "its times")
+            check(post.author == "Bea" && post.text == "ping" && post.reactions.isEmpty, "a remembered name labels it")
+        }
+        if unread.count == 3 {
+            check(unread[1].post.mentioned && unread[1].post.reply == true && unread[1].post.text.count == SyncLimit.snippetCharacters + 1, "mention and snippet")
+            check(unread[2].post.reply == nil && unread[2].post.text == "ping\n[file: b.pdf]" && unread[2].post.files.isEmpty, "a file is only named")
+        }
+        check(output.pages?.isEmpty ?? true && output.rooms.isEmpty && output.messages.isEmpty, "\(why): never news or history")
+        check((output.clock != nil) == (plan == first), "\(why): the clock")
+        check(local == untouched, "\(why): nothing found by search is remembered")
+    }
+    let calls = Stub.calls
+    check(calls.map(\.url.path) == ["/v1/spaces", "/v1/spaces/-/messages:search", "/v1/spaces", "/v1/spaces/-/messages:search"], "two requests a pass: \(calls.map(\.url.path))")
+    if let call = searches().first {
+        check(call.method == "POST" && call.url.host == "chat.googleapis.com" && call.authorization == "Bearer secret-token", "authorized search")
+        check(call.type?.hasPrefix("application/json") == true && call.json == ["filter": "is_unread()", "pageSize": 100], "search body \(call.json)")
+        check(call.query("fields") == UnreadPage.fields && !UnreadPage.fields.contains("Reaction"), "only the fields it needs")
+    }
+    let sent = try JSONSerialization.jsonObject(with: encode(await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local))) as! [String: Any]
+    check(Set(sent.keys) == ["error", "rooms", "messages", "account", "pages", "googleUnread", "googleUnreadComplete"], "envelope \(sent.keys.sorted())")
+    check(((sent["googleUnread"] as? [[String: Any]])?.first).map { Set($0.keys) } == ["room", "post"], "entry keys")
+
+    // Read since: an empty answer is a complete one
+    for empty in ["{}", #"{"results":[]}"#] {
+        serve([(200, empty)])
+        let output = await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local)
+        check(output.googleUnread?.isEmpty == true && output.googleUnreadComplete == true && output.hintsFailed == nil, "nothing is unread any more")
+    }
+
+    // Not asked, not permitted
+    serve([results([reply])])
+    var output = await sync(syncPlan(#"{"epoch":"2026-01-02T18:00:00Z"}"#), me: me, readState: true, client: api, cache: &local)
+    check(searches().isEmpty && output.googleUnread == nil && output.googleUnreadComplete == nil && output.hintsFailed == nil, "only when asked")
+    for plan in [quiet, first] {
+        serve([results([reply])])
+        output = try await perform(.sync, text: "", plan: syncPlan(plan), me: me, unread: false, client: api, cache: &local)
+        check(searches().isEmpty && output.error.isEmpty && output.googleUnread == nil && output.googleUnreadComplete == nil && output.hintsFailed == true, "no search without the permission")
+    }
+    serve([results([reply])])
+    output = try await perform(.sync, text: "", plan: syncPlan(quiet), me: me, unread: true, client: api, cache: &local)
+    check(output.googleUnread?.count == 1, "the command passes the permission on")
+
+    // A failed search leaves the rest of the pass alone, and is not repeated
+    for answer: Stub.Answer? in [nil, (429, "{}"), (401, "{}"), (404, "<html>"), (500, "{}"), (200, "[]"), (200, #"{"results":7}"#),
+                                 (400, #"{"error":{"status":"INVALID_ARGUMENT","message":"private"}}"#),
+                                 (403, #"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#)] {
+        serve([answer])
+        output = await sync(syncPlan(first), me: me, readState: true, client: api, cache: &local)
+        check(output.hintsFailed == true && output.error.isEmpty && output.googleUnread == nil && output.googleUnreadComplete == nil && output.clock != nil && searches().count == 1,
+              "search refused: \(answer.map { "\($0.status) \($0.json)" } ?? "offline")")
+    }
+
+    // Two pages at most
+    let second = hit("AAQAspace_2", "T6.R6")
+    serve([results([reply], next: "p+2"), results([reply, second])])
+    output = await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local)
+    check(output.googleUnread?.count == 2 && output.googleUnreadComplete == true, "both pages, without repeats")
+    check(searches().last?.json == ["filter": "is_unread()", "pageSize": 100, "pageToken": "p+2"], "the same search goes on")
+    serve([results([reply], next: "p+2"), results([second], next: "p3")])
+    output = await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local)
+    check(output.googleUnread?.count == 2 && output.googleUnreadComplete == false && output.hintsFailed == nil && searches().count == 2, "more than two pages is not everything")
+    for answer: Stub.Answer? in [nil, (429, "{}")] {
+        serve([results([reply], next: "p+2"), answer])
+        output = await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local)
+        check(output.googleUnread?.count == 1 && output.googleUnreadComplete == false && output.hintsFailed == true && output.error.isEmpty, "a lost second page keeps the first")
+    }
+    serve([results((0..<150).map { hit("dm3", "T\($0).T\($0)") })])
+    output = await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local)
+    check(output.googleUnread?.count == 100 && output.googleUnreadComplete == false, "an oversized page is cut")
+
+    // A result that cannot be placed is dropped, and the answer no longer claims to be everything
+    for (bad, why) in [
+        ("{}", "no message"), (#"{"message":{}}"#, "no name"), (hit("dm3", "../x"), "path"), (hit("dm3", "a/b"), "nested name"), (hit("-", "T.T").replacingOccurrences(of: "spaces/-/messages", with: "rooms/x/messages"), "not a space"),
+        (hit("dm3", "T.R", thread: "spaces/AAQAspace_2/threads/T"), "another room's thread"), (hit("dm3", "T.R", thread: "spaces/dm3/messages/T"), "not a thread"),
+        (hit("dm3", "T.R", from: "all"), "not a person"), (hit("dm3", "T.R", time: "yesterday"), "no time"), (hit("dm3", "T.R", time: "2026-13-02T14:33:07Z"), "impossible time"),
+    ] {
+        serve([results([bad, reply])])
+        output = await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local)
+        check(output.googleUnread?.map(\.post.ts) == ["spaces/AAQAgroup-1/messages/T1x.R1y"] && output.googleUnreadComplete == false && output.hintsFailed == nil, "dropped: \(why)")
+    }
+
+    // No search after a failure, and none that claims to cover rooms that were not listed
+    serve([results([reply])], list: (429, "{}"))
+    output = await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local)
+    check(!output.error.isEmpty && searches().isEmpty && output.hintsFailed == nil, "no search after a failed listing")
+    let behind = #"{"epoch":"2026-01-02T12:00:00Z","hints":true,"take":5,"rooms":[{"id":"spaces/AAQAspace_2","after":"2026-01-02T12:00:00Z","active":""}]}"#
+    serve([results([reply])], messages: (429, "{}"))
+    output = await sync(syncPlan(behind), me: me, readState: true, client: api, cache: &local)
+    check(output.error.hasPrefix("rate limited") && searches().isEmpty && output.hintsFailed == nil && output.googleUnread == nil, "no search under a quota")
+    serve([results([reply])])
+    output = await sync(syncPlan(behind), me: me, readState: true, client: api, cache: &local)
+    check(output.pages?.count == 3 && Stub.calls.last?.url.path == "/v1/spaces/-/messages:search" && output.googleUnread?.count == 1, "messages first, then the search")
+    serve([results([reply])], list: (200, String(listing.dropLast()) + #","nextPageToken":"n"}"#))
+    output = await sync(syncPlan(quiet), me: me, readState: true, client: api, cache: &local)
+    check(output.googleUnread?.isEmpty == false && output.googleUnreadComplete == false, "a truncated room list is not everything")
+}
 
 // Replies
 Stub.answer { _ in (200, #"{"messages":["# + [message("2", "T", reply: true), message("1", "T")].joined(separator: ",") + "]}") }
