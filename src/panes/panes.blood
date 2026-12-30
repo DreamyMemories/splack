@@ -17,10 +17,8 @@ priv struct Pane {
     inbox: bool = false
     from_inbox: bool = false
     timeline: Timeline = Timeline {}
-    /// Where the thread was scrolled to, or none at its last reply. Blood keeps the offset only
-    /// while the thread is `laid` out, so zoom and the first split need it.
-    replies: Option<f32> = .None
-    laid: bool = false
+    /// Keep the same reply on screen across focus changes, hiding and rewrapping.
+    viewport: ThreadWindow = ThreadWindow {}
     composer: Composer = Composer {}
     editor: Editor = .Default
     waiting: bool = false
@@ -94,6 +92,10 @@ priv fn pane_acts(msg: Msg) -> bool {
 }
 
 priv fn pane_index(s: State, id: u64) -> Option<u64> { s.panes.items.find_index(|p| p.id == id) }
+
+priv fn pane_reflow(mut panes: Panes) {
+    for i in 0..panes.items.len() { panes.items[i].viewport.partial = true }
+}
 
 // ---- geometry
 
@@ -260,14 +262,20 @@ priv fn pane_park(mut s: State) {
         id: s.panes.active, slot: active_slot(s), account: s.account.clone(), room: current(s)
         inbox: s.threads.inbox, from_inbox: s.threads.from_inbox, editor: s.editor
         timeline: std.mem.replace(mut s.timeline, Timeline {})
-        replies: if s.viewport.list.is_none() || s.viewport.bottom { .None } else { .Some(s.viewport.scroll) }
-        laid: true
+        viewport: std.mem.replace(mut s.viewport, ThreadWindow {})
         composer: std.mem.replace(mut s.composer, Composer {}), lane: s.panes.items[i].lane
         main: std.mem.replace(mut s.panes.items[i].main, PaneHold {}), side: std.mem.replace(mut s.panes.items[i].side, PaneHold {})
     }
-    if s.threads.selected is .Some(at) { pane.thread = s.threads.items[at].id.clone() }
+    if s.threads.selected is .Some(at) {
+        pane.thread = s.threads.items[at].id.clone()
+        // The first split changes the parent ID. Read-only rows can also
+        // have different heights, for example when a link card disappears.
+        if !pane.viewport.list.is_none() {
+            pane.viewport.list = pane_body(pane.id).child("thread").child("feed${thread_draft_key(s.threads.items[at])}")
+            pane.viewport.partial = true
+        }
+    }
     s.panes.items[i] = move pane
-    s.viewport = ThreadWindow {}
     s.threads.selected = .None
     s.threads.inbox = false
     s.threads.from_inbox = false
@@ -299,8 +307,10 @@ priv fn pane_unpark(mut s: State, id: u64) {
     if s.threads.selected is .Some(at) {
         s.threads.items[at].ping = false
         s.threads.items[at].fresh = false
-        s.viewport = ThreadWindow { list: vim_list(s, .Replies), scroll: pane.replies ?? 0.0, bottom: pane.replies.is_none() }
-        if !pane.laid { s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[at]), scroll: pane.replies }) }
+        if pane.viewport.list == vim_list(s, .Replies) {
+            s.viewport = move pane.viewport
+            s.viewport.partial = true
+        } else { s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[at]) }) }
     }
     history_resume(mut s)
     let latest = s.rooms[room].active.clone()
@@ -366,11 +376,10 @@ priv fn pane_focus(mut s: State, id: u64) -> bool {
 priv fn pane_collapse(mut s: State) {
     let window = s.panes.window
     s.panes = Panes { window, ready: s.panes.ready, frozen: s.panes.frozen, saved: std.mem.take(mut s.panes.saved) }
-    if s.threads.selected is .Some(i) {
-        let scroll: Option<f32> = if s.viewport.list.is_none() || s.viewport.bottom { .None } else { .Some(s.viewport.scroll) }
-        s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), scroll })
+    if s.threads.selected.is_some() && !s.viewport.list.is_none() {
+        s.viewport.list = vim_list(s, .Replies)
+        s.viewport.partial = true
     }
-    s.viewport = ThreadWindow {}
 }
 
 priv fn pane_drop_item(mut s: State, id: u64) {
@@ -459,8 +468,6 @@ priv fn pane_open(mut s: State, down: bool, room: str = "") {
     let here = current(s)
     let lane = lane_new(s, if room.is_empty() { here } else { room })
     pane_park(mut s)
-    // The first split gives the conversation another parent, and so other IDs.
-    if first { s.panes.items[0].laid = false }
     s.panes.next += 1
     s.panes.items.push(Pane { id, slot: active_slot(s), account: s.account.clone(), room: move here, lane })
     pane_unpark(mut s, id)

@@ -178,3 +178,174 @@ test "app zoom keeps the reading position in a virtualized thread and preserves 
         }
     }
 }
+
+test "app zoom keeps the selected Inbox message in view without undoing a deliberate scroll" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    editor_action(mut b, .Inbox(.Toggle))
+    for _ in 0..6u64 { editor_input(mut b, .Key { key: .Down }) }
+    let i = b.s.inbox.cursor
+    assert i >= 4 && b.s.inbox.scroll == 0.0
+    let chosen = inbox_chosen(b.s)
+    editor_input(mut b, .Resize { width: 546.6875, height: 346.6875 })
+    assert chosen == inbox_chosen(b.s) && b.s.inbox.scroll > 0.0
+    assert b.s.inbox.tops[i + 1] <= b.s.inbox.scroll + inbox_view(346.6875)
+    editor_action(mut b, .Inbox(.Scroll { dy: -1000.0, view: inbox_view(346.6875) }))
+    editor_input(mut b, .Resize { width: 620.0, height: 400.0 })
+    assert b.s.inbox.scroll == 0.0 && chosen == inbox_chosen(b.s)
+}
+
+test "app zoom leaves a long edit on its current line with the confirmation controls in reach" {
+    let s = actions_live()
+    let posts = actions_posts(s)
+    posts[1].text = std.text.join(["line $i @name" for i in 0..32u64], "\n")
+    posts[1].editing = "flattens"
+    s.history.insert("C1", move posts)
+    let b = nav_bench(move s, 820.0, 520.0)
+    editor_action(mut b, .More(1))
+    editor_action(mut b, .Actions(.Edit))
+    for _ in 0..27u64 { editor_input(mut b, .Key { key: .Down }) }
+    let panel = popover_id("actions")
+    let id = panel.child("lines").child("line27")
+    assert b.scene.focused() == id
+    b.s.actions.error = "Couldn’t save the edit. Check the original message before trying again."
+    for height in [346.6875f32, 480.0, 520.0, 346.6875] {
+        editor_input(mut b, .Resize { width: 546.6875, height })
+        let view = nav_rect(b, panel.child("lines"))
+        let line = nav_rect(b, id)
+        let buttons = nav_rect(b, panel.child("buttons"))
+        assert b.scene.focused() == id && b.s.actions.line == 27
+        assert line.h > 0.0 && line.y + 0.5 >= view.y && line.y + line.h <= view.y + view.h + 0.5
+        assert buttons.y > view.y && buttons.y + buttons.h < height
+    }
+    editor_input(mut b, .Commit { text: " more" })
+    assert b.s.actions.lines[27].contains("more") && pane_writes(b.s).is_empty()
+}
+
+test "app zoom never sends or attaches to a composer hidden behind a thread" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    editor_action(mut b, .Thread(.Open(0)))
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    editor_input(mut b, .Commit { text: "saved in main :fi" })
+    assert !b.s.composer.rows.is_empty() && b.s.editor == .Message
+    let draft = drafted(b.s, false)
+    editor_input(mut b, .Resize { width: 546.6875, height: 346.6875 })
+    assert b.scene.rect_of(main_focus(b.s)).is_none() && b.s.composer.rows.is_empty()
+    assert b.scene.focused() != main_focus(b.s)
+    let zones = shot_zones(mut b.s, b.scene)
+    assert zones.len() == 1 && b.s.shots.goals[0].draft == compose_key(b.s, true)
+    command_open(mut b, ">attach files")
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.shots.picker is .Some(picker) && picker.reply && picker.scope == shot_scope(b.s, compose_key(b.s, true))
+    assert drafted(b.s, false) == draft && drafted(b.s, true).is_empty()
+    assert pane_writes(b.s).is_empty()
+}
+
+test "app zoom restores a temporarily covered selection without sending either draft" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    editor_action(mut b, .Thread(.Open(0)))
+    editor_input(mut b, .Commit { text: "reply waiting" })
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    editor_input(mut b, .Commit { text: "A🌍B" })
+    editor_input(mut b, .Key { key: .Left })
+    editor_input(mut b, .Key { key: .Left, mods: ui.Mods { shift: true } })
+    let before = field_selection(b.scene, main_focus(b.s))
+    assert before is .Some(sel) && !sel.is_empty()
+    editor_input(mut b, .Resize { width: 546.6875, height: 346.6875 })
+    editor_input(mut b, .Key { key: .Enter })
+    assert drafted(b.s, false) == "A🌍B" && drafted(b.s, true) == "reply waiting"
+    editor_input(mut b, .Resize { width: 820.0, height: 520.0 })
+    assert b.scene.focused() == main_focus(b.s) && field_selection(b.scene, main_focus(b.s)) == before
+    editor_input(mut b, .Commit { text: "new" })
+    assert drafted(b.s, false) == "AnewB" && drafted(b.s, true) == "reply waiting"
+}
+
+test "app zoom rebinds palette commands when a thread covers the conversation mid-search" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    editor_action(mut b, .Thread(.Open(0)))
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    command_open(mut b, ">")
+    let i = b.s.quick.rows.find_index(|row| row.item is .Command(j) && b.s.quick.commands[j].action is .Shot(.Choose { reply: false, .. }))
+    let .Some(at) = i else { assert false; return }
+    for _ in 0..at { editor_input(mut b, .Key { key: .Down }) }
+    let revision = b.s.quick.revision
+    editor_input(mut b, .Resize { width: 546.6875, height: 346.6875 })
+    assert b.s.filter == ">" && b.s.quick.revision != revision
+    assert b.s.quick.rows[b.s.cursor].item is .Command(j) && b.s.quick.commands[j].action is .Shot(.Choose { reply: true, .. })
+    editor_action(mut b, .SwitchPick { index: at, revision })
+    assert b.s.shots.picker.is_none() && b.s.switching
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.shots.picker is .Some(picker) && picker.reply
+}
+
+test "app zoom keeps the same cross-account search hit when another message arrives" {
+    let s = query_state()
+    s.threads.selected = .Some(0)
+    let b = nav_bench(move s, 820.0, 520.0)
+    command_open(mut b, "launch")
+    editor_action(mut b, .SwitchTab(.Messages))
+    assert b.s.quick.rows[b.s.cursor].item is .Message(i) && b.s.quick.messages[i].slot == "google"
+    let _ = b.s.history.modify("C2", { mut posts =>
+        posts.push(Post { author: "Maya", date: "2026-12-30", time: "11:00", text: "Launch tomorrow", ts: "4.0", thread: "4.0" })
+    })
+    editor_input(mut b, .Resize { width: 546.6875, height: 346.6875 })
+    assert b.s.quick.messages[0].post.ts == "4.0" && b.s.quick.rows[b.s.cursor].item is .Message(i) &&
+        b.s.quick.messages[i].slot == "google" && b.s.quick.messages[i].post.ts == "spaces/B/messages/1"
+    assert b.scene.focused() == switch_focus() && pane_writes(b.s).is_empty()
+}
+
+test "app zoom keeps the open room in sight unless the sidebar has scrolled away" {
+    let b = nav_bench(nav_many(1000), 1100.0, 760.0)
+    editor_input(mut b, .Resize { width: 1100.0, height: 760.0 })
+    editor_action(mut b, .Open(500))
+    nav_reveal(mut b.s)
+    editor_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 10.0, precise: true })
+    assert nav_seen(b, "C500")
+    editor_input(mut b, .Resize { width: 733.3125, height: 506.6875 })
+    assert nav_seen(b, "C500") && b.s.nav.view == nav_rect(b, nav_list_id()).h
+    editor_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: -2000.0, precise: true })
+    let top = b.s.nav.offset
+    assert !nav_drawn(b, "C500")
+    editor_input(mut b, .Resize { width: 546.6875, height: 346.6875 })
+    assert b.s.nav.offset == top && !nav_drawn(b, "C500") && current(b.s) == "C500"
+}
+
+test "app zoom and splitting keep an inactive thread on the same reply or following the latest" {
+    for latest in [false, true] {
+        let b = panel_long(200)
+        let list = vim_list(b.s, .Replies)
+        if !latest {
+            let jump = nav_rect(b, list.index(100)).y - nav_rect(b, list).y + 5.0
+            assert b.scene.eph.scroll_by(list, jump, 100_000.0, b.scene.now_ns)
+            editor_input(mut b, .Move { x: 82.0, y: 130.0 })
+        }
+        let key = compose_key(b.s, true)
+        pane_key(mut b, .Char { ch: 'd' })
+        editor_input(mut b, .Key { key: .Escape })
+        let idle = pane_body(1).child("thread").child("feed$key")
+        assert b.s.panes.active == 2 && !thread_open(b.s)
+        for width in [1440.0f32, 960.0, 1920.0, 1100.0, 720.0, 1440.0] {
+            editor_input(mut b, .Resize { width, height: width * 0.6 })
+            if width == 720.0 { assert b.scene.rect_of(idle).is_none(); continue }
+            let view = nav_rect(b, idle)
+            assert view.h > 0.0
+            if latest { assert feed_near(nav_rect(b, idle.index(200)).y + nav_rect(b, idle.index(200)).h + PANE_BOTTOM, view.y + view.h) }
+            else { assert feed_near(nav_rect(b, idle.index(100)).y, view.y - 5.0) }
+            assert b.s.panes.active == 2 && pane_writes(b.s).is_empty()
+        }
+        let r = nav_rect(b, idle)
+        let y = nav_rect(b, idle.index(50)).y - r.y
+        editor_input(mut b, .Wheel { x: r.x + 70.0, y: r.y + 70.0, dy: y + 5.0, precise: true })
+        assert b.s.panes.active == 2 && feed_near(nav_rect(b, idle.index(50)).y, r.y - 5.0)
+        assert b.scene.rect_of(idle.index(50).child("content")).is_some()
+        assert b.scene.rect_of(idle.index(120).child("content")).is_none()
+        editor_input(mut b, .Resize { width: 960.0, height: 520.0 })
+        assert feed_near(nav_rect(b, idle.index(50)).y, nav_rect(b, idle).y - 5.0)
+        pane_key(mut b, .Left, false, true)
+        assert b.s.panes.active == 1 && compose_key(b.s, true) == key
+        assert feed_near(nav_rect(b, idle.index(50)).y, nav_rect(b, idle).y - 5.0)
+        editor_action(mut b, .Pane(.Close(.Some(2))))
+        editor_input(mut b, .Move { x: 82.0, y: 130.0 })
+        assert !pane_split(b.s) && vim_list(b.s, .Replies) == list
+        assert feed_near(nav_rect(b, list.index(50)).y, nav_rect(b, list).y - 5.0)
+    }
+}

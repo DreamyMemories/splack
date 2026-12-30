@@ -282,7 +282,7 @@ priv fn pane_replies(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, t: T
                 v.text_box("count", thread_replies(std.num.max(t.count, t.replies.len())), .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))
                 thread_rule(mut v, "right", p)
             }
-            for at in 1..t.replies.len() + 1 { thread_post(s, mut v, mut names, p, t, at, width, reader) }
+            thread_replies_view(s, mut v, mut names, p, t, width, reader, pane.viewport)
         }
         v.spacer("above", .Fill, .Fixed(8.0))
         v.row("composeInset", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
@@ -415,17 +415,43 @@ priv fn pane_settled(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let size = ui.Size { w: scene.slab.v.vw, h: scene.slab.v.vh }
     let resized = size.w != s.panes.window.w || size.h != s.panes.window.h
     if resized {
+        let before = pane_window(s).h
+        let was_covered = main_covered(s)
         s.panes.window = size
-        if s.switching { switch_reveal(mut s) }
+        let covered = main_covered(s)
+        let closed = !sidebar_shown(s, size.w) && (s.account_menu || s.nav.menu.is_some())
+        if closed {
+            s.account_menu = false
+            s.nav.menu = .None
+        }
+        if covered && !s.composer.reply {
+            compose_remember(mut s.composer)
+            s.composer.rows = []
+            s.composer.naming = false
+            if s.composer.panel != .Closed { s.composer.panel = .Closed; closed = true }
+        }
+        if covered && emoji_open(s) && s.picker.thread.is_empty() && s.picker.target.is_empty() {
+            emoji_close(mut s)
+            closed = true
+        }
+        if s.inbox.open { inbox_resize(mut s, before, size.h) }
+        if s.switching { switch_resize(mut s, covered != was_covered) }
         if s.search.open { search_reveal(mut s) }
         if emoji_open(s) { s.picker.view = emoji_view(size.h); emoji_reveal(mut s.picker) }
-        if s.switching || s.search.open || emoji_open(s) { scene.invalidate(); return true }
+        if closed || s.inbox.open || s.switching || s.search.open || emoji_open(s) { scene.invalidate(); return true }
+        // Blood drops focus when the field disappears. Restore it only if
+        // the user hasn't started working in the thread or another control.
+        if was_covered && !covered && s.editor == .Message && scene.focused().is_none() && !shot_covered(s) {
+            scene.input_with(mut s, .Focus { id: main_focus(s) }, draw, on)
+            scene.invalidate()
+            return true
+        }
     }
     if !pane_split(s) { return false }
     // The host can release capture silently when a divider disappears.
     if s.panes.grip.is_some() && (resized || scene.eph.input_grip.is_none()) { pane_cancel(mut s); scene.invalidate(); return true }
     if s.settings || setup_visible(s) || s.inbox.open {
-        for i in 0..s.panes.items.len() { s.panes.items[i].laid = false }
+        for i in 0..s.panes.items.len() { s.panes.items[i].viewport.realign = true }
         if resized { scene.invalidate() }
         return resized
     }
@@ -434,17 +460,12 @@ priv fn pane_settled(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
         if s.panes.items[i].id == s.panes.active || s.panes.items[i].thread.is_empty() { continue }
         let key = "${s.panes.items[i].room}/${s.panes.items[i].thread}"
         let list = pane_body(s.panes.items[i].id).child("thread").child("feed$key")
-        let .Some(view) = scene.rect_of(list) else { s.panes.items[i].laid = false; continue }
+        let .Some(view) = scene.rect_of(list) else { s.panes.items[i].viewport.realign = true; continue }
         let .Some(n) = pane_threads(s, s.panes.items[i]).find_index(|t| t.room == s.panes.items[i].room && t.id == s.panes.items[i].thread) else { continue }
-        let .Some(last) = scene.rect_of(list.index(pane_threads(s, s.panes.items[i])[n].replies.len())) else { continue }
-        let now = scene.eph.scroll_at(list, scene.now_ns).x
-        let most = std.num.max(0.0f32, now + last.y + last.h + PANE_BOTTOM - view.y - view.h)
-        if std.mem.replace(mut s.panes.items[i].laid, true) {
-            s.panes.items[i].replies = if now >= most - 1.0 { .None } else { .Some(now) }
-            continue
-        }
-        let to = std.num.min(s.panes.items[i].replies ?? most, most)
-        if std.f32.abs(to - now) >= 0.5 && scene.eph.scroll_by(list, to - now, most, scene.now_ns) { moved = true }
+        let count = pane_threads(s, s.panes.items[i])[n].replies.len() + 1
+        let (redraw, next) = thread_measure(s, mut scene, s.panes.items[i].viewport, .Replies, list, view, count, true)
+        if move next is .Some(w) { s.panes.items[i].viewport = move w }
+        if redraw { moved = true }
     }
     if moved || resized { scene.invalidate() }
     moved || resized
