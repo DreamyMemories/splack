@@ -21,15 +21,17 @@ priv struct InboxItem {
 @derive(std.Json)
 priv struct InboxMark { key: str, at: u64 }
 
-/// One message, or a whole conversation, set by hand. It wins over the marks.
+/// One message, or a whole conversation. An explicit flag wins over the marks.
 @derive(std.Json)
 priv struct InboxFlag {
     key: str, root: str = "", at: u64 = 0, unread: bool
     /// The Google conversation, for a message whose state doesn't follow the conversation's read time:
-    /// one that Google listed as unread, or that was marked by hand. See `google_unread`.
+    /// a reply, an unread search result or a local choice. See `google_unread`.
     remote: str = ""
-    /// Together with `remote`: set by hand, so no list from Google may change it.
+    /// A local choice. A list from Google can't change it.
     chosen: bool = false
+    /// An individual reply seen outside a complete thread. Discard these before hand marks.
+    delivered: bool = false
 }
 
 /// The part of the encrypted history file that belongs to the inbox.
@@ -165,6 +167,12 @@ priv fn inbox_moment(text: str) -> u64 {
 /// When a message was posted. Slack puts it in the ID and Google next to it. Demo messages only
 /// have a local time. 0 is unknown.
 priv fn inbox_at(post: Post) -> u64 {
+    // Google's room read times are milliseconds. Threads use our own marks, so two replies in
+    // the same millisecond can still be told apart.
+    if post.reply && !post.createTime.is_empty() {
+        let precise = inbox_moment(post.createTime)
+        if precise > 0 { return precise }
+    }
     if !post.created.is_empty() {
         let at = inbox_moment(post.created)
         if at > 0 { return at }
@@ -197,7 +205,7 @@ priv fn inbox_post(post: Post, room: str) -> Post {
         author: post.author.clone(), user: post.user.clone(), time: post.time.clone(), date: post.date.clone()
         text: if post.ts.is_empty() { post.text.clone() } else { thread_cut(post.text, INBOX_TEXT) }
         ts: post.ts.clone(), thread: post.thread.clone(), created: post.created.clone(), createTime: post.createTime.clone()
-        mentioned: post.mentioned, room: room.clone(), files: move files
+        mentioned: post.mentioned, reply: post.reply, room: room.clone(), files: move files
     }
 }
 
@@ -216,7 +224,7 @@ priv fn inbox_reached(book: InboxBook, host: str, room: str, root: str) -> Optio
     let whole = book.marks.get_cloned(room)
     if root.is_empty() { return whole }
     let thread = book.marks.get_cloned(inbox_thread_key(room, root))
-    // Google shows replies in the conversation too, so reading it reads them.
+    // Older history used the conversation's position for Google replies. Individual flags win.
     if host != "google" { return thread }
     if whole is .Some(a) && thread is .Some(b) { return .Some(std.num.max(a, b)) }
     if whole.is_some() { whole } else { thread }
@@ -262,8 +270,10 @@ priv fn inbox_put(mut s: State, slot: str, move book: InboxBook, quiet: bool = f
         while book.marks.len() > INBOX_MARKS { let _ = book.marks.shift_remove(book.marks.keys_view()[0].clone()) }
     }
     while book.flags.len() > INBOX_FLAGS {
-        // What was read is the least to lose, then the oldest.
-        let i = book.flags.keys_view().find_index(|key| if book.flags.get_view(key) is .Some(flag) { !flag.unread && !flag.remote.is_empty() } else { false }) ?? 0
+        // A long thread can leave a page of individual reads. Keep hand marks ahead of them.
+        let keys = book.flags.keys_view()
+        let i = keys.find_index(|key| if book.flags.get_view(key) is .Some(flag) { !flag.unread && !flag.chosen && !flag.remote.is_empty() } else { false })
+            ?? keys.find_index(|key| if book.flags.get_view(key) is .Some(flag) { !flag.chosen && !flag.remote.is_empty() } else { false }) ?? 0
         let _ = book.flags.shift_remove(book.flags.keys_view()[i].clone())
     }
     s.inbox.books.insert(slot.clone(), move book)
@@ -475,7 +485,7 @@ priv fn inbox_collect(s: State, mut book: InboxBook, host: str, room: Room) -> b
 }
 
 /// Take in the loaded replies of a thread of the active workspace.
-priv fn inbox_scan_thread(mut s: State, i: u64) {
+priv fn inbox_scan_thread(mut s: State, i: u64, complete: bool = false) {
     if i >= s.threads.items.len() { return }
     if thread_peeked(s.threads, s.threads.items[i]) {
         if s.threads.selected == .Some(i) { google_look(mut s) }
@@ -507,10 +517,10 @@ priv fn inbox_scan_thread(mut s: State, i: u64) {
     if s.threads.selected == .Some(i) && inbox_thread_shown(s) {
         // A Google thread can open before its replies are here, so only the ones it has are read,
         // unless it was marked unread meanwhile.
-        let kept = host == "google" && s.inbox.visit.held && !google_opened(s, t.room, t.id) && google_kept(book, t.room, t.id, true)
+        let read = host == "google" && google_visible_thread(s, book) == .Some(i)
         if host != "google" { inbox_read(mut book, host, t.room, t.id, last) }
         inbox_put(mut s, slot, move book)
-        if host == "google" && !kept { let _ = google_deliver(mut s, i) }
+        if read { let _ = google_deliver(mut s, i, complete) }
         inbox_index(mut s)
         return
     }
@@ -530,9 +540,15 @@ priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: s
     let book = inbox_take(mut s, slot, account)
     let key = search_key_in(room.id, post)
     let reply = !root.is_empty()
+    let google = reply && host == "google"
     let mark = if reply { inbox_thread_key(room.id, root) } else { room.id.clone() }
-    // The first thing ever heard from a conversation is news, whatever came before it.
-    if inbox_reached(book, host, room.id, root).is_none() { book.marks.insert(mark, if at > 0 { at - 1 } else { 0 }) }
+    // The first arrival is news. In Google a sync reply can precede the first unread search.
+    // A mark just before it would hide older replies in that search.
+    if google {
+        if !post.mine && !post.notice && !book.flags.contains(key) && at > (book.marks.get_cloned(mark) ?? 0) {
+            book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread: true, remote: room.id.clone() })
+        }
+    } else if inbox_reached(book, host, room.id, root).is_none() { book.marks.insert(mark.clone(), if at > 0 { at - 1 } else { 0 }) }
     let involved = post.participating
     if reply && !involved {
         if here { involved = inbox_involved(s.threads.items, room.id, root) }
@@ -545,16 +561,14 @@ priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: s
         book.changed = true
     }
     if here && room.id == current(s) && s.inbox.visit.room == room.id {
-        let shown = !reply || host == "google"
         let open = reply && s.threads.selected is .Some(i) && s.threads.items[i].room == room.id && s.threads.items[i].id == root
-        if open && host == "google" && inbox_watching(s) {
-            if s.threads.selected is .Some(i) && google_delivered(s.threads, i, post.ts) {
-                inbox_advance(mut book, inbox_thread_key(room.id, root), at)
-                let _ = book.flags.shift_remove(key)
-            }
-        }
-        else if inbox_watching(s) && (shown || open) { inbox_read(mut book, host, room.id, if open { root } else { "" }, at) }
-        else if shown && inbox_fresh(book, host, room.id, root, post, at) { s.inbox.visit.due = true }
+        if google {
+            if open && google_visible_thread(s, book) is .Some(i) && google_delivered(s.threads, i, post.ts) {
+                if at > (book.marks.get_cloned(mark) ?? 0) { google_note(mut book, room.id, root, key, at) }
+                else { let _ = book.flags.shift_remove(key) }
+            } else if open && inbox_fresh(book, host, room.id, root, post, at) { s.inbox.visit.due = true }
+        } else if inbox_watching(s) && (!reply || open) { inbox_read(mut book, host, room.id, root, at) }
+        else if !reply && inbox_fresh(book, host, room.id, root, post, at) { s.inbox.visit.due = true }
     }
     let unread = inbox_fresh(book, host, room.id, root, post, at) && (!reply || host == "google")
     inbox_put(mut s, slot, move book)

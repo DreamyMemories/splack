@@ -167,3 +167,208 @@ test "moving to another pane and back does not read a thread that is still loadi
     assert pane_focus(mut s, first) && s.threads.selected == .Some(gd_place(s))
     assert gd_waits(s)
 }
+
+/// A newer reply in a thread whose first read failed.
+priv fn gd_failed() -> State {
+    let s = gd_live()
+    let _ = gv_pass(mut s, [], [gv_new(35, "T4")])
+    gd_open(mut s, "threads")
+    queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+    move s
+}
+
+priv fn gd_unread(s: State, n: u64, thread: str = "T4") -> bool {
+    inbox_unread(s, "google", TAILS_ROOM, gv_root(thread), gv_new(n, thread))
+}
+
+test "an older Google reply can be listed after a newer one was shown in a failed thread" {
+    for capped in [false, true] {
+        let s = gd_failed()
+        let recent = gv_new(35, "T4")
+        let list: Vec<Post> = [recent.clone()]
+        if capped {
+            // The older reply was listed, but 100 more recent items took its place.
+            list.push(gv_new(33, "T4"))
+            for i in 0..GOOGLE_UNREAD {
+                let post = gv_new(36 + i % 20, "B$i")
+                post.ts = "$TAILS_ROOM/messages/B$i"
+                list.push(move post)
+            }
+        }
+        let _ = gv_pass(mut s, [recent.clone()], list)
+        assert tails_ids(s) == "35" && !gd_unread(s, 35)
+        queue_do(mut s, .Thread(.Close))
+        let _ = gv_pass(mut s, [], [])
+        let _ = gv_pass(mut s, [], [recent, gv_new(33, "T4")])
+        assert !gd_unread(s, 35) && gd_unread(s, 33) && gd_waits(s)
+        gd_open(mut s, "threads")
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T4", [33, 35]))
+        assert gd_done(s)
+    }
+}
+
+test "a Google reply known to Inbox but absent from a failed thread stays unread beside a later delivery" {
+    let s = tails_live()
+    inbox_enter(mut s)
+    s.sync.slots.insert("google", SyncSlot { account: s.account.clone(), epoch: "2026-12-29T09:00:00Z" })
+    s.inbox.visit.fresh = false
+    let _ = gv_pass(mut s, [gv_new(32)], [], false)
+    gv_cover(mut s, "away")
+    let _ = gv_pass(mut s, [gv_new(33, "T4")], [], false)
+    assert inbox_badge(s) == 1 && gd_unread(s, 33)
+    let _ = gv_pass(mut s, [], [gv_new(34, "T4")], false)
+    assert inbox_badge(s) == 2
+    gd_open(mut s, "threads")
+    queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+    let _ = gv_pass(mut s, [gv_new(35, "T4")], [], false)
+    assert tails_ids(s) == "35"
+    // Let only the thread be visible when the window returns.
+    s.panes.solo = true
+    gv_uncover(mut s, "away")
+    assert gd_unread(s, 33) && gd_unread(s, 34) && !gd_unread(s, 35)
+}
+
+test "marking one Google reply read never covers an older reply that was still missing" {
+    let s = gd_live()
+    let _ = gv_pass(mut s, [], [gv_new(35, "T4")])
+    inbox_update(mut s, .Mark { slot: "google", key: search_key_in(TAILS_ROOM, gv_new(35, "T4")), unread: false })
+    let _ = gv_pass(mut s, [], [])
+    let _ = gv_pass(mut s, [], [gv_new(33, "T4"), gv_new(35, "T4")])
+    assert gd_unread(s, 33) && !gd_unread(s, 35) && gd_waits(s)
+}
+
+test "the first Google sync reply in an unvisited room cannot hide an older unread search result" {
+    let s = gu_state()
+    let first = gu_post("T.S", "T", "18:15:00", true)
+    inbox_arrived(mut s, "google", SYNC_OTHER, gu_room(), first.thread, first)
+    assert inbox_badge(s) == 1
+    let list = gu_list([GoogleUnread { room: GU, post: first.clone() }, gu_old()])
+    let _ = gu_pass(mut s, list)
+    assert inbox_badge(s) == 2 && inbox_unread(s, "google", GU, first.thread, gu_old().post)
+    gu_open(mut s, GU, [gu_post("T", "T", "12:30:00")])
+    assert inbox_badge(s) == 2 && gu_dot(s)
+    assert !gu_pass(mut s, list) && inbox_badge(s) == 2
+}
+
+test "a Google reply from sync stays unread while only its conversation is visible" {
+    let s = gv_open()
+    s.sync.slots.insert("google", late_slot(s, "2026-12-29T09:32:30Z"))
+    queue_do(mut s, .Thread(.Close))
+    let _ = gv_pass(mut s, [gv_new(33)], [], false)
+    assert gd_unread(s, 33, "T1") && gv_unread(s) && s.rooms[0].unread
+    queue_do(mut s, .Open(1))
+    queue_do(mut s, .Open(0))
+    assert gd_unread(s, 33, "T1") && gv_unread(s) && s.rooms[0].unread
+    queue_do(mut s, .Thread(.Open(0)))
+    assert !gd_unread(s, 33, "T1") && !gv_unread(s)
+    assert !gv_pass(mut s, [], [gv_new(33)]) && !gv_unread(s)
+}
+
+test "a truncated or interrupted Google thread cannot acknowledge an older missing reply" {
+    for reason in ["thread truncated to the latest 200 messages", "offline"] {
+        let s = gd_live()
+        let _ = gv_pass(mut s, [], [gv_new(35, "T4")])
+        gd_open(mut s, "threads")
+        let page = tails_full("T4", [35])
+        page.error = reason.clone()
+        queue_answer(mut s, "replies", TAILS_ROOM, move page)
+        let _ = gv_pass(mut s, [], [gv_new(33, "T4"), gv_new(35, "T4")])
+        assert tails_ids(s) == "35" && !gd_unread(s, 35) && gd_unread(s, 33) && gd_waits(s)
+        queue_do(mut s, .Thread(.Close))
+        gd_open(mut s, "threads")
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T4", [33, 35]))
+        assert gd_done(s)
+        let .Some(book) = s.inbox.books.get_view("google") else { assert false; return }
+        assert book.flags.is_empty() && book.marks.get_cloned(inbox_thread_key(TAILS_ROOM, gv_root("T4"))) == .Some(inbox_at(gv_new(35, "T4")))
+    }
+}
+
+test "individual Google reads leave room for hand marks at the flag limit" {
+    let s = gu_state()
+    let other = GoogleUnread { room: GU, post: gu_post("V.R", "V", "15:00:00", true) }
+    let list = gu_list([gu_old(), other.clone()])
+    let _ = gu_pass(mut s, list)
+    inbox_update(mut s, .Mark { slot: "google", key: gu_key("T.R"), unread: false })
+    for unread in [false, true] { inbox_update(mut s, .Mark { slot: "google", key: gu_key("V.R"), unread }) }
+    let book = inbox_take(mut s, "google", SYNC_OTHER)
+    for j in 0..INBOX_FLAGS { google_note(mut book, GU, gc_root("A"), gu_key("A.$j"), 1000 + j) }
+    inbox_put(mut s, "google", move book)
+    assert gu_flags(s) == INBOX_FLAGS
+    let _ = gu_pass(mut s, gu_list([]))
+    let _ = gu_pass(mut s, list)
+    assert inbox_badge(s) == 1 && gu_dot(s)
+    assert !inbox_unread(s, "google", GU, gu_old().post.thread, gu_old().post)
+    assert inbox_unread(s, "google", GU, other.post.thread, other.post)
+    assert !gu_pass(mut s, list)
+}
+
+test "a Google reply in the same millisecond as a read one can still be newer" {
+    let s = gd_live()
+    gd_open(mut s, "threads")
+    let page = tails_full("T4", [33])
+    page.messages[1].createTime = "2026-12-29T09:33:00.000123Z"
+    queue_answer(mut s, "replies", TAILS_ROOM, move page)
+    queue_do(mut s, .Thread(.Close))
+    let next = gv_new(33, "T4")
+    next.ts = "$TAILS_ROOM/messages/next"
+    next.createTime = "2026-12-29T09:33:00.000124Z"
+    let _ = gv_pass(mut s, [], [next])
+    assert gd_waits(s) && !gd_unread(s, 33)
+}
+
+test "a new Google reply on screen respects an earlier mark unread from here" {
+    let s = gv_open()
+    inbox_from(mut s, TAILS_ROOM, gv_root("T1"), gv_new(31))
+    assert gd_unread(s, 31, "T1") && gd_unread(s, 32, "T1")
+    let _ = gv_pass(mut s, [gv_new(33)], [gv_new(33)])
+    for n in 31..34u64 { assert gd_unread(s, n, "T1") }
+}
+
+test "a hand mark in an open Google thread survives restoring its account or relaunching" {
+    for restart in [false, true] {
+        let s = gv_open()
+        gu_saving(mut s)
+        inbox_from(mut s, TAILS_ROOM, gv_root("T1"), gv_new(32))
+        if restart {
+            let files = storage_read(mut s)
+            s = storage_reopen(s, move files)
+        } else {
+            s.pending = ""
+            s.work = []
+            switch_provider(mut s, "slack")
+            s.pending = ""
+            s.work = []
+            switch_provider(mut s, "google")
+        }
+        assert s.threads.selected == .Some(0) && gd_unread(s, 32, "T1")
+        s.pending = ""
+        s.work = []
+        s.threads.recheck = 0
+        thread_recheck(mut s)
+        capture_request(mut s)
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32, 33]))
+        assert gd_unread(s, 32, "T1")
+    }
+}
+
+test "a Google sync after a preview or an earlier page reads only its own delivered reply" {
+    for loaded in [false, true] {
+        let s = gv_open(loaded)
+        if !loaded { queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" }) }
+        let missing = if loaded { 33u64 } else { 32u64 }
+        let _ = gv_pass(mut s, [gv_new(35)], [gv_new(35)])
+        let _ = gv_pass(mut s, [], [gv_new(missing), gv_new(35)])
+        assert !gd_unread(s, 35, "T1") && gd_unread(s, missing, "T1") && gv_unread(s)
+    }
+}
+
+test "replacing a Google account removes its open thread from the Inbox visit" {
+    let s = gd_live()
+    gd_open(mut s, "threads")
+    assert !s.inbox.visit.opened.is_empty()
+    inbox_drop(mut s, "google")
+    assert s.inbox.visit.opened.is_empty()
+    s.account = "another"
+    assert !gv_pass(mut s, [gv_new(33, "T4")], [gv_new(33, "T4")])
+    assert !s.inbox.books.contains("google")
+}
