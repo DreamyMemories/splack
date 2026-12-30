@@ -1227,11 +1227,13 @@ func recentReplies(_ newestFirst: [RawMessage], to shown: [RawMessage], me: Stri
 func replies(room: String, thread: String, me: String, client: Client, cache: inout Cache) async -> Output {
     var output = Output()
     var newestFirst: [RawMessage] = []
+    var seen = Set<String>()
     var token = ""
     do {
         for _ in 0..<Limit.messagePages {
             let page = try await conversationPage(room, thread: thread, token: token, client: client)
-            newestFirst += page.messages ?? []
+            // Pages can overlap. The cap, the counts and the lookups are for distinct messages.
+            newestFirst += (page.messages ?? []).filter { $0.name.map { seen.insert($0).inserted } ?? false }
             token = page.nextPageToken ?? ""
             if token.isEmpty || newestFirst.count >= Limit.threadMessages { break }
         }

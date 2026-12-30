@@ -697,6 +697,48 @@ result = await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, c
 check(result.messages.map(\.replies) == [1, 0] && result.messages[0].ts.hasSuffix("/1"), "root first")
 check(Stub.calls[0].query("filter") == "thread.name = spaces/A/threads/T", "thread filter")
 
+// Overlapping reply pages: message 1 is the root.
+do {
+    /// One page per item. `more` keeps repeating the last page and offering another.
+    func serve(_ pages: [[Int]], more: Bool = false) {
+        Stub.answer { call in
+            if call.url.path.hasSuffix("/reactions") { return (200, #"{"reactions":[{"emoji":{"unicode":"👍"}}]}"#) }
+            let index = call.query("pageToken").flatMap { Int($0) } ?? 0
+            let rows = pages[min(index, pages.count - 1)].map { id in
+                message("\(id)", "T", reply: id != 1, extra: id == 3 ? #","emojiReactionSummaries":[{"emoji":{"unicode":"👍"},"reactionCount":1}]"# : "")
+            }
+            let next = more || index + 1 < pages.count ? #","nextPageToken":"\#(index + 1)""# : ""
+            return (200, #"{"messages":[\#(rows.joined(separator: ","))]\#(next)}"#)
+        }
+    }
+    func read() async -> Output {
+        var local = Cache(account: me)
+        return await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, client: api, cache: &local)
+    }
+    func names(_ ids: some Sequence<Int>) -> [String] { ids.map { "spaces/A/messages/\($0)" } }
+    func pagesRead() -> Int { Stub.calls.filter { !$0.url.path.hasSuffix("/reactions") }.count }
+
+    serve([[4, 3, 2], [3, 2, 1]])
+    var output = await read()
+    check(output.error.isEmpty && output.messages.map(\.ts) == names(1...4), "each reply once, in order: \(output.messages.map(\.ts))")
+    check(output.messages.first?.replies == 3, "repeats are not counted as replies")
+    check(pagesRead() == 2 && Stub.calls.count == 3, "one reaction lookup for a repeated message")
+
+    serve([(101...200).reversed(), (11...110).reversed(), (1...20).reversed()])
+    output = await read()
+    check(output.error.isEmpty && output.messages.map(\.ts) == names(1...200), "repeats do not use up the cap: \(output.messages.count) \(output.error)")
+
+    serve([(151...250).reversed(), (51...150).reversed(), (1...50).reversed()])
+    output = await read()
+    check(output.error == "thread truncated to the latest 200 messages" && output.messages.map(\.ts) == names(51...250), "still the latest 200")
+    check(pagesRead() == 2, "a full thread stops at the cap")
+
+    serve([[3, 2]], more: true)
+    output = await read()
+    check(output.error == "thread truncated to the latest 2 messages" && output.messages.map(\.ts) == names(2...3), "a missing root stays missing")
+    check(pagesRead() == Limit.messagePages, "repeated pages stay within the page budget")
+}
+
 // Send and reply
 let thread = "spaces/A/threads/T"
 Stub.answer { _ in (200, #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"},"createTime":"2026-09-10T10:11:12.123456Z"}"#) }
