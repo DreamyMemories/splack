@@ -1,0 +1,540 @@
+namespace splack
+
+/// Every event is a native one. The window has no host, so the clipboard is the scene's own.
+priv fn pick_send(mut b: NavBench, kind: u32, x: f32, y: f32, mods: u32 = 0u32, wait: u64 = 1_000_000) needs { ui.WindowHost, ui.desktop.Host } {
+    let win = ui.Window.headless(.Dark)
+    assert win.host_handle() == 0
+    b.now += wait
+    let ev = ui.engine.HostEvent { kind, mods, a: (x * 16.0).round().to_i32(), b: (y * 16.0).round().to_i32(), t_ns: b.now }
+    assert window_event(mut win, ev, mut b.scene, mut b.s)
+    pick_frame(mut b)
+}
+
+priv fn pick_frame(mut b: NavBench) needs { ui.WindowHost } {
+    let win = ui.Window.headless(.Dark)
+    // Measured like the native event path does, so nothing moves between a frame and a press.
+    for _ in 0..4u64 {
+        b.scene.invalidate()
+        let _ = b.scene.step_host_with(b.s, mut win, draw)
+        if !view_settle(mut b.s, mut b.scene) { break }
+    }
+    let _ = pick_sync(mut b.s, mut b.scene, win)
+    assert !pick_sync(mut b.s, mut b.scene, win)
+}
+
+priv fn pick_type(mut b: NavBench, code: i32, mods: u32 = 0u32) needs { ui.WindowHost, ui.desktop.Host } {
+    let win = ui.Window.headless(.Dark)
+    b.now += 1_000_000
+    assert window_event(mut win, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns: b.now }, mut b.scene, mut b.s)
+    pick_frame(mut b)
+}
+
+priv fn pick_body_of(b: NavBench, pane: VimPane, i: u64) -> u32 {
+    let id = pick_body_id(pick_rows(b.s, pane).index(i), pane)
+    b.scene.slab.v.decl.find(id) ?? 0
+}
+
+priv fn pick_flat_of(b: NavBench, pane: VimPane, i: u64) -> PickFlat {
+    let body = pick_body_of(b, pane, i)
+    assert body > 0
+    pick_read(b.scene, pick_source(b.s, pane, i), body)
+}
+
+/// Where the character at `at` starts, or where the one before it ends.
+priv fn pick_spot(b: NavBench, f: PickFlat, at: u64, end: bool = false) -> (f32, f32) needs { ui.WindowHost } {
+    let win = ui.Window.headless(.Dark)
+    for seg in f.segs {
+        if (if end { seg.at < at && at <= seg.at + seg.len } else { seg.at <= at && at < seg.at + seg.len }) {
+            let r = b.scene.slab.shown.presented[seg.node.to_u64()]
+            let w = if seg.image { if end { r.w } else { 0.0 } } else { pick_width(win, b.scene, seg.node, at - seg.at) }
+            return (r.x + w, r.y + r.h / 2.0)
+        }
+    }
+    assert false
+    (0.0, 0.0)
+}
+
+priv fn pick_drag(mut b: NavBench, pane: VimPane, i: u64, from: str, to: str) needs { ui.WindowHost, ui.desktop.Host } {
+    pick_frame(mut b)
+    let f = pick_flat_of(b, pane, i)
+    let lo = f.text.find(from) ?? std.u64.MAX
+    let hi = (f.text.find_from(to, lo) ?? std.u64.MAX - 100) + to.len()
+    assert hi <= f.text.len()
+    let a = pick_spot(b, f, lo)
+    let z = pick_spot(b, f, hi, true)
+    pick_send(mut b, ui.engine.EV_MOVE, a.0, a.1)
+    // Apart from any press before it.
+    pick_send(mut b, ui.engine.EV_DOWN, a.0, a.1, 0u32, 1_000_000_000)
+    pick_send(mut b, ui.engine.EV_MOVE, (a.0 + z.0) / 2.0, (a.1 + z.1) / 2.0)
+    pick_send(mut b, ui.engine.EV_MOVE, z.0, z.1)
+    pick_send(mut b, ui.engine.EV_UP, z.0, z.1)
+}
+
+priv fn pick_click(mut b: NavBench, x: f32, y: f32, wait: u64 = 1_000_000_000) needs { ui.WindowHost, ui.desktop.Host } {
+    pick_send(mut b, ui.engine.EV_MOVE, x, y)
+    pick_send(mut b, ui.engine.EV_DOWN, x, y, 0u32, wait)
+    pick_send(mut b, ui.engine.EV_UP, x, y)
+}
+
+/// The bars of the highlight. A field adds none while it does not have the keyboard.
+priv fn pick_bars(b: NavBench) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for item in b.scene.slab.shown.field_paints {
+        if item.mark.fill != pick_ink() { continue }
+        let r = b.scene.slab.shown.presented[item.node.to_u64()]
+        // A bar outside its node would be cut off.
+        assert item.mark.at.x >= -0.01 && item.mark.at.x + item.mark.at.w <= r.w + 0.01
+        assert item.mark.at.y >= -0.01 && item.mark.at.y + item.mark.at.h <= r.h + 0.01
+        out.push(ui.Rect.new(r.x + item.mark.at.x, r.y + item.mark.at.y, item.mark.at.w, item.mark.at.h))
+    }
+    move out
+}
+
+priv fn pick_copied(mut b: NavBench) -> str needs { ui.WindowHost, ui.desktop.Host } {
+    b.scene.clipboard = "untouched"
+    pick_type(mut b, 99, 1u32)
+    b.scene.clipboard.clone()
+}
+
+priv fn pick_bench(texts: Vec<str>, w: f32 = 1100.0, h: f32 = 760.0) -> NavBench needs { ui.WindowHost } {
+    let s = demo()
+    let posts: Vec<Post> = []
+    for i in 0..texts.len() { posts.push(Post { author: if i % 2 == 0 { "Maya Chen" } else { "You" }, mine: i % 2 == 1, time: "09:1$i", text: texts[i].clone() }) }
+    s.history.insert("G", move posts)
+    let b = nav_bench(move s, w, h)
+    pick_frame(mut b)
+    move b
+}
+
+priv fn pick_index(text: str, needle: str) -> u64 { text.find(needle) ?? std.u64.MAX }
+
+priv fn pick_post(b: NavBench, i: u64) -> Post {
+    let .Some(posts) = b.s.history.get_view("G") else { assert false; return Post { author: "", text: "", time: "" } }
+    posts[i].clone()
+}
+
+priv const PICK_LONG: str = "The quick brown fox jumps over the lazy dog while the river keeps moving quietly past the old mill, and nobody on the bridge says a word about it until the bells ring for lunch."
+
+test "dragging over a message highlights the exact range across wrapped lines and copies it on request" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = pick_bench([PICK_LONG, PICK_LONG], 820.0, 520.0)
+        for i in [0u64, 1] {
+            b.scene.clipboard = "untouched"
+            pick_drag(mut b, .Messages, i, "brown", "nobody on")
+            let from = pick_index(PICK_LONG, "brown")
+            let to = pick_index(PICK_LONG, "nobody on") + 9
+            assert b.s.pick.range == ui.doc.Selection { anchor: from, caret: to }
+            // Selecting alone never copies.
+            assert b.scene.clipboard == "untouched"
+            assert pick_copied(mut b) == PICK_LONG[from..to]
+            let bars = pick_bars(b)
+            let rows: Vec<f32> = []
+            let width: f32 = 0.0
+            for r in bars { width += r.w; if !rows.contains(r.y) { rows.push(r.y) } }
+            assert rows.len() >= 2
+            let f = pick_flat_of(b, .Messages, i)
+            assert std.f32.abs(bars[0].x - pick_spot(b, f, from).0) < 0.1
+            let last = bars[bars.len() - 1]
+            assert std.f32.abs(last.x + last.w - pick_spot(b, f, to, true).0) < 0.1
+            assert pick_post(b, i).text == PICK_LONG
+        }
+        assert b.s.pending.is_empty() && b.s.work.is_empty() && b.s.drafts.is_empty()
+    }
+}
+
+test "a selection can be dragged backwards and ends at the edges of the message" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = pick_bench(["First message here", PICK_LONG, "Last one"], 820.0, 520.0)
+        let f = pick_flat_of(b, .Messages, 1)
+        let a = pick_spot(b, f, pick_index(PICK_LONG, "lazy"))
+        pick_send(mut b, ui.engine.EV_MOVE, a.0, a.1)
+        pick_send(mut b, ui.engine.EV_DOWN, a.0, a.1)
+        pick_send(mut b, ui.engine.EV_MOVE, a.0 - 40.0, a.1 - 200.0)
+        assert pick_text(b.s.pick.flat, b.s.pick.range) == PICK_LONG[0..pick_index(PICK_LONG, "lazy")]
+        pick_send(mut b, ui.engine.EV_MOVE, a.0, a.1 + 300.0)
+        assert pick_text(b.s.pick.flat, b.s.pick.range) == PICK_LONG[pick_index(PICK_LONG, "lazy")..PICK_LONG.len()]
+        // Back where it began, nothing is selected.
+        pick_send(mut b, ui.engine.EV_MOVE, a.0, a.1)
+        assert pick_bars(b).is_empty()
+        pick_send(mut b, ui.engine.EV_UP, a.0, a.1)
+        assert b.s.pick.key.is_empty() && pick_copied(mut b) == "untouched"
+    }
+}
+
+test "the pointer is an I-beam on message text only, also during a drag" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = pick_bench(["Read https://example.org now", "Mine"])
+        let f = pick_flat_of(b, .Messages, 0)
+        let text = pick_spot(b, f, 1)
+        pick_send(mut b, ui.engine.EV_MOVE, text.0, text.1)
+        assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) == .Text
+        let link = pick_spot(b, f, 10)
+        pick_send(mut b, ui.engine.EV_MOVE, link.0, link.1)
+        assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) == .Pointer
+        let mine = pick_spot(b, pick_flat_of(b, .Messages, 1), 2)
+        pick_send(mut b, ui.engine.EV_MOVE, mine.0, mine.1)
+        assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) == .Text
+        // Beside the text, on the author and in the empty space above.
+        let end = pick_spot(b, f, f.text.len(), true)
+        for at in [(end.0 + 60.0, end.1), (text.0, text.1 - 22.0), (text.0, 200.0f32)] {
+            pick_send(mut b, ui.engine.EV_MOVE, at.0, at.1)
+            assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) != .Text
+        }
+        pick_send(mut b, ui.engine.EV_MOVE, text.0, text.1)
+        pick_send(mut b, ui.engine.EV_DOWN, text.0, text.1)
+        pick_send(mut b, ui.engine.EV_MOVE, link.0, link.1)
+        assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) == .Text
+        pick_send(mut b, ui.engine.EV_MOVE, link.0, 200.0)
+        assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) == .Text
+        pick_send(mut b, ui.engine.EV_UP, link.0, 200.0)
+        assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) != .Text
+    }
+}
+
+test "links still open with a click, and a drag that starts on or crosses one never opens it" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = pick_bench(["See https://example.org/a and [the guide](https://example.org/b) today"])
+        pick_drag(mut b, .Messages, 0, "See", "guide")
+        assert b.s.url.is_empty() && pick_copied(mut b) == "See https://example.org/a and the guide"
+        pick_drag(mut b, .Messages, 0, "example", "and")
+        assert b.s.url.is_empty() && pick_copied(mut b) == "example.org/a and"
+        pick_drag(mut b, .Messages, 0, "example", "org")
+        assert b.s.url.is_empty() && pick_copied(mut b) == "example.org"
+        let f = pick_flat_of(b, .Messages, 0)
+        let link = pick_spot(b, f, pick_index(f.text, "guide"))
+        pick_send(mut b, ui.engine.EV_MOVE, link.0, link.1)
+        assert pick_exposed(b.scene, pick_body_of(b, .Messages, 0), link.0, link.1) == .Some(true)
+        pick_click(mut b, link.0, link.1)
+        assert b.s.url == "https://example.org/b" && b.s.pick.key.is_empty()
+        b.s.url = ""
+        // A hand is never perfectly still.
+        pick_send(mut b, ui.engine.EV_DOWN, link.0, link.1, 0u32, 1_000_000_000)
+        pick_send(mut b, ui.engine.EV_MOVE, link.0 + 1.0, link.1 + 1.0)
+        pick_send(mut b, ui.engine.EV_UP, link.0 + 1.0, link.1 + 1.0)
+        assert b.s.url == "https://example.org/b"
+    }
+}
+
+test "a selection never splits an emoji, a flag or a letter from its accent" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let text = "a👩‍👩‍👧‍👦b👍🏽c🇳🇱de\u{301}f"
+        let b = pick_bench([text.clone()])
+        let f = pick_flat_of(b, .Messages, 0)
+        assert f.text == text
+        let from = pick_spot(b, f, 0)
+        let end = pick_spot(b, f, text.len(), true)
+        let win = ui.Window.headless(.Dark)
+        let seen: Set<u64> = Set.new()
+        let x = from.0
+        while x <= end.0 {
+            let at = pick_offset(win, b.scene, f, x, from.1)
+            let ok = at == 0
+            let i: u64 = 0
+            while i < text.len() && !ok { i = std.text.next_grapheme(text, i); ok = i == at }
+            assert ok
+            let _ = seen.insert(at)
+            x += 1.0
+        }
+        assert seen.len() == 10
+    }
+}
+
+test "copied text keeps the message's own blanks and lines and leaves out markup that is not shown" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let cases: Vec<(str, str)> = [
+            ("one  two   three\n\nfour", "one  two   three\n\nfour")
+            ("**bold** and _thin_ `code` ~~gone~~", "bold and thin code gone")
+            ("# Title\nbody\n> quoted\nend", "Title\nbody\nquoted\nend")
+            ("- one\n- two\n  1. three", "- one\n- two\n  1. three")
+            ("before\n```swift\nlet a = 1\n\n    let b = `2`\n```\nafter", "before\nlet a = 1\n\n    let b = `2`\nafter")
+            ("[foo](https://example.org/bar) bar <https://example.org/x>", "foo bar https://example.org/x")
+            ("hi :wave: there 10:30:45 :nope:", "hi :wave: there 10:30:45 :nope:")
+            ("a \\*star\\* and snake_case_name", "a *star* and snake_case_name")
+            ("a\tb\n\tc", "a\tb\n\tc")
+            ("top\n---\nbottom", "top\nbottom")
+            ("```\n# not a title\n> nor a quote\n```", "# not a title\n> nor a quote")
+            ("hey @You, see 5 * 3 > 2 | 1", "hey @You, see 5 * 3 > 2 | 1")
+        ]
+        for width in [820.0f32, 1300.0] {
+            for (text, expected) in cases {
+                let b = pick_bench([text.clone()], width, 520.0)
+                let f = pick_flat_of(b, .Messages, 0)
+                assert pick_text(f, ui.doc.Selection { anchor: 0, caret: f.text.len() }) == expected
+            }
+        }
+        // Wrapped at every width, also inside a word that is too long for a line.
+        let long = "${PICK_LONG} **${PICK_LONG}** ${"x".repeat(300)} end\n```\n${PICK_LONG}\n  ${PICK_LONG}\n```"
+        let plain = "${PICK_LONG} ${PICK_LONG} ${"x".repeat(300)} end\n${PICK_LONG}\n  ${PICK_LONG}"
+        for width in [700.0f32, 820.0, 1100.0, 1700.0] {
+            let b = pick_bench([long.clone()], width, 900.0)
+            pick_unfold(mut b, 0)
+            let f = pick_flat_of(b, .Messages, 0)
+            assert pick_text(f, ui.doc.Selection { anchor: 0, caret: f.text.len() }) == plain
+        }
+    }
+}
+
+test "a table is copied cell by cell, and a wrapped cell stays one cell" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let text = "Before\n\n| Name | Notes |\n|---|---|\n| Maya | ${PICK_LONG} |\n| Jon | **short** |\n\nAfter"
+        for width in [820.0f32, 1300.0] {
+            let b = pick_bench([text.clone()], width, 900.0)
+            let f = pick_flat_of(b, .Messages, 0)
+            assert pick_text(f, ui.doc.Selection { anchor: 0, caret: f.text.len() }) == "Before\n\nName\tNotes\nMaya\t${PICK_LONG}\nJon\tshort\n\nAfter"
+        }
+    }
+}
+
+/// Show all of message `i`.
+priv fn pick_unfold(mut b: NavBench, i: u64) needs { ui.WindowHost } {
+    let _ = b.s.timeline.opened.insert(timeline_key(pick_post(b, i), i))
+    pick_frame(mut b)
+}
+
+test "a table too wide for its columns is copied as titles with their values" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let long = "Quarter Budget Owner Decision Deadline Location"
+        let head = "| $long |"
+        let rule = "|---|"
+        let rows: Vec<str> = ["| alpha |", "| beta |"]
+        let shown: Vec<str> = ["$long\talpha", "$long\tbeta"]
+        for i in 1..30u64 {
+            head.push(" Heading$i |")
+            rule.push("---|")
+            for r in 0..2u64 {
+                let value = if i == 4 { "the quick brown fox jumps over the lazy dog while the river keeps moving" } else { "value$r$i" }
+                rows[r].push(" $value |")
+                shown[r].push("\nHeading$i\t$value")
+            }
+        }
+        let b = pick_bench(["$head\n$rule\n${rows[0]}\n${rows[1]}"], 700.0, 2600.0)
+        pick_unfold(mut b, 0)
+        let f = pick_flat_of(b, .Messages, 0)
+        assert pick_text(f, ui.doc.Selection { anchor: 0, caret: f.text.len() }) == "${shown[0]}\n${shown[1]}"
+    }
+}
+
+test "a double click selects a word, a triple click a line, and dragging or shift extends them" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = pick_bench(["${PICK_LONG}\nSecond line here"], 820.0, 520.0)
+        let f = pick_flat_of(b, .Messages, 0)
+        let word = pick_spot(b, f, pick_index(PICK_LONG, "jumps") + 2)
+        pick_click(mut b, word.0, word.1)
+        assert !pick_selected(b.s)
+        pick_click(mut b, word.0, word.1, 100_000_000)
+        assert pick_copied(mut b) == "jumps"
+        pick_click(mut b, word.0, word.1, 100_000_000)
+        assert pick_copied(mut b) == PICK_LONG
+        pick_click(mut b, word.0, word.1)
+        assert !pick_selected(b.s)
+        pick_send(mut b, ui.engine.EV_DOWN, word.0, word.1, 0u32, 100_000_000)
+        let later = pick_spot(b, f, pick_index(PICK_LONG, "lazy") + 1)
+        pick_send(mut b, ui.engine.EV_MOVE, later.0, later.1)
+        pick_send(mut b, ui.engine.EV_UP, later.0, later.1)
+        assert pick_copied(mut b) == "jumps over the lazy"
+        let second = pick_spot(b, f, pick_index(f.text, "line") + 1)
+        pick_send(mut b, ui.engine.EV_DOWN, second.0, second.1, 2u32, 1_000_000_000)
+        pick_send(mut b, ui.engine.EV_UP, second.0, second.1, 2u32)
+        assert pick_copied(mut b).ends_with("lunch.\nSecond line")
+    }
+}
+
+test "a click, Escape, typing or another message ends a selection, and Escape does nothing else" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = nav_bench(demo(), 1100.0, 760.0)
+        pick_frame(mut b)
+        editor_action(mut b, .Thread(.Open(0)))
+        pick_frame(mut b)
+        pick_drag(mut b, .Messages, 1, "Count", "me in")
+        assert pick_bars(b).len() > 0
+        pick_type(mut b, 27)
+        assert b.s.pick.key.is_empty() && pick_bars(b).is_empty() && thread_open(b.s)
+        assert pick_copied(mut b) == "untouched"
+        // Now it closes the thread, as before.
+        pick_type(mut b, 27)
+        assert !thread_open(b.s)
+        pick_drag(mut b, .Messages, 1, "Count", "me in")
+        pick_drag(mut b, .Messages, 2, "How", "about")
+        assert pick_copied(mut b) == "How about"
+        let bars = pick_bars(b)
+        let row = nav_rect(b, pick_rows(b.s, .Messages).index(2))
+        for r in bars { assert r.y >= row.y && r.y + r.h <= row.y + row.h }
+        let f = pick_flat_of(b, .Messages, 3)
+        let at = pick_spot(b, f, 3)
+        pick_click(mut b, at.0, at.1)
+        assert !pick_selected(b.s) && pick_bars(b).is_empty()
+        pick_drag(mut b, .Messages, 1, "Count", "me in")
+        pick_type(mut b, 'x')
+        assert !pick_selected(b.s) && pick_bars(b).is_empty()
+        pick_drag(mut b, .Messages, 1, "Count", "me in")
+        // Zoom is a shortcut that leaves it alone.
+        pick_type(mut b, '=', 1u32)
+        assert b.s.layout.zoom == 110 && pick_copied(mut b) == "Count me in"
+    }
+}
+
+test "the composer and a selected message each keep their own copy" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        for reply in [false, true] {
+            let b = suggest_bench(reply)
+            editor_input(mut b, .Commit { text: "my draft" })
+            pick_type(mut b, 97, 1u32)
+            assert pick_copied(mut b) == "my draft"
+            pick_drag(mut b, .Messages, 1, "bring", "camera")
+            assert pick_copied(mut b) == "bring the camera"
+            assert field_selection(b.scene, b.scene.focused()).is_none()
+            editor_input(mut b, .Focus { id: if reply { thread_focus(b.s) } else { main_focus(b.s) } })
+            pick_frame(mut b)
+            // The blue there is now is that of the composer's own selection.
+            assert !pick_selected(b.s) && !b.s.pick.painted
+            pick_type(mut b, 97, 1u32)
+            assert pick_copied(mut b) == "my draft" && drafted(b.s, reply) == "my draft"
+            assert b.s.pending.is_empty()
+        }
+    }
+}
+
+test "replies in an open thread can be selected, and the first message too" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = nav_bench(demo(), 1100.0, 760.0)
+        pick_frame(mut b)
+        editor_action(mut b, .Thread(.Open(0)))
+        pick_frame(mut b)
+        let .Some(i) = b.s.threads.selected else { assert false; return }
+        assert b.s.threads.items[i].replies.len() > 0
+        for at in 0..2u64 {
+            let text = pick_source(b.s, .Replies, at)
+            let f = pick_flat_of(b, .Replies, at)
+            let a = pick_spot(b, f, 0)
+            let z = pick_spot(b, f, f.text.len(), true)
+            pick_send(mut b, ui.engine.EV_MOVE, a.0, a.1)
+            assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) == .Text
+            pick_send(mut b, ui.engine.EV_DOWN, a.0, a.1, 0u32, 1_000_000_000)
+            pick_send(mut b, ui.engine.EV_MOVE, z.0, z.1)
+            pick_send(mut b, ui.engine.EV_UP, z.0, z.1)
+            assert pick_copied(mut b) == text && pick_bars(b).len() > 0
+        }
+        editor_action(mut b, .Thread(.Close))
+        pick_frame(mut b)
+        assert b.s.pick.key.is_empty() && pick_bars(b).is_empty()
+    }
+}
+
+test "a right click opens the actions of the whole message and copies all of it" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = nav_bench(demo(), 1100.0, 760.0)
+        pick_frame(mut b)
+        pick_drag(mut b, .Messages, 1, "Count", "me in")
+        let at = pick_spot(b, pick_flat_of(b, .Messages, 1), 2)
+        pick_send(mut b, ui.engine.EV_DOWN, at.0, at.1, 1u32 << ui.engine.BUTTON_SHIFT)
+        pick_send(mut b, ui.engine.EV_UP, at.0, at.1, 1u32 << ui.engine.BUTTON_SHIFT)
+        assert actions_visible(b.s) && !pick_selected(b.s) && pick_bars(b).is_empty()
+        assert b.s.actions.target is .Some(target) && target.post.text == pick_post(b, 1).text
+        // Nothing under the panel can be selected.
+        pick_send(mut b, ui.engine.EV_DOWN, at.0, at.1, 0u32, 1_000_000_000)
+        assert b.s.pick.key.is_empty()
+    }
+}
+
+test "a selection ends with its message, room, account or pane, and survives other messages and resizing" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let texts: Vec<str> = [PICK_LONG, "Second", "Third"]
+        let b = pick_bench(texts, 1100.0, 760.0)
+        let dated = [pick_post(b, i) for i in 0..3u64]
+        for i in 0..3u64 { dated[i].ts = "10$i.0" }
+        b.s.history.insert("G", move dated)
+        pick_frame(mut b)
+        let kept = "fox jumps over the lazy dog while the river keeps moving quietly past the old mill"
+        pick_drag(mut b, .Messages, 0, "fox", "mill")
+        for width in [700.0f32, 820.0, 1500.0] {
+            nav_input(mut b, .Resize { width, height: 760.0 })
+            pick_frame(mut b)
+            assert pick_copied(mut b) == kept && pick_bars(b).len() > 0
+        }
+        // New and older messages move it to another row.
+        let posts = [pick_post(b, i) for i in 0..3u64]
+        let more: Vec<Post> = [Post { author: "Jon Bell", time: "08:00", ts: "99.0", text: "Older" }]
+        for post in posts { more.push(post.clone()) }
+        more.push(Post { author: "Jon Bell", time: "09:59", ts: "200.0", text: "Newer" })
+        b.s.history.insert("G", more.clone())
+        pick_frame(mut b)
+        assert pick_copied(mut b) == kept
+        let row = nav_rect(b, pick_rows(b.s, .Messages).index(1))
+        for r in pick_bars(b) { assert r.y >= row.y && r.y + r.h <= row.y + row.h }
+        // Another reaction is not another text, but an edit is.
+        more[1].reactions.push(Reaction { name: "eyes", count: 1 })
+        b.s.history.insert("G", more.clone())
+        pick_frame(mut b)
+        assert pick_copied(mut b) == kept
+        more[1].text = "The slow ${PICK_LONG[10..PICK_LONG.len()]}"
+        b.s.history.insert("G", more.clone())
+        assert pick_copied(mut b) == "untouched" && pick_bars(b).is_empty()
+        pick_drag(mut b, .Messages, 1, "fox", "mill")
+        more = [more[0].clone(), more[2].clone(), more[3].clone(), more[4].clone()]
+        b.s.history.insert("G", more.clone())
+        assert pick_copied(mut b) == "untouched"
+
+        // Before another frame is drawn, the keys already belong to the new place.
+        pick_drag(mut b, .Messages, 1, "Second", "Second")
+        update(mut b.s, .Open(1))
+        assert pick_copied(mut b) == "untouched" && b.s.pick.key.is_empty()
+        update(mut b.s, .Open(0))
+        pick_frame(mut b)
+        pick_drag(mut b, .Messages, 1, "Second", "Second")
+        b.s.account = "somebody else"
+        assert pick_copied(mut b) == "untouched" && b.s.pick.key.is_empty()
+    }
+}
+
+test "in a split only the active pane selects, and the first press chooses the pane" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = pane_three()
+        pick_frame(mut b)
+        let place = pick_flat_of(b, .Messages, 0)
+        assert place.text == "Can you bring the spare lens?"
+        pick_drag(mut b, .Messages, 0, "bring", "lens")
+        assert pick_copied(mut b) == "bring the spare lens"
+        let idle = pane_body(1).child("main").child("timeline").child("feed").child("rows")
+        let text = nav_rect(b, pick_body_id(idle.index(1), .Messages))
+        assert text.w > 0.0
+        pick_send(mut b, ui.engine.EV_MOVE, text.x + 10.0, text.y + 8.0)
+        assert pick_cursor(b.s, b.scene, pointer_cursor(b.scene)) == .Pointer
+        pick_send(mut b, ui.engine.EV_DOWN, text.x + 10.0, text.y + 8.0, 0u32, 1_000_000_000)
+        pick_send(mut b, ui.engine.EV_UP, text.x + 10.0, text.y + 8.0)
+        assert b.s.panes.active == 1 && b.s.pick.key.is_empty() && pick_bars(b).is_empty()
+        pick_drag(mut b, .Messages, 1, "Count", "me in")
+        assert pick_copied(mut b) == "Count me in"
+        editor_action(mut b, .Pane(.Focus { id: 3, editor: .Default }))
+        pick_frame(mut b)
+        assert b.s.pick.key.is_empty() && pick_copied(mut b) == "untouched"
+    }
+}
+
+test "Vim navigation and single letter commands work as before, and ⌘C copies first" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = nav_bench(demo(), 1100.0, 760.0)
+        pick_frame(mut b)
+        b.s.layout.vim = true
+        editor_input(mut b, .Key { key: .Escape })
+        pick_drag(mut b, .Messages, 1, "Count", "me in")
+        assert vim_enabled(b.s) && pick_copied(mut b) == "Count me in"
+        pick_type(mut b, 'k')
+        assert !pick_selected(b.s) && !b.s.vim.key.is_empty()
+    }
+}
+
+test "a selection scrolled out of view can still be copied, and is highlighted again when it returns" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let texts: Vec<str> = []
+        for i in 0..60u64 { texts.push("Message number $i of the list") }
+        let b = pick_bench(texts)
+        pick_drag(mut b, .Messages, 58, "number", "58")
+        let view = nav_rect(b, vim_list(b.s, .Messages))
+        for dy in [-900.0f32, 900.0] {
+            nav_input(mut b, .Wheel { x: view.x + 50.0, y: view.y + 90.0, dy })
+            pick_frame(mut b)
+            assert pick_bars(b).is_empty() == (dy < 0.0)
+            assert pick_copied(mut b) == "number 58"
+        }
+    }
+}
