@@ -8,10 +8,12 @@ priv enum QueryOp { From, In, Has, Is, Before, After }
 /// One word, quoted phrase or filter. `value` starts at `at` and has no quotes.
 priv struct QueryToken { start: u64, end: u64, at: u64 = 0, op: Option<QueryOp> = .None, value: str }
 
-/// A conversation in one account. The active account has an empty slot.
-priv struct QueryPlace { slot: str, account: str, room: str, group: u64, host: str }
+/// A conversation in one account. The active account has an empty slot. `at` is its place in that
+/// account's list, so checking it again needs no search.
+priv struct QueryPlace { slot: str, account: str, room: str, group: u64, host: str, at: u64 }
 
-/// The names a filter can complete. Built at most once each time a palette opens.
+/// The names a filter can complete. Built once each time a palette opens, and again if one of its
+/// conversations or accounts can no longer be opened.
 priv struct QueryNames {
     ready: bool = false
     people: Vec<str> = []
@@ -179,14 +181,19 @@ priv fn query_people(mut out: QueryNames, mut seen: Set<str>, people: Vec<Person
     }
 }
 
-/// People and conversations in the open account, then in the others unless they are locked.
+/// People and conversations in the open account, then in the others. Accounts that are locked and
+/// conversations kept only for what is unsent in them are left out.
 priv fn query_names(s: State, away: bool) -> QueryNames {
     let out = QueryNames { ready: true }
     let seen: Set<str> = Set.new()
-    query_people(mut out, mut seen, s.mentions.people, s.rooms, s.history, s.threads.items)
-    for room in s.rooms {
-        out.places.push(QueryPlace { slot: "", account: s.account.clone(), room: room.id.clone(), group: room_group(room), host: s.host.clone() })
-        out.names.push(room.name.clone())
+    if !s.locked && !s.expired {
+        query_people(mut out, mut seen, s.mentions.people, s.rooms, s.history, s.threads.items)
+        for i in 0..s.rooms.len() {
+            let room = s.rooms[i]
+            if room.gone { continue }
+            out.places.push(QueryPlace { slot: "", account: s.account.clone(), room: room.id.clone(), group: room_group(room), host: s.host.clone(), at: i })
+            out.names.push(room.name.clone())
+        }
     }
     out.away = out.places.len()
     if !away || !s.live { return move out }
@@ -194,12 +201,31 @@ priv fn query_names(s: State, away: bool) -> QueryNames {
         let .Some(a) = s.accounts.get_view(slot) else { continue }
         if a.locked || a.expired { continue }
         query_people(mut out, mut seen, a.mentions.people, a.rooms, a.history, a.threads.items)
-        for room in a.rooms {
-            out.places.push(QueryPlace { slot: slot.clone(), account: a.account.clone(), room: room.id.clone(), group: room_group(room), host: slot_host(slot) })
+        for i in 0..a.rooms.len() {
+            let room = a.rooms[i]
+            if room.gone { continue }
+            out.places.push(QueryPlace { slot: slot.clone(), account: a.account.clone(), room: room.id.clone(), group: room_group(room), host: slot_host(slot), at: i })
             out.names.push(room.name.clone())
         }
     }
     move out
+}
+
+/// Whether every place can still be opened. One pass, without searching any list.
+priv fn query_current(s: State, names: QueryNames) -> bool {
+    for place in names.places {
+        if place.slot.is_empty() {
+            if s.locked || s.expired || !query_listed(s.rooms, place) { return false }
+            continue
+        }
+        let .Some(a) = s.accounts.get_view(place.slot) else { return false }
+        if a.locked || a.expired || a.account != place.account || !query_listed(a.rooms, place) { return false }
+    }
+    true
+}
+
+priv fn query_listed(rooms: Vec<Room>, place: QueryPlace) -> bool {
+    place.at < rooms.len() && rooms[place.at].id == place.room && !rooms[place.at].gone
 }
 
 priv fn query_place_key(slot: str, room: str) -> str { "$slot\n$room" }

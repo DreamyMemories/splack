@@ -188,7 +188,7 @@ priv fn search_identity(s: State, source: u64) -> str {
 
 /// The accounts to search. A locked one stays closed until its Keychain access returns.
 priv fn search_sources(s: State, away: bool) -> Vec<u64> {
-    let out: Vec<u64> = [0]
+    let out: Vec<u64> = if s.locked || s.expired { [] } else { [0] }
     if !away || !s.live { return move out }
     let cached: [Account] = s.accounts.values_view()
     for i in 0..cached.len() { if !cached[i].locked && !cached[i].expired { out.push(i + 1) } }
@@ -226,7 +226,8 @@ priv fn search_take(s: State, spot: SearchSpot, words: Vec<str>) -> SearchHit {
     move hit
 }
 
-/// Look every loaded conversation up in one pass over the list, not one pass each.
+/// Look every loaded conversation up in one pass over the list, not one pass each. One that is not
+/// listed, or only for what is unsent in it, gets the length of the list.
 priv fn search_places(s: State, source: u64) -> Map<str, u64> {
     let rooms = search_roster(s, source)
     let places: Map<str, u64> = Map.new()
@@ -235,7 +236,7 @@ priv fn search_places(s: State, source: u64) -> Map<str, u64> {
     let left = places.len()
     for i in 0..rooms.len() {
         if left == 0 { break }
-        if places.get_view(rooms[i].id) is .Some(at) && at == rooms.len() { places.insert(rooms[i].id.clone(), i); left -= 1 }
+        if !rooms[i].gone && places.get_view(rooms[i].id) is .Some(at) && at == rooms.len() { places.insert(rooms[i].id.clone(), i); left -= 1 }
     }
     move places
 }
@@ -244,12 +245,13 @@ priv fn search_scan(s: State, source: u64, q: Query, mut found: Vec<SearchSpot>,
     let rooms = search_roster(s, source)
     let threads = search_threads(s, source)
     let history = search_history(s, source)
-    let places = if q.filtered { search_places(s, source) } else { Map.new() }
+    let places = search_places(s, source)
     let slot = search_slot(s, source)
     let owner = if slot.is_empty() { active_slot(s) } else { slot.clone() }
     let seen: Set<str> = Set.new()
     for at in 0..threads.len() {
         let t = threads[at]
+        if (places.lookup(t.room) ?? rooms.len()) == rooms.len() { continue }
         let scene = search_scene(q, rooms, places, slot, t.room) ?? QueryScene {}
         if q.inside && !q.places.contains(query_place_key(slot, t.room)) { continue }
         if t.fresh { scene.unread = true }
@@ -265,6 +267,7 @@ priv fn search_scan(s: State, source: u64, q: Query, mut found: Vec<SearchSpot>,
     for at in 0..history.len() {
         let room = history.keys_view()[at]
         let .Some(posts) = history.get_view(room) else { continue }
+        if (places.lookup(room) ?? rooms.len()) == rooms.len() { continue }
         if q.inside && !q.places.contains(query_place_key(slot, room)) { continue }
         let scene = search_scene(q, rooms, places, slot, room) ?? QueryScene {}
         let fallback = scene.unread
@@ -397,8 +400,14 @@ priv fn search_run(mut s: State) {
     s.pending = "search"
 }
 
+/// Whether the conversation of a result is still in the list, and not only for what is unsent in it.
+priv fn search_opens(s: State, id: str) -> bool {
+    if search_room(s, id) is .Some(room) { !room.gone } else { false }
+}
+
 priv fn search_go(mut s: State, move post: Post, reply: bool) {
-    if search_room(s, post.room).is_none() {
+    if s.locked || s.expired { s.search.error = "Reconnect in Settings → Accounts."; return }
+    if !search_opens(s, post.room) {
         s.search.error = "${search_place(s, post.room)} isn’t in your conversation list, so this message can’t be opened here."
         return
     }
@@ -573,7 +582,7 @@ priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
                 if search_rows(s) == 0 {
                     v.col("none", ui.Box { h: .Fixed(search_view(s)), align: .Center, justify: .Center }) { mut v =>
-                        v.text_box("text", if s.search.query.trim().is_empty() { "Find messages by word, person or file name" } else { "No matching messages" }, .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
+                        v.text_box("text", if s.locked || s.expired { "Reconnect in Settings → Accounts to search messages" } else if s.search.query.trim().is_empty() { "Find messages by word, person or file name" } else { "No matching messages" }, .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
                     }
                 } else { search_results(s, mut v, p) }
                 if !s.search.error.is_empty() {
@@ -634,7 +643,7 @@ priv fn search_offer(s: State, mut v: ui.View<Msg>, p: Palette) {
 }
 
 priv fn search_row(s: State, hit: SearchHit, chosen: bool, mut v: ui.View<Msg>, p: Palette) {
-    let known = search_room(s, hit.post.room).is_some()
+    let known = search_opens(s, hit.post.room)
     let place = search_where(s, hit.post)
     // Muted text is too faint on the highlight in light themes.
     let quiet = if chosen { p.text } else { p.muted }

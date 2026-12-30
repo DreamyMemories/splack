@@ -16,8 +16,8 @@ priv struct SwitchResults {
     commands: Vec<SwitchCommand> = []
     rows: Vec<SwitchRow> = []
     height: f32 = 0.0
-    // The roster cannot change while the switcher is open. Reuse the names
-    // and their room indices until the user changes the @ or # restriction.
+    // Rooms cannot move while the switcher is open, but one can lose access.
+    // Reuse the names and their room indices until the @ or # restriction changes.
     scope: SwitchScope = .All
     ids: Vec<u64> = []
     names: Vec<str> = []
@@ -303,8 +303,7 @@ priv fn switch_filtered(s: State, mut out: SwitchResults, q: Query) -> Vec<u64> 
         let missing = for word in q.words { if search_at(out.known.names[i], word).is_none() { break true } } else { false }
         if missing { continue }
         if i < out.known.away {
-            // The names were read from `s.rooms` in order.
-            if i < s.rooms.len() && s.rooms[i].id == place.room && (!q.unread || s.rooms[i].unread) { out.rooms.push(i) }
+            if query_listed(s.rooms, place) && (!q.unread || s.rooms[place.at].unread) { out.rooms.push(place.at) }
         } else if !q.unread || switch_unread(s, place) { away.push(i) }
     }
     move away
@@ -312,8 +311,7 @@ priv fn switch_filtered(s: State, mut out: SwitchResults, q: Query) -> Vec<u64> 
 
 priv fn switch_unread(s: State, place: QueryPlace) -> bool {
     let .Some(a) = s.accounts.get_view(place.slot) else { return false }
-    for room in a.rooms { if room.id == place.room { return room.unread } }
-    false
+    query_listed(a.rooms, place) && a.rooms[place.at].unread
 }
 
 priv fn switch_rooms(s: State, mut out: SwitchResults, scope: SwitchScope, query: str) {
@@ -329,26 +327,26 @@ priv fn switch_rooms(s: State, mut out: SwitchResults, scope: SwitchScope, query
             let room = s.rooms[i]
             let dm = room.dm || room.group
             if (scope == .People && !dm) || (scope == .Channels && dm) { continue }
-            if query.is_empty() { out.rooms.push(i) }
+            if query.is_empty() { if !room.gone { out.rooms.push(i) } }
             else { out.ids.push(i); out.names.push(room.name.clone()) }
         }
     }
     if query.is_empty() { return }
-    for i in switch_find(query, out.names) { out.rooms.push(out.ids[i]) }
+    for i in switch_find(query, out.names) { if !s.rooms[out.ids[i]].gone { out.rooms.push(out.ids[i]) } }
 }
 
 /// Prefer recently viewed rooms when opening the palette. Hidden rooms are still
 /// searchable by name and remain available in the Conversations tab.
 priv fn switch_recent(s: State, mut out: SwitchResults) {
-    if s.active < s.rooms.len() && !s.nav.prefs.hidden.contains(s.rooms[s.active].id) { out.rooms.push(s.active) }
+    if s.active < s.rooms.len() && !s.rooms[s.active].gone && !s.nav.prefs.hidden.contains(s.rooms[s.active].id) { out.rooms.push(s.active) }
     let history = s.history.keys_view()
     for j in 0..history.len() {
         let id = history[history.len() - 1 - j]
-        if !s.nav.prefs.hidden.contains(id) && nav_find(s, id) is .Some(i) && i != s.active { out.rooms.push(i) }
+        if !s.nav.prefs.hidden.contains(id) && nav_find(s, id) is .Some(i) && i != s.active && !s.rooms[i].gone { out.rooms.push(i) }
         if out.rooms.len() == 3 { return }
     }
     for i in 0..s.rooms.len() {
-        if !out.rooms.contains(i) && !s.nav.prefs.hidden.contains(s.rooms[i].id) { out.rooms.push(i) }
+        if !s.rooms[i].gone && !out.rooms.contains(i) && !s.nav.prefs.hidden.contains(s.rooms[i].id) { out.rooms.push(i) }
         if out.rooms.len() == 3 { return }
     }
 }
@@ -387,13 +385,16 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     out.offered = false
     out.mixed = false
     out.height = 0.0
+    // An account or a conversation can have been closed since the names were read.
+    if out.known.ready && !query_current(s, out.known) { out.known = query_names(s, true) }
+    let open = !s.locked && !s.expired
     let typed = s.filter.trim()
     let commands = (out.tab == .All || out.tab == .Actions) && typed.starts_with(">")
     let scope = if typed.starts_with("@") { SwitchScope.People } else if typed.starts_with("#") { SwitchScope.Channels } else { SwitchScope.All }
     let query = if commands || (scope != .All && out.tab != .Messages) { typed[1..typed.len()].trim() } else { typed.clone() }
     if out.new_tab {
         if out.tab == .Threads { tab_threads(s, mut out, query); return move out }
-        if !s.locked && !s.expired { switch_rooms(s, mut out, scope, query) }
+        if open { switch_rooms(s, mut out, scope, query) }
         if !s.accounts.is_empty() && !out.known.ready { out.known = query_names(s, true) }
         let away = switch_away(mut out, scope, query)
         let places = switch_people_first(s, out, away, query, false)
@@ -426,9 +427,9 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
             out.messages = move hits
         }
     } else {
-        if all && query.is_empty() { switch_recent(s, mut out) }
+        if all && query.is_empty() { if open { switch_recent(s, mut out) } }
         else if !commands && (out.tab == .All || out.tab == .Conversations) {
-            switch_rooms(s, mut out, scope, query)
+            if open { switch_rooms(s, mut out, scope, query) }
             if !query.is_empty() { away = switch_away(mut out, scope, query) }
         }
         if out.tab == .Messages && !query.is_empty() {
@@ -559,18 +560,38 @@ priv fn switch_forget(mut s: State, row: u64) {
     switch_filter(mut s, move text)
 }
 
-/// Open a result in another account. The slot must still hold the account that was searched.
+/// Why a result can't be opened any more, or nothing. The slot must still hold the account that was
+/// searched, and the account must still list the room.
+priv fn switch_stale(s: State, slot: str, account: str, room: str) -> str {
+    let here = slot == active_slot(s)
+    if here {
+        if s.locked || s.expired { return "Reconnect in Settings → Accounts." }
+    } else {
+        let .Some(a) = s.accounts.get_view(slot) else { return "That account isn’t connected any more." }
+        if a.account != account { return "That account isn’t connected any more." }
+        if a.locked || a.expired { return "Reconnect ${slot_label(s, slot)} in Settings → Accounts." }
+    }
+    let rooms = inbox_rooms(s, slot)
+    if rooms.find_index(|r| r.id == room) is .Some(i) && !rooms[i].gone { "" } else { ROOM_GONE.clone() }
+}
+
+/// Leave the palette open and say why, instead of opening something that is gone. The sidebar still
+/// opens a conversation that is kept for its draft.
+priv fn switch_refused(mut s: State, slot: str, account: str, room: str) -> bool {
+    let problem = switch_stale(s, slot, account, room)
+    if problem.is_empty() { return false }
+    s.quick.problem = move problem
+    true
+}
+
+/// Open a result in another account, once `switch_refused` has let it through.
 priv fn switch_visit(mut s: State, slot: str, account: str, room: str, hit: Option<SearchHit>) {
-    let same = if s.accounts.get_view(slot) is .Some(a) {
-        a.account == account && !a.locked && !a.expired && a.rooms.find_index(|r| r.id == room).is_some()
-    } else { false }
-    if !same || !s.pending.is_empty() { return }
+    if !s.pending.is_empty() { return }
     if writes_pending(s) || changing_account(s) {
         // Closing here would put the keyboard back in this conversation, as if the other had opened.
         s.quick.problem = "Wait for your changes to finish before switching accounts."
         return
     }
-    if room_gone(s, slot, room) { s.quick.problem = ROOM_GONE.clone(); return }
     s.switching = false
     s.filter = ""
     let before = s.generation
@@ -607,6 +628,16 @@ priv fn switch_filter(mut s: State, move text: str) {
 
 priv fn switch_choose(mut s: State, i: u64) {
     if !s.switching || s.quick.generation != s.generation || i >= s.quick.rows.len() { return }
+    let place: Option<(str, str, str)> = match s.quick.rows[i].item {
+        .Room(index) => if index < s.rooms.len() { .Some((active_slot(s), s.account.clone(), s.rooms[index].id.clone())) } else { .None }
+        .Away(index) => { let p = s.quick.known.places[index]; .Some((p.slot.clone(), p.account.clone(), p.room.clone())) }
+        .Message(index) => {
+            let hit = s.quick.messages[index]
+            .Some((if hit.slot.is_empty() { active_slot(s) } else { hit.slot.clone() }, hit.account.clone(), hit.post.room.clone()))
+        }
+        _ => .None
+    }
+    if place is .Some((slot, account, room)) && switch_refused(mut s, slot, account, room) { return }
     if s.quick.new_tab {
         match s.quick.rows[i].item {
             .Room(index) => if index < s.rooms.len() { tab_here(mut s, s.rooms[index].id.clone()) }
