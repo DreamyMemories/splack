@@ -39,6 +39,14 @@ struct Room: Encodable, Sendable {
     var dm: Bool
     var group = false
     var user = ""
+    var recent: UInt64? = nil  // one-to-one only: the newest message, in microseconds since 1970, when Slack says so
+}
+
+/// When a known one-to-one conversation last had a message or reply, according to search. It says nothing about
+/// what has been read or checked.
+struct DMRecent: Encodable, Sendable {
+    let room: String
+    let recent: UInt64  // microseconds since 1970
 }
 
 struct Reaction: Encodable, Sendable {
@@ -106,6 +114,7 @@ struct Output: Encodable, Sendable {
     var art: [Art]?
     var thumbnail: String?  // `thumbnail` or `preview`: one PNG in base64
     var pages: [SyncPage]?  // only from `sync`
+    var dmRecent: [DMRecent]?  // only from `sync`, and only when search found any
     var clock: String?  // only from the first `sync`: the server's time, from which messages are new
     var hintsFailed: Bool?  // only from `sync`: search could not point at mentions this time
     var hasMore: Bool?  // only from `history`: whether there are older messages, when known
@@ -187,11 +196,23 @@ struct Metadata: Decodable {
 }
 
 struct Conversation: Decodable {
+    /// Slack does not promise this field here, so no shape of it may cost the list. The text is never decoded.
+    struct Latest: Decodable {
+        var ts: String?
+
+        private enum Key: CodingKey { case ts }
+        init(from decoder: any Decoder) { ts = try? decoder.container(keyedBy: Key.self).decode(String.self, forKey: .ts) }
+    }
+
     var id: String
     var name: String?
     var user: String?
     var is_im: Bool?
     var is_mpim: Bool?
+    var latest: Latest?
+
+    /// Never made up from `created`, `updated` or `last_read`, which are not messages.
+    var recent: UInt64? { is_im == true ? latest?.ts.flatMap(microseconds) : nil }
 }
 
 struct ConversationPage: Decodable {
@@ -1172,7 +1193,7 @@ func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Outpu
             name = isGroup ? groupName(raw) : raw
         }
         return Room(id: conversation.id, name: clean(name, limit: Limit.nameCharacters), dm: isDirect || isGroup,
-                    group: isGroup, user: conversation.user ?? "")
+                    group: isGroup, user: conversation.user ?? "", recent: conversation.recent)
     }
     let known = mentionable(cache.people.names, first: people)
     if !known.isEmpty { output.people = known }
@@ -2527,6 +2548,15 @@ func isTimestamp(_ text: String) -> Bool {
     let parts = text.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
     return parts.count == 2 && (1...16).contains(parts[0].count) && parts[1].count == 6
         && parts.allSatisfy { $0.allSatisfy { (48...57).contains($0) } }
+}
+
+/// A timestamp as whole microseconds, only for putting conversations in order. Exact, and nil when it
+/// is malformed, zero or too large.
+func microseconds(_ ts: String) -> UInt64? {
+    guard isTimestamp(ts) else { return nil }
+    // Always six decimals, so without the point the digits already count microseconds.
+    guard let time = UInt64(ts.replacing(".", with: "")), time > 0 else { return nil }
+    return time
 }
 
 #if SLACK_TESTS
