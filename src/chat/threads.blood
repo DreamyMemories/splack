@@ -971,6 +971,7 @@ priv fn thread_rank(s: State, mut rows: Vec<u64>, i: u64, most: u64) {
 /// The rows of the list: unread mentions first, then unread replies, then latest.
 priv fn thread_rows(s: State) -> Vec<u64> {
     let rows: Vec<u64> = []
+    let times: Vec<u64> = []
     for i in 0..s.threads.items.len() {
         let t = s.threads.items[i]
         let shown = thread_listed(s, t) && match s.threads.filter {
@@ -980,9 +981,16 @@ priv fn thread_rows(s: State) -> Vec<u64> {
             .Following => t.following
         }
         if shown { rows.push(i) }
+        // Look up each preview once, outside the sort.
+        if s.host == "google" {
+            if !shown { times.push(0); continue }
+            let post = thread_summary(s, i)
+            times.push(if post.createTime.is_empty() { inbox_at(post) } else { inbox_moment(post.createTime) })
+        }
     }
     rows.sort_by { a, b =>
-        let order = thread_order(s.threads.items[a], s.threads.items[b])
+        let order = if times.is_empty() { thread_order(s.threads.items[a], s.threads.items[b]) }
+            else { thread_order(s.threads.items[a], s.threads.items[b], times[a], times[b]) }
         if order is .Equal { a.cmp(b) } else { order }
     }
     move rows
@@ -1032,9 +1040,10 @@ priv fn post_order(a: Post, b: Post) -> Ordering {
     std.text.cmp(a.ts, b.ts)
 }
 
-priv fn thread_order(a: Thread, b: Thread) -> Ordering {
+priv fn thread_order(a: Thread, b: Thread, shown_a: u64 = 0, shown_b: u64 = 0) -> Ordering {
     if a.ping != b.ping { return if a.ping { .Less } else { .Greater } }
     if !a.ping && a.fresh != b.fresh { return if a.fresh { .Less } else { .Greater } }
+    if shown_a != shown_b { return shown_b.cmp(shown_a) }
     post_order(thread_last(b), thread_last(a))
 }
 
@@ -1290,11 +1299,12 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
                 hover_bg: .Some(ink(p.panel)), radius: 8.0, pad: ui.Insets.xy(10.0, 14.0)
                 bg: if highlighted == .Some(i) { .Some(ink(p.selected)) } else { .None }
             })
-            let last = thread_last(t)
+            let last = thread_summary(s, i)
             let names = last.author.split(" ")
             let unread = t.ping || t.fresh
             let meta = if unread { type_style(mut v, 12.0, p.text, true) } else { small }
-            let said = if t.replies.is_empty() && thread_unknown(t) { google_excerpt(s, t) } else { thread_cut(last.text, 200) }
+            let missing = s.host == "google" && t.replies.is_empty() && last.ts == t.root.ts && (t.count > 0 || thread_unknown(t))
+            let said = if missing { "Open the thread to read it." } else if s.host == "google" { thread_cut(inbox_excerpt(last), 200) } else { thread_cut(last.text, 200) }
             v.col_ix(i, ui.Box { style: row, gap: 7.0 }) { mut v =>
                 v.on_click(.Thread(.Jump(i)))
                 v.describe_label(thread_title(t))
@@ -1309,7 +1319,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
                     v.text("time", last.time, meta)
                 }
                 v.text("title", thread_title(t), type_style(mut v, 15.0, p.text, unread))
-                rich_text(s, mut v, mut cache, "snippet", if last.author.is_empty() { said } else { "${thread_cut(names[0], 20)}: $said" }, 13.0, if unread { p.text } else { p.soft }, p, width - 36.0, 2)
+                rich_text(s, mut v, mut cache, "snippet", if missing || last.author.is_empty() { said } else { "${thread_cut(names[0], 20)}: $said" }, 13.0, if unread { p.text } else { p.soft }, p, width - 36.0, 2)
                 v.row("status", ui.Box { gap: 7.0, align: .Center }) { mut v =>
                     thread_faces(s, mut v, t)
                     v.text("count", thread_replies(t.count), small)
