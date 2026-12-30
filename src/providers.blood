@@ -7,6 +7,14 @@ priv struct Place { host: str, room: str, other: str = "" }
 
 priv fn other_provider(host: str) -> str { if host == "slack" { "google" } else { "slack" } }
 
+/// Compare against the active conversation and slot without cloning their IDs every frame.
+priv fn current_is(s: State, room: str) -> bool {
+    if s.rooms.is_empty() { room.is_empty() } else { s.rooms[s.active].id == room }
+}
+priv fn active_slot_is(s: State, slot: str) -> bool {
+    if s.slot > 1 && s.host != "demo" { slot_number(slot) == s.slot && slot_host(slot) == s.host } else { slot == s.host }
+}
+
 priv fn remember_places(mut s: State, place: Place) {
     if place.host != "slack" && place.host != "google" { return }
     if !place.room.is_empty() { s.recent.insert(place.host.clone(), place.room.clone()) }
@@ -121,22 +129,54 @@ priv fn reset_demo(mut s: State) {
     inbox_index(mut s)
 }
 
+/// A parked workspace is background memory. Keep every room while it is modest, but
+/// cap a very large cache so several open accounts do not multiply history forever.
+priv const PARKED_POSTS: u64 = 400
+
 /// Park an account without copying any of its history or draft text.
 priv fn park_account(mut s: State) -> Account {
     // Puts an open edit with the others.
     actions_hide(mut s)
     // A list that waited behind Settings is not kept, but the access it found to have ended is.
     if std.mem.replace(mut s.roster, .None) is .Some(reply) && reply.account == s.account { roster_mark(mut s.rooms, reply) }
+    let keep_rooms = pane_targets(s, active_slot(s))
+    let history = std.mem.take(mut s.history)
+    let more = std.mem.take(mut s.more)
+    let threads = std.mem.replace(mut s.threads, Threads {})
+    let storage = std.mem.replace(mut s.storage, LocalStorage {})
+    let total: u64 = 0
+    for posts in history.values_view() { total += posts.len() }
+    if total > PARKED_POSTS {
+        let drop: Vec<str> = []
+        for id in history.keys_view() { if !keep_rooms.contains(id) { drop.push(id.clone()) } }
+        let left = total
+        for id in move drop {
+            if left <= PARKED_POSTS { break }
+            if history.get_view(id) is .Some(posts) { left -= posts.len() }
+            let _ = history.shift_remove(id)
+            let _ = more.remove(id)
+            let _ = storage.positions.remove(id)
+        }
+    }
+    // The open thread of a parked account behaves like a closed one: keep its tail and
+    // reload when the account comes back, so every parked thread is bounded to a resting page.
+    for i in 0..threads.items.len() {
+        let n = threads.items[i].replies.len()
+        if n > REPLIES_RESTING {
+            threads.items[i].replies = threads.items[i].replies.slice(n - REPLIES_RESTING, n)
+            threads.items[i].loaded = false
+        }
+    }
     Account {
         account: s.account.clone(), locked: s.locked, expired: s.expired
         retry: s.retry
         rooms: std.mem.take(mut s.rooms), active: s.active
-        drafts: std.mem.take(mut s.drafts), history: std.mem.take(mut s.history)
+        drafts: std.mem.take(mut s.drafts), history: move history
         mentions: std.mem.replace(mut s.mentions, Mentions {})
         failures: std.mem.take(mut s.failures)
-        more: std.mem.take(mut s.more)
-        threads: std.mem.replace(mut s.threads, Threads {})
-        storage: std.mem.replace(mut s.storage, LocalStorage {})
+        more: move more
+        threads: move threads
+        storage: move storage
         pace: std.mem.replace(mut s.prefetch.pace, PrefetchPace {})
         edits: std.mem.take(mut s.actions.kept)
     }

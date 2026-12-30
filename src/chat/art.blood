@@ -7,15 +7,22 @@ priv struct Art { key: str, path: str, glyph: str = "" }
 
 priv struct ArtImage { id: ui.ImageId, path: str, w: f32, h: f32 }
 
+/// A queued picture whose PNG has already been read, decoded, squared and masked on a
+/// background worker. `picture` is `.None` when the file could not be read or decoded.
+priv struct ArtUpload { key: str, path: str, glyph: str = "", picture: Option<image.Image> = .None }
+
 @derive(Copy, Eq)
 priv enum ArtShape { Circle, Rounded }
 
-/// Uploaded pictures, least recently mentioned first. Changes wait in `queue` and `stale` until
-/// `art_sync`, the only place that reads files or calls the window host.
+/// Uploaded pictures, least recently mentioned first. Worker replies wait decoded in `ready`;
+/// `queue` is the fallback for pictures queued directly as paths. `art_sync` applies both and
+/// is the only place that calls the window host.
 priv struct ArtCache {
     shape: ArtShape = .Circle
     images: Map<str, ArtImage> = Map.new()
     queue: Vec<Art> = []
+    /// Pictures decoded off the UI thread, waiting only for their GPU upload.
+    ready: Vec<ArtUpload> = []
     stale: Vec<ui.ImageId> = []
     requested: Map<str, u64> = Map.new()
     aliases: Map<str, str> = Map.new()
@@ -38,17 +45,31 @@ priv fn art_wake(mut c: ArtCache, at: u64) { if c.wake == 0 || at < c.wake { c.w
 
 /// Accepts the helper's pictures. Anything past `ART_MAX` in one turn is ignored.
 priv fn art_queue(mut c: ArtCache, move items: Vec<Art>) {
-    for item in items {
+    for item in move items {
         if c.queue.len() >= ART_MAX { return }
         if !item.key.starts_with("user:") && !item.key.starts_with("emoji:") { continue }
         if !item.path.is_empty() && !item.path.starts_with("/") { continue }
-        c.queue.push(item.clone())
+        c.queue.push(move item)
     }
 }
+
+/// Stores pictures decoded on a worker. Bounded like the visible cache, so late answers
+/// cannot keep decoded pixels alive without limit.
+priv fn art_ready(mut c: ArtCache, move items: Vec<ArtUpload>) {
+    for item in move items {
+        if c.ready.len() >= ART_MAX { let _ = c.ready.try_remove(0) }
+        c.ready.push(move item)
+    }
+}
+
+/// Encodes the masking shape in a request field the helper never receives.
+priv fn art_shape_arg(shape: ArtShape) -> str { match shape { .Circle => "", .Rounded => "rounded" } }
+priv fn art_shape_parse(text: str) -> ArtShape { if text == "rounded" { .Rounded } else { .Circle } }
 
 /// Forgets every picture. The next `art_sync` frees their textures.
 priv fn art_clear(mut c: ArtCache) {
     c.queue = []
+    c.ready = []
     c.requested.clear()
     c.aliases.clear()
     c.presence.people.clear()
@@ -73,37 +94,61 @@ priv fn art_sync(mut c: ArtCache, host: u64) needs { ui.WindowHost, std.sys.Fs }
     for id in c.stale { let _ = ui.WindowHost.release_image(host, id.raw.to_u64()) }
     c.stale.clear()
     preview_sync(mut c.previews, host)
+    if !c.ready.is_empty() {
+        // Upload in the same small batches as the fallback path so a full grid never
+        // delays a frame's presentation. Decoding itself already happened off-thread.
+        let ready = if c.ready.len() <= 8 { std.mem.take(mut c.ready) } else {
+            let first: Vec<ArtUpload> = Vec.with_capacity(8)
+            for _ in 0..8u64 {
+                let .Some(item) = c.ready.try_remove(0) else { break }
+                first.push(move item)
+            }
+            move first
+        }
+        for item in move ready { art_place(mut c, host, move item) }
+    }
     if c.queue.is_empty() { return }
-    // Decode in small batches so a whole grid never blocks a frame.
+    // Fallback for queued paths (tests and older callers): decode in small batches so a
+    // whole grid never blocks a frame. Worker replies arrive in `ready` above.
     let items = if c.queue.len() <= 8 { std.mem.take(mut c.queue) } else {
         let first = c.queue.slice(0, 8)
         c.queue = c.queue.slice(8, c.queue.len())
         move first
     }
-    for item in items {
-        let old = c.images.shift_remove(item.key)
-        if item.key.starts_with("emoji:") {
-            let name = item.key[6..item.key.len()]
-            if !item.glyph.is_empty() {
-                if c.aliases.len() >= ART_MAX { let _ = c.aliases.shift_remove(c.aliases.keys_view()[0].clone()) }
-                c.aliases.insert(name.clone(), item.glyph.clone())
-            } else { let _ = c.aliases.remove(name) }
+    let shape = c.shape
+    for item in move items { art_place(mut c, host, art_prepare(move item, shape)) }
+}
+
+/// Puts one decoded picture into the cache, replacing the old slot in place and freeing
+/// any texture that is no longer visible.
+priv fn art_place(mut c: ArtCache, host: u64, move item: ArtUpload) needs { ui.WindowHost } {
+    let old = c.images.shift_remove(item.key)
+    if item.key.starts_with("emoji:") {
+        let name = item.key[6..item.key.len()]
+        if !item.glyph.is_empty() {
+            if c.aliases.len() >= ART_MAX { let _ = c.aliases.shift_remove(c.aliases.keys_view()[0].clone()) }
+            c.aliases.insert(name.clone(), item.glyph.clone())
+        } else { let _ = c.aliases.remove(name) }
+    }
+    if item.path.is_empty() {
+        if old is .Some(image) { let _ = ui.WindowHost.release_image(host, image.id.raw.to_u64()) }
+        return
+    }
+    let same = if old is .Some(image) { image.path == item.path } else { false }
+    let next: Option<ArtImage> = if same { .None } else if item.picture is .Some(picture) {
+        let previous = if old is .Some(image) { image.id.raw.to_u64() } else { 0u64 }
+        let raw = ui.WindowHost.image(host, previous, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
+        if raw == 0 { .None } else { .Some(ArtImage { id: ui.ImageId { raw: raw.to_u32() }, path: item.path.clone(), w: picture.w.to_f32(), h: picture.h.to_f32() }) }
+    } else { .None }
+    let mut_next = move next
+    if mut_next is .None { mut_next = move old }
+    if move mut_next is .Some(image) {
+        let _ = c.requested.remove(item.key)
+        if c.images.len() >= ART_MAX {
+            let oldest = c.images.keys_view()[0].clone()
+            if c.images.shift_remove(oldest) is .Some(gone) { let _ = ui.WindowHost.release_image(host, gone.id.raw.to_u64()) }
         }
-        if item.path.is_empty() {
-            if old is .Some(image) { let _ = ui.WindowHost.release_image(host, image.id.raw.to_u64()) }
-            continue
-        }
-        let same = if old is .Some(image) { image.path == item.path } else { false }
-        let next: Option<ArtImage> = if same { .None } else { art_upload(host, item, if old is .Some(image) { image.id } else { ui.ImageId.none() }, c.shape) }
-        if next is .None { next = move old }
-        if move next is .Some(image) {
-            let _ = c.requested.remove(item.key)
-            if c.images.len() >= ART_MAX {
-                let oldest = c.images.keys_view()[0].clone()
-                if c.images.shift_remove(oldest) is .Some(gone) { let _ = ui.WindowHost.release_image(host, gone.id.raw.to_u64()) }
-            }
-            c.images.insert(item.key.clone(), move image)
-        }
+        c.images.insert(item.key.clone(), move image)
     }
 }
 
@@ -264,7 +309,7 @@ priv fn art_scan(mut s: State, scene: ui.Scene<Msg>, now: u64, active: bool) {
         return
     }
     if s.art.wake > 0 && now >= s.art.wake { s.art.scan = true; s.art.wake = 0 }
-    if !s.art.scan || s.art.next_scan > now || !s.art.queue.is_empty() { return }
+    if !s.art.scan || s.art.next_scan > now || !s.art.queue.is_empty() || !s.art.ready.is_empty() { return }
     // Leave a worker free for what the user does next. A finished one starts another scan.
     if s.work.len() >= MAX_WORKERS - 1 { return }
     s.art.scan = false
@@ -275,24 +320,29 @@ priv fn art_scan(mut s: State, scene: ui.Scene<Msg>, now: u64, active: bool) {
     if !waiting(s, "art", "") && (!batch.users.is_empty() || !batch.emoji.is_empty()) {
         art_asked(mut s.art, batch, now)
         s.serial += 1
-        s.work.push(Request { slot: request_slot(s), verb: "art", account: s.account.clone(), helper: s.helper.clone(), body: std.json.encode(batch), id: "", background: true, serial: s.serial })
+        s.work.push(Request { slot: request_slot(s), verb: "art", account: s.account.clone(), helper: s.helper.clone(), body: std.json.encode(batch), id: "", thread: art_shape_arg(s.art.shape), background: true, serial: s.serial })
     }
     // Another app is in front: load what can be seen, but nothing ahead of time.
     if active { presence_scan(mut s, needs.people, now) } else { needs.files.retain { file => file.visible } }
     preview_scan(mut s, needs.files, now)
 }
 
-/// Uploads `item`, reusing the texture slot `id` if there is one. `.None` leaves that slot as it was.
-priv fn art_upload(host: u64, item: Art, id: ui.ImageId, shape: ArtShape) -> Option<ArtImage> needs { ui.WindowHost, std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(item.path, ART_BYTES) catch { std.sys.IoError { .. } => return .None }
+/// Reads and prepares one picture. Runs on a worker for normal `art` replies; the
+/// `art_sync` fallback uses the same path for explicitly queued files.
+priv fn art_prepare(move item: Art, shape: ArtShape) -> ArtUpload needs { std.sys.Fs } {
+    if item.path.is_empty() { return ArtUpload { key: item.key, path: "", glyph: move item.glyph } }
+    let picture = art_picture(item.path, item.key.starts_with("user:"), shape)
+    ArtUpload { key: move item.key, path: move item.path, glyph: move item.glyph, picture: move picture }
+}
+
+/// Reads a bounded PNG into RGBA pixels, squaring and masking user photos only.
+priv fn art_picture(path: str, photo: bool, shape: ArtShape) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, ART_BYTES) catch { std.sys.IoError { .. } => return .None }
     let .Some(picture) = art_decode(bytes.view_of()) else { return .None }
-    if item.key.starts_with("user:") {
-        picture = art_square(move picture)
-        art_mask(mut picture, shape)
-    }
-    let raw = ui.WindowHost.image(host, id.raw.to_u64(), picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
-    if raw == 0 { return .None }
-    .Some(ArtImage { id: ui.ImageId { raw: raw.to_u32() }, path: item.path.clone(), w: picture.w.to_f32(), h: picture.h.to_f32() })
+    if !photo { return .Some(move picture) }
+    let picture = art_square(move picture)
+    art_mask(mut picture, shape)
+    .Some(move picture)
 }
 
 /// Decodes a PNG of at most `ART_SIDE` on each side. The size is checked before decoding.
@@ -323,17 +373,30 @@ priv fn art_radius(shape: ArtShape, size: f32) -> f32 {
 }
 
 /// Fades out the corners. The renderer draws pictures as plain rectangles, so the shape has to
-/// be in the pixels.
+/// be in the pixels. Interior pixels and pixels well outside the shape skip the square root.
 priv fn art_mask(mut picture: image.Image, shape: ArtShape) {
     let half = picture.w.to_f32() / 2.0
     let radius = art_radius(shape, picture.w.to_f32())
+    let inner = radius - 0.5
+    let inner2 = inner * inner
+    let outer2 = (radius + 0.5) * (radius + 0.5)
     let at: u64 = 3
     for y in 0..picture.h {
+        let dy = std.num.max(0.0f32, std.f32.abs(y.to_f32() + 0.5 - half) - half + radius)
+        let dy2 = dy * dy
         for x in 0..picture.w {
             let dx = std.num.max(0.0f32, std.f32.abs(x.to_f32() + 0.5 - half) - half + radius)
-            let dy = std.num.max(0.0f32, std.f32.abs(y.to_f32() + 0.5 - half) - half + radius)
-            let cover = std.num.clamp(radius + 0.5 - std.f32.sqrt(dx * dx + dy * dy), 0.0f32, 1.0f32)
-            if cover < 1.0 { picture.pixels[at] = (picture.pixels[at].to_f32() * cover).to_u8() }
+            let d2 = dx * dx + dy2
+            if inner >= 0.0 && d2 <= inner2 {
+                at += 4
+                continue
+            }
+            if d2 >= outer2 {
+                picture.pixels[at] = 0
+            } else {
+                let cover = std.num.clamp(radius + 0.5 - std.f32.sqrt(d2), 0.0f32, 1.0f32)
+                if cover < 1.0 { picture.pixels[at] = (picture.pixels[at].to_f32() * cover).to_u8() }
+            }
             at += 4
         }
     }
