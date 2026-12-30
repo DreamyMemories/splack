@@ -243,6 +243,13 @@ for count in [12_000, 12_001] {
 }
 check(ChatFormatting.display("*Ready* `*literal*` **also**\n* item\n2 * 3 * 4\n```\n*raw*\n```") ==
       "**Ready** `*literal*` **also**\n* item\n2 * 3 * 4\n```\n*raw*\n```", "display Slack bold without changing math, lists or code")
+check(ChatFormatting.hasBarePipe("A | B") && !ChatFormatting.hasBarePipe("`c | d`")
+      && !ChatFormatting.hasBarePipe("```\nA | B\n```") && ChatFormatting.hasBarePipe("`c`\nA | B"),
+      "bare pipes outside code only")
+check(ChatFormatting.mapProse("a `b` c\n```\nd\n``") { $0.uppercased() } == "A `b` C\n```\nd\n``",
+      "unclosed fences stay literal")
+check(ChatFormatting.chat("see https://example.org/**x** and **bold** `**code**`") ==
+      "see https://example.org/**x** and *bold* `**code**`", "chat conversion keeps URLs and code")
 Stub.answer { _ in ok(#"{"ok":true,"channel":"C1","ts":"1712345690.000200","message":{"user":"UME","text":"private"}}"#) }
 output = await slack("send", "C1", text: "private")
 check(output.sent?.ts == "1712345690.000200" && output.sent?.thread == output.sent?.ts && output.sent?.room == "C1",
@@ -648,6 +655,20 @@ do {
     }
 }
 setenv("SLACK_TOKEN", "xoxp-test", 1)
+
+do {
+    let key = "noop-\(UUID().uuidString)"
+    let file = TestHooks.folder.appendingPathComponent("\(key).people.json")
+    try? FileManager.default.createDirectory(at: TestHooks.folder, withIntermediateDirectories: true)
+    try! JSONEncoder().encode(Cache.People()).write(to: file)
+    let before = try! FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as! Date
+    Thread.sleep(forTimeInterval: 0.05)
+    var cache = Cache(key: key)
+    cache.save()
+    let after = try! FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as! Date
+    check(before == after, "an unchanged cache does not rewrite its file")
+    try? FileManager.default.removeItem(at: file)
+}
 
 Stub.answer { $0.method == "users.conversations" ? nil : workspace($0) }
 output = await slack("list")

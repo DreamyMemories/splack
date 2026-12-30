@@ -9,6 +9,9 @@ import AppKit
 import Foundation
 import Security
 
+private let sharedDecoder = JSONDecoder()
+private let sharedEncoder = JSONEncoder()
+
 enum Limit {
     static let linkBytes = 2048
     static let responseBytes = 8 * 1024 * 1024
@@ -220,7 +223,7 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
 struct Client: Sendable {
     private let service: Service
     private let token: String?
-    private let session: URLSession
+    private let loader: BoundedHTTP
 
     init(_ service: Service, token: String?) {
         self.service = service
@@ -236,7 +239,7 @@ struct Client: Sendable {
         #if LINKS_TESTS
         configuration.protocolClasses = TestHooks.protocols
         #endif
-        session = URLSession(configuration: configuration)
+        loader = BoundedHTTP(configuration: configuration)
     }
 
     /// `path` holds only validated names and numbers.
@@ -262,7 +265,7 @@ struct Client: Sendable {
         case 404, 410: throw Failure(.missing)
         default: throw Failure(.service)
         }
-        guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else { throw Failure(.service) }
+        guard let reply = try? sharedDecoder.decode(Reply.self, from: data) else { throw Failure(.service) }
         return reply
     }
 
@@ -274,7 +277,7 @@ struct Client: Sendable {
             return seconds(until: reset) ?? 60
         }
         struct Message: Decodable { var message: String? }
-        let text = (try? JSONDecoder().decode(Message.self, from: data))?.message ?? ""
+        let text = (try? sharedDecoder.decode(Message.self, from: data))?.message ?? ""
         return http.statusCode == 429 || text.localizedCaseInsensitiveContains("rate limit") ? 60 : nil
     }
 
@@ -310,9 +313,9 @@ struct Client: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(token, forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONEncoder().encode(Question(query: query, variables: variables))
+        request.httpBody = try sharedEncoder.encode(Question(query: query, variables: variables))
         let (data, http) = try await perform(request)
-        let answer = try? JSONDecoder().decode(Answer<Reply>.self, from: data)
+        let answer = try? sharedDecoder.decode(Answer<Reply>.self, from: data)
         let codes = (answer?.errors ?? []).compactMap { $0.extensions?.code }
         if http.statusCode == 429 || codes.contains("RATELIMITED") {
             let reset = http.value(forHTTPHeaderField: "X-RateLimit-Requests-Reset").flatMap { Double($0) } ?? 0
@@ -334,18 +337,12 @@ struct Client: Sendable {
     private func perform(_ original: URLRequest) async throws -> (Data, HTTPURLResponse) {
         var request = original
         request.setValue("Splack", forHTTPHeaderField: "User-Agent")
-        var data: [UInt8] = []
         do {
-            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
+            let (data, response) = try await loader.data(for: request, limit: Limit.responseBytes)
             guard let http = response as? HTTPURLResponse else { throw Failure(.service) }
-            for try await byte in bytes {
-                guard data.count < Limit.responseBytes else {
-                    bytes.task.cancel()
-                    throw Failure(.service)
-                }
-                data.append(byte)
-            }
-            return (Data(data), http)
+            return (data, http)
+        } catch BoundedHTTP.Failure.tooLarge {
+            throw Failure(.service)
         } catch let failure as Failure {
             throw failure
         } catch {
@@ -639,3 +636,144 @@ line.append(0x0A)
 try? FileHandle.standardOutput.write(contentsOf: line)
 exit(output.error.isEmpty ? 0 : 1)
 #endif
+
+
+/// Reads a response body in chunks with a hard byte limit and refusing redirects,
+/// without the per-byte async hops of `URLSession.bytes`.
+final class BoundedHTTP: @unchecked Sendable {
+    enum Failure: Error { case tooLarge }
+
+    private let router: Router
+    private let session: URLSession
+
+    init(configuration: URLSessionConfiguration) {
+        let router = Router()
+        self.router = router
+        session = URLSession(configuration: configuration, delegate: router, delegateQueue: nil)
+    }
+
+    deinit { session.invalidateAndCancel() }
+
+    func data(for request: URLRequest, limit: Int) async throws -> (Data, URLResponse) {
+        let task = session.dataTask(with: request)
+        let job = Job(limit: limit)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                router.start(task, job, continuation)
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private final class Job: @unchecked Sendable {
+        let limit: Int
+        var data = Data()
+        var response: URLResponse?
+        var continuation: CheckedContinuation<(Data, URLResponse), any Error>?
+        var done = false
+
+        init(limit: Int) { self.limit = limit }
+    }
+
+    private final class Router: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var jobs: [Int: Job] = [:]
+
+        func start(
+            _ task: URLSessionDataTask, _ job: Job,
+            _ continuation: CheckedContinuation<(Data, URLResponse), any Error>
+        ) {
+            job.continuation = continuation
+            lock.withLock { jobs[task.taskIdentifier] = job }
+            task.resume()
+        }
+
+        private func take(_ id: Int) -> Job? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let job = jobs.removeValue(forKey: id), !job.done else { return nil }
+            job.done = true
+            return job
+        }
+
+        private func resume(_ job: Job, _ result: Result<(Data, URLResponse), any Error>) {
+            let continuation = lock.withLock { () -> CheckedContinuation<(Data, URLResponse), any Error>? in
+                let value = job.continuation
+                job.continuation = nil
+                return value
+            }
+            switch result {
+            case .success(let value): continuation?.resume(returning: value)
+            case .failure(let error): continuation?.resume(throwing: error)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            let id = dataTask.taskIdentifier
+            var failed: Job?
+            lock.lock()
+            if let job = jobs[id], !job.done {
+                job.response = response
+                if response.expectedContentLength > Int64(job.limit) {
+                    job.done = true
+                    jobs[id] = nil
+                    failed = job
+                } else if response.expectedContentLength > 0 {
+                    job.data.reserveCapacity(Int(response.expectedContentLength))
+                }
+            }
+            lock.unlock()
+            if let failed {
+                completionHandler(.cancel)
+                dataTask.cancel()
+                resume(failed, .failure(Failure.tooLarge))
+            } else {
+                completionHandler(.allow)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let id = dataTask.taskIdentifier
+            var failed: Job?
+            lock.lock()
+            if let job = jobs[id], !job.done {
+                if job.data.count + data.count > job.limit {
+                    job.done = true
+                    jobs[id] = nil
+                    failed = job
+                } else {
+                    job.data.append(data)
+                }
+            }
+            lock.unlock()
+            if let failed {
+                dataTask.cancel()
+                resume(failed, .failure(Failure.tooLarge))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            let id = task.taskIdentifier
+            guard let job = take(id) else { return }
+            if let error {
+                resume(job, .failure(error))
+            } else if let response = job.response {
+                resume(job, .success((job.data, response)))
+            } else {
+                resume(job, .failure(URLError(.badServerResponse)))
+            }
+        }
+    }
+}
