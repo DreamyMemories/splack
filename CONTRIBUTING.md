@@ -1,0 +1,18 @@
+# Contributing to Splack
+
+1. Create a branch from `dev`, the default branch.
+2. Make your change and run `sh build.sh`. It checks, tests and builds the app. See [Build from source](README.md#build-from-source) for setup and [AGENTS.md](AGENTS.md) for the code layout and other tests.
+3. Open a pull request against `dev`.
+
+Keep credentials, personal details and screenshots of real conversations out of commits and pull requests.
+
+## Releases
+
+`main` is for releases. Maintainers:
+
+1. Merge `dev` into `main` when it is ready. Keep the shared history; don’t squash or rebase.
+2. Run the [macOS workflow](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml) with **Use workflow from** set to `main`, or run `gh workflow run macos.yml --ref main`.
+3. [Sign and publish the release](docs/UPDATES.md#sign-each-release) separately.
+4. Merge any release docs committed only to `main` back into `dev`.
+
+Pushing a commit or tag never builds or publishes a release.
