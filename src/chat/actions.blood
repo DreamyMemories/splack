@@ -31,7 +31,14 @@ priv struct Actions {
     links: Vec<PostLink> = []
     line: u64 = 0
     selection: Option<ui.doc.Selection> = .None
-    at_start: bool = false
+    /// Where to put the caret once the line has focus.
+    caret: Option<u64> = .None
+    /// The keyboard belongs to the editor in the message, not to a composer.
+    typing: bool = false
+    /// The editor changed size and has to be scrolled into view.
+    reveal: bool = false
+    /// Where the edited message was after the last update.
+    place: Option<u64> = .None
     /// How far the lines are scrolled, when there are more than fit.
     scroll: f32 = 0.0
     /// The highlighted choice in the menu.
@@ -47,6 +54,8 @@ priv struct Actions {
 
 priv enum ActionMsg {
     Copy, Edit, Delete
+    /// Choose an emoji for the edited text.
+    Emoji
     /// Carry out the edit or the deletion.
     Save, Confirm
     Type { line: u64, text: str }
@@ -77,10 +86,37 @@ priv fn actions_here(s: State, t: ActionTarget) -> bool {
     if s.threads.selected is .Some(i) { s.threads.items[i].id == t.thread && s.threads.items[i].room == t.room } else { false }
 }
 
+/// Where the message being edited is, when its editor is shown in its place. A message that is no
+/// longer loaded has no place, so its edit moves to a panel.
+priv fn actions_inline(s: State) -> Option<u64> {
+    if s.actions.stage != .Edit || !actions_visible(s) { return .None }
+    if s.actions.target is .Some(t) { actions_at(s, t) } else { .None }
+}
+
+/// The same for one pane.
+priv fn actions_editing(s: State, pane: VimPane) -> Option<u64> {
+    if s.actions.stage != .Edit { return .None }
+    let .Some(t) = s.actions.target else { return .None }
+    if t.thread.is_empty() != (pane == .Messages) { return .None }
+    actions_inline(s)
+}
+
+/// Whether a menu or a confirmation covers the window.
+priv fn actions_modal(s: State) -> bool { actions_visible(s) && actions_inline(s).is_none() }
+
+/// The parts of the editor or the panel are children of this.
+priv fn actions_root(s: State) -> ui.Id {
+    if actions_editing(s, .Messages) is .Some(at) {
+        return vim_list(s, .Messages).child("feed").child("rows").index(at).child("post").child("message").child("content").child("edit")
+    }
+    if actions_editing(s, .Replies) is .Some(at) { return vim_list(s, .Replies).index(at).child("post").child("content").child("edit") }
+    popover_id("actions")
+}
+
 /// Where keyboard focus belongs: in the dialog, or back in the message field once it is closed.
 priv fn actions_focus(s: State) -> ui.Id {
-    if !actions_visible(s) { return editor_focus(s) }
-    let panel = popover_id("actions")
+    if !actions_visible(s) || (!s.actions.typing && actions_inline(s).is_some()) { return editor_focus(s) }
+    let panel = actions_root(s)
     if actions_saving(s) { return panel.child("buttons").child("cancel") }
     match s.actions.stage {
         .Edit => panel.child("lines").child("line${s.actions.line}")
@@ -92,22 +128,23 @@ priv fn actions_focus(s: State) -> ui.Id {
     }
 }
 
-/// The edit dialog has a field per line. Clicking a different line can move
+/// The editor has a field per line. Returns none when `id` is not one of them. Clicking a different line can move
 /// the caret without sending a `.Type` event.
-priv fn actions_settle(mut a: Actions, mut scene: ui.Scene<Msg>, id: ui.Id) -> bool {
-    let list = popover_id("actions").child("lines")
+priv fn actions_settle(mut a: Actions, mut scene: ui.Scene<Msg>, root: ui.Id, id: ui.Id) -> Option<bool> {
+    let list = root.child("lines")
     if id != list.child("line${a.line}") {
-        let at = for i in 0..a.lines.len() { if id == list.child("line$i") { break i } } else { return false }
+        let at = for i in 0..a.lines.len() { if id == list.child("line$i") { break i } } else { return .None }
         a.line = at
-        a.at_start = false
+        a.caret = .None
     }
-    if std.mem.replace(mut a.at_start, false) && scene.eph.caret_to(id, 0) {
-        a.selection = .Some(ui.doc.Selection {})
+    a.typing = true
+    if std.mem.replace(mut a.caret, .None) is .Some(to) && scene.eph.caret_to(id, to.to_u32()) {
+        a.selection = .Some(ui.doc.Selection { anchor: to, caret: to })
         scene.invalidate()
-        return true
+        return .Some(true)
     }
     a.selection = field_selection(scene, id)
-    false
+    .Some(false)
 }
 
 priv fn actions_same(s: State, a: Post, b: Post) -> bool {
@@ -141,7 +178,7 @@ priv fn actions_find(s: State, t: ActionTarget) -> Option<Post> {
 
 /// Keep the panel attached to the "More actions" button of its message. A right-click uses it too.
 priv fn actions_attach(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
-    if !actions_visible(s) { return false }
+    if !actions_modal(s) { return false }
     let .Some(t) = s.actions.target else { return false }
     let at = actions_at(s, t) ?? t.at
     let pane = if t.thread.is_empty() { VimPane.Messages } else { VimPane.Replies }
@@ -289,6 +326,8 @@ priv fn actions_show(mut s: State, move t: ActionTarget) {
         s.actions.stage = if sent.verb == "delete" { .Delete } else { .Edit }
         s.actions.links = sent.links.clone()
         s.actions.lines = move lines
+        s.actions.typing = true
+        s.actions.reveal = true
     }
 }
 
@@ -324,6 +363,8 @@ priv fn actions_hide(mut s: State) {
     s.actions.lines = []
     s.actions.links = []
     s.actions.error = ""
+    s.actions.typing = false
+    s.actions.place = .None
     s.actions.moves += 1
 }
 
@@ -331,6 +372,13 @@ priv fn actions_hide(mut s: State) {
 /// Call it after every update.
 priv fn actions_sync(mut s: State) {
     if s.actions.stage != .Hidden && !actions_visible(s) { actions_hide(mut s) }
+    if s.actions.stage != .Edit { return }
+    // The fields are named after the place of the message, so focus has to follow it.
+    let at = actions_inline(s)
+    if at != s.actions.place {
+        if s.actions.place.is_some() && s.actions.typing { s.actions.moves += 1 }
+        s.actions.place = at
+    }
 }
 
 priv fn actions_kept(s: State, t: ActionTarget) -> Option<ActionChange> {
@@ -383,12 +431,36 @@ priv fn actions_scroll(mut a: Actions, y: f32) {
 priv fn actions_line(mut a: Actions, line: u64) {
     a.line = line
     a.selection = .None
-    a.at_start = false
+    a.caret = .None
+    a.typing = true
+    a.reveal = true
     a.moves += 1
     let top = line.to_f32() * ACTIONS_LINE
     let y = a.scroll
     if top < y { y = top } else if top + ACTIONS_LINE > y + ACTIONS_LINES { y = top + ACTIONS_LINE - ACTIONS_LINES }
     actions_scroll(mut a, y)
+}
+
+/// The selected part of a line, or its end when the caret is elsewhere.
+priv fn actions_range(a: Actions, at: u64) -> (u64, u64) {
+    let text = a.lines[at]
+    if a.line == at && a.selection is .Some(sel) {
+        return (text.floor_char_boundary(std.num.min(text.len(), sel.start())), text.floor_char_boundary(std.num.min(text.len(), sel.end())))
+    }
+    (text.len(), text.len())
+}
+
+/// Put an emoji where the caret is.
+priv fn actions_insert(mut s: State, added: str) {
+    if s.actions.stage != .Edit || actions_saving(s) || s.actions.line >= s.actions.lines.len() { return }
+    let at = s.actions.line
+    let (lo, hi) = actions_range(s.actions, at)
+    let old = actions_text(s)
+    let text = s.actions.lines[at].clone()
+    s.actions.lines[at] = "${text[0..lo]}$added${text[hi..text.len()]}"
+    actions_relink(mut s, old)
+    actions_line(mut s.actions, at)
+    s.actions.caret = .Some(lo + added.len())
 }
 
 priv fn actions_send(mut s: State, move t: ActionTarget, verb: str, move text: str) {
@@ -443,7 +515,13 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             s.actions.stage = .Edit
             s.actions.popover.above = .None
             s.actions.error = ""
-            actions_line(mut s.actions, 0)
+            // Writing goes on where the message ends.
+            let last = s.actions.lines.len() - 1
+            actions_line(mut s.actions, last)
+        }
+        .Emoji => if s.actions.stage == .Edit {
+            emoji_show(mut s, "")
+            s.picker.edit = true
         }
         .Delete => if s.actions.stage == .Menu && actions_own(s, t.post) {
             if s.host == "google" && actions_replies(s, t) > 0 {
@@ -465,17 +543,12 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             actions_relink(mut s, old)
             s.actions.line = line
             s.actions.selection = .None
-            s.actions.at_start = false
+            s.actions.caret = .None
             s.actions.error = ""
         }
         .Break(at) => if s.actions.stage == .Edit && at < s.actions.lines.len() {
             let text = s.actions.lines[at].clone()
-            let lo = text.len()
-            let hi = lo
-            if s.actions.line == at && s.actions.selection is .Some(sel) {
-                lo = text.floor_char_boundary(std.num.min(text.len(), sel.start()))
-                hi = text.floor_char_boundary(std.num.min(text.len(), std.num.max(sel.anchor, sel.caret)))
-            }
+            let (lo, hi) = actions_range(s.actions, at)
             let next: Vec<str> = []
             for i in 0..s.actions.lines.len() {
                 if i == at { next.push(text[0..lo].clone()); next.push(text[hi..text.len()].clone()) }
@@ -485,7 +558,7 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             s.actions.lines = move next
             actions_relink(mut s, old)
             actions_line(mut s.actions, at + 1)
-            s.actions.at_start = true
+            s.actions.caret = .Some(0)
         }
         .Join(at) => if s.actions.stage == .Edit && at < s.actions.lines.len() && s.actions.lines.len() > 1 && s.actions.lines[at].is_empty() {
             let old = actions_text(s)
@@ -607,6 +680,7 @@ priv fn actions_reply(mut s: State, verb: str, move reply: Reply) {
     if !reply.error.is_empty() {
         if open {
             s.actions.error = move reply.error
+            s.actions.reveal = true
             s.actions.moves += 1
         } else { s.error = move reply.error }
         if verb == "edit" { s.actions.kept = .Some(move change) }
@@ -644,6 +718,88 @@ priv fn actions_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, fi
     }
 }
 
+/// What saving the edit would change besides the text.
+priv fn actions_notes(s: State, t: ActionTarget) -> Vec<str> {
+    let notes: Vec<str> = []
+    if !s.live { return move notes }
+    if actions_text(s).contains("@") {
+        notes.push(if s.host == "google" { "People mentioned here may be notified again." } else { "Mentions become plain text when you save." })
+    }
+    if t.post.links.find_index(|link| link_named(link)).is_some() { notes.push("Changing a link or channel turns it into plain text.") }
+    if t.post.editing == "flattens" { notes.push(ACTIONS_FLATTENS.clone()) }
+    move notes
+}
+
+priv const EDIT_PAD: f32 = 7.0
+priv const EDIT_TOOLS: f32 = 32.0
+
+/// Room for a note under the text, wrapped to `width`.
+priv fn edit_note_height(mut v: ui.View<Msg>, text: str, width: f32) -> f32 {
+    // Lines break between words, so they are not filled to the end.
+    let lines = (v.measure_text(text, ui.Font.sized(12.0, ui.FACE_REGULAR)) / std.num.max(60.0f32, width - 60.0)).ceil()
+    std.num.max(1.0f32, lines) * 16.0 + 4.0
+}
+
+/// The height of the editor. The timeline has to know it before layout.
+priv fn edit_height(s: State, mut v: ui.View<Msg>, width: f32) -> f32 {
+    let .Some(t) = s.actions.target else { return 0.0 }
+    let inner = width - EDIT_PAD * 2.0 - 16.0
+    let height = EDIT_PAD * 2.0 + EDIT_TOOLS + 4.0 + std.num.min(ACTIONS_LINES, s.actions.lines.len().to_f32() * ACTIONS_LINE)
+    for note in actions_notes(s, t) { height += edit_note_height(mut v, note, inner) }
+    if !s.actions.error.is_empty() { height += edit_note_height(mut v, s.actions.error, inner) }
+    height
+}
+
+/// The editor, in place of the message it changes.
+priv fn edit_box(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
+    let a = s.actions
+    let .Some(t) = a.target else { return }
+    let saving = actions_saving(s)
+    let inner = width - EDIT_PAD * 2.0 - 16.0
+    let small = type_style(mut v, 12.0, p.muted, false)
+    let frame = v.style(ui.Style { bg: .Some(ink(p.panel)), border: .Some(ink(p.border)), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(EDIT_PAD) })
+    v.col("edit", ui.Box { style: frame, h: .Fixed(edit_height(s, mut v, width)) }) { mut v =>
+        v.describe_label("Edit message")
+        actions_editor(s, mut v, p)
+        for note in actions_notes(s, t) {
+            v.row(note, ui.Box { h: .Fixed(edit_note_height(mut v, note, inner)), pad: ui.Insets { left: 10.0, top: 4.0 } }) { mut v => v.text_box("text", note, .Fill, .Fill, small) }
+        }
+        if !a.error.is_empty() {
+            v.row("problem", ui.Box { h: .Fixed(edit_note_height(mut v, a.error, inner)), pad: ui.Insets { left: 10.0, top: 4.0 } }) { mut v =>
+                v.text_box("error", a.error, .Fill, .Fill, type_style(mut v, 12.0, popover_danger(p), false))
+                v.describe_live_polite()
+            }
+        }
+        v.space()
+        v.row("buttons", ui.Box { h: .Fixed(EDIT_TOOLS), gap: 6.0, align: .Center }) { mut v =>
+            if !saving { icon_action(mut v, p, IconAction { key: "emoji", label: "Insert emoji", symbol: "face.smiling", tint: p.muted, pressed: p.border }, .Actions(.Emoji)) }
+            v.space()
+            if saving {
+                v.text_box("saving", "Saving…", .Hug, .Hug, small)
+                v.describe_live_polite()
+            }
+            actions_button(mut v, p, "cancel", if saving { "Close" } else { "Cancel" }, .Some((p.bg, p.text)), if saving { .Close } else { .Cancel })
+            if !saving { actions_button(mut v, p, "go", "Save", .Some((p.accent, p.on_accent)), .Save) }
+        }
+    }
+}
+
+/// Scroll an editor that opened or grew into view.
+priv fn edit_reveal(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if !std.mem.replace(mut s.actions.reveal, false) { return false }
+    let .Some(at) = actions_inline(s) else { return false }
+    if actions_editing(s, .Replies).is_some() {
+        let list = vim_list(s, .Replies)
+        let last = if s.threads.selected is .Some(i) { s.threads.items[i].replies.len() } else { at }
+        return pane_show(mut scene, list, list.index(at), list.index(last))
+    }
+    let .Some(view) = scene.rect_of(vim_list(s, .Messages)) else { return false }
+    if scene.rect_of(actions_root(s)) is .Some(r) && r.y >= view.y && r.y + r.h <= view.y + view.h { return false }
+    timeline_update(mut s, .Show(at))
+    scene.invalidate()
+    true
+}
+
 /// The menu of a message, or the editor or confirmation that replaces it in the same place.
 priv fn actions_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     let a = s.actions
@@ -670,19 +826,11 @@ priv fn actions_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
         v.text("title", title, type_style(mut v, 13.0, p.text, true))
         if a.stage == .Edit {
             if saving { v.text("body", actions_preview(actions_text(s)), type_style(mut v, 14.0, p.muted, false)) }
-            else { actions_editor(a, mut v, p) }
+            else { actions_editor(s, mut v, p) }
         } else {
             v.text("note", if actions_replies(s, t) > 0 { "The replies stay. This can’t be undone." } else { "This can’t be undone." }, small)
         }
-        if a.stage == .Edit && s.live && actions_text(s).contains("@") {
-            v.text("note", if s.host == "google" { "People mentioned here may be notified again." } else { "Mentions become plain text when you save." }, small)
-        }
-        if a.stage == .Edit && s.live {
-            if t.post.links.find_index(|link| link_named(link)).is_some() {
-                v.text("links", "Changing a link or channel turns it into plain text.", small)
-            }
-            if t.post.editing == "flattens" { v.text("loss", ACTIONS_FLATTENS, small) }
-        }
+        if a.stage == .Edit { for note in actions_notes(s, t) { v.text(note, note, small) } }
         if !a.error.is_empty() {
             v.text("error", a.error, type_style(mut v, 12.0, popover_danger(p), false))
             v.describe_live_polite()
@@ -732,11 +880,12 @@ priv fn actions_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     }
 }
 
-priv fn actions_editor(a: Actions, mut v: ui.View<Msg>, p: Palette) {
+priv fn actions_editor(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let a = s.actions
     let n = a.lines.len()
     let field = v.style(ui.Style {
-        bg: .Some(ink(p.panel)), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent))
-        pad: ui.Insets.xy(10.0, 6.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        bg: .Some(ink(p.panel)), color: .Some(ink(if actions_saving(s) { p.muted } else { p.text })), caret_ink: .Some(ink(p.accent))
+        pad: ui.Insets.xy(10.0, 4.0), font: message_font(s, message_size(s), false)
     })
     let surface = v.style(ui.Style { bg: .Some(ink(p.panel)), radius: 8.0, clip_children: true })
     // Every line stays declared, so scrolling the caret out of view does not lose it.
