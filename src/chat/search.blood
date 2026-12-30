@@ -30,8 +30,14 @@ priv const SEARCH_KEPT: u64 = 50
 priv const SEARCH_ROW: f32 = 54.0
 priv const SEARCH_VIEW: f32 = 324.0
 priv const SEARCH_WIDTH: f32 = 640.0
-/// Room for one line of text inside a row.
-priv const SEARCH_LINE: f32 = 592.0
+
+priv fn search_width(window: f32) -> f32 { std.num.min(SEARCH_WIDTH, window - 28.0) }
+
+/// Keep whole rows under the search field even at the largest window zoom.
+priv fn search_view(s: State) -> f32 {
+    let room = pane_window(s).h - (if s.search.error.is_empty() { 168.0f32 } else { 204.0 })
+    std.num.clamp((room / SEARCH_ROW).floor() * SEARCH_ROW, SEARCH_ROW * 2.0, SEARCH_VIEW)
+}
 
 /// The query field, for `cmds.focus` after opening.
 priv fn search_focus() -> ui.Id {
@@ -327,8 +333,14 @@ priv fn search_query(s: State, text: str) -> Query {
 }
 
 priv fn search_scroll(mut s: State, y: f32) {
-    let most = std.num.max(0.0f32, search_rows(s).to_f32() * SEARCH_ROW - SEARCH_VIEW)
+    let most = std.num.max(0.0f32, search_rows(s).to_f32() * SEARCH_ROW - search_view(s))
     s.search.scroll = std.num.clamp(y, 0.0f32, most)
+}
+
+priv fn search_reveal(mut s: State) {
+    let top = s.search.cursor.to_f32() * SEARCH_ROW
+    let y = std.num.clamp(s.search.scroll, top + SEARCH_ROW - search_view(s), top)
+    search_scroll(mut s, y)
 }
 
 /// Repeat the search of loaded messages, keeping the highlight on the same message.
@@ -455,15 +467,13 @@ priv fn search_update(mut s: State, move action: SearchMsg) {
             let n = search_rows(s)
             if n == 0 { return }
             s.search.cursor = if down { (s.search.cursor + 1) % n } else { (s.search.cursor + n - 1) % n }
-            let top = s.search.cursor.to_f32() * SEARCH_ROW
-            if top < s.search.scroll { search_scroll(mut s, top) }
-            else if top + SEARCH_ROW > s.search.scroll + SEARCH_VIEW { search_scroll(mut s, top + SEARCH_ROW - SEARCH_VIEW) }
+            search_reveal(mut s)
         }
         .Hover(i) => if i < search_rows(s) { s.search.cursor = i }
         .Scroll { dy, y } => if std.f32.is_finite(dy) && std.f32.is_finite(y) && search_rows(s) > 0 {
             let top = s.search.scroll + dy
             search_scroll(mut s, top)
-            let at = s.search.scroll + std.num.clamp(y, 0.0f32, SEARCH_VIEW - 1.0)
+            let at = s.search.scroll + std.num.clamp(y, 0.0f32, search_view(s) - 1.0)
             s.search.cursor = std.num.min(search_rows(s) - 1, (at / SEARCH_ROW).to_u64())
         }
         .Pick(i) => search_pick(mut s, i)
@@ -513,9 +523,10 @@ priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
         v.rect("backdrop", ui.Box.fill())
         v.on_click(.Search(.Close))
         v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("panel", ui.Box { style: panel, w: .Fixed(SEARCH_WIDTH), gap: 8.0 }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(search_width(v.width())), gap: 8.0 }) { mut v =>
                 v.describe_dialog()
                 v.describe_label("Search messages")
+                zoom_keys(s, mut v)
                 v.key(.Escape, ui.Mods {}, .Search(.Close))
                 v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(42.0) }) { mut v =>
                     v.spacer("left", .Fixed(4.0), .Fixed(1.0))
@@ -527,7 +538,7 @@ priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
                 }
                 v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
                 if search_rows(s) == 0 {
-                    v.col("none", ui.Box { h: .Fixed(SEARCH_VIEW), align: .Center, justify: .Center }) { mut v =>
+                    v.col("none", ui.Box { h: .Fixed(search_view(s)), align: .Center, justify: .Center }) { mut v =>
                         v.text_box("text", if s.search.query.trim().is_empty() { "Find messages by word, person or file name" } else { "No matching messages" }, .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
                     }
                 } else { search_results(s, mut v, p) }
@@ -554,11 +565,12 @@ priv fn search_results(s: State, mut v: ui.View<Msg>, p: Palette) {
     let n = search_rows(s)
     let offered: u64 = if search_offers(s) { 1 } else { 0 }
     let first = (s.search.scroll / SEARCH_ROW).to_u64()
-    let end = std.num.min(n, first + (SEARCH_VIEW / SEARCH_ROW).to_u64() + 1)
+    let view = search_view(s)
+    let end = std.num.min(n, first + (view / SEARCH_ROW).to_u64() + 1)
     let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * SEARCH_ROW - s.search.scroll, sticky: .None, count: n }
     let plain = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
     let chosen = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), bg: .Some(ink(p.selected)) })
-    v.col("results", ui.Box { h: .Fixed(SEARCH_VIEW) }) { mut v =>
+    v.col("results", ui.Box { h: .Fixed(view) }) { mut v =>
         v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
             for i in first..end {
                 v.col_ix(i, ui.Box { style: if i == s.search.cursor { chosen } else { plain }, h: .Fixed(SEARCH_ROW), justify: .Center, gap: 3.0 }) { mut v =>
@@ -583,7 +595,7 @@ priv fn search_offer(s: State, mut v: ui.View<Msg>, p: Palette) {
     v.describe_label(label)
     v.row("offer", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
         v.icon("icon", "magnifyingglass", ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { tint: .Color(ink(p.accent)) })
-        v.text_box("label", thread_fit(mut v, label, 14.0, true, SEARCH_LINE - 30.0), .Hug, .Hug, type_style(mut v, 14.0, p.text, true))
+        v.text_box("label", thread_fit(mut v, label, 14.0, true, search_width(v.width()) - 78.0), .Hug, .Hug, type_style(mut v, 14.0, p.text, true))
     }
 }
 
@@ -597,17 +609,19 @@ priv fn search_row(s: State, hit: SearchHit, chosen: bool, mut v: ui.View<Msg>, 
     let body = type_style(mut v, 13.0, strong, false)
     let when = search_when(hit.post)
     let note = if !known { "Not in your list" } else if hit.reply { "Thread" } else { "" }
+    let line = search_width(v.width()) - 48.0
+    let room = std.num.min(170.0f32, (line - 252.0) * 0.5)
     v.describe_label("${hit.post.author}, $place, $when. ${hit.before}${hit.found}${hit.after}. $note")
     v.row("meta", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        v.text_box("author", thread_fit(mut v, hit.post.author, 13.0, true, 170.0), .Hug, .Hug, type_style(mut v, 13.0, strong, true))
-        v.text_box("place", thread_fit(mut v, place, 12.0, false, 170.0), .Hug, .Hug, muted)
+        v.text_box("author", thread_fit(mut v, hit.post.author, 13.0, true, room), .Hug, .Hug, type_style(mut v, 13.0, strong, true))
+        v.text_box("place", thread_fit(mut v, place, 12.0, false, room), .Hug, .Hug, muted)
         if !note.is_empty() { v.text_box("note", note, .Hug, .Hug, type_style(mut v, 11.0, if known { p.accent } else { quiet }, true)) }
         v.space()
         v.text_box("when", when, .Hug, .Hug, muted)
     }
     v.row("text", ui.Box { align: .Center }) { mut v =>
         let plain = ui.Font.sized(13.0, ui.FACE_REGULAR)
-        let left = SEARCH_LINE - v.measure_text(hit.before, plain)
+        let left = line - v.measure_text(hit.before, plain)
         if !hit.before.is_empty() { v.text_box("before", hit.before, .Hug, .Hug, body) }
         if !hit.found.is_empty() {
             let found = thread_fit(mut v, hit.found, 13.0, true, left)

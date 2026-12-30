@@ -1,0 +1,98 @@
+namespace splack
+
+/// Window zoom changes the number of logical points available to the whole
+/// interface. Message font sizes and saved divider widths stay in those points.
+@derive(Copy, Eq)
+priv enum ZoomMsg { In, Out, Reset }
+
+priv const ZOOM_MIN: u64 = 75
+priv const ZOOM_MAX: u64 = 150
+
+priv fn layout_load(prefs: str) -> Layout needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow("${prefs}.layout", 4096)) else { return Layout {} }
+    let .Ok(json) = (try bytes.to_str()) else { return Layout {} }
+    let .Ok(layout) = (try std.json.decode<Layout>(json)) else { return Layout {} }
+    if layout.zoom != ZOOM_MIN && (layout.zoom < ZOOM_MIN || layout.zoom > ZOOM_MAX || layout.zoom % 10 != 0) { layout.zoom = 100 }
+    layout
+}
+
+/// Modal panels have their own key scope. The recorder always gets first choice.
+priv fn zoom_keys(s: State, mut v: ui.View<Msg>) {
+    if s.keys.edit.is_some() { return }
+    key_bind(s, mut v, .ZoomIn, .Zoom(.In))
+    key_bind(s, mut v, .ZoomOut, .Zoom(.Out))
+    key_bind(s, mut v, .ZoomReset, .Zoom(.Reset))
+}
+
+priv fn zoom_change(mut s: State, action: ZoomMsg) {
+    // Don't change the coordinate system during a drag or an annotation stroke.
+    if s.panel_drag.is_some() || s.panes.grip.is_some() || s.panes.lift.is_some() || s.nav.drag.is_some() || s.shots.over != 0 ||
+       (s.shots.editor is .Some(e) && e.drag.is_some()) { return }
+    let value = s.layout.zoom
+    s.layout.zoom = match action {
+        .In => if value == ZOOM_MIN { 80 } else { std.num.min(ZOOM_MAX, value + 10) }
+        .Out => std.num.max(ZOOM_MIN, value - 10)
+        .Reset => 100
+    }
+}
+
+priv fn zoom_scale(s: State) -> f32 { s.layout.zoom.to_f32() / 100.0 }
+
+/// Match AppKit's next resize event (sixteenths of a logical point) before
+/// presenting the first frame at the new zoom. Avoid drift over repeated steps.
+priv fn zoom_extent(logical: f32, previous: u64, scale: f32) -> f32 {
+    let points = (logical * previous.to_f32() / 100.0).round()
+    (points * 16.0 / scale).round() / 16.0
+}
+
+priv fn zoom_apply(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut s: State, previous: u64) needs { ui.WindowHost } {
+    if previous == s.layout.zoom { return }
+    if !window.set_ui_scale(s.layout.zoom * 10) {
+        s.layout.zoom = previous
+        s.error = "Couldn’t change the window zoom."
+        scene.invalidate()
+        return
+    }
+    let scale = zoom_scale(s)
+    let width = zoom_extent(scene.slab.v.vw, previous, scale)
+    let height = zoom_extent(scene.slab.v.vh, previous, scale)
+    // Remeasure distant rows, keeping the reply at the top (or the newest
+    // reply at the bottom) as the anchor through the reflow.
+    s.viewport.partial = true
+    scene.input_with(mut s, .Resize { width, height }, draw, on)
+    scene.invalidate()
+}
+
+/// Native window buttons stay the same physical size when zooming out.
+priv fn zoom_inset(s: State) -> f32 { std.num.max(0.0f32, 88.0 / zoom_scale(s) - 88.0) }
+
+priv fn zoom_controls(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let stepper = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), pad: ui.Insets.all(3.0) })
+    v.row("zoom", ui.Box { gap: 10.0, h: .Fixed(38.0), align: .Center }) { mut v =>
+        v.text_box("label", "App zoom", .Fixed(80.0), .Hug, type_style(mut v, 12.0, p.muted, true))
+        v.row("stepper", ui.Box { w: .Hug, gap: 4.0, style: stepper, align: .Center }) { mut v =>
+            icon_button(mut v, p, "minus", "Zoom out", .Zoom(.Out))
+            let value = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, .Center), color: .Some(ink(p.text)) })
+            v.text_box("size", "${s.layout.zoom}%", .Fixed(42.0), .Hug, value)
+            v.describe_live_polite()
+            icon_button(mut v, p, "plus", "Zoom in", .Zoom(.In))
+        }
+        v.text_box("hint", "Scales the entire window", .Fill, .Hug, type_style(mut v, 13.0, p.muted, false))
+        if s.layout.zoom != 100 { control(mut v, p, "Reset", false, .Zoom(.Reset)) }
+    }
+    v.rect("zoomLine", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
+}
+
+priv fn zoom_status(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let pill = v.style(ui.Style {
+        overlay: true, blocks_input: false, radius: 12.0, bg: .Some(ink(p.panel)), border: .Some(ink(p.border)), border_w: 1.0
+        shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.18, pad: ui.Insets.xy(12.0, 5.0)
+    })
+    v.col("zoom", ui.Box { style: layer, h: .Fill, align: .Center, pad: ui.Insets { top: FRAME + HEADER + 4.0 } }) { mut v =>
+        v.row("value", ui.Box { style: pill, w: .Hug }) { mut v =>
+            v.text("label", "${s.layout.zoom}%", type_style(mut v, 12.0, p.text, true))
+            v.describe_live_polite()
+        }
+    }
+}
