@@ -9,6 +9,8 @@ struct Output: Codable, Equatable {
     var current = ""
     /// A newer signed release, and whether its archive is downloaded and checked.
     var version = ""
+    var build = 0
+    var changes: [ReleaseChange] = []
     var ready = false
     /// Identifies the exact download offered for Install & Restart.
     var sha256 = ""
@@ -26,7 +28,11 @@ struct Output: Codable, Equatable {
 
 struct Updater: Sendable {
     /// Kept between launches. None of it is trusted: the signed files are checked at each use.
-    private struct Saved: Codable { var checked: Date?; var outcome: String? }
+    private struct Saved: Codable {
+        var checked: Date?
+        var outcome: String?
+        var envelope: Data?
+    }
 
     static let readyName = "ready.json"
     static let checkInterval: TimeInterval = 24 * 60 * 60
@@ -126,6 +132,7 @@ struct Updater: Sendable {
         let manifest = try SignedManifest.open(envelope, keys: keys)
         var state = saved(store)
         state.checked = now()
+        state.envelope = envelope
         save(state, store)
         return (manifest, envelope)
     }
@@ -183,18 +190,30 @@ struct Updater: Sendable {
             throw UpdateFailure("Splack \(manifest.version) needs macOS \(manifest.minimumSystem) or later.")
         }
         result.version = manifest.version
+        result.build = manifest.build
+        result.changes = manifest.changes ?? []
         result.ready = false
         result.sha256 = ""
         return result
     }
 
     private func output(_ bundle: AppBundle, _ store: Store) -> Output {
-        output(bundle, store, ready: staged(store, bundle))
+        let ready = staged(store, bundle)
+        // A manual check can be the only copy of the release notes on this Mac.
+        // Recheck the signature before display. Only a staged archive can be installed.
+        if ready == nil, let envelope = saved(store).envelope,
+           let known = try? SignedManifest.open(envelope, keys: keys),
+           known.isNewer(than: bundle.version, build: bundle.build),
+           let available = try? report(known, bundle, store, ready: nil) {
+            return available
+        }
+        return output(bundle, store, ready: ready)
     }
 
     private func output(_ bundle: AppBundle, _ store: Store, ready: Manifest?) -> Output {
         let state = saved(store)
-        var result = Output(current: bundle.version, version: ready?.version ?? "", ready: ready != nil, sha256: ready?.sha256 ?? "")
+        var result = Output(current: bundle.version, version: ready?.version ?? "", build: ready?.build ?? 0,
+                            changes: ready?.changes ?? [], ready: ready != nil, sha256: ready?.sha256 ?? "")
         result.blocked = installer(store).blocked() ?? ""
         result.outcome = state.outcome ?? ""
         result.checked = state.checked.map(Self.describe) ?? ""
@@ -219,7 +238,8 @@ struct Updater: Sendable {
     }
 
     private func saved(_ store: Store) -> Saved {
-        store.read("state.json").flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } ?? Saved()
+        // JSON adds base64 overhead to the signed envelope.
+        store.read("state.json", limit: 2 * SignedManifest.maxBytes).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } ?? Saved()
     }
 
     private func save(_ state: Saved, _ store: Store) {

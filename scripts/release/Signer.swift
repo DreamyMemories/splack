@@ -80,7 +80,8 @@ struct Signer {
             throw UpdateFailure("The signed details do not match this archive.")
         }
         let app = try AppBundle(Archive.unpack(copy, into: unpacked))
-        let manifest = Manifest(version: app.version, build: app.build, minimumSystem: app.minimumSystem, team: team, size: size, sha256: sha256)
+        let manifest = try Manifest(version: app.version, build: app.build, minimumSystem: app.minimumSystem,
+                                    team: team, size: size, sha256: sha256, changes: app.changes())
         try manifest.validate()
         guard archive.lastPathComponent == manifest.archiveName else {
             throw UpdateFailure("Expected the archive to be named \(manifest.archiveName). Splack downloads it by that name.")

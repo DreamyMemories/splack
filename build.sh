@@ -16,6 +16,8 @@ blood build -o "$app/MacOS/Splack"
 sh scripts/build-helpers.sh "$app/MacOS"
 cp resources/Info.plist "$app/Info.plist"
 cp resources/Splack.icns resources/Mark.png resources/BloodDrop.wav "$app/Resources/"
+plutil -insert build -integer "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" \
+    -o "$app/Resources/WhatsNew.json" resources/WhatsNew.json
 mkdir -p "$app/Resources/notices/blood" "$app/Resources/docs"
 cp notices/blood/* "$app/Resources/notices/blood/"
 cp notices/README.md notices/LICENSE.* "$app/Resources/notices/"

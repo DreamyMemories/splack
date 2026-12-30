@@ -31,6 +31,20 @@ struct Version: Comparable, Sendable {
     }
 }
 
+/// Plain text for Settings → Version. It travels inside the signed manifest.
+struct ReleaseChange: Codable, Equatable, Sendable {
+    let title: String
+    let detail: String
+
+    var valid: Bool {
+        func line(_ text: String, limit: Int) -> Bool {
+            !text.isEmpty && text.utf8.count <= limit && text == text.trimmingCharacters(in: .whitespacesAndNewlines)
+                && text.rangeOfCharacter(from: CharacterSet.controlCharacters.union(.newlines)) == nil
+        }
+        return line(title, limit: 60) && line(detail, limit: 240)
+    }
+}
+
 /// What a maintainer signs. The download address is derived from the version, never read from here.
 struct Manifest: Codable, Equatable, Sendable {
     static let bundle = "local.splack.desktop"
@@ -46,15 +60,18 @@ struct Manifest: Codable, Equatable, Sendable {
     var team = ""
     var size: Int
     var sha256: String
+    /// Optional for releases made before the Version page.
+    var changes: [ReleaseChange]?
 
     var archiveName: String { "Splack-\(version)-macos-arm64.zip" }
 
     func validate() throws {
         guard schema == 1 else { throw UpdateFailure("This update needs a newer version of Splack. Download it from GitHub.") }
         guard bundle == Self.bundle, architecture == "arm64", Version(version) != nil, (1...999_999).contains(build),
-              Version(minimumSystem, count: 2...3) != nil, (1...Self.maxArchive).contains(size),
-              sha256.wholeMatch(of: #/[0-9a-f]{64}/#) != nil,
-              team.isEmpty || team.wholeMatch(of: #/[A-Z0-9]{10}/#) != nil else {
+               Version(minimumSystem, count: 2...3) != nil, (1...Self.maxArchive).contains(size),
+               sha256.wholeMatch(of: #/[0-9a-f]{64}/#) != nil,
+               changes.map({ (1...12).contains($0.count) && $0.allSatisfy(\.valid) }) ?? true,
+               team.isEmpty || team.wholeMatch(of: #/[A-Z0-9]{10}/#) != nil else {
             throw UpdateFailure("The update’s details aren’t valid, so Splack didn’t use it.")
         }
     }

@@ -29,6 +29,23 @@ struct AppBundle {
         minimumSystem = minimum
     }
 
+    /// Use the notes from the packaged app, even when the checkout has moved on.
+    func changes() throws -> [ReleaseChange]? {
+        struct Notes: Decodable {
+            let version: String
+            let build: Int
+            let changes: [ReleaseChange]
+        }
+        let path = url.appending(path: "Contents/Resources/WhatsNew.json")
+        guard FileManager.default.fileExists(atPath: path.path) else { return nil }
+        guard let (file, size) = try? Store.openFile(path), size <= 8192,
+              let data = try file.readToEnd(), let notes = try? JSONDecoder().decode(Notes.self, from: data),
+              notes.version == version, notes.build == build else {
+            throw UpdateFailure("The release notes don’t match this build.")
+        }
+        return notes.changes
+    }
+
     /// The signed manifest, the property list and the code signature all have to agree.
     static func verify(_ url: URL, _ manifest: Manifest) throws {
         let app = try AppBundle(url)
@@ -36,6 +53,7 @@ struct AppBundle {
             throw invalid
         }
         try app.checkSignatures(team: manifest.team)
+        if let changes = manifest.changes, try app.changes() != changes { throw invalid }
     }
 
     func checkSignatures(team: String) throws {

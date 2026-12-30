@@ -243,10 +243,28 @@ check(try SignedManifest.open(envelopeOf(body, key.signature(for: context + body
 refuses("signature isn’t valid", "changed after signing") { _ = try SignedManifest.open(envelopeOf(changed, key.signature(for: context + body)), keys: [publicKey]) }
 refuses("signature isn’t valid", "signed for another purpose") { _ = try SignedManifest.open(envelopeOf(body, key.signature(for: body)), keys: [publicKey]) }
 
+let highlight = ReleaseChange(title: "Search", detail: "Search across accounts.")
+var withNotes = details
+withNotes.changes = [highlight]
+let notesBody = try JSONEncoder().encode(withNotes)
+check(try SignedManifest.open(envelope, keys: [publicKey]).changes == nil, "older releases need no notes")
+check(try SignedManifest.open(SignedManifest.seal(withNotes, with: key), keys: [publicKey]) == withNotes, "signed notes round-trip")
+refuses("signature isn’t valid", "unsigned notes added to an existing release") {
+    _ = try SignedManifest.open(envelopeOf(notesBody, key.signature(for: context + body)), keys: [publicKey])
+}
+
 let bad: [(String, (inout Manifest) -> Void)] = [
     ("bundle", { $0.bundle = "com.example" }), ("architecture", { $0.architecture = "x86_64" }), ("version", { $0.version = "../0.3.0" }),
     ("build", { $0.build = 0 }), ("minimum", { $0.minimumSystem = "15" }), ("empty", { $0.size = 0 }), ("huge", { $0.size = Manifest.maxArchive + 1 }),
     ("digest", { $0.sha256 = String($0.sha256.dropLast()) + "G" }), ("team", { $0.team = "\" or true" }),
+    ("empty highlights", { $0.changes = [] }),
+    ("too many highlights", { $0.changes = Array(repeating: highlight, count: 13) }),
+    ("title in bytes", { $0.changes = [ReleaseChange(title: String(repeating: "é", count: 31), detail: "Text")] }),
+    ("empty title", { $0.changes = [ReleaseChange(title: "", detail: "Text")] }),
+    ("oversize detail", { $0.changes = [ReleaseChange(title: "Title", detail: String(repeating: "a", count: 241))] }),
+    ("blank detail", { $0.changes = [ReleaseChange(title: "Title", detail: " ")] }),
+    ("multiline detail", { $0.changes = [ReleaseChange(title: "Title", detail: "One\nTwo")] }),
+    ("direction override", { $0.changes = [ReleaseChange(title: "Title", detail: "One\u{202e}Two")] }),
 ]
 for (name, change) in bad {
     var wrong = details
@@ -314,6 +332,21 @@ func bundleRefusal(_ recipe: Recipe = Recipe(), change: (URL) -> Void = { _ in }
 }
 let invalidApp = "isn’t a valid Splack build"
 check(bundleRefusal().isEmpty, "a matching app is accepted")
+func addNotes(_ app: URL, version: String = "0.3.0", build: Int = 5) {
+    let json = try! JSONSerialization.data(withJSONObject: ["version": version, "build": build,
+        "changes": [["title": highlight.title, "detail": highlight.detail]]])
+    try! json.write(to: app.appending(path: "Contents/Resources/WhatsNew.json"))
+}
+check(try AppBundle(goodApp).changes() == nil, "archives without notes still open")
+refuses(invalidApp, "archive is missing signed notes") { try AppBundle.verify(goodApp, withNotes) }
+for (version, build) in [("0.2.0", 5), ("0.3.0", 4)] {
+    let wrongApp = makeApp(in: folder("mismatch")) { addNotes($0, version: version, build: build) }
+    refuses("notes don’t match", "notes for another version or build") { _ = try AppBundle(wrongApp).changes() }
+}
+let hugeNotes = makeApp(in: folder("oversize")) { app in
+    try! Data(count: 8193).write(to: app.appending(path: "Contents/Resources/WhatsNew.json"))
+}
+refuses("notes don’t match", "oversize notes resource") { _ = try AppBundle(hugeNotes).changes() }
 check(bundleRefusal(Recipe(bundle: "com.example.other")).contains(invalidApp), "another bundle identifier")
 check(bundleRefusal(Recipe(version: "0.2.9")).contains(invalidApp), "another version")
 check(bundleRefusal(Recipe(build: "6")).contains(invalidApp), "another build")
@@ -613,6 +646,7 @@ let releaseKey = try Data(contentsOf: tools.appending(path: "signing-key"))
 memory.key = releaseKey
 let pinned = try signer.publicKey()
 let pinnedApp = makeApp(in: folder("pinned")) { app in
+    addNotes(app)
     let helper = app.appending(path: "Contents/MacOS/updater")
     try! files.removeItem(at: helper)
     try! files.copyItem(at: tools.appending(path: "updater-pinned"), to: helper)
@@ -621,7 +655,9 @@ let pinnedZip = zip(pinnedApp)
 try pinnedZip.write(to: release)
 let previousReads = memory.reads
 let (signed, json) = try signer.sign(release, pinned: [pinned])
-check(signed == manifest(pinnedZip) && json.lastPathComponent == "splack-update.json", "a signed release")
+var expectedNotes = manifest(pinnedZip)
+expectedNotes.changes = [highlight]
+check(signed == expectedNotes && json.lastPathComponent == "splack-update.json", "the signer takes the release notes from the archive")
 check(try Signer.verify(json, release, keys: [pinned]) == signed, "it verifies")
 check(memory.reads == previousReads + 1, "one Keychain read to sign, none to verify")
 check(try !Data(contentsOf: json).contains(memory.key!) && !String(contentsOf: json, encoding: .utf8).contains(memory.key!.base64EncodedString()), "without the private key")
@@ -638,7 +674,26 @@ mac = Mac()
 mac.updater = Updater(app: mac.app, keys: [pinned], base: mac.base, launcher: .direct, configuration: mac.updater.configuration)
 publish(pinnedZip, signed)
 Stub.set([GitHub.latest: .data(try Data(contentsOf: json), declared: true), GitHub.archive(signed): .data(pinnedZip, declared: true)])
-check(try mac.updater.download().ready, "Splack accepts what the tool signed")
+let releaseCheck = try mac.updater.check()
+check(releaseCheck.changes == [highlight] && releaseCheck.build == 5 && !releaseCheck.ready, "show the verified highlights before download")
+let countBeforeStatus = Stub.requests.count
+let checkedOffline = try mac.updater.status()
+check(checkedOffline.version == signed.version && checkedOffline.build == signed.build && checkedOffline.changes == [highlight],
+      "the last check survives relaunch without a download")
+check(!checkedOffline.ready && checkedOffline.sha256.isEmpty && Stub.requests.count == countBeforeStatus,
+      "cached notes cannot authorize an installation or trigger a request")
+let stateFile = mac.updates.appending(path: "state.json")
+let cleanState = try Data(contentsOf: stateFile)
+let foreignEnvelope = try SignedManifest.seal(withNotes, with: second)
+try JSONEncoder().encode(["envelope": foreignEnvelope]).write(to: stateFile, options: .atomic)
+let ignored = try mac.updater.status()
+check(ignored.version.isEmpty && ignored.changes.isEmpty && !ignored.ready, "cached notes are verified with the pinned key")
+try cleanState.write(to: stateFile, options: .atomic)
+let downloaded = try mac.updater.download()
+check(downloaded.ready && downloaded.changes == [highlight], "Splack accepts what the tool signed")
+check(try mac.updater.status().changes == [highlight], "a staged release retains its notes offline")
+Stub.set([GitHub.latest: .data(try SignedManifest.seal(details, with: Curve25519.Signing.PrivateKey(rawRepresentation: releaseKey)), declared: true)])
+check(try mac.updater.check().changes == [highlight], "an equal version cannot displace staged notes")
 
 print(failures == 0 ? "all tests passed" : "\(failures) failed")
 exit(failures == 0 ? 0 : 1)
