@@ -199,12 +199,12 @@ struct Updater: Sendable {
 
     private func output(_ bundle: AppBundle, _ store: Store) -> Output {
         let ready = staged(store, bundle)
-        // A manual check can be the only copy of the release notes on this Mac.
-        // Recheck the signature before display. Only a staged archive can be installed.
-        if ready == nil, let envelope = saved(store).envelope,
+        // A manual check may be newer than the download. Apply the same ordering
+        // offline after verifying the signature. Only a staged archive can be installed.
+        if let envelope = saved(store).envelope,
            let known = try? SignedManifest.open(envelope, keys: keys),
            known.isNewer(than: bundle.version, build: bundle.build),
-           let available = try? report(known, bundle, store, ready: nil) {
+           let available = try? report(known, bundle, store, ready: ready) {
             return available
         }
         return output(bundle, store, ready: ready)

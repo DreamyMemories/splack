@@ -692,8 +692,22 @@ try cleanState.write(to: stateFile, options: .atomic)
 let downloaded = try mac.updater.download()
 check(downloaded.ready && downloaded.changes == [highlight], "Splack accepts what the tool signed")
 check(try mac.updater.status().changes == [highlight], "a staged release retains its notes offline")
-Stub.set([GitHub.latest: .data(try SignedManifest.seal(details, with: Curve25519.Signing.PrivateKey(rawRepresentation: releaseKey)), declared: true)])
+var newerNotes = signed
+newerNotes.version = "0.3.1"
+newerNotes.changes = [ReleaseChange(title: "Drafts", detail: "Restore more drafts.")]
+let testKey = try Curve25519.Signing.PrivateKey(rawRepresentation: releaseKey)
+let nextEnvelope = try SignedManifest.seal(newerNotes, with: testKey)
+Stub.set([GitHub.latest: .data(nextEnvelope, declared: true)])
+let nextCheck = try mac.updater.check()
+let nextStatus = try mac.updater.status()
+check(nextStatus.version == nextCheck.version && nextStatus.changes == newerNotes.changes,
+      "offline status shows a newer checked release even with a previous download")
+check(!nextStatus.ready && nextStatus.sha256.isEmpty && Stub.requests.count == 1,
+      "a previous archive cannot authorize the new release")
+Stub.set([GitHub.latest: .data(try SignedManifest.seal(details, with: testKey), declared: true)])
 check(try mac.updater.check().changes == [highlight], "an equal version cannot displace staged notes")
+let retained = try mac.updater.status()
+check(retained.ready && retained.sha256 == signed.sha256 && retained.changes == [highlight], "the earlier download is intact")
 
 print(failures == 0 ? "all tests passed" : "\(failures) failed")
 exit(failures == 0 ? 0 : 1)
