@@ -31,7 +31,11 @@ priv struct Actions {
     links: Vec<PostLink> = []
     line: u64 = 0
     selection: Option<ui.doc.Selection> = .None
-    at_start: bool = false
+    /// One caret placement on the next frame, after a split or a change of message.
+    caret: Option<u64> = .None
+    /// Only an editor opened from an empty draft can step between messages.
+    browsing: bool = false
+    reveal: bool = false
     /// How far the lines are scrolled, when there are more than fit.
     scroll: f32 = 0.0
     view: f32 = ACTIONS_LINES
@@ -102,10 +106,10 @@ priv fn actions_settle(mut a: Actions, mut scene: ui.Scene<Msg>, id: ui.Id) -> b
     if id != list.child("line${a.line}") {
         let at = for i in 0..a.lines.len() { if id == list.child("line$i") { break i } } else { return false }
         a.line = at
-        a.at_start = false
+        a.caret = .None
     }
-    if std.mem.replace(mut a.at_start, false) && scene.eph.caret_to(id, 0) {
-        a.selection = .Some(ui.doc.Selection {})
+    if std.mem.take(mut a.caret) is .Some(at) && scene.eph.caret_to(id, at.to_u32()) {
+        a.selection = .Some(ui.doc.Selection { anchor: at, caret: at })
         scene.invalidate()
         return true
     }
@@ -116,6 +120,11 @@ priv fn actions_settle(mut a: Actions, mut scene: ui.Scene<Msg>, id: ui.Id) -> b
 priv fn actions_same(s: State, a: Post, b: Post) -> bool {
     if s.live { !a.ts.is_empty() && a.ts == b.ts }
     else { a.author == b.author && a.time == b.time && a.text == b.text && a.mine == b.mine }
+}
+
+priv fn actions_highlight(s: State, post: Post, at: u64, reply: bool) -> bool {
+    s.actions.browsing && s.actions.target is .Some(t) && t.thread.is_empty() != reply &&
+        (s.live || t.at == at) && actions_same(s, t.post, post)
 }
 
 /// Where the message is now: its place in the history, or in the thread, where 0 is the first message.
@@ -149,6 +158,14 @@ priv fn actions_attach(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let at = actions_at(s, t) ?? t.at
     let pane = if t.thread.is_empty() { VimPane.Messages } else { VimPane.Replies }
     let list = vim_list(s, pane)
+    if std.mem.replace(mut s.actions.reveal, false) && pane == .Messages && scene.rect_of(list) is .Some(view) {
+        let row = scene.rect_of(list.child("feed").child("rows").index(at))
+        if !(row is .Some(r) && r.y >= view.y && r.y + r.h <= view.y + view.h) {
+            timeline_update(mut s, .Scroll { at, lift: view.h - TIMELINE_TOP, head: .None, view: view.h, hover: .None })
+            scene.invalidate()
+            return true
+        }
+    }
     let trigger = if pane == .Messages { list.child("feed").child("rows").index(at).child("tools").child("bar").child("More actions") }
         else { list.index(at).child("content").child("meta").child("more") }
     let moved = popover_settle(mut s.actions.popover, mut scene, "actions", trigger, list)
@@ -186,14 +203,18 @@ priv fn actions_split(s: State, text: str) -> (str, str) {
 /// Only your own messages can change, and a connected one needs a server ID.
 priv fn actions_own(s: State, post: Post) -> bool { post.mine && (!s.live || !post.ts.is_empty()) }
 
+priv fn actions_editable(s: State, post: Post) -> bool {
+    // Saving text cut short by a helper would lose the rest of the message.
+    !post.notice && post.editing != "receipt" && !(s.live && post.text.len() >= 8000 && post.text.contains("…")) &&
+        !actions_split(s, post.text).0.trim().is_empty()
+}
+
 priv fn actions_choices(s: State) -> Vec<str> {
     let names: Vec<str> = []
     let .Some(t) = s.actions.target else { return move names }
     if !t.post.text.is_empty() { names.push("copy") }
     if actions_own(s, t.post) {
-        // The helpers cut very long text short, and saving that would lose the rest.
-        let cut = s.live && t.post.text.len() >= 8000 && t.post.text.contains("…")
-        if !cut && t.post.editing != "receipt" && !actions_split(s, t.post.text).0.trim().is_empty() { names.push("edit") }
+        if actions_editable(s, t.post) { names.push("edit") }
         names.push("delete")
     } else if !t.post.mine && t.post.text != ACTIONS_GONE { names.push("unread") }
     move names
@@ -332,6 +353,9 @@ priv fn actions_hide(mut s: State) {
         if text != actions_split(s, t.post.text).0 { s.actions.kept = .Some(ActionChange { verb: "edit", target: t.clone(), text: move text, links: s.actions.links.clone() }) }
     }
     s.actions.stage = .Hidden
+    s.actions.browsing = false
+    s.actions.reveal = false
+    s.actions.caret = .None
     s.actions.target = .None
     s.actions.lines = []
     s.actions.links = []
@@ -347,7 +371,8 @@ priv fn actions_sync(mut s: State) {
 
 priv fn actions_kept(s: State, t: ActionTarget) -> Option<ActionChange> {
     let .Some(kept) = s.actions.kept else { return .None }
-    let same = kept.target.generation == t.generation && kept.target.room == t.room && actions_same(s, kept.target.post, t.post)
+    let same = kept.target.generation == t.generation && kept.target.room == t.room && actions_same(s, kept.target.post, t.post) &&
+        (s.live || (kept.target.thread == t.thread && kept.target.at == t.at))
     if same { .Some(kept.clone()) } else { .None }
 }
 
@@ -373,6 +398,10 @@ priv fn actions_ready(mut s: State) -> Option<ActionTarget> {
     }
     if s.actions.stage == .Edit && now.editing == "blocked" {
         s.actions.error = ACTIONS_BLOCKED.clone()
+        return .None
+    }
+    if s.actions.stage == .Edit && !actions_editable(s, now) {
+        s.actions.error = "This message can’t be edited here. Check it in ${provider_name(s.host)}."
         return .None
     }
     let old = t.post.clone()
@@ -401,9 +430,78 @@ priv fn actions_reveal(mut a: Actions) {
 priv fn actions_line(mut a: Actions, line: u64) {
     a.line = line
     a.selection = .None
-    a.at_start = false
+    a.caret = .None
     a.moves += 1
     actions_reveal(mut a)
+}
+
+priv fn actions_edit(mut s: State, browsing: bool = false, down: bool = false) {
+    if s.actions.stage != .Menu || !actions_choices(s).contains("edit") { return }
+    let .Some(t) = s.actions.target else { return }
+    if s.live && t.post.editing == "blocked" {
+        s.actions.error = ACTIONS_BLOCKED.clone()
+        return
+    }
+    if actions_kept(s, t) is .Some(kept) {
+        s.actions.lines = kept.text.split("\n")
+        s.actions.links = kept.links.clone()
+    } else {
+        s.actions.lines = actions_split(s, t.post.text).0.split("\n")
+        s.actions.links = t.post.links.clone()
+    }
+    s.actions.scroll = 0.0
+    s.actions.stage = .Edit
+    s.actions.popover.above = .None
+    s.actions.error = ""
+    s.actions.browsing = browsing
+    let line = if browsing && !down { s.actions.lines.len() - 1 } else { 0u64 }
+    actions_line(mut s.actions, line)
+    if browsing { s.actions.caret = .Some(s.actions.lines[line].len()) }
+}
+
+/// Stay in the list the composer belongs to. The parent of a thread belongs
+/// to the room, so the reply composer only walks the replies.
+priv fn actions_neighbor(s: State, posts: Vec<Post>, from: Option<u64>, down: bool) -> Option<u64> {
+    let i = from ?? posts.len()
+    if down { i += 1 }
+    while if down { i < posts.len() } else { i > 0 } {
+        if !down { i -= 1 }
+        let post = posts[i]
+        if actions_own(s, post) && post.editing != "blocked" && actions_editable(s, post) { return .Some(i) }
+        if down { i += 1 }
+    }
+    .None
+}
+
+priv fn actions_browse(mut s: State, reply: bool, from: Option<u64>, down: bool) {
+    if !s.layout.arrow_edit || s.locked || s.expired || s.actions.sent.is_some() { return }
+    let next: Option<u64> = .None
+    if reply {
+        let .Some(i) = s.threads.selected else { return }
+        if s.threads.items[i].room != current(s) { return }
+        next = actions_neighbor(s, s.threads.items[i].replies, from, down)
+    } else if s.history.get_view(current(s)) is .Some(posts) {
+        next = actions_neighbor(s, posts, from, down)
+    }
+    let .Some(at) = next else {
+        if down { actions_hide(mut s) }
+        return
+    }
+    if reply { actions_thread(mut s, at + 1) } else { actions_open(mut s, at) }
+    actions_edit(mut s, true, down)
+    if s.actions.stage != .Edit { return }
+    s.editor = if reply { .Reply } else { .Message }
+    if reply && s.actions.target is .Some(t) {
+        s.threads.reveal = .Some(ThreadReveal { key: vim_thread(s), post: .Some(t.post.clone()) })
+    } else { s.actions.reveal = true }
+}
+
+priv fn actions_recall(mut s: State, key: str, reply: bool) {
+    if shot_covered(s) || (!reply && main_covered(s)) || draft_sending(s, key) ||
+       shot_scopes(s).contains(shot_scope(s, key)) || !s.composer.rows.is_empty() { return }
+    if (if reply { s.threads.drafts.contains(key) } else { s.drafts.contains(key) }) ||
+       (s.composer.key == key && !s.composer.field.value.is_empty()) { return }
+    actions_browse(mut s, reply, .None, false)
 }
 
 priv fn actions_send(mut s: State, move t: ActionTarget, verb: str, move text: str) {
@@ -452,20 +550,7 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             inbox_from(mut s, t.room, root, t.post)
             actions_hide(mut s)
         }
-        .Edit => if s.actions.stage == .Menu && actions_choices(s).contains("edit") {
-            if s.live && t.post.editing == "blocked" {
-                s.actions.error = ACTIONS_BLOCKED.clone()
-                return
-            }
-            let from = actions_kept(s, t) ?? ActionChange { verb: "edit", target: t.clone(), text: actions_split(s, t.post.text).0, links: t.post.links.clone() }
-            s.actions.lines = from.text.split("\n")
-            s.actions.links = from.links.clone()
-            s.actions.scroll = 0.0
-            s.actions.stage = .Edit
-            s.actions.popover.above = .None
-            s.actions.error = ""
-            actions_line(mut s.actions, 0)
-        }
+        .Edit => actions_edit(mut s)
         .Delete => if s.actions.stage == .Menu && actions_own(s, t.post) {
             if s.host == "google" && actions_replies(s, t) > 0 {
                 s.actions.error = "Google Chat can’t delete a message that has replies."
@@ -486,7 +571,7 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             actions_relink(mut s, old)
             s.actions.line = line
             s.actions.selection = .None
-            s.actions.at_start = false
+            s.actions.caret = .None
             s.actions.error = ""
         }
         .Break(at) => if s.actions.stage == .Edit && at < s.actions.lines.len() {
@@ -506,7 +591,7 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             s.actions.lines = move next
             actions_relink(mut s, old)
             actions_line(mut s.actions, at + 1)
-            s.actions.at_start = true
+            s.actions.caret = .Some(0)
         }
         .Join(at) => if s.actions.stage == .Edit && at < s.actions.lines.len() && s.actions.lines.len() > 1 && s.actions.lines[at].is_empty() {
             let old = actions_text(s)
@@ -516,8 +601,18 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
         }
         .Line { from, down } => {
             let n = s.actions.lines.len()
-            if (down && from + 1 >= n) || (!down && from == 0) { return }
-            actions_line(mut s.actions, if down { from + 1 } else { from - 1 })
+            if s.actions.stage != .Edit || from >= n { return }
+            if (down && from + 1 < n) || (!down && from > 0) {
+                actions_line(mut s.actions, if down { from + 1 } else { from - 1 })
+                return
+            }
+            // At an edge, never step away from an unsaved change or a selection.
+            if !s.actions.browsing || !s.actions.error.is_empty() || (s.actions.selection is .Some(sel) && !sel.is_empty()) ||
+               actions_text(s) != actions_split(s, t.post.text).0 || s.actions.links != t.post.links { return }
+            let .Some(at) = actions_at(s, t) else { return }
+            let reply = !t.thread.is_empty()
+            if reply && at == 0 { return }
+            actions_browse(mut s, reply, .Some(if reply { at - 1 } else { at }), down)
         }
         .Scroll(dy) => { let y = s.actions.scroll + dy; actions_scroll(mut s.actions, y) }
         .Choice { from, down } => {
@@ -527,7 +622,7 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             s.actions.moves += 1
         }
         .Cancel => {
-            if s.actions.stage == .Edit { s.actions.kept = .None }
+            if s.actions.stage == .Edit && actions_kept(s, t).is_some() { s.actions.kept = .None }
             s.actions.lines = []
             actions_hide(mut s)
         }
@@ -689,7 +784,12 @@ priv fn actions_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
             return
         }
-        v.text("title", title, type_style(mut v, 13.0, p.text, true))
+        if a.browsing {
+            v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("title", title, .Hug, .Hug, type_style(mut v, 13.0, p.text, true))
+                v.text_box("sent", "${t.post.date} ${t.post.time}".trim(), .Fill, .Hug, small)
+            }
+        } else { v.text("title", title, type_style(mut v, 13.0, p.text, true)) }
         if a.stage == .Edit {
             if saving { v.text("body", actions_preview(actions_text(s)), type_style(mut v, 14.0, p.muted, false)) }
             else { actions_editor(a, mut v, p) }

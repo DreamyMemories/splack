@@ -1,0 +1,171 @@
+namespace splack
+
+test "arrow editing is opt-in, independent of Vim and saved with the layout" {
+    provide { std.sys.MemFs } {
+        let b = suggest_bench(false)
+        editor_input(mut b, .Key { key: .Up })
+        assert !actions_visible(b.s)
+        std.sys.Fs.make_dir_all("/prefs")?
+        b.s.prefs = "/prefs/theme"
+        std.sys.Fs.write_atomic("${b.s.prefs}.layout", r#"{"vim":true,"zoom":120}"#)?
+        let old = layout_load(b.s.prefs)
+        assert old.vim && !old.arrow_edit
+        b.s.layout = old
+        editor_action(mut b, .Shortcuts(true))
+        nav_click(mut b, shortcut_page().child("arrow-edit"))
+        assert b.s.layout.vim && b.s.layout.arrow_edit
+        nav_click(mut b, shortcut_page().child("vim"))
+        assert !b.s.layout.vim && b.s.layout.arrow_edit
+        save_prefs(mut b.s, 0, old, false, "")
+        assert layout_load(b.s.prefs) == Layout { zoom: 120, arrow_edit: true }
+        nav_click(mut b, shortcut_page().child("arrow-edit"))
+        assert !b.s.layout.arrow_edit && !b.s.layout.vim
+    }
+}
+
+test "arrow editing walks only editable messages and down returns to the empty composer" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let s = actions_live()
+        s.layout.arrow_edit = true
+        let posts = actions_posts(s)
+        posts.push(Post { author: "Me", time: "09:07", text: "[file: trip.jpg]", ts: "5.1", mine: true })
+        posts.push(Post { author: "Me", time: "09:08", text: "complex", ts: "5.2", editing: "blocked", mine: true })
+        posts.push(Post { author: "Me", time: "09:09", text: "waiting", ts: "5.3", editing: "receipt", mine: true })
+        posts.push(Post { author: "Me", time: "09:10", text: "not confirmed", mine: true })
+        posts.push(Post { author: "Other", time: "09:11", text: "theirs", ts: "5.5" })
+        s.history.insert("C1", move posts)
+        let b = nav_bench(move s, 820.0, 520.0)
+        editor_input(mut b, .Focus { id: main_focus(b.s) })
+        draft_event(mut b, 63232, M_SHIFT)
+        draft_event(mut b, 63233, 0)
+        assert !actions_visible(b.s)
+        draft_event(mut b, 63232, 0)
+        assert b.s.actions.stage == .Edit && actions_text(b.s) == "root" && b.scene.focused() == actions_focus(b.s)
+        draft_event(mut b, 63232, 0)
+        assert actions_text(b.s) == "first\n\n  third" && b.s.actions.line == 2
+        for i in [1u64, 0, 0] {
+            draft_event(mut b, 63232, 0)
+            assert b.s.actions.line == i && b.s.actions.lines.len() == 3
+        }
+        for i in [1u64, 2] {
+            draft_event(mut b, 63233, 0)
+            assert b.s.actions.line == i && b.s.actions.lines.len() == 3
+        }
+        draft_event(mut b, 63233, 0)
+        assert actions_text(b.s) == "root"
+        draft_event(mut b, 63233, 0)
+        assert !actions_visible(b.s) && b.scene.focused() == main_focus(b.s)
+        assert b.s.work.is_empty() && b.s.pending.is_empty() && b.s.actions.kept.is_none()
+    }
+}
+
+test "arrow editing stays in the thread, protects unsaved edits and saves only on Return" {
+    let s = actions_live()
+    s.layout.arrow_edit = true
+    actions_open_thread(mut s)
+    s.threads.items[0].replies.push(Post { author: "Me", time: "09:06", text: "later", mine: true, ts: "3.4", thread: "3.1" })
+    s.drafts.insert("C1", "leave this alone")
+    let b = nav_bench(move s, 1100.0, 760.0)
+    editor_input(mut b, .Focus { id: thread_focus(b.s) })
+    editor_input(mut b, .Key { key: .Up })
+    assert actions_text(b.s) == "later"
+    for _ in 0..2u64 { editor_input(mut b, .Key { key: .Up }) }
+    assert actions_text(b.s) == "mine"
+    editor_input(mut b, .Commit { text: "!" })
+    for key in [ui.KeyIn.Up, .Down] {
+        editor_input(mut b, .Key { key })
+        assert actions_text(b.s) == "mine!" && b.s.pending.is_empty()
+    }
+    editor_input(mut b, .Key { key: .Escape })
+    assert !actions_visible(b.s) && b.scene.focused() == thread_focus(b.s)
+    assert b.s.actions.kept is .Some(change) && change.text == "mine!"
+    editor_input(mut b, .Key { key: .Up })
+    editor_input(mut b, .Key { key: .Up })
+    assert actions_text(b.s) == "mine!"
+    editor_input(mut b, .Key { key: .Enter })
+    let req = request_for(b.s)
+    assert req.verb == "edit" && req.argument == "3.3" && req.id == "C1" && req.body == "mine!"
+    assert drafted(b.s, false) == "leave this alone" && drafted(b.s, true).is_empty()
+}
+
+test "arrow editing never takes arrows from drafts, attachments or suggestions" {
+    for reply in [false, true] {
+        let b = suggest_bench(reply)
+        b.s.layout.arrow_edit = true
+        let key = compose_key(b.s, reply)
+        editor_input(mut b, .Commit { text: ":la" })
+        assert !b.s.composer.rows.is_empty()
+        editor_input(mut b, .Key { key: .Up })
+        assert !actions_visible(b.s) && b.s.composer.cursor > 0
+        editor_input(mut b, .Key { key: .Escape })
+        editor_input(mut b, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+        editor_input(mut b, .Commit { text: "notes" })
+        editor_input(mut b, .Key { key: .Up })
+        assert !actions_visible(b.s) && b.s.composer.field.selection.caret <= 3 && drafted(b.s, reply) == ":la\nnotes"
+        compose_forget(mut b.s, key)
+        if reply { b.s.threads.drafts = Map.new() } else { b.s.drafts = Map.new() }
+        shot_put(mut b.s, key, ["picture"])
+        editor_input(mut b, .Focus { id: draft_focus(b.s, key, reply) })
+        editor_input(mut b, .Key { key: .Up })
+        assert !actions_visible(b.s) && shot_ids(b.s, key) == "picture" && pane_writes(b.s).is_empty()
+    }
+}
+
+test "arrow editing reveals distant messages and uses their IDs after a refresh" {
+    let s = actions_live()
+    s.layout.arrow_edit = true
+    let posts = actions_posts(s)
+    for i in 0..72u64 { posts.push(Post { author: "Other", time: "10:00", text: "Message $i", ts: "6.$i" }) }
+    s.history.insert("C1", move posts)
+    let b = nav_bench(move s, 820.0, 520.0)
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    assert b.scene.rect_of(feed_row(2)).is_none()
+    editor_input(mut b, .Key { key: .Up })
+    assert actions_text(b.s) == "root" && nav_rect(b, feed_row(2)).y >= nav_rect(b, feed_view()).y
+    let _ = b.s.history.modify("C1", { mut page => let _ = page.try_remove(0) })
+    editor_input(mut b, .Key { key: .Up })
+    assert actions_text(b.s) == "first\n\n  third"
+    editor_input(mut b, .Key { key: .Down })
+    assert actions_text(b.s) == "root" && b.s.pending.is_empty()
+    editor_input(mut b, .Key { key: .Escape })
+    assert b.scene.focused() == main_focus(b.s)
+}
+
+test "arrow editing ignores a different pane or account, and ordinary edits keep their arrow behavior" {
+    let s = actions_live()
+    s.layout.arrow_edit = true
+    let key = compose_key(s, false)
+    let here = s.panes.active
+    for (generation, pane) in [(s.generation + 1, here), (s.generation, here + 1)] {
+        update(mut s, .Compose(.Recall { generation, pane, key: key.clone(), reply: false }))
+        assert !actions_visible(s)
+    }
+    s.locked = true
+    actions_recall(mut s, key, false)
+    assert !actions_visible(s)
+    s.locked = false
+    let b = nav_bench(move s, 1100.0, 760.0)
+    editor_action(mut b, .More(2))
+    editor_action(mut b, .Actions(.Edit))
+    for direction in [ui.KeyIn.Up, .Down] {
+        editor_input(mut b, .Key { key: direction })
+        assert actions_text(b.s) == "root" && !b.s.actions.browsing
+    }
+}
+
+test "arrow editing reveals a virtualized reply and leaves the surrounding thread open" {
+    let b = panel_long(200)
+    b.s.layout.arrow_edit = true
+    let .Some(i) = b.s.threads.selected else { assert false; return }
+    b.s.threads.items[i].replies[35].mine = true
+    let list = vim_list(b.s, .Replies)
+    let row = list.index(36)
+    nav_frame(mut b)
+    assert b.scene.rect_of(row.child("content")).is_none()
+    editor_input(mut b, .Key { key: .Up })
+    assert b.s.actions.target is .Some(t) && t.at == 36 && t.post.ts == "35.0"
+    assert b.scene.rect_of(row.child("content")).is_some() && feed_near(nav_rect(b, row).y, nav_rect(b, list).y)
+    editor_input(mut b, .Key { key: .Down })
+    assert !actions_visible(b.s) && thread_open(b.s) && b.scene.focused() == thread_focus(b.s)
+    assert pane_writes(b.s).is_empty()
+}
