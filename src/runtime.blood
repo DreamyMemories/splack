@@ -4,6 +4,9 @@ namespace splack
 /// change of selection can never redirect a write or consume somebody else's draft.
 priv const MAX_WORKERS: u64 = 4
 priv const SYNC_INTERVAL: u64 = 20_000_000_000
+/// How often a running helper checks for cancellation. Short enough to free a worker
+/// promptly when a read is dropped, long enough not to wake the CPU needlessly.
+priv const CANCEL_POLL: u64 = 25_000_000
 
 /// Delivery problems stay with the draft even if a later background read succeeds.
 priv struct SendFailure { room: str, reply: bool, reason: str, file: bool = false }
@@ -40,7 +43,15 @@ priv struct Worker {
     job: std.sys.Thread<WorkerResult>
 }
 
-priv struct WorkerResult { reply: Reply, picture: Option<image.Image> = .None, restored: Option<Restored> = .None, shots: Vec<Option<image.Image>> = [], hidden: Option<Vec<str>> = .None }
+priv struct WorkerResult {
+    reply: Reply
+    picture: Option<image.Image> = .None
+    restored: Option<Restored> = .None
+    shots: Vec<Option<image.Image>> = []
+    hidden: Option<Vec<str>> = .None
+    /// Avatars and emoji decoded, squared and masked on the worker thread.
+    art: Vec<ArtUpload> = []
+}
 
 priv struct WindowTask { task: Task, host: u64, done: std.sync.Sink<bool> }
 
@@ -103,7 +114,7 @@ priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { s
             std.sys.IoChild.abort(move child)
             return ""
         }
-        let ready = child.wait_within(120_000_000) catch { std.sys.IoError { .. } => {
+        let ready = child.wait_within(CANCEL_POLL) catch { std.sys.IoError { .. } => {
             std.sys.IoChild.abort(move child)
             return ""
         } }
@@ -234,8 +245,8 @@ priv fn capture_request(mut s: State) {
     s.work.push(move r)
 }
 
-priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None, move shots: Vec<Option<image.Image>> = []) {
-    let _ = receive_work(mut s, serial, WorkerResult { reply, picture, restored, shots }, now)
+priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None, move shots: Vec<Option<image.Image>> = [], move art: Vec<ArtUpload> = []) {
+    let _ = receive_work(mut s, serial, WorkerResult { reply, picture, restored, shots, art }, now)
 }
 
 /// These successful background reads can advance their clocks without changing
@@ -263,7 +274,7 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return false }
     let .Some(r) = s.work.try_remove(index) else { return false }
     defer { if s.locked || s.expired { private_controls_clear(mut s) } }
-    let WorkerResult { reply, picture, restored, shots, hidden } = move result
+    let WorkerResult { reply, picture, restored, shots, hidden, art } = move result
     if r.verb == "shots" { shot_receive(mut s, r, move reply, move shots); return true }
     if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, move hidden, now); return true }
     if inline_write(r.verb) { inline_received(mut s, move r, move reply); return true }
@@ -273,10 +284,10 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     }
     let news = sync_note(mut s, r, reply, now)
     let quiet = news.is_empty() && quiet_read(s, r, reply)
-    let account = r.account.clone()
-    let slot = active_slot(s)
+    let account = if news.is_empty() { "" } else { r.account.clone() }
+    let slot = if news.is_empty() { "" } else { active_slot(s) }
     let stopped = s.locked || s.expired
-    receive_reply(mut s, move r, move reply, now, move picture, move restored)
+    receive_reply(mut s, move r, move reply, now, move picture, move restored, move art)
     // The inbox and the Dock only count accounts that can be read.
     if stopped != (s.locked || s.expired) { inbox_index(mut s) }
     if news.is_empty() { return !quiet }
@@ -284,7 +295,7 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     true
 }
 
-priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64, move picture: Option<image.Image>, move restored: Option<Restored>) {
+priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64, move picture: Option<image.Image>, move restored: Option<Restored>, move art: Vec<ArtUpload>) {
     if !r.account.is_empty() && r.account != s.account { return }
     if !r.outread.is_empty() { reply.googleReplies.retain { post => !r.outread.contains(post.thread) } }
     if !reply.needsApproval && !reply.accountChanged { sync_rejoin(s, r, mut reply) }
@@ -447,6 +458,7 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     let prefill = !s.prefill.is_empty()
     let limited = reply.error.starts_with("rate limited")
     let loaded = r.verb == "history" && reply.error.is_empty()
+    if r.verb == "art" { art_ready(mut s.art, move art) }
     apply_reply(mut s, move reply)
     // Slack can acknowledge a share before it appears in conversations.replies.
     if r.verb == "reply" && !r.files.is_empty() && loaded_share(s, r) { s.threads.recheck = 1 }
@@ -471,7 +483,23 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
     defer std.sync.Channel.release(move cancelled)
     let preview = req.verb == "thumbnail"
     let sharp = req.argument == "display"
+    let shape = art_shape_parse(req.thread)
     let reply = fetch(req, cancelled)
+    // Art files are read, decoded, squared and masked here so the UI thread only
+    // uploads the finished pixels. Cancellation stops between pictures.
+    let art: Vec<ArtUpload> = if req.verb == "art" {
+        let decoded: Vec<ArtUpload> = []
+        if !cancelled.is_closed() {
+            for item in move reply.art {
+                if cancelled.is_closed() { decoded = []; break }
+                if !item.key.starts_with("user:") && !item.key.starts_with("emoji:") { continue }
+                if !item.path.is_empty() && !item.path.starts_with("/") { continue }
+                decoded.push(art_prepare(move item, shape))
+            }
+        }
+        reply.art = []
+        move decoded
+    } else { [] }
     let restored: Option<Restored> = .None
     let hidden: Option<Vec<str>> = .None
     if req.restore && !reply.accountChanged && !reply.needsApproval && !cancelled.is_closed() {
@@ -488,21 +516,28 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
         else if req.verb == "preview" { bounded_png(reply.thumbnail, 2560, 3_240_000, 7_000_000) }
         else { .None }
     reply.thumbnail = ""
-    let shots = if req.verb == "shots" { shot_decode_all(req.id, mut reply.shots) } else { [] }
+    let shots = if req.verb == "shots" {
+        if cancelled.is_closed() { reply.shots = []; [] } else { shot_decode_all(req.id, mut reply.shots, cancelled) }
+    } else { [] }
     // Signal completion before posting. The main thread may handle the event
     // before this thread finishes returning.
     std.sync.Sink.release(move done)
     let _ = WindowInbox.post_event(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
-    WorkerResult { reply: move reply, picture: move picture, restored: move restored, shots: move shots, hidden: move hidden }
+    WorkerResult { reply: move reply, picture: move picture, restored: move restored, shots: move shots, hidden: move hidden, art: move art }
 }
 
 priv fn start_worker(mut r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, std.sys.Fs, WindowInbox } {
     let cancelled = std.sync.Channel.new<bool>(1)
     let stop = cancelled.sink()
-    // A pasted picture can be large, and only the worker needs it.
+    // A pasted picture can be large, and only the worker needs it. Build the worker's
+    // copy without the draft history, which only the UI applies after delivery.
     let blob = std.mem.take(mut r.blob)
-    let req = r.clone()
-    req.blob = move blob
+    let req = Request {
+        helper: r.helper.clone(), verb: r.verb.clone(), id: r.id.clone(), body: r.body.clone()
+        argument: r.argument.clone(), extra: r.extra.clone(), account: r.account.clone(), slot: r.slot.clone()
+        wire: r.wire.clone(), serial: r.serial, background: r.background, thread: r.thread.clone()
+        broadcast: r.broadcast, prefetch: r.prefetch, restore: r.restore, files: r.files.clone(), blob: move blob
+    }
     let task = Task { req: move req, cancelled: move cancelled }
     let done = std.sync.Channel.new<bool>(1)
     let work = WindowTask { task: move task, host, done: done.sink() }
@@ -626,7 +661,7 @@ priv fn save_prefs(mut s: State, theme: u64, layout: Layout, connected: bool, ro
     if layout != s.layout {
         std.sys.Fs.write_atomic("${s.prefs}.layout", std.json.encode(s.layout)) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the layout and zoom." }
     }
-    if (s.live && (!connected || host != active_slot(s) || room != current(s))) || (connected && s.host == "demo") {
+    if (s.live && (!connected || !active_slot_is(s, host) || !current_is(s, room))) || (connected && s.host == "demo") {
         std.sys.Fs.write_atomic("${s.prefs}.place", std.json.encode(last_place(s))) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the last conversation." }
     }
 }
@@ -826,9 +861,9 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
             let body = std.mem.take(mut s.clipboard)
             if !window.clipboard_write(body) { s.error = "Couldn’t copy the message."; scene.invalidate() }
         }
-        if !s.art.queue.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() || s.art.previews.full.is_some() {
+        if !s.art.queue.is_empty() || !s.art.ready.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() || s.art.previews.full.is_some() {
             // A newly available emoji can change line wrapping.
-            if s.art.queue.find_index(|item| item.key.starts_with("emoji:")).is_some() { thread_reflow(mut s) }
+            if s.art.queue.find_index(|item| item.key.starts_with("emoji:")).is_some() || s.art.ready.find_index(|item| item.key.starts_with("emoji:")).is_some() { thread_reflow(mut s) }
             art_sync(mut s.art, window.host_handle())
             scene.invalidate()
         }
@@ -850,12 +885,12 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         save_prefs(mut s, theme, layout, connected, room, provider)
         accounts_sync(mut s)
         slack_client_sync(mut s, client)
-        client = s.slack_client.clone()
+        if s.slack_client != client { client = s.slack_client.clone() }
         theme = s.theme
         layout = s.layout
         connected = s.live
-        provider = active_slot(s)
-        room = current(s)
+        if !active_slot_is(s, provider) { provider = active_slot(s) }
+        if !current_is(s, room) { room = current(s) }
         let kind = caret_step(mut caret, s, mut scene, mut window)
         if image_saved {
             scene.input_with(mut s, .Focus { id: editor_focus(s) }, draw, on)
@@ -902,7 +937,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         if prefetch > 0 { wait = std.num.min(wait, if prefetch > time { (prefetch - time + 999_999) / 1_000_000 } else { 0 }) }
         if sync > 0 { wait = std.num.min(wait, if sync > time { (sync - time + 999_999) / 1_000_000 } else { 0 }) }
         if !s.art.previews.queue.is_empty() || next_work(s, jobs.len()).is_some() { wait = 0 }
-        else if animating || !s.art.queue.is_empty() { wait = std.num.min(wait, 16u64) }
+        else if animating || !s.art.queue.is_empty() || !s.art.ready.is_empty() { wait = std.num.min(wait, 16u64) }
         else if s.art.scan && s.art.next_scan > now {
             wait = if s.art.next_scan > time { std.num.min(wait, (s.art.next_scan - time + 999_999) / 1_000_000) } else { 0 }
         }

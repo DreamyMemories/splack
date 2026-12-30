@@ -1,0 +1,99 @@
+namespace splack
+
+priv struct TimelineLayoutProbe { text: str, width: f32, most: u64 }
+
+/// Draw `text` through the message layout and check plain runs stay coalesced.
+priv fn timeline_layout_draw(probe: TimelineLayoutProbe, mut v: ui.View<Msg>) {
+    let names = RichNames {}
+    v.col("box", ui.Box { w: .Fixed(probe.width) }) { mut v =>
+        let lines = rich_lines(State {}, mut v, mut names, probe.text, 14.0, probe.width, 0.0, probe.most)
+        assert !lines.is_empty()
+        let total: u64 = 0
+        for line in lines { total += line.len() }
+        let first = lines[0]
+        assert first.len() == 3
+        assert first[0].text == "Hello"
+        assert first[1].text == "bold" && first[1].style.bold
+        assert first[2].text == "and plain words again" && first[2].space > 0.0
+        let second = lines[2]
+        assert second.len() == 3 && second[1].text == "italic" && second[1].style.italic
+        v.text("out", "lines=${lines.len()} runs=$total", ui.StyleId.none())
+    }
+}
+
+test "markdown layout coalesces plain words and keeps styles separate" {
+    let text = "Hello **bold** and plain words again\n\nSecond line with _italic_ end"
+    let probe = TimelineLayoutProbe { text: move text, width: 600.0, most: 20 }
+    let scene = ui.Scene.open<Msg>(64, 640.0, 400.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, timeline_layout_draw)
+    assert scene.rect_of(ui.key("box").child("out")).is_some()
+}
+
+priv struct TimelineMdProbe { text: str, width: f32, most: u64, ask: bool }
+
+priv fn timeline_wrap_draw(probe: TimelineMdProbe, mut v: ui.View<Msg>) {
+    let names = RichNames {}
+    v.col("box", ui.Box { w: .Fixed(probe.width) }) { mut v =>
+        let lines = rich_lines(State {}, mut v, mut names, probe.text, 14.0, probe.width, 0.0, probe.most)
+        assert !lines.is_empty()
+        let runs: u64 = 0
+        let chars: u64 = 0
+        for line in lines {
+            runs += line.len()
+            for run in line { chars += run.text.len() }
+        }
+        assert runs < 20 && chars > 60
+        if probe.ask { assert md_possible(probe.text) }
+        v.text("out", "ok", ui.StyleId.none())
+    }
+}
+
+test "markdown layout wraps long styled text and keeps every word" {
+    let text = "## Heading\n\n- A **bold** item with _italic_ words and `inline code` plus [a link](https://example.com/a/b) that wraps onto another line because it is long\n\n> quoted words and more ordinary words"
+    let probe = TimelineMdProbe { text: move text, width: 240.0, most: 30, ask: true }
+    let scene = ui.Scene.open<Msg>(64, 300.0, 500.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, timeline_wrap_draw)
+    assert scene.rect_of(ui.key("box").child("out")).is_some()
+}
+
+test "markdown detection matches fast triggers" {
+    let plain = "Morning! Anyone up for a walk by the river at 11:45 before lunch? Email a@b.com or visit example.com."
+    assert !md_possible(plain)
+    assert !md_possible("*single star") && !md_possible("a_b") && !md_possible("1:30")
+    assert md_possible("`code`") && md_possible("**bold**") && md_possible("~~gone~~")
+    assert md_possible("a *b* c") && md_possible("a _b_ c") && md_possible("a ~b~ c")
+    assert md_possible("two * one *") && md_possible("two _ one _") && md_possible("two ~ one ~")
+    assert md_possible("# heading") && md_possible("1. item") && md_possible("- item") && md_possible("> quote")
+    assert md_possible("---") && md_possible("[x](https://example.com)") && md_possible("<https://example.com>")
+    assert md_possible("a\\*b")
+}
+
+test "time grouping parses clock strings" {
+    assert timeline_minutes("09:30") == .Some(570) && timeline_minutes("9:05") == .Some(545)
+    assert timeline_minutes("23:59") == .Some(1439) && timeline_minutes("soon").is_none()
+    assert timeline_minutes("10:30:45").is_none() && timeline_minutes(":30").is_none()
+}
+
+priv fn timeline_clusters(s: State, mut v: ui.View<Msg>) {
+    let names = RichNames {}
+    let font = message_font(s, 14.0, false)
+    for cluster in ["e\u{301}", "1\u{fe0f}\u{20e3}", "👩🏽‍💻", "🇦🇺"] {
+        let text = "${cluster}x"
+        assert md_fit(mut v, mut names, text, 0, font, 1.0) == cluster.len()
+        let lines = rich_lines(s, mut v, mut names, text, 14.0, 1.0, 0.0, 20)
+        assert lines.len() == 2 && lines[0][0].text == cluster && lines[1][0].text == "x"
+    }
+    // The bounded scan can't leave the accent to start the next chunk.
+    let long = "${"a".repeat(767)}e\u{301}x"
+    assert md_fit(mut v, mut names, long, 0, font, 50000.0) == 767
+    v.text("done", "done", ui.StyleId.none())
+}
+
+test "plain and formatted message wrapping keep accents and joined emoji together" {
+    let scene = ui.Scene.open<Msg>(64, 300.0, 500.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(State {}, mut shell, ui.OutlineText {}, timeline_clusters)
+    assert scene.rect_of(ui.key("done")).is_some()
+}

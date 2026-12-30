@@ -12,8 +12,16 @@ priv struct CardPrefs {
     github: bool = false, linear: bool = false
 }
 
-/// The parts of an address that name something. `url` is rebuilt from them.
-priv struct CardLink { service: str, url: str, place: str, name: str, pull: bool = false }
+/// The parts of an address that name something. `url` is rebuilt from them, and the
+/// place and name are slices of it, so a link owns only one string.
+priv struct CardLink { service: str, url: str, place_at: u64 = 0, place_end: u64 = 0, name_at: u64 = 0, name_end: u64 = 0, pull: bool = false }
+
+priv fn card_place(link: CardLink) -> view str { link.url[link.place_at..link.place_end] }
+priv fn card_name(link: CardLink) -> view str { link.url[link.name_at..link.name_end] }
+/// The name as shown: a GitHub number has a leading `#`.
+priv fn card_show_name(link: CardLink) -> str {
+    if link.service == "github" { "#${card_name(link)}" } else { card_name(link).to_owned() }
+}
 
 @derive(Eq, std.Json)
 priv struct CardInfo {
@@ -120,7 +128,10 @@ priv fn card_parse(text: str, at: u64 = 0) -> Option<CardLink> {
         if !pull && !rest.starts_with("/issues/") { return .None }
         let n = c + (if pull { 6u64 } else { 8u64 })
         let .Some(end) = card_number(text, n) else { return .None }
-        return .Some(CardLink { service: "github", url: text[at..end].clone(), place: text[a..c].clone(), name: "#${text[n..end]}", pull })
+        return .Some(CardLink {
+            service: "github", url: text[at..end].clone(), pull
+            place_at: a - at, place_end: c - at, name_at: n - at, name_end: end - at
+        })
     }
     if !tail.starts_with(linear) { return .None }
     let a = at + linear.len()
@@ -130,12 +141,20 @@ priv fn card_parse(text: str, at: u64 = 0) -> Option<CardLink> {
     let d = card_run(text, c, "")
     if d == c || d > c + 12 || std.text.is_ascii_digit(text.byte(c)) || d >= text.len() || text.byte(d) != '-' { return .None }
     let .Some(end) = card_number(text, d + 1) else { return .None }
-    let team = text[c..d].clone()
-    let id: Vec<u8> = []
-    for i in 0..team.len() { let x = team.byte(i); id.push(if x >= 'a' && x <= 'z' { x - 32 } else { x }) }
-    let name = "${std.text.from_utf8(id) catch { std.Malformed { .. } => return .None }}${text[d..end]}"
-    let place = std.text.ascii_lower_str(text[a..b].clone())
-    .Some(CardLink { service: "linear", url: "https://linear.app/$place/issue/$name", place, name })
+    // The rebuilt address is lowercase place, then the team in capitals and the number.
+    let place_len = b - a
+    let name_len = end - c
+    let url = std.bytes.Bytes.with_capacity(linear.len() + place_len + 7 + name_len)
+    url.push_str(linear)
+    for i in a..b { url.push_byte(std.text.ascii_lower(text.byte(i))) }
+    url.push_str("/issue/")
+    for i in c..d { url.push_byte(std.text.ascii_upper(text.byte(i))) }
+    url.push_str(text[d..end])
+    let place_end = linear.len() + place_len
+    let built = url.into_str() catch { std.Malformed { .. } => return .None }
+    .Some(CardLink {
+        service: "linear", url: built, place_at: linear.len(), place_end, name_at: place_end + 7, name_end: place_end + 7 + name_len
+    })
 }
 
 /// The first few different links of a post, in the text as shown. Code is an example, not a link.
@@ -144,6 +163,8 @@ priv fn card_links(s: State, post: Post) -> Vec<CardLink> {
     if s.cards.prefs.off { return move out }
     let text = if post.formatted.is_empty() { post.text } else { post.formatted }
     if !text.contains("https://github.com/") && !text.contains("https://linear.app/") { return move out }
+    out = Vec.with_capacity(CARD_POST_MAX)
+    let code = text.contains("`") || text.contains("~~~")
     let at: u64 = 0
     // Bounds the work for a pasted list of links.
     for _ in 0..24u64 {
@@ -155,10 +176,10 @@ priv fn card_links(s: State, post: Post) -> Vec<CardLink> {
             let c = text.byte(i - 1)
             if card_id(c) || c == '/' || c == '=' || c == '&' || c == '?' || c == '%' || c == '.' || c == '#' || c == '@' { continue }
         }
+        if code && md_literal(text, i) { continue }
         let .Some(link) = card_parse(text, i) else { continue }
-        if md_literal(text, i) { continue }
-        let same = card_key("", link.url)
-        if out.find_index(|old| card_key("", old.url) == same).is_none() { out.push(move link) }
+        let duplicate = out.find_index(|old| std.text.eq_ignore_ascii_case(old.url, link.url)).is_some()
+        if !duplicate { out.push(move link) }
     }
     move out
 }
@@ -169,7 +190,15 @@ priv fn cards_height(count: u64) -> f32 { count.to_f32() * (CARD_HEIGHT + TIMELI
 
 priv fn card_service(service: str) -> str { if service == "github" { "GitHub" } else { "Linear" } }
 
-priv fn card_key(room: str, url: str) -> str { "$room ${std.text.ascii_lower_str(url)}" }
+priv fn card_key(room: str, url: str) -> str {
+    let bytes: [u8] = url
+    if !std.bytes.is_ascii(bytes) { return "$room ${std.text.ascii_lower_str(url)}" }
+    let out = std.bytes.Bytes.with_capacity(room.len() + 1 + bytes.len())
+    out.push_str(room)
+    out.push_byte(32)
+    for i in 0..bytes.len() { out.push_byte(std.text.ascii_lower(bytes[i])) }
+    out.into_str() catch { std.Malformed { .. } => "$room ${std.text.ascii_lower_str(url)}" }
+}
 
 priv fn cards_owner(s: State) -> str { if s.live { "${active_slot(s)}/${s.account}" } else { "demo" } }
 
@@ -339,8 +368,9 @@ priv fn cards_receive(mut s: State, serial: u64, move reply: CardReply, now: u64
 // ---- automatic lookups
 
 priv fn cards_near(s: State, mut found: Vec<(str, CardLink)>, room: str, post: Post) {
-    for link in card_links(s, post) {
-        if found.len() < CARD_QUEUE { found.push((room.clone(), link.clone())) }
+    let links = card_links(s, post)
+    for link in move links {
+        if found.len() < CARD_QUEUE { found.push((room.clone(), move link)) }
     }
 }
 
@@ -575,7 +605,8 @@ priv fn card_line(mut v: ui.View<Msg>, p: Palette, key: str, parts: Vec<CardPart
             let left = width - x - before
             let w = v.measure_text(part.text, small)
             if k > 0 && w > left && left < 72.0 { break }
-            let text = if w <= left { part.text.clone() } else { fit_line(mut v, part.text, 12.0, false, left) }
+            let fitted = if w > left { fit_line(mut v, part.text, 12.0, false, left) } else { "" }
+            let text: view str = if w <= left { part.text } else { fitted }
             if k > 0 { v.text_box("dot$k", "  ·  ", .Fixed(gap), .Hug, type_style(mut v, 12.0, p.soft, false)) }
             x += before + std.num.min(w, left)
             v.text_box("part$k", text, .Hug, .Hug, type_style(mut v, 12.0, part.color, false))
@@ -614,43 +645,44 @@ priv fn cards_view(s: State, mut v: ui.View<Msg>, p: Palette, room: str, links: 
 }
 
 priv fn card_view(s: State, mut v: ui.View<Msg>, p: Palette, room: str, link: CardLink, width: f32) {
-    let key = card_key(room, link.url)
-    let info: Option<CardInfo> = .None
-    let error = ""
-    let busy = false
-    if s.cards.owner == cards_owner(s) && s.cards.entries.get_view(key) is .Some(entry) {
-        info = entry.info.clone()
-        error = entry.error.clone()
-        busy = entry.busy
+    let entry: Option<view CardEntry> = .None
+    if s.cards.owner == cards_owner(s) && !s.cards.entries.is_empty() {
+        entry = s.cards.entries.get_view(card_key(room, link.url))
     }
     let github = link.service == "github"
-    let kind = if link.pull { "Pull request" } else { "Issue" }
-    let title = "${link.place}${if github { "" } else { " " }}${link.name}"
+    let title = "${card_place(link)}${if github { " #" } else { " " }}${card_name(link)}"
     let detail: Vec<CardPart> = []
     let about: Vec<CardPart> = []
     let action: Option<(str, bool)> = .None
     let symbol = if link.pull { "arrow.triangle.pull" } else { "smallcircle.filled.circle" }
     let tint = p.soft
-    if info is .Some(card) {
-        title = card.title.clone()
-        let (state, more) = card_parts(card, p)
-        detail = move state
-        about = move more
-        tint = card_tone(p, card.tone)
-        if card.kind == "pull" { symbol = if card.status == "Merged" { "arrow.triangle.merge" } else { "arrow.triangle.pull" } }
-        else if card.tone == "done" { symbol = "checkmark.circle" }
-        else if card.tone == "closed" { symbol = "xmark.circle" }
-    } else if busy { detail.push(CardPart { text: "Loading from ${card_service(link.service)}…", color: p.soft }) }
-    else if !error.is_empty() {
-        let (line, help) = card_problem(s, link, error)
-        detail.push(CardPart { text: line, color: p.soft })
-        action = help
-        symbol = "exclamationmark.circle"
+    let loaded = false
+    if entry is .Some(e) {
+        if e.info is .Some(card) {
+            loaded = true
+            title = card.title.clone()
+            let (state, more) = card_parts(card, p)
+            detail = move state
+            about = move more
+            tint = card_tone(p, card.tone)
+            if card.kind == "pull" { symbol = if card.status == "Merged" { "arrow.triangle.merge" } else { "arrow.triangle.pull" } }
+            else if card.tone == "done" { symbol = "checkmark.circle" }
+            else if card.tone == "closed" { symbol = "xmark.circle" }
+        } else if e.busy { detail.push(CardPart { text: "Loading from ${card_service(link.service)}…", color: p.soft }) }
+        else if !e.error.is_empty() {
+            let (line, help) = card_problem(s, link, e.error)
+            detail.push(CardPart { text: line, color: p.soft })
+            action = help
+            symbol = "exclamationmark.circle"
+        } else {
+            detail.push(CardPart { text: if github { if link.pull { "GitHub pull request" } else { "GitHub issue" } } else { "Linear issue" }, color: p.soft })
+            action = .Some(("Load preview", false))
+        }
     } else {
-        detail.push(CardPart { text: if github { "GitHub ${std.text.ascii_lower_str(kind)}" } else { "Linear issue" }, color: p.soft })
+        detail.push(CardPart { text: if github { if link.pull { "GitHub pull request" } else { "GitHub issue" } } else { "Linear issue" }, color: p.soft })
         action = .Some(("Load preview", false))
     }
-    let side: f32 = if action is .Some(help) { v.measure_text(help.0, ui.Font.sized(12.0, ui.FACE_SEMIBOLD)) + 20.0 } else if info.is_some() { 24.0 } else { 0.0 }
+    let side: f32 = if action is .Some(help) { v.measure_text(help.0, ui.Font.sized(12.0, ui.FACE_SEMIBOLD)) + 20.0 } else if loaded { 24.0 } else { 0.0 }
     // The border, the padding, the icon and the gaps between the three columns.
     let room_left = std.num.max(40.0f32, width - 22.0 - 28.0 - (if side > 0.0 { side + 10.0 } else { 0.0 }))
     let face = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border: .Some(ink(p.border)), border_w: 1.0, hover_bg: .Some(ink(p.panel)), radius: 9.0, pad: ui.Insets.xy(11.0, 0.0), clip_children: true })
@@ -671,10 +703,11 @@ priv fn card_view(s: State, mut v: ui.View<Msg>, p: Palette, room: str, link: Ca
             let pill = v.style(ui.Style { bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), pressed_opacity: .Some(0.77), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
             v.row("action", ui.Box { style: pill, w: .Fixed(side), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
                 v.on_click(.Card(if help.1 { .Page } else { move load }))
-                v.describe_label("${help.0}: ${link.name}")
+                v.describe_label("${help.0}: ${if github { "#" } else { "" }}${card_name(link)}")
                 v.text_box("label", help.0, .Hug, .Hug, type_style(mut v, 12.0, p.label, true))
             }
-        } else if info.is_some() {
+        } else if loaded {
+            let busy = entry is .Some(e) && e.busy
             icon_action(mut v, p, IconAction { key: "refresh", label: if busy { "Refreshing preview" } else { "Refresh preview" }, symbol: "arrow.clockwise", size: 24.0, icon: 13.0, tint: p.soft, pressed: p.border, opacity: if busy { 0.4 } else { 0.8 } }, .Card(move load))
         }
     }
@@ -761,8 +794,8 @@ priv fn cards_service(s: State, mut v: ui.View<Msg>, p: Palette, service: str) {
 
 /// Fictional answers. The demo never starts the helper.
 priv fn card_demo(link: CardLink) -> Option<CardInfo> {
-    let pull = CardInfo { kind: "pull", key: link.name.clone(), place: link.place.clone() }
-    match "${link.place} ${link.name}" {
+    let pull = CardInfo { kind: "pull", key: card_show_name(link), place: card_place(link).to_owned() }
+    match "${card_place(link)} ${card_show_name(link)}" {
         "splack-demo/riverwalk #128" => .Some(CardInfo { title: "Keep the lens steady while walking", status: "Open", tone: "open", person: "maya-chen", branch: "steady-lens → main", checks: "passing", ..pull })
         "splack-demo/riverwalk #131" => .Some(CardInfo { title: "Draw the river on the map before the photos arrive, and keep it there when the window is resized", status: "Draft", tone: "idle", person: "jon-bell", branch: "map/river-outline → main", checks: "failing", ..pull })
         "splack-demo/riverwalk #119" => .Some(CardInfo { title: "Icons at 16 px", status: "Merged", tone: "done", person: "maya-chen", branch: "small-icons → main", ..pull })

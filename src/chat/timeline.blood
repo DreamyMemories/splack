@@ -449,19 +449,41 @@ priv fn rich_next(text: str, at: u64) -> u64 {
 }
 
 @inline
+priv fn rich_font(mut names: RichNames, font: ui.Font) {
+    if names.font != font {
+        names.font = font
+        names.ascii = [-1.0f32; 128]
+    }
+}
+
+@inline(always)
+priv fn rich_advance_char(mut v: ui.View<Msg>, mut names: RichNames, text: str, at: u64, c: u64) -> f32 {
+    if names.ascii[c] < 0.0 { names.ascii[c] = v.measure_text(text[at..at + 1], names.font) }
+    names.ascii[c]
+}
+
+/// A Latin letter can start a longer cluster: e.g. an accent or a keycap.
+@inline(always)
+priv fn rich_ascii(b: [u8], at: u64) -> bool {
+    b[at] < 128 && (at + 1 == b.len() || b[at + 1] < 128)
+}
+
+@inline(always)
 priv fn rich_advance(mut v: ui.View<Msg>, mut names: RichNames, text: str, at: u64, end: u64) -> f32 {
-    if end != at + 1 { return v.measure_text(text[at..end], names.font) }
-    let b = text.byte(at).to_u64()
-    if names.ascii[b] < 0.0 { names.ascii[b] = v.measure_text(text[at..end], names.font) }
-    names.ascii[b]
+    if end == at + 1 {
+        let b = text.byte(at)
+        if b < 128 { return rich_advance_char(mut v, mut names, text, at, b.to_u64()) }
+    }
+    v.measure_text(text[at..end], names.font)
 }
 
 /// Stop once a word is too wide to fit on one line.
 priv fn rich_measure(mut v: ui.View<Msg>, mut names: RichNames, text: str, limit: f32) -> f32 {
     let w: f32 = 0.0
     let at: u64 = 0
+    let b: [u8] = text
     while at < text.len() && w <= limit {
-        let end = rich_next(text, at)
+        let end = if rich_ascii(b, at) { at + 1 } else { rich_next(text, at) }
         w += rich_advance(mut v, mut names, text, at, end)
         at = end
     }
@@ -523,9 +545,10 @@ priv fn rich_prose(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
     if text.contains("\t") { return rich_prose(s, mut v, mut names, text.replace("\t", "    "), size, width, reserve, most) }
     if md_possible(text) { return md_layout(s, mut v, mut names, text, size, width, reserve, most) }
     let regular = message_font(s, size, false)
-    if names.font != regular { names.font = regular; names.ascii = [-1.0f32; 128] }
+    rich_font(mut names, regular)
     let blank = rich_advance(mut v, mut names, " ", 0, 1)
-    let code = rich_code(text)
+    // `md_possible` already ruled out backticks, so there are no code spans.
+    let code: Vec<(u64, u64)> = []
     let span: u64 = 0
     // Plain words on the last line that are not in `lines` yet: `text[from..to]`, after `lead` spaces.
     let from: u64 = 0
@@ -535,9 +558,10 @@ priv fn rich_prose(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
     let x: f32 = 0.0
     let gaps: u64 = 0
     let at: u64 = 0
+    let tb: [u8] = text
     while at < text.len() {
         if lines.len() > most { break }
-        let c = text.byte(at)
+        let c = tb[at]
         if c == ' ' { gaps += 1; at += 1; continue }
         if c == '\n' {
             if to > from { rich_put(mut lines, .Plain, text, from, to, "", lead, blank); from = to }
@@ -550,8 +574,8 @@ priv fn rich_prose(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
         let place = at
         let colons: u64 = 0
         let special = c == '@'
-        while at < text.len() && text.byte(at) != ' ' && text.byte(at) != '\n' {
-            if text.byte(at) == ':' { colons += 1; if at + 1 < text.len() && text.byte(at + 1) == '/' { special = true } }
+        while at < text.len() && tb[at] != ' ' && tb[at] != '\n' {
+            if tb[at] == ':' { colons += 1; if at + 1 < text.len() && tb[at + 1] == '/' { special = true } }
             at += 1
         }
         let word = text[place..at]
@@ -563,10 +587,13 @@ priv fn rich_prose(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
             let w: f32 = 0.0
             let end = x + gaps.to_f32() * blank
             let gap = end
+            let wb: [u8] = word
             let k: u64 = 0
             while k < word.len() && w <= width {
-                let next = rich_next(word, k)
-                let one = rich_advance(mut v, mut names, word, k, next)
+                let ascii = rich_ascii(wb, k)
+                let next = if ascii { k + 1 } else { rich_next(word, k) }
+                let one = if ascii { rich_advance_char(mut v, mut names, word, k, wb[k].to_u64()) }
+                    else { rich_advance(mut v, mut names, word, k, next) }
                 w += one
                 end += one
                 k = next
@@ -617,9 +644,12 @@ priv fn rich_prose(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
             // A piece wider than the line is broken wherever the line is full.
             let begin: u64 = 0
             let start: u64 = 0
+            let pb: [u8] = piece.text
             while start < piece.text.len() {
-                let end = rich_next(piece.text, start)
-                let c = rich_advance(mut v, mut names, piece.text, start, end)
+                let ascii = rich_ascii(pb, start)
+                let end = if ascii { start + 1 } else { rich_next(piece.text, start) }
+                let c = if ascii { rich_advance_char(mut v, mut names, piece.text, start, pb[start].to_u64()) }
+                    else { rich_advance(mut v, mut names, piece.text, start, end) }
                 let full = if lines.len() == 1 { width - reserve } else { width }
                 if x > 0.0 && x + c > full {
                     if start > begin { rich_put(mut lines, piece.kind, piece.text, begin, start, piece.target, gaps, blank) }
@@ -771,12 +801,23 @@ priv fn rich_text(s: State, mut v: ui.View<Msg>, mut names: RichNames, key: str,
 // ---- content
 
 priv fn timeline_minutes(time: str) -> Option<u64> {
-    let colon = time.find(":") ?? time.len()
-    if colon == time.len() { return .None }
-    let hours: Option<u64> = (try std.num.parse_u64(time[0..colon])).ok()
-    let minutes: Option<u64> = (try std.num.parse_u64(time[colon + 1..time.len()])).ok()
-    if hours is .Some(h) { if minutes is .Some(m) { return .Some(h * 60 + m) } }
-    .None
+    let b: [u8] = time
+    let len = b.len()
+    let colon = std.bytes.find_byte(b, 0, len, ':')
+    if colon == 0 || colon >= len { return .None }
+    let h: u64 = 0
+    for i in 0..colon {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        h = h * 10 + (c - '0').to_u64()
+    }
+    let m: u64 = 0
+    for i in colon + 1..len {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        m = m * 10 + (c - '0').to_u64()
+    }
+    .Some(h * 60 + m)
 }
 
 /// Whether `b` continues `a`: the same person within five minutes.
@@ -826,11 +867,22 @@ priv fn timeline_excerpt(lines: Vec<Vec<RichRun>>) -> u64 {
     TIMELINE_LINES
 }
 
+/// Only parse cards when the text contains a supported provider address.
+priv fn timeline_cards(s: State, post: Post) -> Vec<CardLink> {
+    let empty: Vec<CardLink> = []
+    if s.cards.prefs.off { return move empty }
+    let text = if post.formatted.is_empty() { post.text } else { post.formatted }
+    if !text.contains("https://") { return move empty }
+    if !text.contains("github.com/") && !text.contains("linear.app/") { return move empty }
+    card_links(s, post)
+}
+
 /// Measure message `i` for a list `width` points wide.
-priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts: Vec<Post>, i: u64, width: f32, opened: bool = false, active: bool = true) -> TimelineRow {
+priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts: Vec<Post>, i: u64, width: f32, opened: bool = false, active: bool = true, prev_cards: Option<bool> = .None) -> TimelineRow {
     let post = posts[i]
     let row = TimelineRow {}
     let body = width - TIMELINE_GUTTER
+    let size = message_size(s)
     if !post.date.is_empty() && (i == 0 || posts[i - 1].date != post.date) {
         let newest = posts[posts.len() - 1].date
         row.day = timeline_day(post.date, if newest.len() < 4 || !newest.is_char_boundary(4) { "" } else { newest[0..4] })
@@ -846,7 +898,10 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
     } else {
         // Do not let the text run into the reactions of the message above.
         let last = posts[i - 1]
-        if (active && !card_links(s, last).is_empty()) || !last.files.is_empty() || !last.reactions.is_empty() || last.replies > 0 || last.broadcast { row.lead += TIMELINE_GAP }
+        let cards = if active {
+            match prev_cards { .Some(any) => any, .None => !timeline_cards(s, last).is_empty() }
+        } else { false }
+        if cards || !last.files.is_empty() || !last.reactions.is_empty() || last.replies > 0 || last.broadcast { row.lead += TIMELINE_GAP }
     }
     row.head = row.height + row.lead
     if row.editing {
@@ -858,23 +913,24 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
     row.opened = opened
     let display = if post.formatted.is_empty() { post.text } else { post.formatted }
     let most = if row.opened { std.u64.MAX } else if display.contains("|") { TIMELINE_TABLE_LINES + 2 } else { TIMELINE_LINES + 2 }
-    row.lines = rich_lines(s, mut v, mut names, display, message_size(s), body, if row.full { 0.0 } else { TIMELINE_TOOLS }, most)
+    row.lines = rich_lines(s, mut v, mut names, display, size, body, if row.full { 0.0 } else { TIMELINE_TOOLS }, most)
     let shown = timeline_excerpt(row.lines)
     row.long = row.lines.len() > shown
     if row.long {
         if !row.opened { row.lines = row.lines.slice(0, shown) }
         row.height += TIMELINE_MORE
     }
-    let height = rich_body_height(row.lines, message_size(s))
-    if row.long && row.opened { row.extra = height - rich_body_height(row.lines, message_size(s), shown) }
+    let height = rich_body_height(row.lines, size)
+    if row.long && row.opened { row.extra = height - rich_body_height(row.lines, size, shown) }
     row.height += height
-    if active { row.cards = card_links(s, post) }
+    if active { row.cards = timeline_cards(s, post) }
     row.height += cards_height(row.cards.len())
     row.height += post.files.len().to_f32() * (TIMELINE_FILE + TIMELINE_GAP)
     for file in post.files {
         if preview_size(file, body) is .Some(size) { row.height += TIMELINE_GAP + size.h }
     }
     let x: f32 = 0.0
+    let chip_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
     for j in 0..std.num.min(20u64, post.reactions.len()) {
         let r = post.reactions[j]
         let chip = TimelineChip { at: j, label: "${r.count}" }
@@ -884,7 +940,7 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
             .Glyph(symbol) => chip.label = "$symbol  ${r.count}"
             .Unknown => chip.label = "${thread_cut(glyph(r.name), 18)}  ${r.count}"
         }
-        w += v.measure_text(chip.label, ui.Font.sized(12.0, ui.FACE_REGULAR))
+        w += v.measure_text(chip.label, chip_font)
         if row.chips.is_empty() || x + w > body { row.chips.push([]); x = 0.0 }
         let last = row.chips.len() - 1
         row.chips[last].push(move chip)
@@ -909,7 +965,13 @@ priv struct TimelineRows { rows: Vec<Option<TimelineRow>>, width: f32, active: b
 priv fn timeline_height(s: State, mut v: ui.View<Msg>, t: Timeline, posts: Vec<Post>, mut m: TimelineRows, i: u64) -> f32 {
     if m.rows[i] is .Some(row) { return row.height }
     let opened = !t.opened.is_empty() && t.opened.contains(timeline_key(posts[i], i))
-    let row = timeline_row(s, mut v, mut m.names, posts, i, m.width, opened, m.active)
+    let prev_cards: Option<bool> = if i > 0 && i - 1 < m.rows.len() {
+        match m.rows[i - 1] {
+            .Some(prev) => if prev.editing { .None } else { .Some(!prev.cards.is_empty()) }
+            .None => .None
+        }
+    } else { .None }
+    let row = timeline_row(s, mut v, mut m.names, posts, i, m.width, opened, m.active, prev_cards)
     let height = row.height
     m.rows[i] = .Some(move row)
     height
@@ -981,8 +1043,8 @@ priv fn timeline_span(s: State, mut v: ui.View<Msg>, t: Timeline, id: str, posts
     let latest = end == n && left >= TIMELINE_BOTTOM - 1.0
     let hi = end
     while hi < n && left > -window { left -= timeline_height(s, mut v, t, posts, mut m, hi); hi += 1 }
-    let heights: Vec<f32> = []
-    let heads: Vec<f32> = []
+    let heights: Vec<f32> = Vec.with_capacity(hi - lo)
+    let heads: Vec<f32> = Vec.with_capacity(hi - lo)
     for j in lo..hi { if m.rows[j] is .Some(row) { heights.push(row.height); heads.push(row.head) } }
     TimelineSpan { spot, hover, first, end, lo, top, latest, heights: move heights, heads: move heads }
 }
@@ -1118,6 +1180,7 @@ priv fn timeline_outline(mut v: ui.View<Msg>, p: Palette, row: TimelineRow, widt
 /// it acts on a message: those actions are for the active conversation.
 priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, top: f32, hover: bool, reader: Reader = .Active) {
     let small = type_style(mut v, 11.0, p.muted, false)
+    let size = message_size(s)
     let active = reader == .Active
     let person = active && profile_opens(s, post.user)
     let selected = active && (actions_highlight(s, post, i, false) ||
@@ -1141,7 +1204,7 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                             art_avatar(s, mut v, "avatar", if reader == .Foreign { "" } else { post.user }, post.author, TIMELINE_AVATAR, p.bg)
                         }
                     } else if hover {
-                        v.row("when", ui.Box { h: .Fixed(rich_height(message_size(s))), align: .Center }) { mut v =>
+                        v.row("when", ui.Box { h: .Fixed(rich_height(size)), align: .Center }) { mut v =>
                             v.text_box("time", post.time, .Hug, .Hug, small)
                         }
                     }
@@ -1165,7 +1228,7 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                             }
                         }
                     }
-                    rich_draw(s, mut v, "body", row.lines, message_size(s), p.text, p)
+                    rich_draw(s, mut v, "body", row.lines, size, p.text, p)
                     if row.long {
                         // Opening keeps the top of the message still, and closing keeps its end.
                         v.row("more", ui.Box { h: .Fixed(TIMELINE_MORE), align: .Center }) { mut v =>
