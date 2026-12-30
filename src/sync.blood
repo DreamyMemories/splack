@@ -577,26 +577,31 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
     posts || marked || named || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
 }
 
-/// A thread's read that is already running can be older than this pass. Note the replies that are new
-/// here, before they are merged, so that its answer doesn't take them away. A read that hasn't started
-/// will see them itself. Switching accounts drops these reads, so only the open account has any.
+/// A room or thread read already running can be older than this pass. Remember which messages
+/// sync adds, so the older response can't remove them. A later read can confirm deletions.
 priv fn sync_landed(mut s: State, pages: Vec<SyncPage>) {
     if s.host != "google" { return }
     for j in 0..s.work.len() {
         let r = s.work[j]
-        if r.verb != "replies" || !r.started || r.account != s.account || (r.slot != request_slot(s) && r.slot != active_slot(s)) { continue }
-        let .Some(i) = thread_find(s, r.id, r.thread) else { continue }
+        if !r.started || r.prefetch || r.account != s.account || (r.slot != request_slot(s) && r.slot != active_slot(s)) { continue }
+        let room = r.verb == "history"
+        let thread: Option<u64> = if r.verb == "replies" { thread_find(s, r.id, r.thread) } else { .None }
+        if thread.is_none() && !(room && s.history.contains(r.id)) { continue }
         let found: Vec<str> = []
         for page in pages {
-            if page.room != r.id || page.gone { continue }
+            if page.room != r.id || page.gone || page.messages.len() > 200 { continue }
             for post in page.messages {
-                if !post.reply || post.thread != r.thread || post.ts.is_empty() || r.landed.contains(post.ts) || thread_real(s.threads, i, post.ts) { continue }
+                if post.ts.is_empty() || r.landed.contains(post.ts) { continue }
+                if thread is .Some(i) {
+                    if !post.reply || post.thread != r.thread || thread_real(s.threads, i, post.ts) { continue }
+                } else if post.reply || (s.history.get_view(r.id) is .Some(old) && old.find_index(|p| p.ts == post.ts).is_some()) { continue }
                 found.push(post.ts.clone())
             }
         }
         for ts in found { s.work[j].landed.push(ts.clone()) }
         let n = s.work[j].landed.len()
-        if n > REPLIES_KEPT { s.work[j].landed = s.work[j].landed.slice(n - REPLIES_KEPT, n) }
+        let limit = if room { HISTORY_LIMIT } else { REPLIES_KEPT }
+        if n > limit { s.work[j].landed = s.work[j].landed.slice(n - limit, n) }
     }
 }
 
@@ -610,16 +615,26 @@ priv fn thread_real(threads: Threads, i: u64, ts: str) -> bool {
     t.replies.find_index(|post| post.ts == ts).is_some()
 }
 
-/// Add the replies that landed during a thread's read to its answer. Only those after everything in it:
-/// the answer knows better about anything older. The next read has none, so it can remove them.
+/// Keep only messages that actually joined the loaded history and are newer than the answer.
 priv fn sync_rejoin(s: State, r: Request, mut reply: Reply) {
-    if r.verb != "replies" || r.landed.is_empty() || s.host != "google" || reply.messages.is_empty() { return }
-    let .Some(i) = thread_find(s, r.id, r.thread) else { return }
+    if r.landed.is_empty() || s.host != "google" || (reply.messages.is_empty() && (r.verb != "history" || !reply.error.is_empty())) { return }
     let newest = ""
     for post in reply.messages {
         let stamp = sync_stamp(s.host, post)
         if sync_later(stamp, newest) { newest = move stamp }
     }
+    if r.verb == "history" {
+        let .Some(posts) = s.history.get_view(r.id) else { return }
+        for post in posts {
+            if !r.landed.contains(post.ts) || !sync_later(sync_stamp(s.host, post), newest) { continue }
+            reply.messages.push(post.clone())
+            if post.created > reply.active { reply.active = post.created.clone() }
+        }
+        let n = reply.messages.len()
+        if n > 40 { reply.messages = reply.messages.slice(n - 40, n); reply.hasMore = true }
+        return
+    }
+    let .Some(i) = thread_find(s, r.id, r.thread) else { return }
     for post in s.threads.items[i].replies {
         if r.landed.contains(post.ts) && thread_real(s.threads, i, post.ts) && sync_later(sync_stamp(s.host, post), newest) { reply.messages.push(post.clone()) }
     }

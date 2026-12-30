@@ -80,6 +80,18 @@ priv fn google_last(book: InboxBook, room: str) -> u64 {
     last
 }
 
+/// A complete page may confirm that an older unread message disappeared. It cannot say that
+/// about a message which arrived after the request.
+priv fn google_known(s: State) -> u64 {
+    if !s.live || s.host != "google" || s.rooms.is_empty() { return 0 }
+    let room = s.rooms[s.active]
+    let at = inbox_moment(room.active)
+    if s.inbox.books.get_view(active_slot(s)) is .Some(book) && book.account == s.account {
+        at = std.num.max(at, google_last(book, room.id))
+    }
+    at
+}
+
 /// Whether what is loaded of a conversation goes up to the newest message known in it. Selecting one
 /// that hasn't loaded, or only has an older page, shows nothing new, so it stays unread. Slack and the
 /// demo are read by opening them.
@@ -96,7 +108,8 @@ priv fn google_reached(s: State, book: InboxBook, i: u64) -> bool {
 
 /// The same with the account's own book.
 priv fn google_shown(s: State, i: u64) -> bool {
-    if s.inbox.books.get_view(active_slot(s)) is .Some(book) { google_reached(s, book, i) } else { google_reached(s, InboxBook {}, i) }
+    if s.host != "google" || !s.live { return true }
+    if s.inbox.books.get_view(active_slot(s)) is .Some(book) && book.account == s.account { google_reached(s, book, i) } else { google_reached(s, InboxBook {}, i) }
 }
 
 /// Whether opening the conversation reads it now. Otherwise `inbox_watch` does once it shows.
@@ -104,12 +117,11 @@ priv fn google_opens(s: State, book: InboxBook, i: u64) -> bool {
     s.host != "google" || !s.live || (inbox_thread_shown(s) && google_reached(s, book, i))
 }
 
-/// The open conversation's own page arrived, which covers all that is known of it so far.
-priv fn google_loaded(mut s: State, active: str) {
+/// The open conversation's own page arrived. `active` includes replies which are counted
+/// but do not appear as messages in the page.
+priv fn google_loaded(mut s: State, active: str, known: u64) {
     if s.host != "google" || s.inbox.visit.room != current(s) || s.inbox.visit.slot != active_slot(s) { return }
-    let last = std.num.max(inbox_moment(active), inbox_moment(s.rooms[s.active].active))
-    if s.inbox.books.get_view(active_slot(s)) is .Some(book) { last = std.num.max(last, google_last(book, s.inbox.visit.room)) }
-    s.inbox.visit.loaded = last
+    s.inbox.visit.loaded = std.num.max(inbox_moment(active), known)
     // An unread thread alone leaves nothing to read here.
     if s.rooms[s.active].unread != google_waiting(s, s.inbox.visit.room) { s.inbox.visit.due = true }
 }
@@ -294,7 +306,7 @@ priv fn google_unread(mut s: State, slot: str, account: str, reply: Reply) -> bo
     if !complete && reply.googleUnread.is_empty() { return false }
     let active = slot == active_slot(s)
     let book = inbox_take(mut s, slot, account)
-    // Only a reply that is on screen is read by being listed.
+    // A search can run ahead of history. Only messages already on screen count as read.
     let shown: Set<str> = Set.new()
     if active && !reply.googleUnread.is_empty() && google_visible_thread(s, book) is .Some(i) {
         let t = s.threads.items[i]
@@ -304,11 +316,15 @@ priv fn google_unread(mut s: State, slot: str, account: str, reply: Reply) -> bo
             let _ = shown.insert(search_key_in(t.room, post))
         }
     }
-    let watched = if active && inbox_watching(s) && !s.rooms.is_empty() && google_reached(s, book, s.active) { current(s) } else { "" }
+    let watching = active && inbox_watching(s) && !s.rooms.is_empty()
+    if watching && !reply.googleUnread.is_empty() && s.history.get_view(current(s)) is .Some(posts) {
+        let room = current(s)
+        for post in posts { if !post.reply { let _ = shown.insert(search_key_in(room, post)) } }
+    }
     // Conversations and threads in which something was read elsewhere. They make room for the rest.
     let cleared: Vec<(str, str)> = []
     let changed = complete && google_clear(mut book, reply.googleUnread, mut cleared)
-    let taken = google_take(mut book, inbox_rooms(s, slot), reply.googleUnread, shown, watched)
+    let taken = google_take(mut book, inbox_rooms(s, slot), reply.googleUnread, shown)
     let quiet = cleared.clone()
     for place in taken.dropped { quiet.push(place.clone()) }
     let moved = false
@@ -318,8 +334,9 @@ priv fn google_unread(mut s: State, slot: str, account: str, reply: Reply) -> bo
     if moved && active { s.viewport = ThreadWindow {} }
     changed = changed || moved || taken.changed
     let waiting = google_rooms(book)
-    // Behind settings or a thread, the open conversation is read once it shows again.
-    if active && watched.is_empty() && waiting.contains(current(s)) && s.inbox.visit.room == current(s) { s.inbox.visit.due = true }
+    // A cover or a missing page can keep even the current room unread.
+    if active && !s.rooms.is_empty() && s.inbox.visit.room == current(s) && (taken.loud.contains(s.inbox.visit.room) ||
+       (waiting.contains(s.inbox.visit.room) && (!watching || !google_reached(s, book, s.active)))) { s.inbox.visit.due = true }
     inbox_put(mut s, slot, move book, !changed)
     // Reading a busy conversation elsewhere can clear a whole page of replies at once.
     let checked: Set<str> = Set.new()
@@ -356,9 +373,8 @@ priv fn google_newer(at: u64, key: str, other: u64, name: str) -> bool {
     if at == other { std.text.cmp(key, name) is .Greater } else { at > other }
 }
 
-/// Add what is listed, up to the newest `GOOGLE_UNREAD` with the ones already there. `shown` are
-/// the replies on screen and `watched` is the conversation that is being read.
-priv fn google_take(mut book: InboxBook, rooms: Vec<Room>, list: Vec<GoogleUnread>, shown: Set<str>, watched: str) -> GoogleTaken {
+/// Add what is listed, up to the newest `GOOGLE_UNREAD` with the ones already there.
+priv fn google_take(mut book: InboxBook, rooms: Vec<Room>, list: Vec<GoogleUnread>, shown: Set<str>) -> GoogleTaken {
     let out = GoogleTaken {}
     if list.is_empty() { return move out }
     let places: Map<str, u64> = Map.new()
@@ -385,8 +401,11 @@ priv fn google_take(mut book: InboxBook, rooms: Vec<Room>, list: Vec<GoogleUnrea
         let mark = if root.is_empty() { room.id.clone() } else { inbox_thread_key(room.id, root) }
         let read = book.marks.get_cloned(mark) ?? 0
         if root.is_empty() { read = std.num.max(read, inbox_moment(room.seen)) }
-        if read >= at || (root.is_empty() && room.id == watched) { continue }
-        if !root.is_empty() && shown.contains(key) { google_note(mut book, room.id, root, key, at); out.changed = true; continue }
+        if read >= at { continue }
+        if shown.contains(key) {
+            if !root.is_empty() { google_note(mut book, room.id, root, key, at); out.changed = true }
+            continue
+        }
         // Other talk in a space is not for the inbox, but its conversation is unread.
         if root.is_empty() && !room.dm && !room.group && !post.mentioned { google_heard(mut out.loud, room.id, post); continue }
         book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root, at, unread: true, remote: room.id.clone() })
