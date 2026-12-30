@@ -138,6 +138,13 @@ priv fn thread_id(post: Post) -> str {
     else { "local/${post.author}/${post.time}/${post.text}" }
 }
 
+/// Whether `post` has this thread ID, without building the ID for live posts.
+priv fn thread_id_eq(post: Post, id: str) -> bool {
+    if !post.thread.is_empty() { return post.thread == id }
+    if !post.ts.is_empty() { return post.ts == id }
+    "local/${post.author}/${post.time}/${post.text}" == id
+}
+
 priv fn thread_find(s: State, room: str, id: str) -> Option<u64> {
     for i in 0..s.threads.items.len() {
         if s.threads.items[i].room == room && s.threads.items[i].id == id { return .Some(i) }
@@ -218,7 +225,20 @@ priv fn thread_rest(mut s: State) {
     s.threads.items[i].loaded = false
 }
 
-priv struct ThreadGroup { id: str, posts: Vec<u64> }
+priv struct ThreadGroup { id: str, first: u64, tail: u64, count: u64 }
+
+/// Add post `at` to its group. `next` links each post to the next post of the same group,
+/// so a group owns no list of its own.
+priv fn thread_group_add(mut groups: Vec<ThreadGroup>, mut places: Map<str, u64>, mut next: Vec<u64>, at: u64, id: str) {
+    if places.lookup(id) is .Some(i) {
+        next[groups[i].tail] = at
+        groups[i].tail = at
+        groups[i].count += 1
+    } else {
+        places.insert(id.clone(), groups.len())
+        groups.push(ThreadGroup { id: id.clone(), first: at, tail: at, count: 1 })
+    }
+}
 
 /// Pick up threads in the active room. Other rooms cannot have changed: each one is read
 /// here when its history arrives.
@@ -226,28 +246,35 @@ priv fn thread_absorb(mut s: State, refresh: bool = false) {
     let room = current(s)
     let groups: Vec<ThreadGroup> = []
     let places: Map<str, u64> = Map.new()
-    let found: Vec<Thread> = []
+    let known: Map<str, u64> = Map.new()
     if s.history.get_view(room) is .Some(posts) {
+        let next: Vec<u64> = Vec.with_capacity(posts.len())
+        let cap = std.num.min(posts.len(), 64u64)
+        groups = Vec.with_capacity(cap)
+        places = Map.with_capacity(cap)
+        known = Map.with_capacity(s.threads.items.len())
         for at in 0..posts.len() {
-            let id = thread_id(posts[at])
-            if places.lookup(id) is .Some(i) { groups[i].posts.push(at) }
+            next.push(u64.MAX)
+            let post = posts[at]
+            if !post.thread.is_empty() { thread_group_add(mut groups, mut places, mut next, at, post.thread) }
+            else if !post.ts.is_empty() { thread_group_add(mut groups, mut places, mut next, at, post.ts) }
             else {
-                places.insert(id.clone(), groups.len())
-                groups.push(ThreadGroup { id, posts: [at] })
+                let id = thread_id(post)
+                thread_group_add(mut groups, mut places, mut next, at, id)
             }
         }
-        for g in groups {
-            let first = posts[g.posts[0]]
-            // A page can contain several broadcast replies but no parent. None
-            // of them is the original or tells us the thread's reply count.
-            if first.broadcast { continue }
-            let last = g.posts.len() - 1
-            let total = std.num.max(first.replies, last)
-            if total == 0 {
-                // A remote edit or the last reply being removed can leave
-                // a remembered parent without any reply count.
-                if refresh && thread_find(s, room, g.id) is .Some(i) && s.threads.items[i].root.ts == first.ts {
-                    s.threads.items[i].root = first.clone()
+        for i in 0..s.threads.items.len() {
+            if s.threads.items[i].room == room { known.insert_str_view(s.threads.items[i].id, i) }
+        }
+        // A remote edit or the last reply being removed can leave a remembered parent
+        // without any reply count. Handle those before adding any new thread.
+        if refresh {
+            for gi in 0..groups.len() {
+                let g = groups[gi]
+                let first = posts[g.first]
+                if first.broadcast || g.count != 1 || first.replies != 0 { continue }
+                if known.lookup(g.id) is .Some(i) && s.threads.items[i].root.ts == first.ts {
+                    if s.threads.items[i].root != first { s.threads.items[i].root = first.clone() }
                     if s.threads.items[i].count > 0 {
                         s.threads.items[i].count = 0
                         s.threads.items[i].replies = []
@@ -255,44 +282,77 @@ priv fn thread_absorb(mut s: State, refresh: bool = false) {
                         s.threads.items[i].ping = false
                     }
                 }
+            }
+        }
+        for gi in 0..groups.len() {
+            let g = groups[gi]
+            let first = posts[g.first]
+            // A page can contain several broadcast replies but no parent. None
+            // of them is the original or tells us the thread's reply count.
+            if first.broadcast { continue }
+            let last = g.count - 1
+            let total = std.num.max(first.replies, last)
+            if total == 0 { continue }
+            let found = known.lookup(g.id)
+            if found is .Some(i) {
+                let previous = s.threads.items[i].count
+                if total > previous || (s.live && first.ts == s.threads.items[i].root.ts && total < previous) {
+                    s.threads.items[i].count = total
+                    if s.live { s.threads.items[i].loaded = false; s.threads.items[i].asked = false }
+                    // Slack leaves ordinary replies out of history.
+                    let mine = last > 0 && posts[g.tail].mine
+                    if total > previous && s.threads.selected != .Some(i) && !mine {
+                        s.threads.items[i].fresh = true
+                        if last > 0 && posts[g.tail].mentioned { s.threads.items[i].ping = true }
+                    }
+                }
+                if !s.threads.items[i].loaded && last > s.threads.items[i].replies.len() {
+                    let replies: Vec<Post> = Vec.with_capacity(last)
+                    let at = next[g.first]
+                    while at != u64.MAX {
+                        replies.push(posts[at].clone())
+                        at = next[at]
+                    }
+                    s.threads.items[i].replies = move replies
+                }
+                // The history can start inside a thread, so only the same post replaces the parent.
+                if first.ts == s.threads.items[i].root.ts && s.threads.items[i].root != first {
+                    s.threads.items[i].root = first.clone()
+                }
+                let named = first.mentioned && !first.mine
+                let joined = first.participating
+                let at = next[g.first]
+                while at != u64.MAX {
+                    if named && joined { break }
+                    let r = posts[at]
+                    if r.mine { joined = true } else if r.mentioned { named = true }
+                    at = next[at]
+                }
+                if named { s.threads.items[i].named = true }
+                if joined { s.threads.items[i].joined = true }
                 continue
             }
             let t = Thread { id: g.id.clone(), room: room.clone(), root: first.clone(), count: total, loaded: !s.live }
-            for j in 1..g.posts.len() { t.replies.push(posts[g.posts[j]].clone()) }
+            let at = next[g.first]
+            while at != u64.MAX {
+                t.replies.push(posts[at].clone())
+                at = next[at]
+            }
             thread_note(mut t)
-            found.push(move t)
+            if thread_listed(s, t) {
+                t.ping = t.named
+                let full = s.threads.items.len() >= THREADS_KEPT
+                let added = thread_add(mut s, move t)
+                if full {
+                    let stale = ""
+                    for key in known.keys_view() {
+                        if known.lookup(key) == .Some(added) { stale = key.clone(); break }
+                    }
+                    if !stale.is_empty() { let _ = known.remove(stale) }
+                }
+            }
         }
     }
-    for t in move found {
-        if thread_find(s, room, t.id) is .Some(i) { thread_merge(mut s, i, move t) }
-        else if thread_listed(s, t) {
-            t.ping = t.named
-            let _ = thread_add(mut s, move t)
-        }
-    }
-}
-
-/// Update a known thread from what the room history shows of it.
-priv fn thread_merge(mut s: State, i: u64, move t: Thread) {
-    let last = t.replies.len()
-    let previous = s.threads.items[i].count
-    if t.count > previous || (s.live && t.root.ts == s.threads.items[i].root.ts && t.count < previous) {
-        s.threads.items[i].count = t.count
-        if s.live { s.threads.items[i].loaded = false; s.threads.items[i].asked = false }
-        // Slack leaves ordinary replies out of history.
-        let mine = last > 0 && t.replies[last - 1].mine
-        if t.count > previous && s.threads.selected != .Some(i) && !mine {
-            s.threads.items[i].fresh = true
-            if last > 0 && t.replies[last - 1].mentioned { s.threads.items[i].ping = true }
-        }
-    }
-    if !s.threads.items[i].loaded && last > s.threads.items[i].replies.len() { s.threads.items[i].replies = move t.replies }
-    // The history can start inside a thread, so only the same post replaces the parent.
-    if t.root.ts == s.threads.items[i].root.ts {
-        s.threads.items[i].root = move t.root
-    }
-    if t.named { s.threads.items[i].named = true }
-    if t.joined { s.threads.items[i].joined = true }
 }
 
 /// Copy a thread's reactions and reply count back to the timeline.
@@ -300,17 +360,18 @@ priv fn thread_store(mut s: State, i: u64) {
     s.storage.history.changed = true
     pane_reflow(mut s.panes)
     let room = s.threads.items[i].room.clone()
-    let id = s.threads.items[i].id.clone()
     s.threads.items[i].root.replies = s.threads.items[i].count
+    let id = s.threads.items[i].id
     let .Some(posts) = s.history.shift_remove(room) else { return }
     let parent = false
     for at in 0..posts.len() {
-        if thread_id(posts[at]) != id { continue }
+        if !thread_id_eq(posts[at], id) { continue }
         if !parent && posts[at].ts == s.threads.items[i].root.ts {
             posts[at] = s.threads.items[i].root.clone()
             parent = true
             continue
         }
+        if posts[at].ts.is_empty() { continue }
         // Use the canonical reply to replace a temporary Slack receipt. The room
         // keeps its link even if the thread page omits the broadcast subtype.
         for r in s.threads.items[i].replies {
@@ -539,7 +600,7 @@ priv fn thread_enter_room(mut s: State, i: u64) -> bool {
     let index: Option<u64> = .None
     if s.history.get_view(room) is .Some(posts) {
         for j in 0..posts.len() {
-            if thread_id(posts[j]) == s.threads.items[i].id {
+            if thread_id_eq(posts[j], s.threads.items[i].id) {
                 index = .Some(j)
                 break
             }
@@ -653,21 +714,31 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
     match move action {
         .Open(at) => {
             let room = current(s)
-            let picked: Option<Post> = .None
-            if s.history.get_view(room) is .Some(posts) { if at < posts.len() { picked = .Some(posts[at].clone()) } }
-            let .Some(post) = picked else { return }
-            let id = thread_id(post)
+            let id = ""
+            let broadcast = false
+            let target: Option<Post> = .None
+            if s.history.get_view(room) is .Some(posts) {
+                if at >= posts.len() { return }
+                let post = posts[at]
+                id = thread_id(post)
+                broadcast = post.broadcast
+                if broadcast { target = .Some(post.clone()) }
+            } else { return }
             thread_demo(mut s)
             thread_absorb(mut s)
-            let target: Option<Post> = if post.broadcast { .Some(post.clone()) } else { .None }
             if thread_find(s, room, id) is .Some(i) { thread_select(mut s, i) }
             else {
-                if post.broadcast {
-                    post = Post { author: "", time: "", text: "Loading original message…", ts: id.clone(), thread: id.clone() }
+                let post: Option<Post> = .None
+                if broadcast {
                     if s.history.get_view(room) is .Some(page) && page.find_index(|p| p.ts == id) is .Some(root) {
-                        post = page[root].clone()
+                        post = .Some(page[root].clone())
+                    } else {
+                        post = .Some(Post { author: "", time: "", text: "Loading original message…", ts: id.clone(), thread: id.clone() })
                     }
+                } else if s.history.get_view(room) is .Some(page) && at < page.len() {
+                    post = .Some(page[at].clone())
                 }
+                let .Some(post) = post else { return }
                 let t = Thread { id, room, count: post.replies, root: move post, loaded: !s.live }
                 thread_note(mut t)
                 let i = thread_add(mut s, move t)
@@ -777,17 +848,17 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         } else { true }
         if same { return }
     }
-    let replies: Vec<Post> = []
-    for j in 0..reply.messages.len() {
-        // Both helpers return the parent first when they include it.
-        if parent && j == 0 { s.threads.items[i].root = reply.messages[0].clone() }
-        else { replies.push(reply.messages[j].clone()) }
-    }
-    // Never lower the count: a shortened page would look like new activity on the next refresh.
-    s.threads.items[i].count = std.num.max(s.threads.items[i].count, replies.len())
+    // Both helpers return the parent first when they include it.
+    let start = if parent { 1u64 } else { 0u64 }
+    if parent && !reply.messages.is_empty() { s.threads.items[i].root = reply.messages[0].clone() }
+    let count = reply.messages.len() - start
     let keep = if s.threads.selected == .Some(i) || pane_shows(s, room, id) { REPLIES_KEPT } else { REPLIES_RESTING }
-    let n = replies.len()
-    s.threads.items[i].replies = if n > keep { replies.slice(n - keep, n) } else { move replies }
+    let first_kept = if count > keep { start + count - keep } else { start }
+    let replies: Vec<Post> = Vec.with_capacity(count)
+    for j in first_kept..reply.messages.len() { replies.push(reply.messages[j].clone()) }
+    // Never lower the count: a shortened page would look like new activity on the next refresh.
+    s.threads.items[i].count = std.num.max(s.threads.items[i].count, count)
+    s.threads.items[i].replies = move replies
     s.threads.items[i].loaded = true
     if aimed && std.mem.replace(mut s.threads.reveal, .None) is .Some(goal) {
         goal.wait = false
@@ -820,7 +891,7 @@ priv fn thread_rank(s: State, mut rows: Vec<u64>, i: u64, most: u64) {
 
 /// The rows of the list: unread mentions first, then unread replies, then latest.
 priv fn thread_rows(s: State) -> Vec<u64> {
-    let rows: Vec<u64> = []
+    let rows: Vec<u64> = Vec.with_capacity(s.threads.items.len())
     for i in 0..s.threads.items.len() {
         let t = s.threads.items[i]
         let shown = thread_listed(s, t) && match s.threads.filter {
@@ -831,9 +902,11 @@ priv fn thread_rows(s: State) -> Vec<u64> {
         }
         if shown { rows.push(i) }
     }
-    rows.sort_by { a, b =>
-        let order = thread_order(s.threads.items[a], s.threads.items[b])
-        if order is .Equal { a.cmp(b) } else { order }
+    if rows.len() > 1 {
+        rows.sort_by { a, b =>
+            let order = thread_order(s.threads.items[a], s.threads.items[b])
+            if order is .Equal { a.cmp(b) } else { order }
+        }
     }
     move rows
 }
@@ -910,8 +983,10 @@ priv fn thread_fit(mut v: ui.View<Msg>, text: str, size: f32, bold: bool, width:
 }
 
 priv fn thread_people(t: Thread) -> (Vec<str>, Vec<str>) {
-    let names: Vec<str> = [t.root.author.clone()]
-    let ids: Vec<str> = [t.root.user.clone()]
+    let names: Vec<str> = Vec.with_capacity(4)
+    let ids: Vec<str> = Vec.with_capacity(4)
+    names.push(t.root.author.clone())
+    ids.push(t.root.user.clone())
     for r in t.replies {
         if names.len() == 4 { break }
         if !(if r.user.is_empty() { names.contains(r.author) } else { ids.contains(r.user) }) {
@@ -924,13 +999,30 @@ priv fn thread_people(t: Thread) -> (Vec<str>, Vec<str>) {
 
 /// Overlapping avatars of the people in a thread.
 priv fn thread_faces(s: State, mut v: ui.View<Msg>, t: Thread) {
-    let (names, ids) = thread_people(t)
+    // Post indexes: 0 is the root, j + 1 is reply j.
+    let picked: [u64; 4] = [0, 0, 0, 0]
+    let count: u64 = 1
+    for j in 0..t.replies.len() {
+        if count == 4 { break }
+        let post = t.replies[j]
+        let author = post.author
+        let user = post.user
+        let seen = for k in 0..count {
+            let other = if picked[k] == 0 { t.root } else { t.replies[picked[k] - 1] }
+            if if user.is_empty() { other.author == author } else { other.user == user } { break true }
+        } else { false }
+        if !seen {
+            picked[count] = j + 1
+            count += 1
+        }
+    }
     let width: f32 = 18.0
-    for _ in 1..names.len() { width += 13.0 }
+    for _ in 1..count { width += 13.0 }
     v.stack("faces", ui.Box { w: .Fixed(width), h: .Fixed(18.0) }) { mut v =>
         let x: f32 = 0.0
-        for i in 0..names.len() {
-            v.row_ix(i, ui.Box { pad: ui.Insets { left: x } }) { mut v => art_avatar(s, mut v, "face", ids[i], names[i], 18.0, palette(s.theme).bg) }
+        for i in 0..count {
+            let person = if picked[i] == 0 { t.root } else { t.replies[picked[i] - 1] }
+            v.row_ix(i, ui.Box { pad: ui.Insets { left: x } }) { mut v => art_avatar(s, mut v, "face", person.user, person.author, 18.0, palette(s.theme).bg) }
             x += 13.0
         }
     }
@@ -967,7 +1059,7 @@ priv fn thread_pick_emoji(mut s: State, at: ThreadPicker) {
     let target = ""
     if at is .Post(j) {
         if j > s.threads.items[i].replies.len() { return }
-        let post = if j == 0 { s.threads.items[i].root.clone() } else { s.threads.items[i].replies[j - 1].clone() }
+        let post = if j == 0 { s.threads.items[i].root } else { s.threads.items[i].replies[j - 1] }
         target = if s.live { post.ts.clone() } else { thread_id(post) }
         if target.is_empty() { return }
     }
@@ -986,10 +1078,16 @@ priv fn thread_picked(mut s: State, key: str, target: str, value: str) {
     if target.is_empty() { compose_insert(mut s, true, value); return }
     let at: Option<u64> = .None
     let t = s.threads.items[i]
-    if target == (if s.live { t.root.ts.clone() } else { thread_id(t.root) }) { at = .Some(0) }
-    for j in 0..t.replies.len() {
-        let post = t.replies[j]
-        if target == (if s.live { post.ts.clone() } else { thread_id(post) }) { at = .Some(j + 1); break }
+    if s.live {
+        if target == t.root.ts { at = .Some(0) }
+        for j in 0..t.replies.len() {
+            if target == t.replies[j].ts { at = .Some(j + 1); break }
+        }
+    } else {
+        if thread_id_eq(t.root, target) { at = .Some(0) }
+        for j in 0..t.replies.len() {
+            if thread_id_eq(t.replies[j], target) { at = .Some(j + 1); break }
+        }
     }
     if at is .Some(j) { thread_react(mut s, j, value) }
     else { s.error = "That reply is no longer available." }
@@ -1096,11 +1194,12 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
         let dragging = thread_resizing(s)
         for i in rows {
             let t = s.threads.items[i]
+            let heading = thread_title(t)
             let gap = thread_gap(s.viewport, list, width, i, dragging)
             if gap > 0.0 {
                 v.col_ix(i, ui.Box { h: .Fixed(gap) }) { mut v =>
                     v.on_click(.Thread(.Jump(i)))
-                    v.describe_label(thread_title(t))
+                    v.describe_label(heading)
                 }
                 v.row("line$i", ui.Box { pad: ui.Insets.xy(10.0, 0.0) }) { mut v => thread_rule(mut v, "rule", p) }
                 continue
@@ -1110,18 +1209,18 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
                 bg: if highlighted == .Some(i) { .Some(ink(p.selected)) } else { .None }
             })
             let last = thread_last(t)
-            let names = last.author.split(" ")
+            let author_end = last.author.find(" ") ?? last.author.len()
             v.col_ix(i, ui.Box { style: row, gap: 7.0 }) { mut v =>
                 v.on_click(.Thread(.Jump(i)))
-                v.describe_label(thread_title(t))
+                v.describe_label(heading)
                 v.row("origin", ui.Box { gap: 7.0, align: .Center }) { mut v =>
                     thread_badge(mut v, t, p)
                     if nav_find(s, t.room) is .Some(r) { v.text("room", thread_fit(mut v, s.rooms[r].name, 12.0, false, width - 130.0), small) }
                     v.space()
                     v.text("time", last.time, small)
                 }
-                v.text("title", thread_title(t), title)
-                rich_text(s, mut v, mut cache, "snippet", "${thread_cut(names[0], 20)}: ${thread_cut(last.text, 200)}", 13.0, p.muted, p, width - 36.0, 2)
+                v.text("title", heading, title)
+                rich_text(s, mut v, mut cache, "snippet", "${thread_cut(last.author[0..author_end].clone(), 20)}: ${thread_cut(last.text, 200)}", 13.0, p.muted, p, width - 36.0, 2)
                 v.row("status", ui.Box { gap: 7.0, align: .Center }) { mut v =>
                     thread_faces(s, mut v, t)
                     v.text("count", thread_replies(t.count), small)
@@ -1300,6 +1399,7 @@ priv fn thread_nested(s: State, mut v: ui.View<Msg>, p: Palette) {
         v.col("rows", ui.Box { gap: 2.0, pad: ui.Insets { top: 1.0 } }) { mut v =>
             for i in rows {
                 let t = s.threads.items[i]
+                let heading = thread_title(t)
                 let on = s.threads.selected == .Some(i)
                 let unread = t.ping || t.fresh
                 let row = v.style(ui.Style {
@@ -1308,9 +1408,9 @@ priv fn thread_nested(s: State, mut v: ui.View<Msg>, p: Palette) {
                 })
                 v.row_ix(i, ui.Box { style: row, h: .Fixed(28.0), gap: 7.0, align: .Center }) { mut v =>
                     v.on_click(.Thread(.Jump(i)))
-                    v.describe_label(thread_title(t))
+                    v.describe_label(heading)
                     v.icon("icon", if thread_has_draft(s, t) { "pencil" } else { "text.bubble" }, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
-                    let title = thread_fit(mut v, thread_title(t), 12.0, unread, room - (if t.ping { 33.0 } else if t.fresh { 14.0 } else { 0.0 }))
+                    let title = thread_fit(mut v, heading, 12.0, unread, room - (if t.ping { 33.0 } else if t.fresh { 14.0 } else { 0.0 }))
                     v.text_box("title", title, .Hug, .Hug, type_style(mut v, 12.0, if on || unread { p.text } else { p.muted }, unread))
                     v.space()
                     thread_badge(mut v, t, p)
