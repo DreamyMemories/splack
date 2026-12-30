@@ -6,7 +6,7 @@ Click a picture or its filename in a conversation or thread. Splack opens a larg
 
 Click the image to zoom in, then drag or scroll to move around. Click again to fit it to the window. The zoom buttons and your zoom shortcuts (by default **⌘+**, **⌘−** and **⌘0**) affect only the picture while it’s open. Press **Esc**, click outside the picture or use **×** to return to your draft.
 
-Previews stay in memory. They show the first frame of an image, up to 2,560 pixels on the longest side and 3.24 megapixels overall. If the original exceeds 16 MiB, Splack can still show a smaller copy from Slack when available.
+Previews stay in memory. They show the first frame of an image, up to 2,560 pixels on the longest side and 3.24 megapixels overall. Transparent areas appear over gray so that both black and white artwork stay visible. The downloaded original keeps its transparency. If the original exceeds 16 MiB, Splack can still show a smaller copy from Slack when available.
 
 In Google Chat, Splack loads pictures from visible messages in the active account. Google gives no dimensions, so each picture fits inside a fixed space and the messages below it stay put. Some large images and less common formats need a click to open. Google Drive files open separately.
 

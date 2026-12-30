@@ -16,7 +16,7 @@ Splack connects up to eight accounts: any mix of Slack workspaces and Google Cha
 | Files | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread. Click an image or its name to preview it, then use the download icon to save the original. | Same attachment tools and viewer. Chat uploads can appear inline, including simple SVGs. Open Drive links separately. |
 | People | Avatars, profiles and active or away indicators when available | Names where available. Click a person for their name and your existing direct message. The Chat API does not expose other people’s availability. |
 | Link previews | GitHub pull requests and issues, and Linear issues, [when you ask for them](LINKS.md) | Same |
-| Unread activity | Local unread markers for conversations, mentions, DMs and threads. Slack’s API can’t give Splack complete unread counts for the workspace. | With permission, Splack also checks [what Google marks unread](GOOGLE.md#limits). Unread replies appear in Inbox and My threads. Opening the conversation leaves those replies unread until you open their thread. |
+| Unread activity | Local unread markers for conversations, mentions, DMs and threads. Slack’s API can’t give Splack complete unread counts for the workspace. | Splack also checks [what Google marks unread](GOOGLE.md#limits). Unread replies appear in Inbox and My threads. They stay unread until they load in the open thread or you mark them read. |
 | Notifications | Opt-in [macOS notifications](NOTIFICATIONS.md) with sound choices and inline replies | Same |
 | Calls | Open a Huddle in Slack or a browser | No calling controls |
 
