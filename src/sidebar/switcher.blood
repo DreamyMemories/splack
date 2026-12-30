@@ -26,6 +26,8 @@ priv struct SwitchResults {
     completions: Vec<Completion> = []
     /// Whether Tab may take the first completion. Before anything is typed, Tab changes section.
     offered: bool = false
+    /// One-to-one chats from another account are listed, so the ones here name their account too.
+    mixed: bool = false
 }
 
 @derive(Copy, Eq)
@@ -221,7 +223,59 @@ priv fn switch_source(s: State, source: u64, words: Vec<str>, mut results: Vec<S
     }
 }
 
-/// Conversations in the other accounts, after the ones here.
+/// Names separated by commas can be in any order, as in a group chat's own name.
+priv fn switch_find(query: str, names: Vec<str>) -> Vec<u64> {
+    let plain = query.replace(",", " ").trim()
+    query_rank(if plain.is_empty() { query } else { plain }, names)
+}
+
+/// Lower comes first. A group chat needs its full name to come before people and channels that
+/// match, but a loose match never comes before a group chat that has every word.
+priv fn switch_tier(name: str, group: bool, query: str, words: Vec<str>) -> u64 {
+    if query_same(name, query) { return if group { 1 } else { 0 } }
+    if !group && search_at(name, query) == .Some(0u64) { return 2 }
+    let missing = for word in words { if search_at(name, word).is_none() { break true } } else { false }
+    (if missing { 5u64 } else { 3u64 }) + (if group { 1u64 } else { 0u64 })
+}
+
+/// The conversations found in every account, in one order. Equal matches keep the matcher's order,
+/// with this account first. When `crowded`, each side keeps three, or up to six for people.
+priv fn switch_people_first(s: State, out: SwitchResults, away: Vec<u64>, query: str, crowded: bool) -> Vec<SwitchItem> {
+    let words = switch_words(query.replace(",", " "))
+    let ranked: Vec<(u64, bool, SwitchItem)> = Vec.with_capacity(out.rooms.len() + away.len())
+    for i in out.rooms {
+        let kind = room_group(s.rooms[i])
+        ranked.push((switch_tier(s.rooms[i].name, kind == 1, query, words), kind == 2, .Room(i)))
+    }
+    for i in away {
+        let kind = out.known.places[i].group
+        ranked.push((switch_tier(out.known.names[i], kind == 1, query, words), kind == 2, .Away(i)))
+    }
+    ranked.sort_by_key(|hit| hit.0)
+    let items: Vec<SwitchItem> = []
+    let here: u64 = 0
+    let there: u64 = 0
+    for (tier, person, item) in ranked {
+        let kept = if item is .Room(_) { here } else { there }
+        if crowded && kept >= (if person && tier < 5 && !words.is_empty() { 6u64 } else { 3u64 }) { continue }
+        if item is .Room(_) { here += 1 } else { there += 1 }
+        items.push(item)
+    }
+    move items
+}
+
+priv fn switch_place_name(s: State, out: SwitchResults, item: SwitchItem) -> str {
+    match item { .Room(i) => s.rooms[i].name.clone(), .Away(i) => out.known.names[i].clone(), _ => "" }
+}
+
+priv fn switch_push_places(mut out: SwitchResults, items: Vec<SwitchItem>, searched: bool) {
+    for item in items {
+        if searched && item is .Away(i) && out.known.places[i].group == 2 { out.mixed = true }
+        switch_push(mut out, item)
+    }
+}
+
+/// Matching conversations in the other accounts.
 priv fn switch_away(mut out: SwitchResults, scope: SwitchScope, query: str) -> Vec<u64> {
     let found: Vec<u64> = []
     if out.known.away >= out.known.names.len() { return move found }
@@ -233,7 +287,7 @@ priv fn switch_away(mut out: SwitchResults, scope: SwitchScope, query: str) -> V
         ids.push(i)
         names.push(out.known.names[i].clone())
     }
-    for i in query_rank(query, names) { found.push(ids[i]) }
+    for i in switch_find(query, names) { found.push(ids[i]) }
     move found
 }
 
@@ -280,15 +334,7 @@ priv fn switch_rooms(s: State, mut out: SwitchResults, scope: SwitchScope, query
         }
     }
     if query.is_empty() { return }
-    let matcher = fuzzy.Matcher.new(.Insensitive)
-    for hit in matcher.rank_lines(query, out.names, 0, .Fuzzy) { out.rooms.push(out.ids[hit.index]) }
-    if out.rooms.len() < 6 && query.len() >= 4 && query.len() <= 200 {
-        let words = switch_words(query)
-        let ranked = out.rooms.clone()
-        for i in out.ids {
-            if !ranked.contains(i) && switch_typo(s.rooms[i].name, words) { out.rooms.push(i) }
-        }
-    }
+    for i in switch_find(query, out.names) { out.rooms.push(out.ids[i]) }
 }
 
 /// Prefer recently viewed rooms when opening the palette. Hidden rooms are still
@@ -339,6 +385,7 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     out.completions.clear()
     out.problem = ""
     out.offered = false
+    out.mixed = false
     out.height = 0.0
     let typed = s.filter.trim()
     let commands = (out.tab == .All || out.tab == .Actions) && typed.starts_with(">")
@@ -347,11 +394,10 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     if out.new_tab {
         if out.tab == .Threads { tab_threads(s, mut out, query); return move out }
         if !s.locked && !s.expired { switch_rooms(s, mut out, scope, query) }
-        for i in 0..out.rooms.len() { let room = out.rooms[i]; switch_push(mut out, .Room(room)) }
-        if !s.accounts.is_empty() {
-            if !out.known.ready { out.known = query_names(s, true) }
-            for i in switch_away(mut out, scope, query) { switch_push(mut out, .Away(i)) }
-        }
+        if !s.accounts.is_empty() && !out.known.ready { out.known = query_names(s, true) }
+        let away = switch_away(mut out, scope, query)
+        let places = switch_people_first(s, out, away, query, false)
+        switch_push_places(mut out, places, !typed.is_empty())
         return move out
     }
     let plain = commands || out.tab == .Actions || (scope != .All && out.tab != .Messages)
@@ -393,19 +439,19 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
         }
         if all || commands || out.tab == .Actions { actions = switch_matches(out.commands, query, commands || out.tab == .Actions) }
     }
-    // A full conversation name always wins. Explicit commands outrank loose fuzzy hits.
-    let first = !actions.is_empty() && !query.is_empty() && !out.rooms.is_empty() &&
-        search_at(s.rooms[out.rooms[0]].name, query).is_none() && search_at(out.commands[actions[0]].entry.name, query).is_some()
     let crowded = !actions.is_empty() || !out.messages.is_empty()
-    let rooms = if crowded { std.num.min(3u64, out.rooms.len()) } else { out.rooms.len() }
-    let others = if crowded { std.num.min(3u64, away.len()) } else { away.len() }
+    // Before anything is typed, recent conversations keep their own order.
+    let places = if all && typed.is_empty() { [SwitchItem.Room(i) for i in out.rooms] }
+        else { switch_people_first(s, out, away, if operators { std.text.join(q.words, " ") } else { query.clone() }, crowded) }
+    // A full conversation name always wins. Explicit commands outrank loose fuzzy hits.
+    let first = !actions.is_empty() && !query.is_empty() && !places.is_empty() &&
+        search_at(switch_place_name(s, out, places[0]), query).is_none() && search_at(out.commands[actions[0]].entry.name, query).is_some()
     let count = if !out.messages.is_empty() { std.num.min(3u64, actions.len()) } else { actions.len() }
     for i in 0..out.completions.len() { switch_push(mut out, .Complete(i)) }
     let saved: Vec<u64> = if (all || (out.tab == .Messages && !typed.is_empty())) && !commands { saved_matches(s, typed, if typed.is_empty() { 5 } else { 2 }) } else { [] }
     if !typed.is_empty() { for i in saved { switch_push(mut out, .Saved(i)) } }
     if first { for i in 0..count { switch_push(mut out, .Command(actions[i])) } }
-    for i in 0..rooms { let room = out.rooms[i]; switch_push(mut out, .Room(room)) }
-    for i in 0..others { switch_push(mut out, .Away(away[i])) }
+    switch_push_places(mut out, places, !typed.is_empty())
     if typed.is_empty() { for i in saved { switch_push(mut out, .Saved(i)) } }
     if !first { for i in 0..count { switch_push(mut out, .Command(actions[i])) } }
     for i in 0..out.messages.len() { switch_push(mut out, .Message(i)) }
