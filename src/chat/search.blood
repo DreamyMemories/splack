@@ -60,37 +60,58 @@ priv fn search_running(s: State) -> bool {
     !s.search.submitted.is_empty() && s.search.submitted == s.search.query.trim()
 }
 
+priv fn search_room_view(s: State, id: str) -> Option<view Room> from { s } {
+    for r in s.rooms { if r.id == id { return .Some(r) } }
+    .None
+}
+
 priv fn search_room(s: State, id: str) -> Option<Room> {
     for r in s.rooms { if r.id == id { return .Some(r.clone()) } }
     .None
 }
 
+priv fn search_room_any(s: State, id: str) -> Option<view Room> from { s } {
+    if search_room_view(s, id) is .Some(r) { return .Some(r) }
+    for r in s.search.rooms { if r.id == id { return .Some(r) } }
+    .None
+}
+
 priv fn search_place(s: State, id: str) -> str {
-    let known = search_room(s, id)
-    if known.is_none() { for r in s.search.rooms { if r.id == id { known = .Some(r.clone()) } } }
-    let .Some(room) = known else { return "Unknown conversation" }
+    let .Some(room) = search_room_any(s, id) else { return "Unknown conversation" }
     if room.dm || room.group || s.host == "google" { room.name.clone() } else { "#${room.name}" }
 }
 
 /// Where a result was said. A direct message is named after the other person, often its author.
 priv fn search_where(s: State, post: Post) -> str {
-    let name = search_place(s, post.room)
-    let known = search_room(s, post.room)
-    if known is .Some(room) && room.dm && !room.group {
+    let .Some(room) = search_room_any(s, post.room) else { return "Unknown conversation" }
+    let name = if room.dm || room.group || s.host == "google" { room.name.clone() } else { "#${room.name}" }
+    if room.dm && !room.group {
         return if post.author == room.name { "Direct message" } else { "To $name" }
     }
     move name
 }
 
-/// Words to look for. Slack modifiers such as `in:general` never appear in the text.
-priv fn search_words(query: str, modifiers: bool) -> Vec<str> {
+priv fn search_split_words(query: str, modifiers: bool) -> Vec<str> {
     let words: Vec<str> = []
-    for word in query.replace("\n", " ").replace("\t", " ").split(" ") {
-        let plain = if modifiers { word.replace("\"", "") } else { word.clone() }
-        if plain.is_empty() || (modifiers && (plain.contains(":") || plain.starts_with("-"))) { continue }
-        words.push(move plain)
+    for word in query.split_views(" ") {
+        let w: view str = word
+        if w.is_empty() { continue }
+        if modifiers {
+            if w.contains(":") || w.starts_with("-") { continue }
+            let plain: str = w.to_owned()
+            if plain.contains("\"") { words.push(plain.replace("\"", "")) } else { words.push(move plain) }
+        } else { words.push(w.to_owned()) }
     }
     move words
+}
+
+/// Words to look for. Slack modifiers such as `in:general` never appear in the text.
+priv fn search_words(query: str, modifiers: bool) -> Vec<str> {
+    if query.contains("\n") || query.contains("\t") {
+        let flat = query.replace("\n", " ").replace("\t", " ")
+        return search_split_words(flat, modifiers)
+    }
+    search_split_words(query, modifiers)
 }
 
 priv fn search_at(text: str, word: str) -> Option<u64> {
@@ -116,36 +137,46 @@ priv fn search_matches(post: Post, words: Vec<str>, mut miss: u64) -> bool {
 
 /// One line around the first match, short enough to measure on every frame.
 priv fn search_hit(move post: Post, reply: bool, words: Vec<str>) -> SearchHit {
-    let text = post.text.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
-    let shown = false
-    for word in words { if search_at(text, word).is_some() { shown = true } }
+    let changed = post.text.contains("\r") || post.text.contains("\n") || post.text.contains("\t")
+    let clean: str = if changed { post.text.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim() } else { "" }
+    let text: view str = if changed { clean } else { post.text.trim_view() }
+    let shown = for word in words {
+        if search_at(text, word).is_some() { break true }
+    } else { false }
+    let with_file = ""
+    let file_name: view str = ""
     if !shown {
         // Name the file that matched, or any file when there is no text at all.
         for file in post.files {
-            let named = text.is_empty()
-            for word in words { if search_at(file.name, word).is_some() { named = true } }
-            if named { text = if text.is_empty() { file.name.clone() } else { "$text · ${file.name}" }; break }
+            let named = text.is_empty() || (for word in words {
+                if search_at(file.name, word).is_some() { break true }
+            } else { false })
+            if named {
+                if text.is_empty() { file_name = file.name } else { with_file = "$text · ${file.name}" }
+                break
+            }
         }
     }
+    let source: view str = if !with_file.is_empty() { with_file } else if !file_name.is_empty() { file_name } else { text }
     let first: Option<(u64, u64)> = .None
     for word in words {
-        let .Some(at) = search_at(text, word) else { continue }
+        let .Some(at) = search_at(source, word) else { continue }
         let earlier = if first is .Some((old, _)) { at < old } else { true }
         // Folding can change the length of a letter, so the end may need to move back.
-        if earlier { first = .Some((at, text.floor_char_boundary(std.num.min(text.len(), at + word.len())))) }
+        if earlier { first = .Some((at, source.floor_char_boundary(std.num.min(source.len(), at + word.len())))) }
     }
     let (at, end) = first ?? (0u64, 0u64)
     let start: u64 = 0
     if at > 48 {
-        start = text.floor_char_boundary(at - 32)
-        let gap = text.find_from(" ", start) ?? at
+        start = source.floor_char_boundary(at - 32)
+        let gap = source.find_from(" ", start) ?? at
         if gap < at { start = gap + 1 }
     }
-    let stop = text.floor_char_boundary(std.num.min(text.len(), end + 400))
-    SearchHit {
-        before: if start > 0 { "…${text[start..at]}" } else { text[0..at].clone() }
-        found: text[at..end].clone(), after: text[end..stop].clone(), reply, post: move post
-    }
+    let stop = source.floor_char_boundary(std.num.min(source.len(), end + 400))
+    let before = if start > 0 { "…${source[start..at]}" } else { source[0..at].clone() }
+    let found = source[at..end].clone()
+    let after = source[end..stop].clone()
+    SearchHit { before, found, after, reply, post: move post }
 }
 
 /// Messages without a server ID are told apart by their content.
@@ -214,11 +245,16 @@ priv fn search_take(s: State, spot: SearchSpot, words: Vec<str>) -> SearchHit {
         reply = spot.post < t.replies.len()
         if reply { one.thread = t.id.clone() }
     } else {
+        let rooms: [Vec<Post>] = search_history(s, spot.source).values_view()
+        let posts = rooms[spot.at]
         one.room = search_history(s, spot.source).keys_view()[spot.at].clone()
         // Google lists replies in the room, after the message that started the thread.
-        for i in 0..spot.post {
-            if one.thread.is_empty() || reply { break }
-            reply = search_post(s, SearchSpot { source: spot.source, thread: false, at: spot.at, post: i }).thread == one.thread
+        if !one.thread.is_empty() {
+            let i = spot.post
+            while i > 0 {
+                i -= 1
+                if posts[i].thread == one.thread { reply = true; break }
+            }
         }
     }
     let hit = search_hit(move one, reply, words)
@@ -230,17 +266,28 @@ priv fn search_take(s: State, spot: SearchSpot, words: Vec<str>) -> SearchHit {
 priv fn search_places(s: State, source: u64) -> Map<str, u64> {
     let rooms = search_roster(s, source)
     let places: Map<str, u64> = Map.new()
-    for room in search_history(s, source).keys_view() { places.insert(room.clone(), rooms.len()) }
-    for t in search_threads(s, source) { places.insert(t.room.clone(), rooms.len()) }
+    for room in search_history(s, source).keys_view() { places.insert_str_view(room, rooms.len()) }
+    for t in search_threads(s, source) { places.insert_str_view(t.room, rooms.len()) }
     let left = places.len()
     for i in 0..rooms.len() {
         if left == 0 { break }
-        if places.get_view(rooms[i].id) is .Some(at) && at == rooms.len() { places.insert(rooms[i].id.clone(), i); left -= 1 }
+        if places.get_view_str(rooms[i].id) is .Some(at) && at == rooms.len() { places.insert_str_view(rooms[i].id, i); left -= 1 }
     }
     move places
 }
 
-priv fn search_scan(s: State, source: u64, q: Query, mut found: Vec<SearchSpot>, mut miss: u64) {
+priv fn search_spot_before(s: State, a: SearchSpot, b: SearchSpot) -> bool {
+    let x = search_post(s, a)
+    let y = search_post(s, b)
+    search_order(y, x, a.source == b.source) is .Less
+}
+
+priv fn search_keep_spot(s: State, mut best: Vec<SearchSpot>, spot: SearchSpot) {
+    if best.cap() == 0 { best.reserve(SEARCH_KEPT) }
+    best.insert_top_k(spot, SEARCH_KEPT, |a, b| search_spot_before(s, a, b))
+}
+
+priv fn search_scan(s: State, source: u64, q: Query, mut best: Vec<SearchSpot>, mut total: u64, mut miss: u64) {
     let rooms = search_roster(s, source)
     let threads = search_threads(s, source)
     let history = search_history(s, source)
@@ -257,11 +304,18 @@ priv fn search_scan(s: State, source: u64, q: Query, mut found: Vec<SearchSpot>,
         let fallback = scene.unread
         for i in 0..t.replies.len() {
             if q.unread { scene.unread = search_unread(s, owner, t.room, t.id, t.replies[i], fallback) }
-            if query_matches(q, t.replies[i], scene, mut miss) && seen.insert(search_key_in(t.room, t.replies[i])) { found.push(SearchSpot { source, thread: true, at, post: i }) }
+            if query_matches(q, t.replies[i], scene, mut miss) && seen.insert(search_key_in(t.room, t.replies[i])) {
+                total += 1
+                search_keep_spot(s, mut best, SearchSpot { source, thread: true, at, post: i })
+            }
         }
         if q.unread { scene.unread = search_unread(s, owner, t.room, "", t.root, fallback) }
-        if query_matches(q, t.root, scene, mut miss) && seen.insert(search_key_in(t.room, t.root)) { found.push(SearchSpot { source, thread: true, at, post: t.replies.len() }) }
+        if query_matches(q, t.root, scene, mut miss) && seen.insert(search_key_in(t.room, t.root)) {
+            total += 1
+            search_keep_spot(s, mut best, SearchSpot { source, thread: true, at, post: t.replies.len() })
+        }
     }
+    let host = if q.unread { slot_host(owner) } else { "" }
     for at in 0..history.len() {
         let room = history.keys_view()[at]
         let .Some(posts) = history.get_view(room) else { continue }
@@ -270,10 +324,16 @@ priv fn search_scan(s: State, source: u64, q: Query, mut found: Vec<SearchSpot>,
         let fallback = scene.unread
         for i in 0..posts.len() {
             if q.unread {
-                let root = if sync_reply(slot_host(owner), posts[i]) { posts[i].thread.clone() } else { "" }
+                let root: view str = if sync_reply(host, posts[i]) { posts[i].thread } else { "" }
                 scene.unread = search_unread(s, owner, room, root, posts[i], fallback)
             }
-            if query_matches(q, posts[i], scene, mut miss) && seen.insert(search_key_in(room, posts[i])) { found.push(SearchSpot { source, thread: false, at, post: i }) }
+            if query_matches(q, posts[i], scene, mut miss) {
+                // Only a message already found in a thread can be a duplicate here.
+                if seen.is_empty() || !seen.contains_str(search_key_in(room, posts[i])) {
+                    total += 1
+                    search_keep_spot(s, mut best, SearchSpot { source, thread: false, at, post: i })
+                }
+            }
         }
     }
 }
@@ -302,22 +362,15 @@ priv fn search_order(a: Post, b: Post, same: bool) -> Ordering {
 
 /// The newest matches in every loaded room and thread, and how many there are. Only those kept are copied.
 priv fn search_loaded(s: State, q: Query, away: bool) -> (Vec<SearchHit>, u64) {
-    let found: Vec<SearchSpot> = []
+    let best: Vec<SearchSpot> = []
+    let total: u64 = 0
     let miss: u64 = 0
     if !q.never && (q.filtered || !q.words.is_empty()) {
-        for source in search_sources(s, away) { search_scan(s, source, q, mut found, mut miss) }
+        for source in search_sources(s, away) { search_scan(s, source, q, mut best, mut total, mut miss) }
     }
-    found.sort_by { a, b =>
-        let x = search_post(s, a)
-        let y = search_post(s, b)
-        search_order(y, x, a.source == b.source)
-    }
-    let hits: Vec<SearchHit> = []
-    for spot in found {
-        if hits.len() == SEARCH_KEPT { break }
-        hits.push(search_take(s, spot, q.words))
-    }
-    (move hits, found.len())
+    let hits: Vec<SearchHit> = Vec.with_capacity(std.num.min(total, SEARCH_KEPT))
+    for spot in move best { hits.push(search_take(s, spot, q.words)) }
+    (move hits, total)
 }
 
 /// Search every loaded room and thread of this account, newest first.
@@ -398,7 +451,7 @@ priv fn search_run(mut s: State) {
 }
 
 priv fn search_go(mut s: State, move post: Post, reply: bool) {
-    if search_room(s, post.room).is_none() {
+    if search_room_view(s, post.room).is_none() {
         s.search.error = "${search_place(s, post.room)} isn’t in your conversation list, so this message can’t be opened here."
         return
     }
@@ -441,18 +494,17 @@ priv fn search_reply(mut s: State, move reply: Reply) {
             s.search.rooms = move reply.rooms
             s.search.total = 0
             s.search.hits = []
-            for post in reply.messages {
+            for post in move reply.messages {
                 let threaded = !post.thread.is_empty() && post.thread != post.ts
                 // Slack has no word for some filters, so they are applied here.
                 if q.mention || q.unread || q.image {
-                    let known = search_room(s, post.room)
-                    let fallback = if known is .Some(room) { room.unread } else { false }
+                    let fallback = if search_room_view(s, post.room) is .Some(room) { room.unread } else { false }
                     let unread = q.unread && search_unread(s, active_slot(s), post.room, if threaded { post.thread } else { "" }, post, fallback)
                     if !query_flags(Query { mention: q.mention, unread: q.unread, image: q.image }, post, QueryScene { unread, thread: threaded }) { continue }
                 }
                 s.search.total += 1
                 if s.search.hits.len() == SEARCH_KEPT { continue }
-                s.search.hits.push(search_hit(post.clone(), threaded, words))
+                s.search.hits.push(search_hit(move post, threaded, words))
             }
             search_keep(mut s, chosen)
         } else { search_reveal(mut s) }
@@ -515,7 +567,17 @@ priv fn search_update(mut s: State, move action: SearchMsg) {
 
 /// `2026-12-29` as `29 Dec 2026`. Demo messages have no date.
 priv fn search_when(post: Post) -> str {
-    let parts = post.date.split("-")
+    let date = post.date
+    if date.len() == 10 && date.byte(4) == '-' && date.byte(7) == '-' {
+        let month = match date[5..7] {
+            "01" => "Jan", "02" => "Feb", "03" => "Mar", "04" => "Apr", "05" => "May", "06" => "Jun"
+            "07" => "Jul", "08" => "Aug", "09" => "Sep", "10" => "Oct", "11" => "Nov", "12" => "Dec"
+            _ => return post.time.clone()
+        }
+        if date.byte(8) == '0' { return "${date[9..10]} $month ${date[0..4]}, ${post.time}" }
+        return "${date[8..10]} $month ${date[0..4]}, ${post.time}"
+    }
+    let parts = date.split("-")
     if parts.len() != 3 { return post.time.clone() }
     let month = match parts[1] {
         "01" => "Jan", "02" => "Feb", "03" => "Mar", "04" => "Apr", "05" => "May", "06" => "Jun"
@@ -634,7 +696,7 @@ priv fn search_offer(s: State, mut v: ui.View<Msg>, p: Palette) {
 }
 
 priv fn search_row(s: State, hit: SearchHit, chosen: bool, mut v: ui.View<Msg>, p: Palette) {
-    let known = search_room(s, hit.post.room).is_some()
+    let known = search_room_view(s, hit.post.room).is_some()
     let place = search_where(s, hit.post)
     // Muted text is too faint on the highlight in light themes.
     let quiet = if chosen { p.text } else { p.muted }
