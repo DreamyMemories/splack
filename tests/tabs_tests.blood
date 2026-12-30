@@ -226,3 +226,159 @@ test "six tabs use six distinct lanes, refuse a seventh and recycle a closed lan
     for _ in 0..PANES_MAX { update(mut s, .Pane(.Close(.None))); tab_check(s) }
     assert !pane_split(s) && current(s) == "G"
 }
+
+priv fn strip_id() -> ui.Id { ui.key("window").child("root").child("panes").child("strip") }
+
+/// `singles` tabs with one conversation each, then a tab split in two. The last tab is selected.
+priv fn strip_bench(singles: u64, w: f32, h: f32, layout: Layout = Layout {}) -> NavBench {
+    let s = demo()
+    s.layout = layout
+    let b = nav_bench(move s, 1440.0, 900.0)
+    editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+    for i in 0..singles { editor_action(mut b, .Nav(.Tab(if i % 2 == 0 { "D" } else { "G" }))) }
+    editor_action(mut b, .Pane(.Split { down: false }))
+    editor_input(mut b, .Key { key: .Escape })
+    assert b.s.panes.items.len() == singles + 2
+    editor_input(mut b, .Resize { width: w, height: h })
+    move b
+}
+
+priv fn strip_press(mut b: NavBench, x: f32, y: f32) {
+    editor_input(mut b, .Move { x, y })
+    editor_input(mut b, .Down { x, y })
+    editor_input(mut b, .Up { x, y })
+}
+
+test "clicking a tab again never lands on another tab or closes one, with split, zoomed and single tabs at any size" {
+    let layouts = [Layout {}, Layout { rooms: 340 }, Layout { expanded: true }, Layout { focus: true }]
+    for layout in layouts {
+        for w in [1100.0f32, 820.0, 630.77, 546.67] {
+            for zoom in [false, true] {
+                let b = strip_bench(4, w, w * 0.634, layout)
+                if zoom { editor_action(mut b, .Pane(.Zoom)) }
+                let n = b.s.panes.tabs.len()
+                let rects = [nav_rect(b, strip_id().index(at)) for at in 0..n]
+                for at in 0..n {
+                    let r = rects[at]
+                    // The right edge is where a close button could appear. Wide tabs always have one there.
+                    let edge = if r.w < TAB_CLOSE_MIN { r.w - 5.0 } else { r.w - 32.0 }
+                    for dx in [5.0f32, r.w / 2.0, edge] {
+                        editor_action(mut b, .Pane(.Tab(if at == n - 1 { 0 } else { n - 1 })))
+                        for _ in 0..2u64 {
+                            strip_press(mut b, r.x + dx, r.y + r.h / 2.0)
+                            assert b.s.panes.tab == at && b.s.panes.tabs.len() == n && !b.s.switching
+                            assert nav_rect(b, strip_id().index(at)) == r
+                        }
+                    }
+                }
+                assert b.s.panes.items.len() == 6 && b.s.layout.rooms == layout.rooms
+                tab_check(b.s)
+            }
+        }
+    }
+}
+
+test "narrow tabs close by pointer from a conversation or a thread and keep the other drafts" {
+    for thread in [false, true] {
+        let b = strip_bench(4, 546.67, 346.67)
+        let close = strip_id().child("close")
+        // A split keeps its own buttons, which close one pane.
+        assert b.scene.rect_of(close).is_none()
+        nav_click(mut b, strip_id().index(0).child("select"))
+        editor_input(mut b, .Commit { text: "keep me" })
+        nav_click(mut b, strip_id().index(2).child("select"))
+        if thread {
+            editor_action(mut b, .Thread(.Open(0)))
+            let header = pane_body(b.s.panes.active).child("thread").child("header")
+            nav_click(mut b, header.child("back"))
+            assert b.s.threads.inbox && b.s.panes.tabs.len() == 5
+            nav_click(mut b, header.child("close"))
+            assert !thread_open(b.s) && b.s.panes.tabs.len() == 5
+            editor_action(mut b, .Thread(.Open(0)))
+        }
+        let gone = b.s.panes.active
+        nav_click(mut b, close)
+        assert b.s.panes.tabs.len() == 4 && pane_index(b.s, gone).is_none() && b.s.panes.items.len() == 5
+        nav_click(mut b, strip_id().index(0).child("select"))
+        assert drafted(b.s, false) == "keep me"
+        nav_click(mut b, strip_id().index(3).child("select"))
+        assert pane_divided(b.s)
+        nav_click(mut b, pane_body(b.s.panes.active).child("main").child("top").child("Close pane"))
+        assert b.s.panes.tabs.len() == 4 && b.s.panes.items.len() == 4 && !pane_divided(b.s)
+        tab_check(b.s)
+    }
+}
+
+test "resting on a shortened or numbered tab shows its full name, and a tab that fits has no hint" {
+    let s = demo()
+    let scene = ui.Scene.open<Msg>(512, 546.67, 346.67)
+    feed_step(s, mut scene)
+    update(mut s, .Nav(.Tab("D")))
+    feed_step(s, mut scene)
+    hint_rest(mut s, mut scene, strip_id().index(0).child("select"))
+    assert s.hint.stage != .Shown
+    update(mut s, .Thread(.Open(0)))
+    update(mut s, .Pane(.ThreadTab))
+    for _ in 0..3u64 { update(mut s, .Nav(.Tab("M"))) }
+    feed_step(s, mut scene)
+    assert s.panes.tabs.len() == 6
+    hint_rest(mut s, mut scene, strip_id().index(2).child("select"))
+    assert s.hint.stage == .Shown && s.hint.label.starts_with("Tab 3: Thread in # ") && s.hint.keys == "⌘3"
+    assert s.hint.parts.len() == 3 && s.hint.parts[1].starts_with("# ") && s.hint.parts[2] == "Demo"
+    let pill = feed_rect(scene, hint_pill())
+    assert pill.x >= 7.0 && pill.x + pill.w <= 540.0
+    hint_rest(mut s, mut scene, strip_id().index(0).child("select"))
+    assert s.hint.stage == .Shown && s.hint.label.starts_with("Tab 1: # general, ") && s.hint.keys == "⌘1"
+    assert s.hint.parts == ["# general", "Demo"]
+}
+
+test "a long tab hint keeps part of the title, conversation and workspace beside a long remapped shortcut" {
+    let s = demo()
+    s.layout.expanded = true
+    s.rooms[0].name = "general planning for the spring release and everything after it"
+    key_store(mut s.keys, .Tab1, chord_parse("opt+shift+cmd+pagedown"))
+    let keys = key_label(s, .Tab1)
+    assert !keys.is_empty() && keys != "⌘1"
+    update(mut s, .Thread(.Open(0)))
+    update(mut s, .Pane(.ThreadTab))
+    update(mut s, .Pane(.Tab(0)))
+    update(mut s, .Pane(.Close(.None)))
+    for _ in 1..PANES_MAX { update(mut s, .Nav(.Tab("M"))) }
+    let b = nav_bench(move s, 546.67, 346.67)
+    hint_rest(mut b.s, mut b.scene, strip_id().index(0).child("select"))
+    assert b.s.hint.stage == .Shown && b.s.hint.keys == keys && b.s.hint.parts.len() == 3
+    let pill = nav_rect(b, hint_pill())
+    assert pill.x >= 7.0 && pill.x + pill.w <= 539.0
+    let cap = nav_rect(b, hint_pill().child("key"))
+    let text = nav_rect(b, hint_pill().child("label"))
+    assert cap.w > 0.0 && text.x + text.w <= cap.x && cap.x + cap.w <= pill.x + pill.w
+    let shown = nav_text(b, hint_pill().child("label"))
+    let parts = shown.split(" · ")
+    assert parts.len() == 3
+    assert parts[0].starts_with("Morning! Any") && parts[1].starts_with("# general") && parts[2] == "Demo"
+}
+
+test "six tabs beside the workspace rail stay whole and clickable at the highest zoom" {
+    let s = demo()
+    s.layout.expanded = true
+    let b = nav_bench(move s, 546.67, 346.67)
+    editor_input(mut b, .Resize { width: 546.67, height: 346.67 })
+    for _ in 1..PANES_MAX { editor_action(mut b, .Nav(.Tab("D"))) }
+    let end = 0.0f32
+    for at in 0..PANES_MAX {
+        let id = strip_id().index(at)
+        nav_click(mut b, id.child("select"))
+        assert b.s.panes.tab == at
+        let tab = nav_rect(b, id)
+        let text = nav_rect(b, id.child("select").child(HINT_MARK))
+        assert tab.x >= end && tab.w >= 24.0 && text.w > 0.0 && text.x >= tab.x && text.x + text.w <= tab.x + tab.w
+        end = tab.x + tab.w
+    }
+    for id in [strip_id().child("close"), strip_id().child("New tab")] {
+        let r = nav_rect(b, id)
+        assert r.w == TOOLBAR_BUTTON && r.x >= end && r.x + r.w <= 546.67 - FRAME
+        end = r.x + r.w
+    }
+    nav_click(mut b, strip_id().child("close"))
+    assert b.s.panes.tabs.len() == 5
+}
