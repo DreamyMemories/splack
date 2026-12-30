@@ -403,6 +403,8 @@ for preview in [#"{"text":"page","from_url":"https://a.example"}"#, #"{"is_msg_u
 }
 shows(#"{"attachments":[{"fallback":"no preview","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"inside"}}]}]}"#, "inside")
 shows(#"{"text":"see","files":[{"id":"F1","name":"plan","is_external":true}]}"#, "see\n[file: plan]")
+shows(#"{"files":[{"id":"F1","mode":"tombstone"}]}"#, "[File deleted]")
+shows(#"{"text":"see","files":[{"id":"F1","mode":"hidden_by_limit","name":"old.txt"},{"id":"F2","mode":"tombstone"}]}"#, "see\n[File unavailable]\n[File deleted]")
 let long = edits(#"{"text":"\#(String(repeating: "a", count: Limit.textCharacters))","attachments":[\#(share)]}"#)
 check(long.shown.count == Limit.textCharacters + 1 && long.shown.hasSuffix("…") && long.loss == "blocked", "the limit covers quotes too")
 

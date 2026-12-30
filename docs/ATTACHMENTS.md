@@ -1,6 +1,6 @@
 # Images and files
 
-Copy a screenshot or a file, then press **⌘V** in a message or thread reply. You can also drag images and files onto the window; the highlighted composer receives them. Attachments wait above the draft. **Nothing is uploaded until you send the message.**
+Click the paperclip or press **⌘U** to choose one or more files. You can also paste a screenshot or a file with **⌘V**, or drag files onto a conversation or thread. The highlighted composer receives the drop, even if the files arrive after you switch conversations. Attachments wait above the draft. **Nothing is uploaded until you send the message.**
 
 - **Check.** Images show a thumbnail and other files show their name and size. Choose **×** to remove one.
 - **Edit.** Click a PNG, JPEG or other supported still image to crop it, draw a box, an arrow or a freehand line, or cover part of it in black. **⌘Z** undoes and Escape cancels. **Apply** updates the attachment. You can open it again and change your mind until you send it.
@@ -8,7 +8,7 @@ Copy a screenshot or a file, then press **⌘V** in a message or thread reply. Y
 
 Covering an area replaces its pixels in the copy that is sent. The original stays on your Mac.
 
-Pasting ordinary text works as before. If the clipboard offers both text and a picture, as spreadsheets do, Splack pastes the text. The paperclip still opens a file chooser and shares the chosen file straight away.
+Pasting ordinary text works as before. If the clipboard offers both text and a picture, as spreadsheets do, Splack pastes the text. To change **⌘U**, find **Attach files** in **Settings → Shortcuts**.
 
 ## Limits
 
@@ -25,7 +25,9 @@ Slack shares all files in one message. Google Chat does not document how many fi
 
 ## How it works
 
-`src/chat/shots.blood` holds the attachments of each draft, `src/chat/shot_editor.blood` the editor and `src/native/drop_mac.m` the view that accepts drags. `src/helpers/Shots.swift` keeps copies in `splack.shots/` in the user's temporary folder, readable only by that user and named after the running app. They are deleted when removed, sent or on quitting; the next attachment sweeps any left by a crash. Promised files, from Photos for example, pass through `splack.drops-PID/` in the same place for two minutes.
+`src/chat/shots.blood` holds the attachments of each draft, `src/chat/shot_editor.blood` the editor and `src/native/drop_mac.m` the view that accepts drags. `src/helpers/Shots.swift` keeps copies in `splack.shots/` in the user's temporary folder, readable only by that user and named after the running app. They are deleted when removed, sent or on quitting; the next attachment sweeps any left by a crash.
+
+Some apps, such as Photos, prepare files after you drop them. Splack gives them up to ten minutes to write to a private folder under `splack.drops/PID-START/`. After delivery it allows five minutes for the helper to copy the files, then removes the folder. Quitting clears the running app’s folder. The process start time distinguishes successive apps with the same process ID.
 
 ```sh
 printf '["/path/plan.pdf"]' | ./slack shots add-files
@@ -48,4 +50,4 @@ blood test                    # paste order, isolation, failures and the editor
 Splack.app/Contents/MacOS/Splack --demo --shots --headless-render .build/shots.png --frames 4
 ```
 
-Add `--thread` for the reply composer, or use `--shot-editor` for the editor. No check reads the real clipboard or contacts Slack or Google. Live sending has not been tested.
+Add `--thread` for the reply composer, or use `--shot-editor` for the editor. These checks use synthetic data and don’t read the real clipboard or contact Slack or Google. A separate Slack self-DM check verified grouped uploads with a thread caption and byte-for-byte downloads. Google writes have only been tested with offline fixtures.

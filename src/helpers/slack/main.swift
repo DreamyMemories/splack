@@ -682,7 +682,11 @@ func readable(_ message: RawMessage, names: [String: String]) -> Readable {
         result.added.append(words)
     }
     for file in message.files ?? [] where !file.isDownloadable {
-        result.added.append("[file: \(safeFileName(file.name, file.title))]")
+        if file.isGone {
+            result.added.append(file.mode == "tombstone" ? "[File deleted]" : "[File unavailable]")
+        } else {
+            result.added.append("[file: \(safeFileName(file.name, file.title))]")
+        }
     }
     return result
 }

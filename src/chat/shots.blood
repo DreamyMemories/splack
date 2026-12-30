@@ -20,6 +20,7 @@ priv struct ShotEdits { crop: Vec<u64> = [], marks: Vec<ShotMark> = [] }
 priv struct ShotItem { shot: Shot, edits: ShotEdits = ShotEdits {} }
 priv struct ShotTray { items: Vec<ShotItem> = [], error: str = "" }
 priv struct ShotUpload { id: str, view: bool, image: image.Image }
+priv struct ShotPicker { scope: str, reply: bool }
 
 /// Trays belong to one provider, account, room and thread, and outlive a switch between them.
 priv struct Shots {
@@ -28,6 +29,7 @@ priv struct Shots {
     queue: Vec<ShotUpload> = []
     stale: Vec<ui.ImageId> = []
     editor: Option<ShotEditor> = .None
+    picker: Option<ShotPicker> = .None
     /// The composer under a file that is being dragged: true for the open thread.
     hover: Option<bool> = .None
     /// The composers offered to the current drag, and those still waiting for its files. See shot_drop.blood.
@@ -39,6 +41,7 @@ priv struct Shots {
 }
 
 priv enum ShotMsg {
+    Choose { key: str, reply: bool }
     /// The window replaces this with text, or with `Taken` once the clipboard was attached.
     Paste { key: str, reply: bool }
     Taken { reply: bool }
@@ -111,6 +114,21 @@ priv fn shot_add(mut s: State, key: str, move source: ShotSource) {
     shot_add_to(mut s, scope, move source)
 }
 
+/// The window presents the picker after input. A second command in the same event
+/// batch can select a different conversation before the panel would appear.
+priv fn shot_choose(mut s: State) needs { ui.desktop.Host } {
+    let .Some(picker) = std.mem.replace(mut s.shots.picker, .None) else { return }
+    if shot_covered(s) || s.locked || s.expired || picker.scope != shot_scope(s, compose_key(s, picker.reply)) { return }
+    let result = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some(if picker.reply { "Attach files to reply" } else { "Attach files to message" })
+        prompt: .Some("Attach"), allows_multiple: true
+    })
+    match move result {
+        .Err(_) => shot_fail(mut s, picker.scope, "Couldn’t open the file picker.")
+        .Ok(paths) => if move paths is .Some(files) && !files.is_empty() { shot_add_to(mut s, picker.scope, .Files(move files)) }
+    }
+}
+
 priv fn shot_add_to(mut s: State, scope: str, move source: ShotSource) {
     let wanted = if source is .Files(paths) { paths.len() } else { 1u64 }
     let here = (if s.shots.trays.get_view(scope) is .Some(tray) { tray.items.len() } else { 0u64 }) + shot_adding(s, scope)
@@ -146,6 +164,7 @@ priv fn shot_discard(mut s: State, scope: str, ids: Vec<str>) {
 /// The account signed out or was replaced, so its unsent attachments go with its drafts.
 priv fn shot_forget(mut s: State) {
     let owner = shot_owner(s)
+    if s.shots.picker is .Some(picker) && picker.scope.starts_with(owner) { s.shots.picker = .None }
     s.shots.goals.retain { g => shot_place(g.slot, g.account, "") != owner }
     s.work.retain { r => r.verb != "shots" || !r.thread.starts_with(owner) }
     let scopes: Vec<str> = []
@@ -165,6 +184,7 @@ priv fn shot_doubtful(reason: str) -> bool { reason.contains("may have been") ||
 /// Whether a draft may be sent now. Says why not beside the attachments.
 priv fn shot_ready(mut s: State, key: str) -> bool {
     let scope = shot_scope(s, key)
+    if s.shots.picker is .Some(picker) && picker.scope == scope { return false }
     if shot_adding(s, scope) > 0 { shot_fail(mut s, scope, "Still attaching. Send again in a moment."); return false }
     let files = shot_files(s, key)
     if files.is_empty() { return true }
@@ -243,7 +263,10 @@ priv fn shot_receive(mut s: State, r: Request, move reply: Reply, move pictures:
             }
             if s.shots.editor is .Some(e) && e.shot == r.argument { shot_close(mut s) }
         }
-        "view" => if !error.is_empty() { shot_edit_failed(mut s, r.argument, error); return }
+        "view" => {
+            if !error.is_empty() { shot_edit_failed(mut s, r.argument, error); return }
+            if pictures.is_empty() || pictures[0].is_none() { shot_edit_failed(mut s, r.argument, "Couldn’t open the image preview."); return }
+        }
         _ => return
     }
     let i: u64 = 0
@@ -284,8 +307,13 @@ priv fn shot_sync(mut s: State, host: u64) -> bool needs { ui.WindowHost } {
 
 priv fn shot_update(mut s: State, move msg: ShotMsg) {
     match move msg {
+        .Choose { key, reply } => {
+            if s.locked || s.expired || shot_covered(s) || key.is_empty() || key != compose_key(s, reply) || s.shots.picker.is_some() { return }
+            s.shots.picker = .Some(ShotPicker { scope: shot_scope(s, key), reply })
+        }
         .Paste { .. } | .Taken { .. } => {}
-        .Remove(id) => if !shot_sending(s, id) && !shot_working(s, "edit", id) && shot_find(s, id) is .Some((scope, _)) {
+        .Remove(id) => if s.shots.editor.is_none() && !shot_sending(s, id) && !shot_working(s, "edit", id) && shot_find(s, id) is .Some((scope, _)) {
+            if scope != shot_scope(s, compose_key(s, false)) && scope != shot_scope(s, compose_key(s, true)) { return }
             shot_fail(mut s, scope, "")
             shot_discard(mut s, scope, [id])
         }

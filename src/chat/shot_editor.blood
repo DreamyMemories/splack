@@ -14,15 +14,13 @@ priv struct ShotEditor {
     tool: ShotTool = .Crop
     /// The shape under the pointer, from where it was pressed.
     drag: Option<ShotMark> = .None
-    /// Upright pixels of the original.
-    width: u64 = 0
-    height: u64 = 0
     picture: Option<Preview> = .None
     error: str = ""
 }
 
 priv const SHOT_MARKS: u64 = 100
 priv const SHOT_PEN: u64 = 240
+priv const SHOT_POINTS: u64 = 8_000
 
 priv fn shot_kind(tool: ShotTool) -> str { match tool { .Crop => "crop", .Box => "box", .Arrow => "arrow", .Pen => "pen", .Cover => "redact" } }
 
@@ -33,7 +31,7 @@ priv fn shot_plain(e: ShotEdits) -> bool { e.crop.is_empty() && e.marks.is_empty
 priv fn shot_focus() -> ui.Id { ui.key("window").child("shot").child("panel").child("bar").child("apply") }
 
 priv fn shot_edit(mut s: State, id: str) {
-    if shot_sending(s, id) || shot_working(s, "edit", id) { return }
+    if s.shots.editor.is_some() || shot_sending(s, id) || shot_working(s, "edit", id) { return }
     let .Some((scope, i)) = shot_find(s, id) else { return }
     let main = shot_scope(s, compose_key(s, false))
     let reply = scope != main
@@ -44,6 +42,7 @@ priv fn shot_edit(mut s: State, id: str) {
     let name = tray.items[i].shot.name.clone()
     let edits = shot_copy(tray.items[i].edits)
     if !shot_request(mut s, ShotCall { op: "view", id: id.clone(), scope }) { return }
+    s.editor = if reply { .Reply } else { .Message }
     s.shots.editor = .Some(ShotEditor { shot: id.clone(), name, reply, edits })
 }
 
@@ -82,6 +81,11 @@ priv fn shot_commit(mut e: ShotEditor, move mark: ShotMark) {
     // A stray click is not a mark.
     if mark.kind != "pen" && (if mark.kind == "arrow" { w < 60 && h < 60 } else { w < 60 || h < 60 }) { return }
     if mark.kind != "crop" && e.edits.marks.len() >= SHOT_MARKS { e.error = "One image can have up to $SHOT_MARKS marks."; return }
+    if mark.kind != "crop" {
+        let points = n
+        for old in e.edits.marks { points += old.points.len() }
+        if points > SHOT_POINTS { e.error = "Too many strokes. Undo a mark before drawing another."; return }
+    }
     if e.past.len() >= 100 { let _ = e.past.try_remove(0) }
     e.past.push(shot_copy(e.edits))
     if mark.kind == "crop" {
@@ -91,9 +95,9 @@ priv fn shot_commit(mut e: ShotEditor, move mark: ShotMark) {
 }
 
 priv fn shot_editor_update(mut s: State, move msg: ShotMsg) {
-    if msg is .Cancel { shot_close(mut s); return }
     let id = if s.shots.editor is .Some(e) { e.shot.clone() } else { return }
     if shot_working(s, "edit", id) { return }
+    if msg is .Cancel { shot_close(mut s); return }
     if msg is .Apply {
         let .Some((scope, i)) = shot_find(s, id) else { shot_close(mut s); return }
         let .Some(e) = s.shots.editor else { return }
@@ -127,6 +131,7 @@ priv fn shot_change(mut e: ShotEditor, move msg: ShotMsg) {
         .Undo => if e.drag.is_some() { e.drag = .None }
             else if !e.past.is_empty() && e.past.try_remove(e.past.len() - 1) is .Some(last) { e.edits = move last }
         .Clear => if !shot_plain(e.edits) {
+            if e.past.len() >= 100 { let _ = e.past.try_remove(0) }
             e.past.push(shot_copy(e.edits))
             e.edits = ShotEdits {}
         }
@@ -236,6 +241,7 @@ priv fn shot_editor(s: State, mut v: ui.View<Msg>, theme: Palette) {
                 if !shot_plain(e.edits) { control(mut v, p, "Start again", false, .Shot(.Clear)) }
                 let note = if saving { "Saving…" } else if !e.error.is_empty() { e.error.clone() } else if e.picture.is_none() { "Opening…" } else { "" }
                 v.text_box("note", note, .Fill, .Hug, type_style(mut v, 12.0, p.muted, false))
+                if saving { return }
                 control(mut v, p, "Cancel", false, .Shot(.Cancel))
                 let style = v.style(ui.Style { bg: .Some(ink(p.accent)), hover_bg: .Some(ink(p.accent_hover)), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
                 v.row("apply", ui.Box { w: .Hug, style }) { mut v => v.text("label", "Apply", type_style(mut v, 13.0, p.on_accent, true)) }
