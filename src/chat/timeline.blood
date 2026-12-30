@@ -182,9 +182,13 @@ priv struct RichRun { text: str, kind: RichKind = .Plain, target: str = "", spac
 
 priv enum RichEmoji { Glyph(str), Image(str), Unknown }
 
-/// Names already looked up in the list of workspace emoji, which can be long. Start with an empty
-/// one for each frame and share it between messages.
-priv struct RichNames { known: Map<str, RichEmoji> = Map.new() }
+/// Reuse emoji lookups and character measurements across the messages in one
+/// pane. Each draw starts fresh so a new font or workspace cannot reuse them.
+priv struct RichNames {
+    known: Map<str, RichEmoji> = Map.new()
+    font: ui.Font = ui.Font {}
+    ascii: [f32; 128] = [-1.0f32; 128]
+}
 
 priv const RICH_SLOTS: u64 = 4096
 
@@ -278,7 +282,7 @@ priv fn rich_known(s: State, name: str, tone: u64) -> Option<RichEmoji> {
 /// The end of the emoji code that starts with the colon at `at`, within `to`.
 priv fn rich_code_end(text: str, at: u64, to: u64) -> Option<u64> {
     let i = at + 1
-    while i < to && text.byte(i) != ':' { i += 1 }
+    while i < to && i <= at + 100 && text.byte(i) != ':' { i += 1 }
     if i == at + 1 || i >= to || i > at + 100 { return .None }
     let tail = i + 14
     if tail <= to && text[i..to].starts_with("::skin-tone-") && text.byte(tail - 1) == ':' { .Some(tail) } else { .Some(i + 1) }
@@ -413,13 +417,21 @@ priv fn rich_next(text: str, at: u64) -> u64 {
     end
 }
 
-/// Width of `text`, added up by character. That keeps the measuring cache small and always warm.
-priv fn rich_measure(mut v: ui.View<Msg>, text: str, font: ui.Font) -> f32 {
+@inline
+priv fn rich_advance(mut v: ui.View<Msg>, mut names: RichNames, text: str, at: u64, end: u64) -> f32 {
+    if end != at + 1 { return v.measure_text(text[at..end], names.font) }
+    let b = text.byte(at).to_u64()
+    if names.ascii[b] < 0.0 { names.ascii[b] = v.measure_text(text[at..end], names.font) }
+    names.ascii[b]
+}
+
+/// Stop once a word is too wide to fit on one line.
+priv fn rich_measure(mut v: ui.View<Msg>, mut names: RichNames, text: str, limit: f32) -> f32 {
     let w: f32 = 0.0
     let at: u64 = 0
-    while at < text.len() {
+    while at < text.len() && w <= limit {
         let end = rich_next(text, at)
-        w += v.measure_text(text[at..end], font)
+        w += rich_advance(mut v, mut names, text, at, end)
         at = end
     }
     w
@@ -435,16 +447,14 @@ priv fn rich_image_width(s: State, name: str, side: f32) -> f32 {
 /// Wrap `text` to `width`, with `reserve` points less on the first line. Stops soon after `most`
 /// lines. Draw the lines with `rich_draw`; each is `rich_height(size)` high.
 priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: str, size: f32, width: f32, reserve: f32, most: u64) -> Vec<Vec<RichRun>> {
-    let regular = message_font(s, size, false)
-    let bold = message_font(s, size, true)
-    let blank = v.measure_text(" ", regular)
     let lines: Vec<Vec<RichRun>> = []
     if text.is_empty() { return move lines }
     if text.contains("\t") { return rich_lines(s, mut v, mut names, text.replace("\t", "    "), size, width, reserve, most) }
+    let regular = message_font(s, size, false)
+    if names.font != regular { names.font = regular; names.ascii = [-1.0f32; 128] }
+    let blank = rich_advance(mut v, mut names, " ", 0, 1)
     let code = rich_code(text)
     let span: u64 = 0
-    // Widths of ASCII characters, once they are known.
-    let ascii: [f32; 128] = [-1.0f32; 128]
     // Plain words on the last line that are not in `lines` yet: `text[from..to]`, after `lead` spaces.
     let from: u64 = 0
     let to: u64 = 0
@@ -454,6 +464,7 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
     let gaps: u64 = 0
     let at: u64 = 0
     while at < text.len() {
+        if lines.len() > most { break }
         let c = text.byte(at)
         if c == ' ' { gaps += 1; at += 1; continue }
         if c == '\n' {
@@ -464,7 +475,6 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
             at += 1
             continue
         }
-        if lines.len() > most { break }
         let place = at
         let colons: u64 = 0
         let special = c == '@'
@@ -482,14 +492,9 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
             let end = x + gaps.to_f32() * blank
             let gap = end
             let k: u64 = 0
-            while k < word.len() {
+            while k < word.len() && w <= width {
                 let next = rich_next(word, k)
-                let b = word.byte(k)
-                let one: f32 = 0.0
-                if b < 128 && next == k + 1 {
-                    one = ascii[b.to_u64()]
-                    if one < 0.0 { one = v.measure_text(word[k..next], regular); ascii[b.to_u64()] = one }
-                } else { one = v.measure_text(word[k..next], regular) }
+                let one = rich_advance(mut v, mut names, word, k, next)
                 w += one
                 end += one
                 k = next
@@ -515,9 +520,9 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
         let w: f32 = 0.0
         for piece in pieces {
             let one = match piece.kind {
-                .Mention => rich_measure(mut v, piece.text, bold) + 6.0
+                .Mention => v.measure_text(piece.text, message_font(s, size, true)) + 6.0
                 .Image => rich_image_width(s, piece.target, size + 4.0)
-                _ => rich_measure(mut v, piece.text, regular)
+                _ => if x == 0.0 || w > width { 0.0 } else { rich_measure(mut v, mut names, piece.text, width - w) }
             }
             widths.push(one)
             w += one
@@ -526,6 +531,7 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
         // Deep indentation must not push text out of view.
         gaps = std.num.min(gaps, 16u64)
         for k in 0..pieces.len() {
+            if lines.len() > most { return move lines }
             let piece = pieces[k]
             x += gaps.to_f32() * blank
             if piece.kind == .Mention || piece.kind == .Image {
@@ -541,11 +547,12 @@ priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
             let start: u64 = 0
             while start < piece.text.len() {
                 let end = rich_next(piece.text, start)
-                let c = v.measure_text(piece.text[start..end], regular)
+                let c = rich_advance(mut v, mut names, piece.text, start, end)
                 let full = if lines.len() == 1 { width - reserve } else { width }
                 if x > 0.0 && x + c > full {
                     if start > begin { rich_put(mut lines, piece.kind, piece.text, begin, start, piece.target, gaps, blank) }
                     lines.push([])
+                    if lines.len() > most { return move lines }
                     x = 0.0
                     gaps = 0
                     begin = start
@@ -573,10 +580,6 @@ priv fn rich_put(mut lines: Vec<Vec<RichRun>>, kind: RichKind, text: str, from: 
 
 priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRun>>, size: f32, rgb: u32, p: Palette) {
     let plain = message_style(s, mut v, size, rgb, false)
-    let link = v.style(ui.Style { color: .Some(ink(p.accent)), font: message_font(s, size, false), hover_opacity: .Some(0.75) })
-    let ping = message_style(s, mut v, size, p.emphasis ?? (if thread_dark(p) { 0xf5c2e7 } else { 0x9d174d }), true)
-    let tint = if p.emphasis.is_some() { ink(p.panel) } else { ink(0xf38ba8).with_alpha(0.13) }
-    let back = v.style(ui.Style { bg: .Some(tint), radius: 4.0, pad: ui.Insets.xy(3.0, 0.0) })
     v.col(key, ui.Box {}) { mut v =>
         for i in 0..lines.len() {
             v.row_ix(i, ui.Box { h: .Fixed(rich_height(size)), align: .Center }) { mut v =>
@@ -587,10 +590,16 @@ priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRu
                         .Plain => if j == 0 { v.text_box("run0", run.text, .Hug, .Hug, plain) } else { v.text_box("run$j", run.text, .Hug, .Hug, plain) }
                         .Code => v.text_box("code$j", run.text, .Hug, .Hug, message_style(s, mut v, size, p.emphasis ?? rgb, false))
                         .Link => {
+                            let link = v.style(ui.Style { color: .Some(ink(p.accent)), font: message_font(s, size, false), hover_opacity: .Some(0.75) })
                             v.text_box("link$j", run.text, .Hug, .Hug, link)
                             v.on_click(.Link(run.target.clone()))
                         }
-                        .Mention => v.row("mention$j", ui.Box { w: .Hug, style: back }) { mut v => v.text_box("name", run.text, .Hug, .Hug, ping) }
+                        .Mention => {
+                            let ping = message_style(s, mut v, size, p.emphasis ?? (if thread_dark(p) { 0xf5c2e7 } else { 0x9d174d }), true)
+                            let tint = if p.emphasis.is_some() { ink(p.panel) } else { ink(0xf38ba8).with_alpha(0.13) }
+                            let back = v.style(ui.Style { bg: .Some(tint), radius: 4.0, pad: ui.Insets.xy(3.0, 0.0) })
+                            v.row("mention$j", ui.Box { w: .Hug, style: back }) { mut v => v.text_box("name", run.text, .Hug, .Hug, ping) }
+                        }
                         .Image => if !art_emoji(s.art, mut v, "emoji$j", run.target, size + 4.0) { v.text_box("run$j", run.text, .Hug, .Hug, plain) }
                     }
                 }
@@ -601,8 +610,7 @@ priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRu
 
 /// Draw `text` in at most `most` lines, ending in an ellipsis if there is more. Takes the place of
 /// `thread_flow` and of `v.text` for messages.
-priv fn rich_text(s: State, mut v: ui.View<Msg>, key: str, text: str, size: f32, rgb: u32, p: Palette, width: f32, most: u64) {
-    let names = RichNames {}
+priv fn rich_text(s: State, mut v: ui.View<Msg>, mut names: RichNames, key: str, text: str, size: f32, rgb: u32, p: Palette, width: f32, most: u64) {
     let lines = rich_lines(s, mut v, mut names, text, size, width, 0.0, most)
     if lines.len() > most && most > 0 {
         lines = lines.slice(0, most)
