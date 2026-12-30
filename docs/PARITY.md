@@ -44,6 +44,8 @@ Each service has its own formatting rules. Splack uses Markdown for compatible m
 
 Open **⌘K** and start typing. Try `>` for actions, `@` for people and groups or `#` for channels and spaces. Use the arrows to select a result. **Tab** fills in the highlighted suggestion and leaves the palette open. When there’s nothing to complete, Tab changes section. **Shift-Tab** moves back. **Return** opens a result or runs a command.
 
+Type a person’s name to find their direct messages across accounts. Strong name matches come before group chats that include that person. To find a group, type several names in any order. The same search works when opening a tab or split.
+
 | Try | What it looks for |
 | --- | --- |
 | `from:mya` then **Tab**, then `has:link` | Links from a suggested sender. Small typos work for names, filters and actions. |
@@ -64,7 +66,10 @@ Open **⌘K** and start typing. Try `>` for actions, `@` for people and groups o
 - Keep up to six panes across tabs. **⌘D** splits right, **⌘\\** splits down and **⌘E** maximizes or restores the focused pane. Move between panes with **⌘[**, **⌘]** or **⌥⌘** and an arrow. **⌘W** closes the focused pane. When it's the only pane in a tab, the tab closes too. The last conversation stays open.
 - The outlined pane is the active one: the sidebar, search, shortcuts and composer apply to it. The others show their messages, open thread and draft, and scroll in place. The first click in one only makes it active. Drag a title onto the edge of another pane to move it there, or onto its middle to swap the two. Double-click the space between panes to make both sides equal. A window too small for the layout shows the active pane until there is room again.
 - Two panes on the same room or thread keep separate drafts and attachments. Closing a pane keeps a single unsent draft. If closing would combine drafts, Splack asks you to send or clear one first. Switching accounts waits for pending writes. Pictures and custom emoji load for the active account only.
-- Pin, reorder, hide and restore conversations locally. The bookmark in a thread adds it to **My threads → Following** on this Mac. The inbox is built from loaded conversations and saved threads.
+- Use the sort icon next to **Channels** or **Spaces**, **Direct messages** and **Group chats**. Each section remembers its own choice per account: **Most recent**, **Unread first**, **Name** or **Custom**. Dragging a conversation or moving it with the keyboard switches that section to Custom. Pins keep their own order.
+- Direct messages start in **Most recent** order. New messages and replies count, including your own. Opening a conversation or typing a draft doesn’t move it. [Slack](SLACK.md#limits) can leave dates out, so conversations without a known date come last. Other sections start in name order. Splack keeps any order you already set by hand.
+- Cached conversations open immediately and refresh in place. Three dots appear in the middle of an empty conversation while it loads. They stay still with Reduce Motion on or when another window is active.
+- The bookmark in a thread adds it to **My threads → Following** on this Mac.
 - While Splack runs, it also checks other conversations and followed threads of every connected account in the background: about every 20 seconds for the open account, every minute for the others, and less often when the window is in the background. It stops for an account that needs you to reconnect, and never asks by itself.
 - Open **Inbox** with **⇧⌘A**. Keys **1–5** select All, Unread, Mentions, Direct messages or Thread replies. Press **j** or **k** to move, **u** to mark an item read or unread and **Return** to open it. **⌘J** jumps to the first unread message in a conversation. Your read markers stay local.
 - Splack normally refreshes the active conversation every 20 seconds, the open thread about every minute and the conversation list about every five minutes. Provider limits and connection failures can extend those intervals. Splack checks periodically while running; quitting stops notifications and sync.
