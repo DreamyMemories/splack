@@ -254,6 +254,11 @@ check(StaticSVG.image(svg(square).data(using: .utf16)!, fitting: (9, 9)) == nil,
 check(StaticSVG.image(Data([0x1F, 0x8B, 8, 0]), fitting: (9, 9)) == nil, "compressed SVG")
 check(StaticSVG.image(Data(svg(square + String(repeating: " ", count: StaticSVG.Limit.bytes)).utf8), fitting: (9, 9)) == nil, "too many bytes")
 check(StaticSVG.image(Data(svg(square).utf8), fitting: (9, 9), seconds: 0) == nil, "a missed deadline draws nothing")
+// Nested transparency layers can each need their own canvas; sibling groups reuse the same space.
+for depth in [StaticSVG.Limit.nestedLayers, StaticSVG.Limit.nestedLayers + 1] {
+    let group = String(repeating: #"<g opacity=".9">"#, count: depth) + square + String(repeating: "</g>", count: depth)
+    check((Picture(svg(group + group)) != nil) == (depth == StaticSVG.Limit.nestedLayers), "bounded simultaneous layers")
+}
 // Input made to be slow must still end at the deadline.
 for (name, source) in [
     ("comments", svg("<style>" + String(repeating: "/*", count: 400_000) + "</style>")),

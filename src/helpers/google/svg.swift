@@ -15,6 +15,7 @@ struct StaticSVG {
         static let declarations = 64  // in one rule
         static let segments = 50_000  // of all paths together
         static let layers = 200
+        static let nestedLayers = 4  // a transparency layer can need a full extra canvas (12.4 MiB)
         static let clipShapes = 50
         static let stops = 64
         static let links = 4  // from one gradient to the next
@@ -510,6 +511,7 @@ private struct SVGPainter {
     private let deadline = Date(timeIntervalSinceNow: Limit.seconds)
     private var segments = 0
     private var layers = 0
+    private var openLayers = 0
 
     init(context: CGContext, space: CGColorSpace, rules: [StaticSVG.Rule], ids: [String: StaticSVG.Named], view: CGRect) {
         self.context = context
@@ -548,11 +550,17 @@ private struct SVGPainter {
         if opacity == 0 { return }
         if opacity < 1 {
             layers += 1
-            guard layers <= Limit.layers else { throw Refused() }
+            guard layers <= Limit.layers, openLayers < Limit.nestedLayers else { throw Refused() }
+            openLayers += 1
             context.setAlpha(opacity)
             context.beginTransparencyLayer(auxiliaryInfo: nil)
         }
-        defer { if opacity < 1 { context.endTransparencyLayer() } }
+        defer {
+            if opacity < 1 {
+                context.endTransparencyLayer()
+                openLayers -= 1
+            }
+        }
         if isGroup {
             for child in element.children { try draw(child, style) }
         } else if let path, !path.isEmpty, style.visible {
