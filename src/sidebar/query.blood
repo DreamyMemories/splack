@@ -12,8 +12,8 @@ priv struct QueryToken { start: u64, end: u64, at: u64 = 0, op: Option<QueryOp> 
 /// account's list, so checking it again needs no search.
 priv struct QueryPlace { slot: str, account: str, room: str, group: u64, host: str, at: u64 }
 
-/// The names a filter can complete. Built once each time a palette opens, and again if one of its
-/// conversations or accounts can no longer be opened.
+/// The names a filter can complete. Built once each time a palette opens, and again if
+/// `query_current` finds that its conversations or accounts have changed.
 priv struct QueryNames {
     ready: bool = false
     people: Vec<str> = []
@@ -22,8 +22,9 @@ priv struct QueryNames {
     names: Vec<str> = []
     /// Where the conversations of the other accounts start in `places`.
     away: u64 = 0
-    /// The slots that were read, and the account each one had. The open one has an empty slot.
-    owners: Vec<(str, str)> = []
+    /// The slots that were read, with the account and the number of people each one had. The open one
+    /// has an empty slot.
+    owners: Vec<(str, str, u64)> = []
 }
 
 /// A parsed query. Repeated from: or in: filters widen the search. The others narrow it.
@@ -196,7 +197,7 @@ priv fn query_names(s: State, away: bool) -> QueryNames {
     let out = QueryNames { ready: true }
     let seen: Set<str> = Set.new()
     if !s.locked && !s.expired {
-        out.owners.push(("", s.account.clone()))
+        out.owners.push(("", s.account.clone(), s.mentions.people.len()))
         query_people(mut out, mut seen, s, 0, s.mentions.people)
         for i in 0..s.rooms.len() {
             let room = s.rooms[i]
@@ -211,7 +212,7 @@ priv fn query_names(s: State, away: bool) -> QueryNames {
         if source == 0 { continue }
         let slot = search_slot(s, source)
         let .Some(a) = s.accounts.get_view(slot) else { continue }
-        out.owners.push((slot.clone(), a.account.clone()))
+        out.owners.push((slot.clone(), a.account.clone(), a.mentions.people.len()))
         query_people(mut out, mut seen, s, source, a.mentions.people)
         for i in 0..a.rooms.len() {
             let room = a.rooms[i]
@@ -223,24 +224,32 @@ priv fn query_names(s: State, away: bool) -> QueryNames {
     move out
 }
 
-/// Whether every account and place can still be opened. One pass, without searching any list.
+/// Whether the names, read with `away`, are still those of every account and place that can be opened.
+/// One pass, without searching any list or copying a name.
 priv fn query_current(s: State, names: QueryNames) -> bool {
+    if search_sources(s, true).len() != names.owners.len() { return false }
     // An account can have given names of people without having any place.
-    for (slot, account) in names.owners {
+    let listed: u64 = 0
+    for (slot, account, people) in names.owners {
         if slot.is_empty() {
-            if s.locked || s.expired || s.account != account { return false }
+            if s.locked || s.expired || s.account != account || s.mentions.people.len() != people { return false }
+            for room in s.rooms { if !room.gone { listed += 1 } }
             continue
         }
         let .Some(a) = s.accounts.get_view(slot) else { return false }
-        if a.locked || a.expired || a.account != account { return false }
+        if a.locked || a.expired || a.account != account || a.mentions.people.len() != people { return false }
+        for room in a.rooms { if !room.gone { listed += 1 } }
     }
-    for place in names.places {
+    // Each place is a different room, so with equal counts none is missing once all are still listed.
+    if listed != names.places.len() { return false }
+    for i in 0..names.places.len() {
+        let place = names.places[i]
         if place.slot.is_empty() {
-            if !query_listed(s.rooms, place) { return false }
+            if !query_listed(s.rooms, place) || s.rooms[place.at].name != names.names[i] { return false }
             continue
         }
         let .Some(a) = s.accounts.get_view(place.slot) else { return false }
-        if !query_listed(a.rooms, place) { return false }
+        if !query_listed(a.rooms, place) || a.rooms[place.at].name != names.names[i] { return false }
     }
     true
 }
