@@ -20,6 +20,8 @@ priv struct QueryNames {
     names: Vec<str> = []
     /// Where the conversations of the other accounts start in `places`.
     away: u64 = 0
+    /// Scratch rows reused as completions and away matches are typed.
+    matcher: fuzzy.Matcher = fuzzy.Matcher.new(.Insensitive)
 }
 
 /// A parsed query. Repeated from: or in: filters widen the search. The others narrow it.
@@ -91,7 +93,7 @@ priv fn query_op(name: str) -> Option<QueryOp> {
 
 /// Split at spaces outside quotes. A quote left open runs to the end, as it does while typing.
 priv fn query_tokens(text: str) -> Vec<QueryToken> {
-    let out: Vec<QueryToken> = []
+    let out: Vec<QueryToken> = Vec.with_capacity(4)
     let at: u64 = 0
     while at < text.len() {
         if std.text.is_ascii_space(text.byte(at)) { at += 1; continue }
@@ -107,7 +109,7 @@ priv fn query_tokens(text: str) -> Vec<QueryToken> {
         }
         let op = if colon == std.u64.MAX { Option<QueryOp>.None } else { query_op(std.text.ascii_lower_str(text[start..colon].clone())) }
         let from = if op.is_some() { colon + 1 } else { start }
-        let value: str = text[from..at].clone().replace("\"", "").trim().clone()
+        let value: str = text[from..at].clone().replace("\"", "").trim()
         if op.is_none() && value.is_empty() { continue }
         out.push(QueryToken { start, end: at, at: from, op, value })
     }
@@ -127,16 +129,15 @@ priv fn query_mark(value: str) -> (str, u64) {
     else { (value.clone(), 0) }
 }
 
-priv fn query_same(a: str, b: str) -> bool { a.len() == b.len() && search_at(a, b) == .Some(0u64) }
+priv fn query_same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
 
 /// Fuzzy matches, best first. Names a typo away follow when there are few others.
-priv fn query_rank(value: str, names: Vec<str>) -> Vec<u64> {
+priv fn query_rank_in(mut matcher: fuzzy.Matcher, value: str, names: Vec<str>) -> Vec<u64> {
     let out: Vec<u64> = []
     if value.is_empty() {
         for i in 0..names.len() { out.push(i) }
         return move out
     }
-    let matcher = fuzzy.Matcher.new(.Insensitive)
     for hit in matcher.rank_lines(value, names, 0, .Fuzzy) { out.push(hit.index) }
     if out.len() < QUERY_SHOWN && value.len() >= 4 && value.len() <= 200 {
         let words = switch_words(value)
@@ -144,6 +145,11 @@ priv fn query_rank(value: str, names: Vec<str>) -> Vec<u64> {
         for i in 0..names.len() { if !ranked.contains(i) && switch_typo(names[i], words) { out.push(i) } }
     }
     move out
+}
+
+priv fn query_rank(value: str, names: Vec<str>) -> Vec<u64> {
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    query_rank_in(mut matcher, value, names)
 }
 
 /// Which names a filter value means: the exact name, else names with every word, else fuzzy ones.
@@ -183,6 +189,8 @@ priv fn query_people(mut out: QueryNames, mut seen: Set<str>, people: Vec<Person
 priv fn query_names(s: State, away: bool) -> QueryNames {
     let out = QueryNames { ready: true }
     let seen: Set<str> = Set.new()
+    out.places.reserve(s.rooms.len())
+    out.names.reserve(s.rooms.len())
     query_people(mut out, mut seen, s.mentions.people, s.rooms, s.history, s.threads.items)
     for room in s.rooms {
         out.places.push(QueryPlace { slot: "", account: s.account.clone(), room: room.id.clone(), group: room_group(room), host: s.host.clone() })
@@ -360,7 +368,7 @@ priv fn query_put(mut out: Vec<Completion>, token: QueryToken, op: QueryOp, move
 
 /// Completions of the filter value being typed. A value that is already complete has none, so
 /// Return opens the first result again.
-priv fn query_values(s: State, names: QueryNames, token: QueryToken, op: QueryOp) -> Vec<Completion> {
+priv fn query_values(s: State, mut names: QueryNames, token: QueryToken, op: QueryOp) -> Vec<Completion> {
     let out: Vec<Completion> = []
     match op {
         .From => {
@@ -368,15 +376,32 @@ priv fn query_values(s: State, names: QueryNames, token: QueryToken, op: QueryOp
             let plain = std.text.ascii_lower_str(value)
             if plain == "me" { return move out }
             if plain.is_empty() || plain == "m" { query_put(mut out, token, op, QueryValue { value: "me", detail: "Messages you sent", symbol: "person.crop.circle" }) }
-            for i in query_rank(value, names.people) {
-                if query_same(names.people[i], value) { return [] }
-                if out.len() < QUERY_SHOWN { query_put(mut out, token, op, QueryValue { value: names.people[i].clone(), detail: "Person", symbol: "person" }) }
+            if value.is_empty() {
+                for i in 0..names.people.len() {
+                    if out.len() >= QUERY_SHOWN { break }
+                    query_put(mut out, token, op, QueryValue { value: names.people[i].clone(), detail: "Person", symbol: "person" })
+                }
+            } else {
+                for i in 0..names.people.len() { if query_same(names.people[i], value) { return [] } }
+                for i in query_rank_in(mut names.matcher, value, names.people) {
+                    if out.len() < QUERY_SHOWN { query_put(mut out, token, op, QueryValue { value: names.people[i].clone(), detail: "Person", symbol: "person" }) }
+                }
             }
         }
         .In => {
             let (value, kind) = query_mark(token.value)
             let seen: Set<str> = Set.new()
-            for i in query_rank(value, names.names) {
+            if !value.is_empty() {
+                for i in 0..names.names.len() {
+                    let place = names.places[i]
+                    if (kind == 1 && place.group != 0) || (kind == 2 && place.group == 0) { continue }
+                    if query_same(names.names[i], value) { return [] }
+                }
+            }
+            let found = if value.is_empty() { [] } else { query_rank_in(mut names.matcher, value, names.names) }
+            let count = if value.is_empty() { names.names.len() } else { found.len() }
+            for at in 0..count {
+                let i = if value.is_empty() { at } else { found[at] }
                 let place = names.places[i]
                 if (kind == 1 && place.group != 0) || (kind == 2 && place.group == 0) { continue }
                 if query_same(names.names[i], value) { return [] }
@@ -390,9 +415,10 @@ priv fn query_values(s: State, names: QueryNames, token: QueryToken, op: QueryOp
         }
         .Has | .Is => {
             let choices = query_choices(op)
+            let plain = std.text.ascii_lower_str(token.value)
             for i in query_picks(op, token.value) {
                 let (name, detail, symbol) = choices[i]
-                if name == std.text.ascii_lower_str(token.value) { return [] }
+                if name == plain { return [] }
                 query_put(mut out, token, op, QueryValue { value: name.clone(), detail: detail.clone(), symbol: symbol.clone() })
             }
         }
