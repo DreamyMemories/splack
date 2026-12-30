@@ -33,7 +33,7 @@ priv fn profile_message(mut s: State) {
     s.error = "That direct message is no longer available."
 }
 
-/// An author's photo or name in the active conversation or thread, where it was laid out.
+/// A visible control under the open panel. `user` is empty unless it opens a profile.
 priv struct ProfileButton { user: str, id: ui.Id, rect: ui.Rect }
 
 /// The photo and the name that open a profile, for the message in row `at` of a pane's `list`.
@@ -46,41 +46,26 @@ priv fn profile_ids(list: ui.Id, pane: VimPane, at: u64) -> (ui.Id, ui.Id) {
 
 priv fn profile_feed(s: State) -> ui.Id { vim_list(s, .Messages).child("feed").child("rows") }
 
-/// The author buttons in view. Read after layout, and only while a profile is open.
-priv fn profile_buttons(s: State, scene: ui.Scene<Msg>) -> Vec<ProfileButton> {
+/// The author buttons in view, and the controls that can cover one, in drawing order. They come from
+/// the messages of the frame that was laid out, in one pass, and only while a profile is open.
+priv fn profile_buttons(scene: ui.Scene<Msg>) -> Vec<ProfileButton> {
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
     let found: Vec<ProfileButton> = []
-    if !s.live || s.locked || s.expired { return move found }
-    if s.history.get_view(current(s)) is .Some(posts) && scene.rect_of(vim_list(s, .Messages)) is .Some(view) {
-        let list = profile_feed(s)
-        for row in pane_rows(s, scene, .Messages, list) {
-            if row.at >= posts.len() || !profile_opens(s, posts[row.at].user) { continue }
-            let (photo, name) = profile_ids(list, .Messages, row.at)
-            for id in [photo, name] { profile_button(mut found, scene, view, posts[row.at], id) }
-        }
-    }
-    if s.threads.selected is .Some(i) {
-        let t = s.threads.items[i]
-        let list = vim_list(s, .Replies)
-        if scene.rect_of(list) is .Some(view) {
-            for row in pane_rows(s, scene, .Replies, list) {
-                if row.at > t.replies.len() { continue }
-                let post = if row.at == 0 { t.root } else { t.replies[row.at - 1] }
-                if !profile_opens(s, post.user) { continue }
-                let (photo, name) = profile_ids(list, .Replies, row.at)
-                for id in [photo, name] { profile_button(mut found, scene, view, post, id) }
-            }
-        }
+    // Laying out a frame moves its messages here.
+    let .Some(block) = scene.routing.current else { return move found }
+    let msgs = scene.bindings[block].msgs
+    let .Some(panel) = decl.find(ui.key("window").child("profile")) else { return move found }
+    let last = std.num.min(panel.to_u64(), std.num.min(shown.id.len(), shown.clip.len()))
+    for node in 0..last {
+        let .Some(at) = decl.msg[node] else { continue }
+        if at.to_u64() >= msgs.len() || shown.id[node] != decl.id[node] { continue }
+        let rect = ui.engine.clip_to(shown.clip[node], shown.presented[node])
+        if rect.w <= 0.0 || rect.h <= 0.0 { continue }
+        if msgs[at.to_u64()] is .Profile(user, id) { found.push(ProfileButton { user: user.clone(), id, rect }) }
+        else if !found.is_empty() { found.push(ProfileButton { user: "", id: decl.id[node], rect }) }
     }
     move found
-}
-
-/// Add the part of a button that `view` shows.
-priv fn profile_button(mut found: Vec<ProfileButton>, scene: ui.Scene<Msg>, view: ui.Rect, post: Post, id: ui.Id) {
-    let .Some(r) = scene.rect_of(id) else { return }
-    let x = std.num.max(r.x, view.x)
-    let y = std.num.max(r.y, view.y)
-    let rect = ui.Rect { x, y, w: std.num.min(r.right(), view.right()) - x, h: std.num.min(r.bottom(), view.bottom()) - y }
-    if rect.w > 0.0 && rect.h > 0.0 { found.push(ProfileButton { user: post.user.clone(), id, rect }) }
 }
 
 /// Whether the panel is already open for this person at this button, as in a double click.
@@ -93,8 +78,12 @@ priv fn profile_kept(s: State, user: str, button: ui.Id) -> bool {
 priv fn profile_switch(s: State, mut v: ui.View<Msg>) {
     v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
         if !(e.kind is .Down { button: .Left, .. }) { return .Pass }
-        for b in s.profile_people {
-            if b.rect.contains(e.rect.x + e.x, e.rect.y + e.y) { return .Send(.Profile(b.user.clone(), b.id)) }
+        let i = s.profile_people.len()
+        while i > 0 {
+            i -= 1
+            let b = s.profile_people[i]
+            if !b.rect.contains(e.rect.x + e.x, e.rect.y + e.y) { continue }
+            return if b.user.is_empty() { .Pass } else { .Send(.Profile(b.user.clone(), b.id)) }
         }
         .Pass
     }

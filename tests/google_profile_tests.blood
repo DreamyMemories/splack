@@ -109,3 +109,126 @@ test "a locked or expired Google account opens no profile and no direct message"
         assert b.s.profile.is_none() && b.s.work.is_empty()
     }
 }
+
+/// Google conversation whose author names are long enough to reach the middle of the pane.
+priv fn google_feed() -> State {
+    let s = google_people()
+    let posts: Vec<Post> = []
+    for i in 0..40u64 {
+        let post = feed_post(i)
+        post.user = "users/${11 + i / 3 % 2}"
+        post.author = "Wilhelmina Featherstonehaugh-Cholmondeley of Marketing and Research Operations in the North"
+        post.ts = "spaces/ONE/messages/$i"
+        posts.push(move post)
+    }
+    s.history.insert("spaces/ONE", move posts)
+    move s
+}
+
+test "a press on a button that covers a name closes the profile and never picks the hidden name" {
+    let tried: u64 = 0
+    for step in 0..60u64 {
+        let b = nav_bench(google_feed(), 1100.0, 760.0)
+        person_frame(mut b)
+        editor_action(mut b, .Timeline(.Scroll { at: 36, lift: step.to_f32() * 4.0, head: .None, view: 600.0, hover: .None }))
+        person_frame(mut b)
+        let pill = nav_rect(b, vim_list(b.s, .Messages).child("overlay").child("latest"))
+        assert pill.w > 0.0
+        let (x, y) = (pill.x + 8.0, pill.y + pill.h / 2.0)
+        let under = false
+        let first = ui.Id.none()
+        for i in 0..40u64 {
+            let r = nav_rect(b, person_name(i))
+            if r.contains(x, y) { under = true }
+            else if first.is_none() && r.y > 300.0 && r.y < 450.0 { first = person_name(i) }
+        }
+        if !under || first.is_none() { continue }
+        person_click(mut b, first)
+        assert b.s.profile.is_some() && !nav_rect(b, popover_id("profile")).contains(x, y)
+        person_press(mut b, x, y)
+        assert b.s.profile.is_none() && b.s.work.is_empty() && b.scene.focused() == editor_focus(b.s)
+        tried += 1
+    }
+    assert tried > 0
+}
+
+test "a Google profile switches from one name to another on the first click, and a double click keeps it" {
+    let b = nav_bench(google_feed(), 1100.0, 760.0)
+    person_frame(mut b)
+    let (one, two) = (person_photo(33), person_photo(36))
+    person_click(mut b, one)
+    let first = person_shown(b)
+    person_click(mut b, two)
+    let second = person_shown(b)
+    assert !first.is_empty() && !second.is_empty() && first != second && person_beside(b, two)
+    person_click(mut b, two)
+    assert person_shown(b) == second && person_beside(b, two)
+    person_click(mut b, one)
+    assert person_shown(b) == first && person_beside(b, one)
+    assert b.s.work.is_empty() && b.s.pending.is_empty() && b.s.error.is_empty()
+    // An ID that does not name one person is not a button, so a press there only closes the panel.
+    let posts = b.s.history.lookup("spaces/ONE") ?? []
+    for i in 36..39u64 { posts[i].user = "users/all" }
+    b.s.history.insert("spaces/ONE", move posts)
+    person_frame(mut b)
+    let r = nav_rect(b, two)
+    person_press(mut b, r.x + 4.0, r.y + 4.0)
+    assert b.s.profile.is_none() && b.s.work.is_empty()
+    // The account expires with a panel open.
+    person_click(mut b, one)
+    assert person_shown(b) == first
+    b.s.expired = true
+    private_controls_clear(mut b.s)
+    person_frame(mut b)
+    person_click(mut b, person_photo(30))
+    assert b.s.profile.is_none() && b.s.profile_people.is_empty() && b.s.work.is_empty()
+}
+
+test "names that moved or left are picked where they are now" {
+    let b = nav_bench(google_feed(), 1100.0, 760.0)
+    person_frame(mut b)
+    person_click(mut b, person_photo(30))
+    let before = nav_rect(b, person_photo(36))
+    let kept = nav_rect(b, person_photo(30))
+    // The last messages are deleted, and then the window becomes shorter.
+    let posts = b.s.history.lookup("spaces/ONE") ?? []
+    posts.truncate(36)
+    let user = posts[33].user.clone()
+    b.s.history.insert("spaces/ONE", move posts)
+    person_frame(mut b)
+    for shown in b.s.profile_people { assert shown.id != person_photo(36) }
+    assert nav_rect(b, person_photo(30)) != kept && before.w > 0.0
+    b.scene.input_with(mut b.s, .Resize { width: 1000.0, height: 640.0 }, draw, on)
+    person_frame(mut b)
+    person_click(mut b, person_photo(33))
+    assert person_shown(b) == user && person_beside(b, person_photo(33))
+}
+
+test "a direct message opens from a thread in a split pane, and every draft stays where it was" {
+    let s = google_people()
+    let b = nav_bench(move s, 1440.0, 900.0)
+    editor_action(mut b, .Nav(.Split { room: "spaces/GROUP", down: false }))
+    let group = b.s.panes.active
+    b.s.drafts.insert("spaces/GROUP", "for the group")
+    let other = for p in b.s.panes.items { if p.id != group { break p.id } } else { 0u64 }
+    assert pane_split(b.s) && other != 0
+    b.s.pending = ""
+    editor_action(mut b, .Pane(.Focus { id: other, editor: .Default }))
+    b.s.pending = ""
+    b.s.work.clear()
+    assert current(b.s) == "spaces/ONE"
+    b.s.drafts.insert("spaces/ONE", "for the team")
+    b.s.drafts.insert("spaces/AVA", "for Ava")
+    queue_do(mut b.s, .Thread(.Open(0)))
+    queue_do(mut b.s, .Thread(.Edit("for the thread")))
+    let key = compose_key(b.s, true)
+    person_frame(mut b)
+    person_click(mut b, vim_list(b.s, .Replies).index(0).child("avatar"))
+    assert person_shown(b) == "users/11"
+    let work = b.s.work.len()
+    person_click(mut b, google_action())
+    assert current(b.s) == "spaces/AVA" && b.s.panes.active == other && b.s.profile.is_none() && b.scene.focused() == main_focus(b.s)
+    assert b.s.threads.selected.is_none() && b.s.threads.drafts.lookup(key) == .Some("for the thread")
+    assert b.s.drafts.lookup("spaces/ONE") == .Some("for the team") && b.s.drafts.lookup("spaces/AVA") == .Some("for Ava")
+    assert b.s.drafts.lookup("spaces/GROUP") == .Some("for the group") && !writes_pending(b.s) && b.s.work.len() >= work
+}
