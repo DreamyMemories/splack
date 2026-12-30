@@ -76,4 +76,4 @@ blood test                    # paste order, isolation, failures and the editor
 Splack.app/Contents/MacOS/Splack --demo --shots --headless-render .build/shots.png --frames 4
 ```
 
-Add `--thread` for the reply composer, or use `--shot-editor` for the editor. These checks use synthetic data and don’t read the real clipboard or contact Slack or Google. A separate Slack self-DM check verified grouped uploads with a thread caption and byte-for-byte downloads. Google writes have only been tested with offline fixtures.
+Add `--thread` for the reply composer, or use `--shot-editor` for the editor. These checks use synthetic data and don’t read the real clipboard or contact Slack or Google. A separate Slack self-DM check verified grouped uploads with a thread caption and byte-for-byte downloads. Google Chat attachment uploads and downloads were tested with offline fixtures.
