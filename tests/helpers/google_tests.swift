@@ -1156,6 +1156,23 @@ check(Cache.load(account: me, from: cacheFile).users == cache.users, "cache roun
 check(Cache.load(account: "users/5", from: cacheFile).users.isEmpty, "another account's cache is ignored")
 let mode = try FileManager.default.attributesOfItem(atPath: cacheFile.path)[.posixPermissions] as? Int
 check(mode == 0o600, "cache is private")
+do {
+    let loaded = Cache.load(account: me, from: cacheFile)
+    let before = try FileManager.default.attributesOfItem(atPath: cacheFile.path)[.modificationDate] as! Date
+    Thread.sleep(forTimeInterval: 0.05)
+    var current = loaded
+    if current != loaded { current.prune(); current.save(to: cacheFile) }
+    let after = try FileManager.default.attributesOfItem(atPath: cacheFile.path)[.modificationDate] as! Date
+    check(before == after, "an unchanged cache is not rewritten")
+    var large = Cache(account: me)
+    for i in 0..<(Limit.cachedReactions + 5) {
+        large.reactions["m\(i)"] = Cache.Reactions(
+            summary: "\(i)", mine: [], at: Date(timeIntervalSince1970: Double(i)))
+    }
+    large.prune()
+    check(large.reactions.count == Limit.cachedReactions && large.reactions["m0"] == nil
+          && large.reactions["m\(Limit.cachedReactions + 4)"] != nil, "prune keeps the newest reactions")
+}
 
 // Resource identity must match before rendering, caching or looking up reactions.
 do {

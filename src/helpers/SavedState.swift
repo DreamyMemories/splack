@@ -4,6 +4,8 @@
 import CryptoKit
 import Foundation
 
+private let savedDecoder = JSONDecoder()
+
 enum SavedState {
     struct Failure: Error { var text: String }
 
@@ -131,7 +133,7 @@ enum SavedState {
         // Propagate actual Keychain failures, including a denied approval. A
         // successful OAuth flow can replace malformed session data, though.
         if let data = try Keychain.read(),
-           let key = (try? JSONDecoder().decode(Previous.self, from: data))?.state,
+           let key = (try? savedDecoder.decode(Previous.self, from: data))?.state,
            key.secret.count == 32, session.account == nil || session.account == key.account {
             session.state = key
         }
