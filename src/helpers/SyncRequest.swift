@@ -97,7 +97,8 @@ private let httpDateFormatter: DateFormatter = {
 /// Reads a response body in chunks without the per-byte async hops of `URLSession.bytes`,
 /// while keeping the same hard byte limit and refusing redirects.
 final class BoundedHTTP: @unchecked Sendable {
-    enum Failure: Error { case tooLarge }
+    // The headers can still say why a preview failed, even when its body was refused.
+    enum Failure: Error { case tooLarge(URLResponse?) }
 
     private let router: Router
     private let session: URLSession
@@ -194,7 +195,7 @@ final class BoundedHTTP: @unchecked Sendable {
             if let failed {
                 completionHandler(.cancel)
                 dataTask.cancel()
-                resume(failed, .failure(Failure.tooLarge))
+                resume(failed, .failure(Failure.tooLarge(response)))
             } else {
                 completionHandler(.allow)
             }
@@ -216,7 +217,7 @@ final class BoundedHTTP: @unchecked Sendable {
             lock.unlock()
             if let failed {
                 dataTask.cancel()
-                resume(failed, .failure(Failure.tooLarge))
+                resume(failed, .failure(Failure.tooLarge(failed.response)))
             }
         }
 
