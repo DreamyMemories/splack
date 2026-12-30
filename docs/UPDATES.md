@@ -25,7 +25,9 @@ The updater is a separate helper with no access to accounts, messages or the Key
 4. **Archive.** The exact size and SHA-256 from the signed file, **before unpacking**. Then every entry has to be a plain file or folder inside `Splack.app`, with limits on number and size.
 5. **App.** The property list has to match the signed file. The code signature has to be intact, with the expected identifiers and the hardened runtime.
 
-Steps 2 to 5 run again at installation, on a fresh copy in a private folder. A check can’t replace a verified download with an older version or build. If the download changes after you choose **Install & Restart**, Splack asks you to review it again. The new app replaces the old one in a single step, so there is always a complete app in place. If the new version exits before it reports that it started, the previous one is put back and opened.
+Steps 2 to 5 run again at installation, on a fresh copy in a private folder. A check can’t replace a verified download with an older version or build. If the download changes after you choose **Install & Restart**, Splack asks you to review it again.
+
+After unpacking, the installer needs one final confirmation from the running app. Splack checks for unsaved work again, including any late notification replies. Only then does it write a one-time confirmation and quit. The new app replaces the old one in a single step, so there is always a complete app in place. If the new version exits before it reports that it started, the previous one is put back and opened.
 
 Splack does not remove quarantine, change Gatekeeper settings or ask for more permissions. The updater’s downloads do not normally get a quarantine attribute, because macOS adds one only for apps that request it. If one is present, it stays.
 

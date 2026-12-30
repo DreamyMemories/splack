@@ -18,7 +18,7 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 enum { EVENT_STATUS = 1, EVENT_OPEN = 2, EVENT_REPLY = 3, EVENT_STALE_REPLY = 4, EVENT_LONG_REPLY = 5, EVENT_FAILED = 6 };
 enum { ACCESS_ASK = 1, ACCESS_DENIED = 2, ACCESS_ALLOWED = 3, ACCESS_REFUSED = 4, ACCESS_SILENT = 16, ACCESS_HIDDEN = 32 };
 enum { SOUND_OK = 0, SOUND_MISSING = -1, SOUND_LONG = -2, SOUND_UNREADABLE = -3, SOUND_WRITE = -4 };
-enum { UI_TICK = 1, REPLY_BYTES = 32000 };
+enum { UI_TICK = 1, REPLY_BYTES = 32000, RECOVERY_BYTES = 262144 };
 
 static NSString *const kCategory = @"splack.message";
 static NSString *const kReply = @"splack.reply";
@@ -114,6 +114,7 @@ static void notify_respond(NSString *name, NSString *action, NSString *text) {
         NSString *body = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (body.length == 0) return;
         if (ident == 0) notify_push(EVENT_STALE_REPLY, 0, 0, nil);
+        else if ([body lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > RECOVERY_BYTES) notify_push(EVENT_LONG_REPLY, ident, 0, nil);
         else if ([body lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > REPLY_BYTES) notify_push(EVENT_LONG_REPLY, ident, 0, body);
         else notify_push(EVENT_REPLY, ident, 0, body);
     }

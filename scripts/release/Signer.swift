@@ -30,16 +30,20 @@ struct Signer {
 
     /// Checks the archive exactly as Splack will, then writes splack-update.json beside it.
     func sign(_ archive: URL, team: String = "", pinned: [String]) throws -> (manifest: Manifest, file: URL) {
-        let manifest = try Self.describe(archive, team: team) { app in
+        let (manifest, key) = try Self.describe(archive, team: team) { app in
             // Without this, the people who install this release could not verify the next one.
-            let key = Data(try publicKey().utf8)
+            let key = try load()
+            let text = Self.text(key)
             let updater = try Data(contentsOf: app.appending(path: "Contents/MacOS/updater"))
-            guard pinned.contains(where: { Data($0.utf8) == key }), updater.range(of: key) != nil else {
+            guard pinned.contains(text), updater.range(of: Data(text.utf8)) != nil else {
                 throw UpdateFailure("This build does not pin your release key. Add it to ReleaseKey.swift, rebuild and package again.")
             }
+            return key
         }
-        let signed = try SignedManifest.seal(manifest, with: load())
-        guard try SignedManifest.open(signed, keys: [publicKey()]) == manifest else { throw UpdateFailure("The new signature is not valid.") }
+        // The login Keychain asks for approval on each read. Use the same key
+        // for the pin check, the signature and its independent verification.
+        let signed = try SignedManifest.seal(manifest, with: key)
+        guard try SignedManifest.open(signed, keys: [Self.text(key)]) == manifest else { throw UpdateFailure("The new signature is not valid.") }
         let file = archive.deletingLastPathComponent().appending(path: SignedManifest.fileName)
         try signed.write(to: file, options: .atomic)
         return (manifest, file)
@@ -48,7 +52,8 @@ struct Signer {
     /// Needs no private key, so anyone can check a published pair.
     static func verify(_ file: URL, _ archive: URL, keys: [String]) throws -> Manifest {
         let manifest = try SignedManifest.open(Data(contentsOf: file), keys: keys)
-        guard try describe(archive, team: manifest.team, { _ in }) == manifest else {
+        let (actual, _) = try describe(archive, team: manifest.team, expected: manifest) { _ in }
+        guard actual == manifest else {
             throw UpdateFailure("The signed details do not match this archive.")
         }
         return manifest
@@ -60,7 +65,8 @@ struct Signer {
         return key
     }
 
-    private static func describe(_ archive: URL, team: String, _ inspect: (URL) throws -> Void) throws -> Manifest {
+    private static func describe<Result>(_ archive: URL, team: String, expected: Manifest? = nil,
+                                         _ inspect: (URL) throws -> Result) throws -> (Manifest, Result) {
         let folder = FileManager.default.temporaryDirectory.appending(path: "splack-sign-\(UUID().uuidString)")
         guard mkdir(folder.path, 0o700) == 0 else { throw UpdateFailure("Couldn’t create a temporary folder.") }
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -70,6 +76,9 @@ struct Signer {
         let unpacked = folder.appending(path: "app")
         guard mkdir(unpacked.path, 0o700) == 0 else { throw UpdateFailure("Couldn’t create a temporary folder.") }
         let (size, sha256) = try Archive.digest(copy)
+        if let expected, size != expected.size || sha256 != expected.sha256 {
+            throw UpdateFailure("The signed details do not match this archive.")
+        }
         let app = try AppBundle(Archive.unpack(copy, into: unpacked))
         let manifest = Manifest(version: app.version, build: app.build, minimumSystem: app.minimumSystem, team: team, size: size, sha256: sha256)
         try manifest.validate()
@@ -77,7 +86,6 @@ struct Signer {
             throw UpdateFailure("Expected the archive to be named \(manifest.archiveName). Splack downloads it by that name.")
         }
         try app.checkSignatures(team: team)
-        try inspect(app.url)
-        return manifest
+        return (manifest, try inspect(app.url))
     }
 }

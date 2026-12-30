@@ -21,6 +21,7 @@ struct Output: Codable, Equatable {
     var checked = ""
     /// The installer is waiting for Splack to quit.
     var leaving = false
+    var restart = ""
 }
 
 struct Updater: Sendable {
@@ -103,7 +104,10 @@ struct Updater: Sendable {
         setOutcome(nil, store)
         var output = output(bundle, store, ready: manifest)
         output.leaving = true
-        let result = try installer(store).run(for: pid, manifest, archive: store.path(manifest.archiveName)) { reply(output) }
+        let result = try installer(store).run(for: pid, manifest, archive: store.path(manifest.archiveName)) { restart in
+            output.restart = restart
+            return reply(output)
+        }
         setOutcome(result, store)
     }
 

@@ -461,13 +461,19 @@ func ready(_ recipe: Recipe = Recipe()) -> Mac {
     return mac
 }
 /// Runs the installer in this process, for the paths the real one takes only when something goes wrong.
-func install(_ mac: Mac, for pid: pid_t, quit: Int = 5, start: Int = 10, launcher: Launcher = .direct, ready: () -> Bool) throws -> String {
+func install(_ mac: Mac, for pid: pid_t, quit: Int = 5, start: Int = 10, launcher: Launcher = .direct, consent: Bool? = true, ready: () -> Bool) throws -> String {
     var installer = Installer(app: mac.app, store: try Store(base: mac.base), launcher: launcher)
     installer.quitSeconds = quit
     installer.startSeconds = start
     let envelope = try Data(contentsOf: mac.updates.appending(path: "ready.json"))
     let manifest = try SignedManifest.open(envelope, keys: [publicKey])
-    return try installer.run(for: pid, manifest, archive: mac.updates.appending(path: manifest.archiveName), ready: ready)
+    return try installer.run(for: pid, manifest, archive: mac.updates.appending(path: manifest.archiveName)) { token in
+        if let consent {
+            let answer = consent ? token : "cancel:\(token)"
+            try! installer.store.write(Data(answer.utf8), Installer.restartName)
+        }
+        return ready()
+    }
 }
 func leftovers(_ mac: Mac) -> [String] { mac.names.filter { !$0.hasSuffix(".zip") && $0 != "ready.json" } }
 
@@ -503,8 +509,13 @@ other.terminate(); other.waitUntilExit()
 refuses("Open Splack to install", "a process that is not this app") { _ = try install(mac, for: getpid()) { true } }
 refuses("Open Splack to install", "no process") { _ = try install(mac, for: 1) { true } }
 refuses("Nothing changed", "Splack went away") { _ = try install(mac, for: running.processIdentifier) { false } }
+check(try install(mac, for: running.processIdentifier, consent: false) { true }.contains("Restart cancelled"), "new unsaved work cancels the restart")
 check(try install(mac, for: running.processIdentifier, quit: 1) { true }.contains("didn’t quit in time"), "Splack stays open")
 check(running.isRunning && mac.version == "0.2.0" && leftovers(mac).isEmpty && mac.text("launched").isEmpty, "nothing changed and nothing was opened")
+try Data("an earlier attempt".utf8).write(to: mac.updates.appending(path: Installer.restartName))
+check(try install(mac, for: running.processIdentifier, consent: nil) { running.terminate(); return true }.contains("wasn’t confirmed"), "a normal exit and a stale receipt cannot install")
+check(mac.version == "0.2.0" && leftovers(mac).isEmpty && mac.text("launched").isEmpty, "the old app is unchanged")
+running = mac.start("wait")
 
 // Failures after Splack has quit
 check(try install(mac, for: running.processIdentifier) { running.terminate(); chmod(mac.folder.path, 0o500); return true }
@@ -582,7 +593,8 @@ withExtendedLifetime(held) {}
 
 final class Memory: KeyStore {
     var key: Data?
-    func load() -> Data? { key }
+    var reads = 0
+    func load() -> Data? { reads += 1; return key }
     func add(_ new: Data) { precondition(key == nil); key = new }
 }
 let memory = Memory()
@@ -607,9 +619,11 @@ let pinnedApp = makeApp(in: folder("pinned")) { app in
 }
 let pinnedZip = zip(pinnedApp)
 try pinnedZip.write(to: release)
+let previousReads = memory.reads
 let (signed, json) = try signer.sign(release, pinned: [pinned])
 check(signed == manifest(pinnedZip) && json.lastPathComponent == "splack-update.json", "a signed release")
 check(try Signer.verify(json, release, keys: [pinned]) == signed, "it verifies")
+check(memory.reads == previousReads + 1, "one Keychain read to sign, none to verify")
 check(try !Data(contentsOf: json).contains(memory.key!) && !String(contentsOf: json, encoding: .utf8).contains(memory.key!.base64EncodedString()), "without the private key")
 refuses("signature isn’t valid", "verify with another key") { _ = try Signer.verify(json, release, keys: [publicKey]) }
 let renamed = release.deletingLastPathComponent().appending(path: "Splack-0.3.0-abc123-macos-arm64.zip")
@@ -617,6 +631,8 @@ try pinnedZip.write(to: renamed)
 refuses("to be named Splack-0.3.0-macos-arm64.zip", "a name Splack would not find") { _ = try signer.sign(renamed, pinned: [pinned]) }
 try good.write(to: release)
 refuses("do not match", "verify another archive") { _ = try Signer.verify(json, release, keys: [pinned]) }
+try Data("unreadable ZIP".utf8).write(to: release)
+refuses("do not match", "check signed bytes before attempting to open a ZIP") { _ = try Signer.verify(json, release, keys: [pinned]) }
 
 mac = Mac()
 mac.updater = Updater(app: mac.app, keys: [pinned], base: mac.base, launcher: .direct, configuration: mac.updater.configuration)

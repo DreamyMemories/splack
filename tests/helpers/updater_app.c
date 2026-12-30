@@ -24,6 +24,24 @@ static void ask(const char *verb, const char *file, char *digest) {
     char *argv[] = {helper, (char *)verb, digest, NULL};
     pid_t pid;
     if (posix_spawn(&pid, helper, &actions, NULL, argv, environ) == 0) waitpid(pid, NULL, 0);
+    posix_spawn_file_actions_destroy(&actions);
+    if (!digest) return;
+    // The test updater writes compact JSON. Echo its one-time restart token
+    // only when it explicitly asked this stand-in to quit.
+    char body[8192];
+    FILE *input = fopen(path, "r");
+    if (!input) return;
+    size_t n = fread(body, 1, sizeof body - 1, input);
+    fclose(input);
+    body[n] = 0;
+    const char *field = "\"restart\":\"";
+    const char *token = strstr(body, field);
+    if (!strstr(body, "\"leaving\":true") || !token) return;
+    token += strlen(field);
+    if (strcspn(token, "\"") != 36) return;
+    snprintf(path, sizeof path, "%s/support/Splack/updates/.restart", getenv("SPLACK_FIXTURE"));
+    FILE *out = fopen(path, "wx");
+    if (out) { fwrite(token, 1, 36, out); fclose(out); }
 }
 
 int main(int argc, char **argv) {

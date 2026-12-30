@@ -20,6 +20,7 @@ struct Installer: Sendable {
 
     static let pendingName = "pending.json"
     static let startedName = "started"
+    static let restartName = ".restart"
 
     let app: URL
     let store: Store
@@ -63,7 +64,7 @@ struct Installer: Sendable {
     // MARK: Installing
 
     /// Runs in its own process. `ready` tells Splack to quit; if it cannot be told, nothing happens.
-    func run(for pid: pid_t, _ manifest: Manifest, archive: URL, ready: () -> Bool) throws -> String {
+    func run(for pid: pid_t, _ manifest: Manifest, archive: URL, ready: (String) -> Bool) throws -> String {
         guard owns(pid), let watch = ExitWatch(pid) else { throw UpdateFailure("Open Splack to install this update.") }
         if let reason = blocked() { throw UpdateFailure(reason) }
         guard others(than: pid).isEmpty else { throw UpdateFailure("Another copy of Splack is open. Quit it, then try again.") }
@@ -78,8 +79,19 @@ struct Installer: Sendable {
         try AppBundle.verify(staged, manifest)
         let original = identity(app)
 
-        guard ready() else { throw UpdateFailure("Splack closed before the update was ready. Nothing changed.") }
-        guard watch.wait(quitSeconds) else { return "Splack didn’t quit in time, so the update wasn’t installed." }
+        // Splack checks for unsaved work once more after we finish unpacking. A
+        // crash, ordinary quit or a reply typed during this step isn't consent.
+        let restart = UUID().uuidString
+        defer { store.remove(Self.restartName) }
+        guard ready(restart) else { throw UpdateFailure("Splack closed before the update was ready. Nothing changed.") }
+        let cancelled = Data("cancel:\(restart)".utf8)
+        var quit = false
+        for _ in 0..<quitSeconds {
+            if watch.wait(1) { quit = true; break }
+            if store.read(Self.restartName) == cancelled { return "Restart cancelled. Nothing changed." }
+        }
+        guard quit else { return "Splack didn’t quit in time, so the update wasn’t installed." }
+        guard store.read(Self.restartName) == Data(restart.utf8) else { return "Restart wasn’t confirmed. Nothing changed." }
 
         // From here on Splack is closed, so every path has to end with a running app.
         let pending = Pending(app: app.path, version: manifest.version, build: manifest.build, token: UUID().uuidString)
