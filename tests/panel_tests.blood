@@ -1,0 +1,183 @@
+namespace splack
+
+priv fn panel_press(mut b: NavBench, panel: Panel) -> f32 {
+    let handle = panel_id(panel)
+    let r = nav_rect(b, handle)
+    assert r.w > 0.0 && r.h > 200.0
+    let x = r.x + 2.0
+    editor_input(mut b, .Move { x, y: 250.0 })
+    assert b.scene.hovered() == handle && pointer_cursor(b.scene) == .ResizeEW
+    editor_input(mut b, .Down { x, y: 250.0 })
+    assert b.s.panel_drag is .Some(drag) && drag.panel == panel
+    x
+}
+
+test "dragging either divider follows the press, preserves both drafts and commits only on release" {
+    let b = suggest_bench(false, 1440.0, 900.0)
+    editor_input(mut b, .Commit { text: "room draft" })
+    editor_action(mut b, .Thread(.Open(0)))
+    editor_input(mut b, .Commit { text: "thread draft" })
+    let root = ui.key("window").child("root")
+    for panel in [Panel.Rooms, Panel.Thread] {
+        let id = root.child(if panel == .Rooms { "side" } else { "thread" })
+        let before = nav_rect(b, id)
+        let layout = b.s.layout
+        let x = panel_press(mut b, panel)
+        let sign: f32 = if panel == .Rooms { 1.0 } else { -1.0 }
+        for d in [22.0f32, 65.0, 39.0] {
+            editor_input(mut b, .Move { x: x + sign * d, y: 40.0 })
+            assert b.s.layout == layout && b.s.panel_drag.is_some()
+            assert nav_rect(b, id).w == (before.w + d).round()
+            assert feed_near(nav_rect(b, root.child("main")).w, timeline_width(b.s, 1440.0) + 32.0)
+        }
+        editor_input(mut b, .Up { x: x + sign * 70.0, y: 0.0 })
+        assert b.s.layout != layout && b.s.panel_drag.is_none()
+        assert nav_rect(b, id).w == (before.w + 70.0).round()
+        assert b.scene.focused() == thread_focus(b.s)
+        assert drafted(b.s, true) == "thread draft" && drafted(b.s, false) == "room draft"
+        assert b.s.nav.drag.is_none() && b.s.work.is_empty()
+    }
+    let saved = std.json.decode<Layout>(std.json.encode(b.s.layout))?
+    let old = std.json.decode<Layout>(r#"{"expanded":true,"focus":false,"vim":true}"#)?
+    assert saved.rooms == 330 && saved.thread == 516 && old.rooms == 0 && old.thread == 0 && old.vim
+    editor_input(mut b, .Commit { text: "!" })
+    assert drafted(b.s, true) == "thread draft!"
+}
+
+test "dragging outside clamps, Escape and cancelled captures restore the previous width" {
+    let b = suggest_bench(true)
+    let root = ui.key("window").child("root")
+    for panel in [Panel.Rooms, Panel.Thread] {
+        let prior = b.s.layout
+        let side = root.child(if panel == .Rooms { "side" } else { "thread" })
+        let before = nav_rect(b, side).w
+        let x = panel_press(mut b, panel)
+        let sign: f32 = if panel == .Rooms { 1.0 } else { -1.0 }
+        editor_input(mut b, .Move { x: x + sign * 900.0, y: 50.0 })
+        assert nav_rect(b, root.child("main")).w >= 348.0
+        editor_input(mut b, .Move { x: x - sign * 1000.0, y: 50.0 })
+        assert nav_rect(b, side).w == (if panel == .Rooms { ROOMS_MIN } else { THREAD_MIN })
+        editor_input(mut b, .Move { x: x + sign * 19.0, y: 50.0 })
+        assert nav_rect(b, side).w == before + 19.0
+        editor_input(mut b, .Key { key: .Escape })
+        editor_input(mut b, .Up { x: x + 6.0, y: 50.0 })
+        assert b.s.panel_drag.is_none() && nav_rect(b, side).w == before && b.s.layout == prior && thread_open(b.s)
+        nav_wait(mut b, 30)
+        let _ = panel_press(mut b, panel)
+        editor_input(mut b, .Move { x: x + 30.0, y: 50.0 })
+        editor_input(mut b, .Cancel)
+        assert b.s.panel_drag.is_none() && nav_rect(b, side).w == before && b.s.layout == prior
+    }
+}
+
+test "constrained panels recover on widening and reset individually with a double click" {
+    let s = demo()
+    s.layout = Layout { rooms: 365, thread: 540, expanded: true }
+    thread_update(mut s, .Open(0))
+    let b = nav_bench(move s, 1600.0, 760.0)
+    let root = ui.key("window").child("root")
+    for w in [1040.0f32, 820.0, 1600.0] {
+        editor_input(mut b, .Resize { width: w, height: 740.0 })
+        let sizes = panel_sizes(b.s, w)
+        assert nav_rect(b, root.child("main")).w >= 348.0
+        assert nav_rect(b, root.child("thread")).w == sizes.thread
+        assert b.scene.rect_of(panel_id(.Rooms)).is_some() == (w >= 1040.0)
+        assert b.s.layout.thread == 540 && b.s.layout.rooms == 365
+    }
+    assert nav_rect(b, root.child("side")).w == 365.0 && nav_rect(b, root.child("thread")).w == 540.0
+    nav_wait(mut b, 1)
+    nav_click(mut b, panel_id(.Rooms))
+    assert b.s.layout.rooms == 365
+    nav_wait(mut b, 4)
+    nav_click(mut b, panel_id(.Rooms))
+    assert b.s.layout.rooms == 0 && b.s.layout.thread == 540 && nav_rect(b, root.child("side")).w == 224.0
+    command_open(mut b, ">reset panel")
+    editor_input(mut b, .Key { key: .Enter })
+    assert !b.s.switching && b.s.layout == Layout { expanded: true }
+}
+
+test "the divider takes arrow keys when focused and restores the reply field on Escape" {
+    let b = suggest_bench(true, 820.0, 520.0)
+    let id = panel_id(.Thread)
+    editor_input(mut b, .Focus { id })
+    editor_input(mut b, .Key { key: .Left })
+    assert b.s.layout.thread == 338
+    editor_input(mut b, .Key { key: .Right })
+    assert b.s.layout.thread == 322
+    editor_input(mut b, .Key { key: .Escape })
+    assert b.scene.focused() == thread_focus(b.s) && thread_open(b.s)
+    let x = panel_press(mut b, .Thread)
+    editor_input(mut b, .Move { x: x - 200.0, y: 120.0 })
+    editor_input(mut b, .Resize { width: 1100.0, height: 640.0 })
+    assert b.s.panel_drag.is_none() && b.s.layout.thread == 322
+}
+
+test "panel widths save with the layout after a completed drag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let s = demo()
+        s.prefs = "/prefs/theme"
+        let old = s.layout
+        panel_update(mut s, .Start { panel: .Rooms, x: 260.0, window: 1100.0 })
+        panel_update(mut s, .Move(290.0))
+        save_prefs(mut s, 0, old, false, "")
+        assert !std.sys.Fs.exists("/prefs/theme.layout")?
+        panel_update(mut s, .End(294.0))
+        save_prefs(mut s, 0, old, false, "")
+        let layout = std.json.decode<Layout>(std.sys.Fs.read_text("/prefs/theme.layout")?)?
+        let reopened = State { layout }
+        assert panel_sizes(reopened, 1100.0).rooms == 294.0 && reopened.panel_drag.is_none()
+    }
+}
+
+priv fn panel_long(n: u64) -> NavBench {
+    let s = demo()
+    thread_update(mut s, .Open(0))
+    let .Some(i) = s.threads.selected else { assert false; return nav_bench(move s, 1100.0, 760.0) }
+    let replies: Vec<Post> = []
+    for j in 0..n {
+        replies.push(Post { author: "Maya", time: "10:09", ts: "$j.0", text: "Reply $j: I’ll bring the prints to the studio after the walk. Which entrance should we meet at?" })
+    }
+    s.threads.items[i].replies = move replies
+    s.threads.items[i].count = n
+    let b = nav_bench(move s, 1440.0, 760.0)
+    editor_input(mut b, .Focus { id: thread_focus(b.s) })
+    move b
+}
+
+test "narrowing a thread keeps the latest response in view" {
+    for n in [15u64, 200u64] {
+        let b = panel_long(n)
+        let list = vim_list(b.s, .Replies)
+        let x = panel_press(mut b, .Thread)
+        for dx in [0.0f32, 40.0, 85.0, 146.0, -120.0, 146.0] {
+            editor_input(mut b, .Move { x: x + dx, y: 90.0 })
+            let view = nav_rect(b, list)
+            let last = nav_rect(b, list.index(n))
+            assert last.y >= view.y && last.y + last.h <= view.y + view.h + 0.5
+            assert b.scene.rect_of(list.index(n).child("content")).is_some()
+        }
+        editor_input(mut b, .Up { x: x + 146.0, y: 90.0 })
+        let view = nav_rect(b, list)
+        let last = nav_rect(b, list.index(n))
+        assert last.y >= view.y && last.y + last.h <= view.y + view.h + 0.5
+    }
+}
+
+test "resizing while reading keeps the first visible reply at the same height" {
+    let b = panel_long(200)
+    let list = vim_list(b.s, .Replies)
+    let view = nav_rect(b, list)
+    let before = nav_rect(b, list.index(100))
+    assert b.scene.eph.scroll_by(list, before.y - view.y + 5.0, 100_000.0, b.scene.now_ns)
+    editor_input(mut b, .Move { x: 82.0, y: 130.0 })
+    let x = panel_press(mut b, .Thread)
+    for dx in [0.0f32, 100.0, -160.0, 132.0] {
+        editor_input(mut b, .Move { x: x + dx, y: 140.0 })
+        assert feed_near(nav_rect(b, list.index(100)).y, view.y - 5.0)
+        assert b.scene.rect_of(list.index(100).child("content")).is_some()
+    }
+    editor_input(mut b, .Up { x: x + 132.0, y: 140.0 })
+    assert feed_near(nav_rect(b, list.index(100)).y, view.y - 5.0)
+    assert b.scene.rect_of(list.index(100).child("content")).is_some()
+}

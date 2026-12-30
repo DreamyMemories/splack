@@ -1,0 +1,227 @@
+namespace splack
+
+/// Speculative pages stay out of search, unread state and saved history until
+/// the user opens the room. They never evict a conversation the user visited.
+priv struct Prefetched { posts: Vec<Post>, more: bool, active: str, at: u64 }
+priv struct PrefetchPace { starts: Vec<u64> = [], resume: u64 = 0 }
+/// Why a page is wanted: the app is idle, a room is pointed at, or its row is being pressed.
+@derive(Copy, Eq)
+priv enum PrefetchCause { Idle, Intent, Press }
+
+priv struct Prefetch {
+    pages: Map<str, Prefetched> = Map.new()
+    pace: PrefetchPace = PrefetchPace {}
+    target: str = ""
+    due: u64 = 0
+    now: u64 = 0
+    automatic: u64 = 0
+    /// What `due` was set for. Another cause starts the wait again.
+    cause: PrefetchCause = .Idle
+    /// Where the pointer last came to rest, and the visible keyboard focus.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    focus: ui.Id = ui.Id.none()
+    /// Whether the keyboard moved after the pointer did.
+    keys: bool = false
+}
+
+priv const PREFETCH_DWELL: u64 = 90_000_000
+priv const PREFETCH_IDLE: u64 = 650_000_000
+priv const PREFETCH_MINUTE: u64 = 60_000_000_000
+priv const PREFETCH_PAGES: u64 = 3
+/// How long a page can stand in for the read a click would make.
+priv const PREFETCH_FRESH: u64 = 10_000_000_000
+/// A pointer that moves farther than this is still on its way somewhere.
+priv const PREFETCH_SLOP: f32 = 8.0
+
+/// Use the actual action of the hovered or keyboard-focused control. This
+/// excludes headers, clipped rows and the little options button on a row.
+priv fn prefetch_row(scene: ui.Scene<Msg>, id: ui.Id) -> str {
+    let .Some((block, at)) = control_binding(scene, id) else { return "" }
+    if scene.bindings[block].msgs[at] is .Nav(.Open(room)) { room.clone() } else { "" }
+}
+
+/// Notice whether the pointer or the keyboard was used last. Returns true
+/// while the pointer is traveling, so crossing a row is not resting on it.
+priv fn prefetch_follow(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let x = scene.eph.pointer_x
+    let y = scene.eph.pointer_y
+    let moved = std.f32.abs(x - s.prefetch.x) + std.f32.abs(y - s.prefetch.y) > PREFETCH_SLOP
+    if moved { s.prefetch.x = x; s.prefetch.y = y; s.prefetch.keys = false }
+    let focus = if scene.focus_visible() { scene.focused() } else { ui.Id.none() }
+    if focus != s.prefetch.focus { s.prefetch.focus = focus; s.prefetch.keys = !focus.is_none() }
+    moved
+}
+
+priv fn prefetch_intent(s: State, scene: ui.Scene<Msg>) -> str {
+    if s.switching {
+        if s.cursor >= s.quick.rows.len() || (s.cursor == 0 && s.filter.trim().is_empty()) { return "" }
+        let .Room(i) = s.quick.rows[s.cursor].item else { return "" }
+        if i >= s.rooms.len() || s.quick.generation != s.generation { return "" }
+        return s.rooms[i].id.clone()
+    }
+    // A pointer left on one row must not compete with arrow keys on another.
+    let first = prefetch_row(scene, if s.prefetch.keys { s.prefetch.focus } else { scene.hovered() })
+    if !first.is_empty() { return move first }
+    prefetch_row(scene, if s.prefetch.keys { scene.hovered() } else { s.prefetch.focus })
+}
+
+priv fn prefetch_missing(s: State, id: str) -> bool {
+    !id.is_empty() && !s.rooms.is_empty() && id != s.rooms[s.active].id && !s.history.contains(id) &&
+        !s.prefetch.pages.contains(id) && !s.nav.prefs.hidden.contains(id)
+}
+
+/// Once the open room has loaded, spend at most two reads on visible
+/// conversations: drafts, pins, unread rooms, then the nearest direct
+/// messages. A quiet channel waits until someone points at it.
+priv fn prefetch_nearby(s: State, scene: ui.Scene<Msg>) -> str {
+    if s.switching || s.prefetch.automatic >= 2 || s.prefetch.pace.starts.len() >= 2 ||
+       s.prefetch.pages.len() >= PREFETCH_PAGES || !s.history.contains(s.rooms[s.active].id) { return "" }
+    // The rows hold places in the room list, so they must be from this one.
+    let .Some(built) = s.nav.built else { return "" }
+    if built.generation != s.generation || built.rooms != s.rooms.len() || s.active >= s.nav.spots.len() { return "" }
+    let .Some(view) = scene.rect_of(nav_list_id()) else { return "" }
+    let top = nav_rest(s, s.nav, view.h)
+    let first = nav_at(s.nav, top)
+    let from = if s.nav.spots[s.active] == NAV_NONE { first } else { s.nav.spots[s.active] }
+    let best = std.u64.MAX
+    let index = NAV_NONE
+    for row in first..s.nav.rows.len() {
+        if s.nav.tops[row] >= top + view.h { break }
+        let .Room(i) = s.nav.rows[row] else { continue }
+        let room = s.rooms[i]
+        let kind = if s.drafts.contains(room.id) { 0u64 } else if s.nav.prefs.pins.contains(room.id) { 1u64 }
+            else if room.unread { 2u64 } else if room.dm || room.group { 3u64 } else { continue }
+        if !prefetch_missing(s, room.id) { continue }
+        // Within a kind, unread rooms come first, then the nearest.
+        let priority = kind * 2 + (if room.unread { 0u64 } else { 1u64 })
+        let distance = if row > from { (row - from) * 2 } else { (from - row) * 2 + 1 }
+        let score = priority * (s.nav.rows.len() * 2 + 2) + distance
+        if score < best { best = score; index = i }
+    }
+    if index == NAV_NONE { "" } else { s.rooms[index].id.clone() }
+}
+
+/// Whether nothing may be guessed now: the account, a write, a panel or the
+/// provider's quota has to be dealt with first.
+priv fn prefetch_held(s: State, now: u64, focus: WindowFocus) -> bool {
+    let dragging = if s.nav.drag is .Some(drag) { drag.live } else { false }
+    !s.live || s.rooms.is_empty() || !local_account(s.account) || s.locked || s.expired || s.paused ||
+        s.retry.limited || focus == .Inactive || s.settings || setup_visible(s) || s.account_menu || s.search.open ||
+        s.profile.is_some() || emoji_open(s) || format_open(s) || actions_visible(s) || dragging || s.panel_drag.is_some() || s.nav.menu.is_some() ||
+        changing_account(s) || writes_pending(s) || !s.pending.is_empty() || !s.context.is_empty() || s.prefetch.pace.resume > now
+}
+
+/// One guess at a time, at most two history reads in all, and a worker left
+/// for the user. Only a guess the user points at runs beside another read.
+priv fn prefetch_slot(s: State, id: str, cause: PrefetchCause) -> bool {
+    if s.work.len() >= MAX_WORKERS - 1 { return false }
+    let reads: u64 = 0
+    for r in s.work {
+        if r.prefetch { return false }
+        match r.verb {
+            "history" | "earlier" | "around" => { if r.id == id { return false }; reads += 1 }
+            "replies" => if cause == .Idle { return false }
+            _ => {}
+        }
+    }
+    reads == 0 || (reads == 1 && cause != .Idle)
+}
+
+/// Returns when to look again: once a candidate has been stable for long
+/// enough, or when a page stops being fresh. `prefetch_open` has no clock, so
+/// that second wakeup keeps `now` from making an old page look new.
+priv fn prefetch_scan(mut s: State, scene: ui.Scene<Msg>, now: u64, focus: WindowFocus) -> u64 {
+    s.prefetch.now = now
+    while !s.prefetch.pages.is_empty() {
+        let first = s.prefetch.pages.keys_view()[0].clone()
+        if s.prefetch.pages.get_view(first) is .Some(page) && page.at + PREFETCH_MINUTE * 2 > now { break }
+        let _ = s.prefetch.pages.shift_remove(first)
+    }
+    let wake = prefetch_next(mut s, scene, now, focus)
+    for id in s.prefetch.pages.keys_view() {
+        if s.prefetch.pages.get_view(id) is .Some(page) && page.at + PREFETCH_FRESH > now {
+            let stale = page.at + PREFETCH_FRESH
+            wake = if wake == 0 { stale } else { std.num.min(wake, stale) }
+        }
+    }
+    wake
+}
+
+/// Pick a candidate and queue its read when due. The wait also runs while a
+/// slot is taken, so the read starts as soon as the slot is free.
+priv fn prefetch_next(mut s: State, scene: ui.Scene<Msg>, now: u64, focus: WindowFocus) -> u64 {
+    let moved = prefetch_follow(mut s, scene)
+    if prefetch_held(s, now, focus) {
+        s.prefetch.target = ""
+        return 0
+    }
+    s.prefetch.pace.starts.retain { at => at + PREFETCH_MINUTE > now }
+    let press = scene.pressed()
+    let cause = if press.is_none() { PrefetchCause.Intent } else { PrefetchCause.Press }
+    let id = if press.is_none() { prefetch_intent(s, scene) } else { prefetch_row(scene, press) }
+    if !prefetch_missing(s, id) {
+        // The pointer often stays on the room it just opened.
+        id = if press.is_none() && focus == .Active { prefetch_nearby(s, scene) } else { "" }
+        cause = .Idle
+    }
+    if id.is_empty() {
+        s.prefetch.target = ""
+        return 0
+    }
+    let (delay, gap) = match cause {
+        .Idle => (PREFETCH_IDLE, 2_000_000_000u64)
+        .Intent => (PREFETCH_DWELL, 500_000_000u64)
+        // The click is about to make this read anyway.
+        .Press => (0u64, 0u64)
+    }
+    if moved || s.prefetch.target != id || s.prefetch.cause != cause {
+        s.prefetch.target = id.clone()
+        s.prefetch.cause = cause
+        s.prefetch.due = now + delay
+    }
+    let starts = s.prefetch.pace.starts.len()
+    if starts >= 6 || !prefetch_slot(s, id, cause) { return 0 }
+    let ready = s.prefetch.due
+    if starts > 0 { ready = std.num.max(ready, s.prefetch.pace.starts[starts - 1] + gap) }
+    if ready > now { return ready }
+    s.prefetch.target = ""
+    if nav_find(s, id).is_none() { return 0 }
+    if cause == .Idle { s.prefetch.automatic += 1 }
+    s.prefetch.pace.starts.push(now)
+    s.serial += 1
+    s.work.push(Request { helper: helper_path(s), account: s.account.clone(), verb: "history", id: move id,
+        body: "", serial: s.serial, background: true, prefetch: true })
+    0
+}
+
+priv fn prefetch_receive(mut s: State, id: str, move reply: Reply, now: u64) {
+    if !reply.error.is_empty() || reply.messages.len() > 40 {
+        s.prefetch.pace.resume = std.num.max(s.prefetch.pace.resume, now + PREFETCH_MINUTE)
+        return
+    }
+    if !s.live || s.expired || s.locked || !prefetch_missing(s, id) || nav_find(s, id).is_none() { return }
+    let pages = std.mem.take(mut s.prefetch.pages)
+    if pages.len() >= PREFETCH_PAGES { let _ = pages.shift_remove(pages.keys_view()[0].clone()) }
+    pages.insert(id.clone(), Prefetched { posts: move reply.messages, more: reply.hasMore, active: move reply.active, at: now })
+    s.prefetch.pages = move pages
+}
+
+/// A recent page already is the response to the click. Older hits paint
+/// immediately too, then the regular room read refreshes them in place.
+/// Pass `absorb: false` when the caller holds a thread's index: taking in the
+/// page's threads can move them.
+priv fn prefetch_open(mut s: State, absorb: bool = true) -> bool {
+    s.prefetch.automatic = 0
+    s.prefetch.target = ""
+    if s.prefetch.pages.is_empty() || !s.live || s.locked || s.expired { return false }
+    let id = current(s)
+    let .Some(page) = s.prefetch.pages.shift_remove(id) else { return false }
+    if s.history.contains(id) || page.at + PREFETCH_MINUTE * 2 <= s.prefetch.now { return false }
+    let fresh = page.at + PREFETCH_FRESH > s.prefetch.now && page.active >= s.rooms[s.active].active
+    history_page(mut s, id, move page.posts, page.more)
+    roster_seen(mut s, s.active, page.active)
+    if absorb { thread_absorb(mut s, true) }
+    s.error = ""
+    fresh
+}

@@ -1,6 +1,7 @@
 # Themes
 
-`src/generated/themes.blood` holds OpenCode's built-in TUI themes, generated from
+`src/generated/themes.blood` holds 64 themes: 63 from OpenCode and Splack's own Blood Red.
+The default is Catppuccin Mocha. OpenCode's built-in TUI themes are generated from
 [anomalyco/opencode](https://github.com/anomalyco/opencode) at commit
 `32db84ebf43ebc1ff76cfed6befc461e0f50f9cd`. OpenCode is MIT licensed; its notice is in
 [`LICENSE.opencode`](../notices/LICENSE.opencode). Thanks to the original palette designers,
@@ -8,10 +9,25 @@ including [Catppuccin](https://catppuccin.com), [Dracula](https://draculatheme.c
 [Nord](https://www.nordtheme.com) and [Solarized](https://ethanschoonover.com/solarized/).
 See [third-party notices](../notices/README.md).
 
-It covers all 34 entries in OpenCode's list, except the `system` theme, which OpenCode
+The import covers all 34 entries in OpenCode's list, except the `system` theme, which OpenCode
 builds from the terminal's colors at run time. That makes 63 palettes: 29 themes with dark
 and light modes, and five with one mode (Aura, Ayu, Catppuccin Frappe, Catppuccin
 Macchiato, Night Owl), because OpenCode defines the same page color for both.
+
+## Blood Red
+
+Blood Red is Splack's own palette, taken from the app icon: near-black charcoal, oxblood
+selections and bright red controls. Its colors are in `CUSTOM` in `scripts/gen_themes.py`.
+It has its own emphasis color and eight sender-name colors, all at 4.5:1 or better on its
+page, sidebar and panels, as is its red. `selected` and the Settings colors below are
+computed as for the other themes.
+
+Splack saves a theme by its position in the list, so custom themes come after the imported
+ones and new ones go at the end. Try it with fictional conversations:
+
+```sh
+open -n Splack.app --args --demo --blood-red
+```
 
 ## Mapping
 
@@ -43,7 +59,7 @@ Some values differ from the source:
 - Lucent Orng has a transparent page. It uses Orng's `bg`, and its own `backgroundMenu`
   for `sidebar` and `panel`.
 
-Other colors are unchanged, so `text` is below 4.5:1 on some surfaces in Solarized Dark,
+Other imported colors are unchanged, so `text` is below 4.5:1 on some surfaces in Solarized Dark,
 Solarized Light and Tokyo Night Light. `green` is the success color, which is blue in the
 Orng themes.
 

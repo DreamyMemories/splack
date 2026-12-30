@@ -15,9 +15,13 @@ priv fn editor_focus(s: State) -> ui.Id {
 /// typing last took place.
 priv fn editor_target(s: State, msg: Msg) -> Option<Editor> {
     match msg {
-        .Send => .Some(.Message)
-        .Thread(.Send) => .Some(.Reply)
+        .Send | .Upload => .Some(.Message)
+        .Thread(.Send) | .Thread(.Upload) => .Some(.Reply)
         .Compose(.Pick(_)) => .Some(if s.composer.reply { .Reply } else { .Message })
+        .Compose(.Draft { reply, action, .. }) => if action is .Scroll(_) { .None } else { .Some(if reply { .Reply } else { .Message }) }
+        .Compose(.Change { reply, edit, .. }) => if !s.composer.field.starts.is_empty() || edit.text.contains("\n") || edit.text.contains("\r") || edit.operation is .Undo || edit.operation is .Redo {
+            .Some(if reply { .Reply } else { .Message })
+        } else { .None }
         .Compose(.Clear(key)) => .Some(if key == current(s) { .Message } else { .Reply })
         .Picker(.Choose) | .Picker(.Pick(_)) => if s.picker.target.is_empty() {
             .Some(if s.picker.thread.is_empty() { .Message } else { .Reply })
@@ -33,6 +37,9 @@ priv fn switch_focus() -> ui.Id {
 /// Also used when the last account finishes restoring asynchronously.
 priv fn initial_focus(s: State) -> ui.Id {
     if setup_visible(s) { return ui.Id.none() }
+    if actions_visible(s) { return actions_focus(s) }
+    if format_open(s) { return format_focus(s) }
+    if s.profile.is_some() { return popover_id("profile").child("person").child("Close profile") }
     if s.switching { return switch_focus() }
     if s.search.open { return search_focus() }
     if emoji_open(s) { return emoji_focus() }
@@ -50,6 +57,30 @@ priv fn field_selection(scene: ui.Scene<Msg>, id: ui.Id) -> Option<ui.doc.Select
     .None
 }
 
+priv fn draft_hit(s: State, id: ui.Id, reply: bool) -> Option<u64> {
+    let key = compose_key(s, reply)
+    if key.is_empty() { return .None }
+    let parent = draft_root(reply).child("lines")
+    if id == parent.child("input$key") { return .Some(std.u64.MAX) }
+    if s.composer.key == key {
+        let f = s.composer.field
+        for i in f.top..std.num.min(f.top + DRAFT_LINES, f.starts.len()) {
+            if id == parent.child(draft_name(key, i, f.starts.len())) { return .Some(i) }
+        }
+        let i = draft_line(f.starts, f.selection.caret)
+        if i < f.starts.len() && id == parent.child(draft_name(key, i, f.starts.len())) { return .Some(i) }
+    } else {
+        let text = if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" }
+        if !text.contains("\n") { return .None }
+        let f = DraftField {}
+        draft_set(mut f, text)
+        for i in f.top..f.starts.len() {
+            if id == parent.child(draft_name(key, i, f.starts.len())) { return .Some(i) }
+        }
+    }
+    .None
+}
+
 /// Blood handles pointer and arrow movement without editing the text. Remember
 /// the live selection before a picker or another panel takes keyboard focus.
 priv fn editor_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
@@ -60,14 +91,33 @@ priv fn editor_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
         return false
     }
     if s.settings || setup_visible(s) || s.rooms.is_empty() { return false }
-    let reply = s.threads.selected.is_some() && id == thread_focus(s)
-    if !reply && id != main_focus(s) { return false }
+    let hit = draft_hit(s, id, false)
+    let reply = hit.is_none()
+    if reply && s.threads.selected.is_some() { hit = draft_hit(s, id, true) }
+    let .Some(line) = hit else { return false }
     s.editor = if reply { .Reply } else { .Message }
-    let .Some(selection) = field_selection(scene, id) else { return false }
+    // An input method shows its own choices in the same place.
+    if scene.eph.preedit is .Some(_) && s.composer.naming {
+        s.composer.naming = false
+        s.composer.rows = []
+        scene.invalidate()
+        return true
+    }
+    let .Some(local) = field_selection(scene, id) else { return false }
     let key = compose_key(s, reply)
-    if s.composer.key != key && selection.caret == 0 && selection.anchor == 0 &&
+    if s.composer.key != key && local.caret == 0 && local.anchor == 0 &&
        !(if reply { s.threads.drafts.contains(key) } else { s.drafts.contains(key) }) { return false }
     compose_bind(mut s, key, reply)
+    let i = std.num.min(line, s.composer.field.starts.len())
+    let selection = draft_global(s.composer.field, i, local)
+    if draft_line(s.composer.field.starts, s.composer.field.selection.caret) != i {
+        draft_select(mut s.composer.field, selection.anchor, selection.caret)
+        s.composer.live = .None
+        s.composer.rows = []
+        s.composer.naming = false
+        scene.invalidate()
+        return true
+    }
     // Declaring a changed selection on the next draw would override the
     // next arrow key. Adopt it only when the field gives up focus.
     if selection == s.composer.field.selection { s.composer.live = .None; return false }
@@ -76,4 +126,110 @@ priv fn editor_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     s.composer.rows = []
     scene.invalidate()
     true
+}
+
+priv const POPOVER_ROW: f32 = 30.0
+/// Between a popover and its trigger, and between a popover and the edge of the window.
+priv const POPOVER_GAP: f32 = 4.0
+priv const POPOVER_EDGE: f32 = 8.0
+
+/// Where an open popover is attached. Keep one in the state of each popover, reset it on opening,
+/// and call `popover_settle` from `view_settle`, which runs before a frame is shown.
+@derive(Copy, Eq)
+priv struct Popover {
+    anchor: ui.Rect = ui.Rect.zero()
+    height: f32 = 0.0
+    window: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// The chosen side. It stays while the panel grows, so typing never flips it. Clear it when
+    /// other content takes over the panel.
+    above: Option<bool> = .None
+}
+
+@derive(Copy)
+priv struct PopoverSpec {
+    width: f32, pad: f32 = 6.0, gap: f32 = 0.0, leading: bool = false
+    /// Go next to the trigger when the panel fits neither above nor below, instead of over it.
+    beside: bool = false
+}
+
+priv fn popover_id(key: str) -> ui.Id { ui.key("window").child(key).child("center").child("panel") }
+
+/// Below the trigger when it fits, or else on the side with more room.
+priv fn popover_above(anchor: ui.Rect, height: f32, window: f32) -> bool {
+    let below = window - POPOVER_EDGE - (anchor.y + anchor.h + POPOVER_GAP)
+    height > below && anchor.y - POPOVER_GAP - POPOVER_EDGE > below
+}
+
+/// Whether a panel fits neither above nor below its trigger, so that it would cover it.
+priv fn popover_covers(o: Popover, vh: f32) -> bool {
+    let a = o.anchor
+    a.w > 0.0 && o.height > vh - POPOVER_EDGE - (a.y + a.h + POPOVER_GAP) && o.height > a.y - POPOVER_GAP - POPOVER_EDGE
+}
+
+/// The widths free to the left and to the right of the trigger.
+priv fn popover_sides(o: Popover, vw: f32) -> (f32, f32) {
+    (o.anchor.x - POPOVER_GAP - POPOVER_EDGE, vw - POPOVER_EDGE - (o.anchor.x + o.anchor.w + POPOVER_GAP))
+}
+
+/// The top left corner of a panel, with its right edge at the trigger's and always in the window.
+priv fn popover_place(o: Popover, width: f32, vw: f32, vh: f32, leading: bool = false, beside: bool = false) -> (f32, f32) {
+    let a = o.anchor
+    let y = if o.above ?? popover_above(a, o.height, vh) { a.y - POPOVER_GAP - o.height } else { a.y + a.h + POPOVER_GAP }
+    let start = if leading { a.x } else { a.x + a.w - width }
+    if beside && popover_covers(o, vh) {
+        let (left, right) = popover_sides(o, vw)
+        let before = if leading { right < width && left > right } else { left >= width || left >= right }
+        start = if before { a.x - POPOVER_GAP - width } else { a.x + a.w + POPOVER_GAP }
+    }
+    let x = std.num.clamp(start, POPOVER_EDGE, std.num.max(POPOVER_EDGE, vw - width - POPOVER_EDGE))
+    (x, std.num.clamp(y, POPOVER_EDGE, std.num.max(POPOVER_EDGE, vh - o.height - POPOVER_EDGE)))
+}
+
+/// Read where the trigger and the panel were laid out. Returns whether another frame is needed.
+/// `area` is the pane that clips the trigger. A trigger that is gone keeps its last place.
+priv fn popover_settle(mut o: Popover, mut scene: ui.Scene<Msg>, key: str, trigger: ui.Id, area: ui.Id) -> bool {
+    let .Some(panel) = scene.rect_of(popover_id(key)) else { return false }
+    let now = Popover { height: panel.h, window: ui.Size { w: scene.slab.v.vw, h: scene.slab.v.vh }, ..o }
+    let pane = scene.rect_of(area)
+    if scene.rect_of(trigger) is .Some(r) {
+        now.anchor = r
+        if pane is .Some(view) { now.anchor.y = std.num.clamp(r.y, view.y, std.num.max(view.y, view.y + view.h - r.h)) }
+    } else if o.anchor.w == 0.0 && pane is .Some(view) { now.anchor = view }
+    if o.above.is_none() || now.anchor != o.anchor || now.window != o.window {
+        now.above = .Some(popover_above(now.anchor, now.height, now.window.h))
+    }
+    if now == o { return false }
+    o = now
+    scene.invalidate()
+    true
+}
+
+/// A panel attached to its trigger, over the whole window. A click outside it or Escape sends `close`.
+priv fn popover(mut v: ui.View<Msg>, p: Palette, key: str, label: str, at: Popover, spec: PopoverSpec, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let (x, y) = popover_place(at, spec.width, v.width(), v.height(), spec.leading, spec.beside)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: 1.0, radius: 12.0
+        shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.25, pad: ui.Insets.all(spec.pad)
+    })
+    v.stack(key, ui.Box { style: layer, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(close.clone())
+        v.on_right_click(close.clone())
+        v.describe_label("Close")
+        v.col("center", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(spec.width), gap: spec.gap }) { mut v =>
+                v.describe_dialog()
+                v.describe_label(label)
+                v.key(.Escape, ui.Mods {}, move close)
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Red for a destructive action. Themes have none of their own, and this keeps 4.5:1 on all of them.
+priv fn popover_danger(p: Palette) -> u32 {
+    let light = (p.bg >> 16) * 299 + ((p.bg >> 8) & 255) * 587 + (p.bg & 255) * 114
+    if light > 128_000 { 0xb42318 } else { 0xff8f8a }
 }

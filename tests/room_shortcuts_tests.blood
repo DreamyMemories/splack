@@ -1,0 +1,162 @@
+namespace splack
+
+/// ⌘⇧P or ⌘⇧H, with the lowercase letter the Mac window reports for a ⌘ chord.
+priv fn room_chord(mut b: NavBench, ch: u32) {
+    nav_input(mut b, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, shift: true } })
+}
+
+test "room shortcuts in the composer change the open room and leave typing alone" {
+    let b = nav_bench(nav_many(8), 1100.0, 760.0)
+    update(mut b.s, .Open(3))
+    b.s.pending = ""
+    nav_frame(mut b)
+    nav_input(mut b, .Focus { id: main_focus(b.s) })
+    nav_input(mut b, .Commit { text: "half a thought" })
+    room_chord(mut b, 'p')
+    assert nav_order(b.s, .Pinned) == "C3" && b.scene.focused() == main_focus(b.s)
+    room_chord(mut b, 'h')
+    assert nav_order(b.s, .Hidden) == "C3" && nav_order(b.s, .Pinned) == "" && nav_seen(b, "C3")
+    // A hidden room cannot be pinned from the menu either, and keeps the pin it had.
+    room_chord(mut b, 'p')
+    assert b.s.nav.revision == 2 && b.s.nav.prefs.pins.contains("C3")
+    room_chord(mut b, 'h')
+    room_chord(mut b, 'p')
+    assert nav_order(b.s, .Channels) == "C0 C1 C2 C3 C4 C5 C6 C7" && nav_order(b.s, .Hidden) == ""
+    nav_input(mut b, .Commit { text: "!" })
+    assert b.s.drafts.lookup("C3") == .Some("half a thought!") && current(b.s) == "C3"
+    assert b.scene.focused() == main_focus(b.s) && b.s.pending.is_empty() && b.s.work.is_empty()
+    // ⌘H belongs to macOS.
+    nav_input(mut b, .Key { key: .Char { ch: 'h' }, mods: ui.Mods { cmd: true } })
+    assert b.s.nav.revision == 4
+}
+
+test "room shortcuts in the thread composer change the open room" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    update(mut b.s, .Thread(.Open(0)))
+    nav_frame(mut b)
+    nav_input(mut b, .Focus { id: thread_focus(b.s) })
+    nav_input(mut b, .Commit { text: "reply" })
+    room_chord(mut b, 'p')
+    assert nav_order(b.s, .Pinned) == "G" && b.scene.focused() == thread_focus(b.s)
+    let .Some(i) = b.s.threads.selected else { assert false; return }
+    assert b.s.threads.drafts.lookup(thread_draft_key(b.s.threads.items[i])) == .Some("reply")
+}
+
+test "room shortcuts on a focused row change that room, not the open one, and focus follows" {
+    for vim in [false, true] {
+        let s = nav_many(200)
+        s.layout.vim = vim
+        let b = nav_bench(move s, 1100.0, 760.0)
+        nav_input(mut b, .Focus { id: nav_row_id("C0") })
+        for _ in 0..60u64 { nav_input(mut b, .Key { key: if vim { .Char { ch: 'j' } } else { .Down } }) }
+        assert b.scene.focused() == nav_row_id("C60")
+        room_chord(mut b, 'p')
+        assert nav_order(b.s, .Pinned) == "C60" && b.scene.focused() == nav_row_id("C60") && nav_seen(b, "C60")
+        room_chord(mut b, 'p')
+        assert nav_order(b.s, .Pinned) == "" && nav_order(b.s, .Channels).contains(" C59 C60 C61 ")
+        assert b.scene.focused() == nav_row_id("C60") && nav_seen(b, "C60")
+        // The row goes into the closed section, so the next one takes over.
+        room_chord(mut b, 'h')
+        assert nav_order(b.s, .Hidden) == "C60" && !nav_drawn(b, "C60")
+        assert b.scene.focused() == nav_row_id("C61") && nav_seen(b, "C61")
+        room_chord(mut b, 'h')
+        assert nav_order(b.s, .Hidden) == "C60 C61" && b.scene.focused() == nav_row_id("C62")
+        assert current(b.s) == "C0" && !b.s.nav.prefs.hidden.contains("C0")
+    }
+}
+
+test "room shortcuts work on a focused options button and on the last row" {
+    let b = nav_bench(nav_many(4), 1100.0, 760.0)
+    nav_input(mut b, .Focus { id: nav_row_id("C2").child("pill").child("tools").child("more") })
+    room_chord(mut b, 'p')
+    assert nav_order(b.s, .Pinned) == "C2" && b.scene.focused() == nav_row_id("C2")
+    nav_input(mut b, .Focus { id: nav_row_id("D1") })
+    room_chord(mut b, 'h')
+    assert nav_order(b.s, .Hidden) == "D1" && b.scene.focused() == nav_row_id("D0")
+}
+
+test "a focused hidden row is shown again in its old place" {
+    let s = nav_many(6)
+    room_nav_load(mut s, RoomPrefs { order: ["C3", "C0"], pins: ["C5", "C2", "C4"], hidden: ["C2", "C3"], collapsed: [] })
+    let b = nav_bench(move s, 1100.0, 760.0)
+    nav_input(mut b, .Focus { id: nav_row_id("C3") })
+    room_chord(mut b, 'h')
+    assert nav_order(b.s, .Channels) == "C3 C0 C1" && b.scene.focused() == nav_row_id("C3")
+    nav_input(mut b, .Focus { id: nav_row_id("C2") })
+    room_chord(mut b, 'h')
+    assert nav_order(b.s, .Pinned) == "C5 C2 C4" && nav_order(b.s, .Hidden) == ""
+}
+
+test "room shortcuts in the open menu change the room it belongs to" {
+    let b = nav_bench(nav_many(8), 1100.0, 760.0)
+    for section in [RoomSection.Pinned, RoomSection.Hidden] {
+        let (x, y) = nav_middle(b, "C5")
+        nav_right_click(mut b, x, y)
+        assert b.s.nav.menu.is_some()
+        room_chord(mut b, if section == .Hidden { 'h' } else { 'p' })
+        assert b.s.nav.menu.is_none() && nav_order(b.s, section) == "C5" && current(b.s) == "C0"
+        assert !b.s.nav.prefs.pins.contains("C0") && !b.s.nav.prefs.hidden.contains("C0")
+    }
+}
+
+test "a hidden room found in the switcher can be shown with the shortcut once it is open" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    update(mut b.s, .Nav(.Hide("D")))
+    nav_frame(mut b)
+    assert !nav_drawn(b, "D")
+    nav_input(mut b, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    nav_input(mut b, .Commit { text: "design" })
+    room_chord(mut b, 'h')
+    room_chord(mut b, 'p')
+    assert b.s.switching && b.s.filter == "design" && b.s.nav.revision == 1
+    nav_input(mut b, .Key { key: .Enter })
+    assert current(b.s) == "D" && !b.s.switching
+    room_chord(mut b, 'h')
+    assert nav_order(b.s, .Hidden) == "" && nav_order(b.s, .Channels) == "G B D R"
+}
+
+test "room shortcuts do nothing behind settings, dialogs, menus, a drag or an empty account" {
+    for k in 0..9u64 {
+        let b = nav_bench(demo(), 1100.0, 760.0)
+        // A row that had focus must not act from behind a dialog either.
+        nav_input(mut b, .Focus { id: nav_row_id("B") })
+        match k {
+            0 => update(mut b.s, .Settings)
+            1 => update(mut b.s, .Shortcuts(true))
+            2 => b.s.setup.page = .Welcome
+            3 => update(mut b.s, .Switch)
+            4 => update(mut b.s, .Search(.Open))
+            5 => update(mut b.s, .Emoji)
+            6 => update(mut b.s, .AccountMenu)
+            7 => b.s.profile = .Some(Profile { id: "U1", name: "Maya Chen", title: "", pronouns: "", status: "", emoji: "", glyph: "", presence: "", photo: "" })
+            _ => update(mut b.s, .More(2))
+        }
+        nav_frame(mut b)
+        assert !nav_ready(b.s)
+        room_chord(mut b, 'p')
+        room_chord(mut b, 'h')
+        assert b.s.nav.revision == 0 && !nav_ready(b.s)
+    }
+    let b = nav_bench(nav_many(8), 1100.0, 760.0)
+    nav_drag(mut b, "C2", 40.0)
+    room_chord(mut b, 'h')
+    assert b.s.nav.revision == 0 && b.s.nav.drag.is_some()
+    let empty = nav_bench(State { live: true, host: "google" }, 1100.0, 760.0)
+    room_chord(mut empty, 'p')
+    room_chord(mut empty, 'h')
+    assert empty.s.nav.revision == 0
+}
+
+test "the shortcut directory finds a chord whichever modifier is typed first" {
+    let entries = shortcuts()
+    for query in ["cmd shift p", "shift+cmd+p", "⌘⇧P"] {
+        let found = shortcut_matches(query, entries)
+        assert !found.is_empty() && entries[found[0]].name == "Pin or unpin conversation"
+    }
+    let found = shortcut_matches("command-shift-h", entries)
+    assert !found.is_empty() && entries[found[0]].name == "Hide or show conversation"
+    for query in ["cmd shift e", "shift+cmd+e", "⇧⌘E", "⌘⇧E"] {
+        let preview = shortcut_matches(query, entries)
+        assert !preview.is_empty() && entries[preview[0]].name == "Preview message"
+    }
+}

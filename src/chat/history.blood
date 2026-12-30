@@ -42,6 +42,13 @@ priv fn history_tick(mut s: State) {
     s.paused = false
 }
 
+/// A failure in one room must not pause the next one. Provider limits
+/// apply to all rooms, including those opened from My threads.
+priv fn history_resume(mut s: State) {
+    s.paused = s.locked || s.expired || s.retry.limited
+    if !s.retry.limited { s.retry = HistoryRetry {}; s.history_error = "" }
+}
+
 priv fn history_receive(mut s: State, move reply: Reply, background: bool) {
     let failed = !reply.error.is_empty() && reply.messages.is_empty()
     // A sync that finishes behind an action must not erase that action's error.
@@ -62,19 +69,25 @@ priv fn history_receive(mut s: State, move reply: Reply, background: bool) {
         thread_sync(mut s, true)
     }
     if background && s.pending == "replies" { s.background_sync = true }
+    thread_recheck(mut s)
+}
+
+priv fn history_cursor(host: str, post: Post) -> str {
+    if host == "google" { "${post.createTime},${post.ts}" } else { post.ts.clone() }
 }
 
 priv fn timeline_has_older(s: State, id: str) -> bool {
-    if !s.live || s.host != "slack" || s.retry.limited || !(s.more.lookup(id) ?? false) { return false }
+    if !s.live || (s.host != "slack" && s.host != "google") || s.retry.limited || !(s.more.lookup(id) ?? false) { return false }
     let .Some(posts) = s.history.get_view(id) else { return false }
-    !posts.is_empty() && !posts[0].ts.is_empty() && posts.len() < HISTORY_LIMIT
+    !posts.is_empty() && !posts[0].ts.is_empty() && posts.len() < HISTORY_LIMIT &&
+        (s.host != "google" || !posts[0].createTime.is_empty())
 }
 
 priv fn request_earlier(mut s: State) {
     let id = current(s)
     if !timeline_has_older(s, id) || !s.pending.is_empty() || waiting(s, "earlier", id) || waiting(s, "around", id) { return }
     let .Some(posts) = s.history.get_view(id) else { return }
-    s.before = posts[0].ts.clone()
+    s.before = history_cursor(s.host, posts[0])
     s.pending = "earlier"
 }
 
@@ -117,7 +130,7 @@ priv fn history_context(mut s: State, r: Request, move reply: Reply) {
     if current(s) != r.id { return }
     if r.verb == "earlier" {
         let .Some(posts) = s.history.get_view(r.id) else { return }
-        if posts.is_empty() || r.argument != "--before=${posts[0].ts}" { return }
+        if posts.is_empty() || r.argument != "--before=${history_cursor(s.host, posts[0])}" { return }
         if !reply.error.is_empty() && reply.messages.is_empty() { s.error = move reply.error; return }
         let start = reply.messages.len() - std.num.min(reply.messages.len(), HISTORY_LIMIT - std.num.min(HISTORY_LIMIT, posts.len()))
         let before: Vec<Post> = []

@@ -1,5 +1,57 @@
 namespace splack
 
+@derive(std.Json)
+priv struct Receipt {
+    room: str, ts: str, thread: str, user: str
+    date: str, time: str, created: str = ""
+}
+
+/// The server has accepted this exact request. Show its text while the
+/// canonical formatting, link targets and reactions are still on their way.
+priv fn delivery_show(mut s: State, r: Request, sent: Receipt) -> bool {
+    let reply = r.verb == "reply"
+    if (!reply && r.verb != "send") || r.id != sent.room || sent.ts.is_empty() || sent.thread.is_empty() ||
+       (reply && (sent.thread != r.thread || sent.ts == r.thread)) ||
+       (!reply && s.host == "slack" && sent.thread != sent.ts) { return false }
+    let post = Post {
+        author: "You", user: sent.user.clone(), mine: true, text: r.body.clone(), editing: "receipt"
+        ts: sent.ts.clone(), thread: sent.thread.clone(), date: sent.date.clone(), time: sent.time.clone(), created: sent.created.clone()
+    }
+    if s.history.get_view(r.id) is .Some(posts) {
+        // A refresh that raced the send may already have its final version.
+        if !reply && posts.find_index(|p| p.ts == sent.ts).is_some() { return true }
+        if posts.find_index(|p| p.mine && (sent.user.is_empty() || p.user == sent.user)) is .Some(i) {
+            post.author = posts[i].author.clone()
+            if post.user.is_empty() { post.user = posts[i].user.clone() }
+        }
+    }
+    if reply {
+        let .Some(i) = thread_find(s, r.id, r.thread) else { return false }
+        if thread_has(s.threads.items[i], sent.ts) { return true }
+        let limit = if s.threads.selected == .Some(i) { REPLIES_KEPT } else { REPLIES_RESTING }
+        let posts = std.mem.take(mut s.threads.items[i].replies)
+        if posts.len() >= limit { let _ = posts.try_remove(0) }
+        posts.push(move post)
+        s.threads.items[i].replies = move posts
+        if s.threads.items[i].count < std.u64.MAX { s.threads.items[i].count += 1 }
+        s.threads.items[i].joined = true
+        s.viewport = ThreadWindow {}
+        thread_store(mut s, i)
+    } else {
+        let active = current(s) == r.id
+        if !active && !s.history.contains(r.id) { return false }
+        let limit = if active { HISTORY_LIMIT } else { 40u64 }
+        let posts = s.history.shift_remove(r.id) ?? []
+        if posts.len() >= limit {
+            let _ = posts.try_remove(0)
+            s.more.insert(r.id.clone(), true)
+        }
+        posts.push(move post)
+        cache_room(mut s, r.id, move posts)
+    }
+    true
+}
+
 /// A draft as it was at some moment while its text was being sent. `start..end` is
 /// what remains of the sent text, and `left` how many of its bytes were never deleted.
 priv struct DraftStep { text: str, start: u64, end: u64, left: u64, intact: bool = true }
@@ -47,8 +99,8 @@ priv fn delivery_catch_up(mut trail: Vec<DraftStep>, text: str) {
     if trail.is_empty() { return }
     let last = trail[trail.len() - 1]
     if last.text == text { return }
-    // The editor shows a multi-line draft on one line. That is not an edit.
-    if last.intact && last.start == 0 && last.end == last.text.len() && ui.field_single_line(last.text) == text {
+    // A document supplied by --compose may still have CRLF line endings.
+    if last.intact && last.start == 0 && last.end == last.text.len() && draft_clean(last.text) == text {
         trail.push(DraftStep { text: text.clone(), start: 0, end: text.len(), left: text.len() })
         return
     }
@@ -97,7 +149,7 @@ priv fn delivery_same_people(s: State, key: str, text: str, a: u64, b: u64, r: R
     let (whole, _) = mention_payload(s, key, text[0..b])
     if before.is_empty() { before = text[0..a].clone() }
     if whole.is_empty() { whole = text[0..b].clone() }
-    let sent = if r.wire.is_empty() { ui.field_single_line(r.body) } else { r.wire.clone() }
+    let sent = if r.wire.is_empty() { draft_clean(r.body) } else { r.wire.clone() }
     "$before$sent" == whole
 }
 
@@ -106,7 +158,7 @@ priv fn delivery_same_people(s: State, key: str, text: str, a: u64, b: u64, r: R
 priv fn delivery_cut(s: State, key: str, step: DraftStep, r: Request, now: bool) -> Option<(u64, u64)> {
     if step.intact { return .Some((step.start, step.end)) }
     let text = step.text
-    let body = ui.field_single_line(r.body)
+    let body = draft_clean(r.body)
     let n = body.len()
     if n == 0 { return .None }
     if text == body { return if !now || delivery_same_people(s, key, text, 0, n, r) { .Some((0, n)) } else { .None } }
@@ -137,23 +189,23 @@ priv fn delivery_past(s: State, key: str, trail: Vec<DraftStep>, text: str, r: R
     .Some(delivery_without(text, delivery_cut(s, key, trail[i], r, false)))
 }
 
-priv fn delivery_history(mut field: ui.TextField, operation: ui.FieldOperation) -> bool {
+priv fn delivery_history(mut field: DraftField, operation: ui.FieldOperation) -> bool {
     let selection = field.selection
-    field.apply_change(ui.FieldChange { operation, selection }) == .Changed
+    draft_apply(mut field, ui.FieldChange { operation, selection }) == .Changed
 }
 
 /// Make `text` the next undoable state of the editor.
-priv fn delivery_replay(mut field: ui.TextField, text: str) {
+priv fn delivery_replay(mut field: DraftField, text: str) {
     if field.value == text { return }
     let (lo, hi, caret) = draft_diff(field.value, text)
     let added = text[lo..caret].clone()
-    field.select(lo, hi)
+    draft_select(mut field, lo, hi)
     if field.selection.start() != lo || field.selection.end() != hi {
         // The change is inside one visible character, which cannot be selected in part.
-        field.select_all()
+        draft_select(mut field, 0, field.value.len())
         added = text.clone()
     }
-    let _ = if added.is_empty() { field.cut() } else { field.paste(added) }
+    let _ = draft_replace(mut field, added)
 }
 
 /// Take delivered text out of its own draft, whichever room is open now. Later words, their
@@ -213,15 +265,15 @@ priv fn delivery_settle(mut s: State, mut r: Request) {
         if !keep.is_empty() { s.mentions.marks.insert(key.clone(), move keep) }
     }
     if !editing { return }
-    s.composer.field.set(if past.is_empty() { rest.clone() } else { past[past.len() - 1].clone() })
+    draft_set(mut s.composer.field, if past.is_empty() { rest.clone() } else { past[past.len() - 1].clone() })
     for i in 1..past.len() { delivery_replay(mut s.composer.field, past[past.len() - 1 - i]) }
     delivery_replay(mut s.composer.field, rest)
     for next in future { delivery_replay(mut s.composer.field, next) }
     for _ in 0..future.len() { let _ = delivery_history(mut s.composer.field, .Undo) }
     if cut is .Some(span) {
         let (a, b) = span
-        s.composer.field.select(delivery_offset(selection.anchor, a, b), delivery_offset(selection.caret, a, b))
+        draft_select(mut s.composer.field, delivery_offset(selection.anchor, a, b), delivery_offset(selection.caret, a, b))
         if s.composer.start >= b { s.composer.start = delivery_offset(s.composer.start, a, b) }
         else if s.composer.start >= a || selection.caret > a { s.composer.rows = [] }
-    } else { s.composer.field.select(selection.anchor, selection.caret) }
+    } else { draft_select(mut s.composer.field, selection.anchor, selection.caret) }
 }

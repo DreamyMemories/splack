@@ -83,7 +83,7 @@ test "an edit keeps its lines, is sent for the right message and reloads the roo
     actions_update(mut s, .Type { line: 0, text: "late" })
     assert actions_text(s) == "FIRST\n\n  third"
     actions_answer(mut s, "")
-    assert !actions_visible(s) && actions_posts(s)[1].text == "FIRST\n\n  third"
+    assert !actions_visible(s) && actions_posts(s)[1].text == "FIRST\n\n  third" && actions_posts(s)[1].edited
     assert waiting(s, "history", "C1") && s.error.is_empty() && s.actions.kept.is_none()
 }
 
@@ -165,7 +165,7 @@ test "thread replies change in place and reload the thread" {
     actions_update(mut s, .Save)
     assert request_for(s).argument == "3.3" && request_for(s).id == "C1"
     actions_answer(mut s, "")
-    assert s.threads.items[0].replies[1].text == "better" && waiting(s, "replies", "C1")
+    assert s.threads.items[0].replies[1].text == "better" && s.threads.items[0].replies[1].edited && waiting(s, "replies", "C1")
     s.work = []
     actions_thread(mut s, 2)
     actions_update(mut s, .Delete)
@@ -230,6 +230,30 @@ test "the message is checked again before it changes" {
     actions_update(mut s, .Delete)
     actions_update(mut s, .Confirm)
     assert s.pending.is_empty() && s.actions.error.contains("still being saved")
+}
+
+test "an acknowledgement in another room updates the original cached thread only" {
+    for deleting in [false, true] {
+        let s = actions_live()
+        actions_open_thread(mut s)
+        actions_thread(mut s, 2)
+        if deleting { actions_update(mut s, .Delete); actions_update(mut s, .Confirm) }
+        else {
+            actions_update(mut s, .Edit)
+            actions_update(mut s, .Type { line: 0, text: "revised" })
+            actions_update(mut s, .Save)
+        }
+        capture_request(mut s)
+        let serial = s.serial
+        actions_update(mut s, .Close)
+        queue_do(mut s, .Open(1))
+        s.error = "Keep this"
+        receive(mut s, serial, Reply {})
+        assert current(s) == "C2" && s.error == "Keep this" && !waiting(s, "replies", "C2")
+        assert s.history.contains("C1") && !local_history_json(local_history(s)).contains("\"text\":\"mine\"")
+        if deleting { assert s.threads.items[0].count == 1 && s.threads.items[0].replies.len() == 1 }
+        else { assert s.threads.items[0].replies[1].text == "revised" && s.threads.items[0].replies[1].edited }
+    }
 }
 
 test "helper notes stay out of edits, and Google keeps messages with replies" {
@@ -334,7 +358,7 @@ test "the whole dialog works from the keyboard and stays in the smallest window"
     actions_press(mut scene, mut s, mut shell, .Enter, false)
     assert s.actions.stage == .Edit && scene.focused() == panel.child("lines").child("line0")
     let .Some(box) = scene.rect_of(panel) else { assert false; return }
-    assert box.x + box.w / 2.0 == 410.0 && box.y >= 0.0 && box.y + box.h <= 520.0
+    assert box.x >= 0.0 && box.x + box.w <= 820.0 && box.y >= 0.0 && box.y + box.h <= 520.0
     let .Some(view) = scene.rect_of(panel.child("lines")) else { assert false; return }
     for _ in 0..39u64 {
         actions_press(mut scene, mut s, mut shell, .Down, false)
@@ -353,4 +377,65 @@ test "the whole dialog works from the keyboard and stays in the smallest window"
     assert scene.focused() == panel.child("buttons").child("cancel")
     actions_press(mut scene, mut s, mut shell, .Escape, false)
     assert !actions_visible(s) && s.actions.kept.is_some()
+}
+
+priv fn actions_more(b: NavBench, reply: bool, at: u64) -> ui.Id {
+    if reply { vim_list(b.s, .Replies).index(at).child("content").child("meta").child("more") }
+    else { vim_list(b.s, .Messages).child("feed").child("rows").index(at).child("tools").child("bar").child("More actions") }
+}
+
+/// The panel touches its button above or below, lines up with it on the right and stays in the window.
+priv fn actions_attached(b: NavBench, more: ui.Id) -> bool {
+    let panel = nav_rect(b, popover_id("actions"))
+    let r = nav_rect(b, more)
+    let (w, h) = (b.scene.slab.v.vw, b.scene.slab.v.vh)
+    panel.w > 0.0 && r.w > 0.0 && std.f32.abs(panel.x + panel.w - r.x - r.w) < 0.6 &&
+        (std.f32.abs(panel.y - r.y - r.h - 4.0) < 0.6 || std.f32.abs(panel.y + panel.h + 4.0 - r.y) < 0.6) &&
+        panel.x >= 8.0 && panel.x + panel.w <= w - 8.0 && panel.y >= 8.0 && panel.y + panel.h <= h - 8.0
+}
+
+test "every stage is attached to the clicked message, in the timeline and the thread" {
+    for (w, h) in [(1100.0f32, 760.0f32), (820.0f32, 520.0f32)] {
+        for reply in [false, true] {
+            let b = nav_bench(demo(), w, h)
+            if reply { editor_action(mut b, .Thread(.Open(2))); editor_action(mut b, .Thread(.Edit("mine"))); editor_action(mut b, .Thread(.Send)) }
+            let more = actions_more(b, reply, if reply { 1 } else { 2 })
+            for edit in [true, false] {
+                editor_input(mut b, .Activate { id: more })
+                assert b.s.actions.stage == .Menu && actions_attached(b, more)
+                editor_action(mut b, .Actions(if edit { .Edit } else { .Delete }))
+                assert b.s.actions.stage != .Menu && actions_attached(b, more)
+                // A new window size moves the message, and the panel goes with it.
+                editor_input(mut b, .Resize { width: w + 90.0, height: h + 60.0 })
+                assert actions_attached(b, more)
+                editor_input(mut b, .Resize { width: w, height: h })
+                editor_input(mut b, .Key { key: .Escape })
+                assert !actions_visible(b.s) && b.scene.focused() == editor_focus(b.s)
+            }
+        }
+    }
+}
+
+test "a right-click opens the same menu and a click outside closes it" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    let row = nav_rect(b, vim_list(b.s, .Messages).child("feed").child("rows").index(1))
+    nav_right_click(mut b, row.x + 120.0, row.y + row.h / 2.0)
+    while view_settle(mut b.s, mut b.scene) { nav_frame(mut b) }
+    let more = actions_more(b, false, 1)
+    assert b.s.actions.stage == .Menu && actions_attached(b, more)
+    editor_input(mut b, .Down { x: 500.0, y: 60.0 })
+    editor_input(mut b, .Up { x: 500.0, y: 60.0 })
+    assert !actions_visible(b.s) && b.scene.focused() == editor_focus(b.s)
+}
+
+test "a popover flips above when there is no room and keeps its side while it grows" {
+    let low = ui.Rect { x: 700.0, y: 460.0, w: 28.0, h: 24.0 }
+    assert popover_above(low, 102.0, 520.0) && !popover_above(ui.Rect { y: 40.0, ..low }, 102.0, 520.0)
+    let o = Popover { anchor: low, height: 102.0 }
+    assert popover_place(o, 184.0, 820.0, 520.0) == (544.0, 354.0)
+    o.anchor = ui.Rect { x: 10.0, y: 200.0, w: 28.0, h: 24.0 }
+    o.above = .Some(false)
+    assert popover_place(o, 184.0, 820.0, 520.0) == (8.0, 228.0)
+    o.height = 400.0
+    assert popover_place(o, 184.0, 820.0, 520.0) == (8.0, 112.0)
 }

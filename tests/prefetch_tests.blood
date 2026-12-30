@@ -1,0 +1,314 @@
+namespace splack
+
+priv fn prefetch_bench() -> NavBench {
+    let s = storage_live()
+    s.history.insert("C1", [queue_post("1", "Current page")])
+    s.rooms[1].unread = true
+    nav_reveal(mut s)
+    nav_bench(move s, 1100.0, 760.0)
+}
+
+priv fn prefetch_point(mut b: NavBench, room: str) {
+    let box = nav_rect(b, nav_row_id(room))
+    assert box.w > 0.0
+    nav_input(mut b, .Move { x: box.x + 12.0, y: box.y + 12.0 })
+}
+
+test "a sidebar hover warms one page without marking it read, searching it or saving it" {
+    let b = prefetch_bench()
+    let start = b.now
+    prefetch_point(mut b, "C3")
+    assert prefetch_scan(mut b.s, b.scene, start, .Active) == start + PREFETCH_DWELL
+    prefetch_point(mut b, "C2")
+    let due = prefetch_scan(mut b.s, b.scene, start + 50_000_000, .Active)
+    assert due == start + 50_000_000 + PREFETCH_DWELL
+    assert prefetch_scan(mut b.s, b.scene, due - 1, .Active) == due && b.s.work.is_empty()
+    assert prefetch_scan(mut b.s, b.scene, due, .Active) == 0 && b.s.work.len() == 1
+    let req = b.s.work[0].clone()
+    assert req.prefetch && req.background && req.account == b.s.account && req.verb == "history" && req.id == "C2"
+    b.s.error = "Keep this warning"
+    receive(mut b.s, req.serial, Reply { messages: [queue_post("2", "Warmed content")], hasMore: true }, due + 100)
+    assert b.s.prefetch.pages.contains("C2") && b.s.rooms[1].unread && b.s.error == "Keep this warning"
+    assert current(b.s) == "C1" && !b.s.history.contains("C2") && !b.s.storage.history.changed
+    assert !storage_read(mut b.s).savedHistory.contains("Warmed content")
+    nav_click(mut b, nav_row_id("C2"))
+    capture_request(mut b.s)
+    assert current(b.s) == "C2" && queue_text(b.s, "C2") == "Warmed content;" && b.s.work.is_empty()
+    assert b.s.prefetch.pages.is_empty() && b.s.storage.history.changed && !b.s.rooms[1].unread
+    assert timeline_has_older(b.s, "C2") && activity(b.s, "C2").is_empty()
+    queue_do(mut b.s, .Sync(b.s.generation))
+    assert waiting(b.s, "history", "C2") && b.s.work[0].background && !b.s.work[0].prefetch
+}
+
+test "a click during a prefetch promotes that worker and keeps the room draft" {
+    let b = prefetch_bench()
+    queue_do(mut b.s, .Switch)
+    queue_do(mut b.s, .Filter("three"))
+    let due = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+    assert due > b.now && prefetch_scan(mut b.s, b.scene, due, .Active) == 0
+    let serial = queue_serial(b.s, "history", "C3")
+    assert serial > 0
+    b.s.work[0].started = true
+    queue_do(mut b.s, .Choose)
+    queue_do(mut b.s, .Edit("typing during a read"))
+    assert b.s.work.len() == 1 && b.s.work[0].serial == serial && b.s.work[0].started
+    assert !b.s.work[0].background && !b.s.work[0].prefetch
+    receive(mut b.s, serial, Reply { messages: [queue_post("3", "Here")] }, due + 1)
+    assert queue_text(b.s, "C3") == "Here;" && b.s.drafts.lookup("C3") == .Some("typing during a read")
+}
+
+test "visible pins have priority and hidden, blurred or busy rooms never trigger speculative reads" {
+    let b = prefetch_bench()
+    queue_do(mut b.s, .Nav(.Pin("C3")))
+    nav_reveal(mut b.s)
+    nav_frame(mut b)
+    assert prefetch_scan(mut b.s, b.scene, b.now, .Inactive) == 0
+    let due = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+    assert due == b.now + PREFETCH_IDLE && b.s.prefetch.target == "C3"
+    b.s.locked = true
+    assert prefetch_scan(mut b.s, b.scene, due, .Active) == 0 && b.s.work.is_empty()
+    b.s.locked = false
+    queue_do(mut b.s, .Nav(.Hide("C3")))
+    nav_reveal(mut b.s)
+    nav_frame(mut b)
+    let next = prefetch_scan(mut b.s, b.scene, due, .Active)
+    assert b.s.prefetch.target == "C2" && next > due
+    queue_do(mut b.s, .Upload)
+    assert prefetch_scan(mut b.s, b.scene, next, .Active) == 0 && b.s.work.len() == 1
+    queue_answer(mut b.s, "upload", "C1", Reply { error: "upload cancelled" })
+    let ask = prefetch_scan(mut b.s, b.scene, next, .Active)
+    let _ = prefetch_scan(mut b.s, b.scene, ask, .Active)
+    assert b.s.work.len() == 1 && b.s.work[0].id == "C2"
+    let _ = prefetch_scan(mut b.s, b.scene, ask + PREFETCH_IDLE, .Active)
+    assert b.s.work.len() == 1
+    queue_answer(mut b.s, "history", "C2", Reply {})
+    // Nothing is left to guess; the last wakeup is for the page's age.
+    assert prefetch_scan(mut b.s, b.scene, ask + PREFETCH_IDLE, .Active) == PREFETCH_FRESH && b.s.work.is_empty()
+}
+
+test "a late speculation cannot outlive its room or its provider" {
+    for account in [true, false] {
+        let b = prefetch_bench()
+        let due = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+        let _ = prefetch_scan(mut b.s, b.scene, due, .Active)
+        let serial = queue_serial(b.s, "history", "C2")
+        assert serial != 0
+        if account { switch_provider(mut b.s, "google") }
+        else { roster_receive(mut b.s, roster_reply(["C1", "C3"])); assert nav_find(b.s, "C2").is_none() }
+        receive(mut b.s, serial, Reply { messages: [queue_post("2", "private")] })
+        assert b.s.prefetch.pages.is_empty() && !b.s.history.contains("C2") && !waiting(b.s, "history", "C2")
+    }
+}
+
+test "Google paints a prefetched page while rechecking newer activity and retains it across a network error" {
+    let b = prefetch_bench()
+    b.s.host = "google"
+    b.s.rooms[1].id = "spaces/ONE"
+    b.s.rooms[1].active = "2026-01-02"
+    let due = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+    let _ = prefetch_scan(mut b.s, b.scene, due, .Active)
+    assert b.s.work.len() == 1 && b.s.work[0].helper == "/helpers/google" && b.s.work[0].id == "spaces/ONE"
+    receive(mut b.s, b.s.serial, Reply { messages: [queue_post("2", "Earlier")], active: "2026-01-02" }, due)
+    b.s.rooms[1].active = "2026-01-03"
+    queue_do(mut b.s, .Open(1))
+    assert waiting(b.s, "history", "spaces/ONE") && queue_text(b.s, "spaces/ONE") == "Earlier;"
+    assert activity(b.s, "spaces/ONE").is_empty()
+    queue_answer(mut b.s, "history", "spaces/ONE", Reply { error: "offline" })
+    assert queue_text(b.s, "spaces/ONE") == "Earlier;"
+}
+
+test "a failed prefetch stays quiet and a quota response pauses history across rooms" {
+    for limited in [true, false] {
+        let b = prefetch_bench()
+        let due = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+        let _ = prefetch_scan(mut b.s, b.scene, due, .Active)
+        b.s.error = "Unrelated error"
+        let error = if limited { "rate limited by Slack (conversations.history); retry after 65s" } else { "offline" }
+        receive(mut b.s, b.s.serial, Reply { error, messages: [queue_post("2", "partial")] }, due)
+        assert b.s.error == "Unrelated error" && b.s.paused == limited && b.s.retry.limited == limited
+        assert b.s.prefetch.pages.is_empty() && !b.s.history.contains("C2")
+        assert prefetch_scan(mut b.s, b.scene, due + 200_000_000, .Active) == 0
+        queue_do(mut b.s, .Open(1))
+        assert waiting(b.s, "history", "C2") != limited
+    }
+}
+
+/// Scan at `now`, then again when the answer is due. Returns the room it asked for.
+priv fn prefetch_rest(mut b: NavBench, now: u64) -> str {
+    let due = prefetch_scan(mut b.s, b.scene, now, .Active)
+    if due > now { let _ = prefetch_scan(mut b.s, b.scene, due, .Active) }
+    for r in b.s.work { if r.prefetch { return r.id.clone() } }
+    ""
+}
+
+priv fn prefetch_key(mut b: NavBench, key: ui.KeyIn, cmd: bool = false) { nav_input(mut b, .Key { key, mods: ui.Mods { cmd } }) }
+
+test "hover, arrow keys and the switcher each warm a room beside one ordinary read" {
+    for way in 0..3u64 {
+        let b = prefetch_bench()
+        queue_do(mut b.s, .Refresh)
+        b.s.work[0].started = true
+        assert b.s.work.len() == 1 && prefetch_rest(mut b, b.now) == ""
+        if way == 0 { prefetch_point(mut b, "C3") }
+        else if way == 1 {
+            nav_input(mut b, .Focus { id: nav_row_id("C2") })
+            prefetch_key(mut b, .Down)
+            assert b.scene.focused() == nav_row_id("C3")
+        } else {
+            prefetch_key(mut b, .Char { ch: 'k' }, true)
+            nav_input(mut b, .Commit { text: "three" })
+        }
+        assert prefetch_rest(mut b, b.now + PREFETCH_MINUTE) == "C3" && b.s.work.len() == 2
+        // One guess is enough, whatever is pointed at next.
+        if way == 0 { prefetch_point(mut b, "C2") }
+        let _ = prefetch_rest(mut b, b.now + PREFETCH_MINUTE * 2)
+        assert b.s.work.len() == 2
+    }
+}
+
+test "a guess stays within two history reads, leaves a worker free and never repeats a read" {
+    for (verb, id, count, allowed) in [("history", "C1", 2u64, false), ("history", "C3", 1u64, false), ("earlier", "C1", 1u64, true),
+        ("replies", "C1", 1u64, true), ("thumbnail", "F1", 2u64, true), ("thumbnail", "F1", 3u64, false), ("list", "", 1u64, false), ("send", "C1", 1u64, false)] {
+        let b = prefetch_bench()
+        for i in 0..count { b.s.work.push(Request { helper: "", verb: verb.clone(), id: id.clone(), body: "", serial: 100 + i }) }
+        prefetch_point(mut b, "C3")
+        assert (prefetch_rest(mut b, b.now) == "C3") == allowed
+    }
+}
+
+test "a wait that runs while another read finishes is not started again" {
+    let b = prefetch_bench()
+    let start = b.now
+    for i in 0..2u64 { b.s.work.push(Request { helper: "", verb: "history", id: "C1", body: "", serial: 100 + i }) }
+    prefetch_point(mut b, "C3")
+    assert prefetch_scan(mut b.s, b.scene, start, .Active) == 0
+    let _ = b.s.work.try_remove(0)
+    assert prefetch_scan(mut b.s, b.scene, start + PREFETCH_DWELL, .Active) == 0 && queue_serial(b.s, "history", "C3") != 0
+}
+
+test "crossing the row that is next in line does not hurry it" {
+    let b = prefetch_bench()
+    let start = b.now
+    nav_input(mut b, .Move { x: 700.0, y: 300.0 })
+    assert prefetch_scan(mut b.s, b.scene, start, .Active) == start + PREFETCH_IDLE && b.s.prefetch.target == "C2"
+    prefetch_point(mut b, "C2")
+    assert prefetch_scan(mut b.s, b.scene, start + 100_000_000, .Active) == start + 100_000_000 + PREFETCH_DWELL
+    nav_input(mut b, .Move { x: 700.0, y: 300.0 })
+    let left = start + 150_000_000
+    assert prefetch_scan(mut b.s, b.scene, left, .Active) == left + PREFETCH_IDLE
+    assert prefetch_scan(mut b.s, b.scene, left + PREFETCH_IDLE - 1, .Active) == left + PREFETCH_IDLE && b.s.work.is_empty()
+}
+
+test "a pointer sweeping the sidebar or the messages asks for nothing until it rests" {
+    let b = prefetch_bench()
+    let row = nav_rect(b, nav_row_id("C2"))
+    let now = b.now
+    for x in [row.x + 10.0, 600.0f32] {
+        for i in 0..80u64 {
+            // Ten points every 16 ms, staying on the row for longer than the dwell.
+            nav_input(mut b, .Move { x: x + (i % 16).to_f32() * 10.0, y: row.y + 12.0 })
+            now += 16_000_000
+            let _ = prefetch_scan(mut b.s, b.scene, now, .Active)
+            assert b.s.work.is_empty()
+        }
+    }
+    nav_input(mut b, .Move { x: row.x + 40.0, y: row.y + 12.0 })
+    let due = prefetch_scan(mut b.s, b.scene, now, .Active)
+    // A hand that trembles is at rest.
+    nav_input(mut b, .Move { x: row.x + 43.0, y: row.y + 13.0 })
+    assert due == now + PREFETCH_DWELL && prefetch_scan(mut b.s, b.scene, due, .Active) == 0
+    assert b.s.work.len() == 1 && b.s.work[0].id == "C2"
+}
+
+test "whichever of the pointer and the keyboard moved last chooses the room" {
+    let b = prefetch_bench()
+    prefetch_point(mut b, "C2")
+    let _ = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+    nav_input(mut b, .Focus { id: nav_row_id("C2") })
+    prefetch_key(mut b, .Down)
+    let _ = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+    assert b.scene.focused() == nav_row_id("C3") && b.s.prefetch.target == "C3"
+    nav_input(mut b, .Move { x: 700.0, y: 300.0 })
+    let _ = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+    prefetch_point(mut b, "C2")
+    let _ = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+    assert b.s.prefetch.target == "C2"
+}
+
+test "pressing a row starts the read that its click then takes over" {
+    let b = prefetch_bench()
+    prefetch_point(mut b, "C3")
+    let box = nav_rect(b, nav_row_id("C3"))
+    nav_input(mut b, .Down { x: box.x + 12.0, y: box.y + 12.0 })
+    let _ = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+    let serial = queue_serial(b.s, "history", "C3")
+    assert serial != 0 && b.s.work[0].prefetch && current(b.s) == "C1"
+    nav_input(mut b, .Up { x: box.x + 12.0, y: box.y + 12.0 })
+    capture_request(mut b.s)
+    assert current(b.s) == "C3" && b.s.work.len() == 1 && b.s.work[0].serial == serial && !b.s.work[0].prefetch
+}
+
+test "a row being dragged is not a room being opened" {
+    let b = prefetch_bench()
+    let box = nav_rect(b, nav_row_id("C3"))
+    nav_input(mut b, .Move { x: box.x + 12.0, y: box.y + 12.0 })
+    nav_input(mut b, .Down { x: box.x + 12.0, y: box.y + 12.0 })
+    nav_input(mut b, .Move { x: box.x + 12.0, y: box.y + 40.0 })
+    assert b.s.nav.drag.is_some() && prefetch_rest(mut b, b.now) == ""
+}
+
+test "idle reads go to unread rooms and direct messages, never to a quiet channel" {
+    let b = prefetch_bench()
+    b.s.rooms[1].unread = false
+    nav_frame(mut b)
+    assert prefetch_rest(mut b, b.now) == ""
+    b.s.rooms[2].dm = true
+    b.s.generation += 1
+    // Rows from before the list changed are not used.
+    assert prefetch_rest(mut b, b.now) == ""
+    nav_reveal(mut b.s)
+    nav_frame(mut b)
+    // The pointer still rests on the room it opened.
+    prefetch_point(mut b, "C1")
+    assert prefetch_rest(mut b, b.now) == "C3"
+}
+
+test "six guesses a minute is the limit, half a second apart" {
+    let b = prefetch_bench()
+    prefetch_point(mut b, "C3")
+    b.s.prefetch.pace.starts = [b.now]
+    assert prefetch_scan(mut b.s, b.scene, b.now, .Active) == b.now + 500_000_000
+    for _ in 0..5u64 { b.s.prefetch.pace.starts.push(b.now) }
+    assert prefetch_rest(mut b, b.now + PREFETCH_MINUTE - 1) == ""
+    assert prefetch_rest(mut b, b.now + PREFETCH_MINUTE) == "C3" && b.s.prefetch.pace.starts.len() == 1
+}
+
+test "a page answers a click for ten seconds, paints for two minutes, then is gone" {
+    for (age, painted, reads) in [(PREFETCH_FRESH - 1, true, false), (PREFETCH_FRESH, true, true), (PREFETCH_MINUTE * 2, false, true)] {
+        let b = prefetch_bench()
+        prefetch_point(mut b, "C2")
+        assert prefetch_rest(mut b, b.now) == "C2"
+        let at = b.now + 1_000_000_000
+        receive(mut b.s, b.s.serial, Reply { messages: [queue_post("2", "Warm")] }, at)
+        // The window wakes when the page stops being fresh, even with nothing to fetch.
+        assert prefetch_scan(mut b.s, b.scene, at, .Inactive) == at + PREFETCH_FRESH
+        let _ = prefetch_scan(mut b.s, b.scene, at + age, .Inactive)
+        nav_click(mut b, nav_row_id("C2"))
+        capture_request(mut b.s)
+        assert (queue_text(b.s, "C2") == "Warm;") == painted && waiting(b.s, "history", "C2") == reads
+    }
+}
+
+test "a page can be opened without moving the threads its caller points into" {
+    for absorb in [true, false] {
+        let s = storage_live()
+        let post = queue_post("2", "Has replies")
+        post.replies = 2
+        post.participating = true
+        prefetch_receive(mut s, "C2", Reply { messages: [move post] }, 1)
+        s.active = 1
+        let known = s.threads.items.len()
+        assert prefetch_open(mut s, absorb) && queue_text(s, "C2") == "Has replies;"
+        assert (s.threads.items.len() > known) == absorb
+    }
+}

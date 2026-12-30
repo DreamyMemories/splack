@@ -17,11 +17,27 @@ final class Stub: URLProtocol {
     /// Returning nil simulates a dropped connection.
     static func answer(_ new: @escaping (URL) -> Answer?) { lock.withLock { recorded = []; handler = new } }
 
+    /// URLSession hands over bodies as streams, which can be read only once.
+    private static func withBody(_ request: URLRequest) -> URLRequest {
+        guard let stream = request.httpBodyStream else { return request }
+        stream.open()
+        defer { stream.close() }
+        var body = Data()
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 {
+            body.append(contentsOf: buffer[..<count])
+        }
+        var copy = request
+        copy.httpBody = body
+        return copy
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
-        let answer = Self.lock.withLock { Self.recorded.append(request); return Self.handler(request.url!) }
+        let call = Self.withBody(request)
+        let answer = Self.lock.withLock { Self.recorded.append(call); return Self.handler(request.url!) }
         guard let answer else {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
             return
@@ -71,6 +87,17 @@ for link in [
     check(SlackHost.trusted(link, in: SlackHost.emoji) == nil, "untrusted: \(link)")
 }
 check(SlackHost.trusted("https://EMOJI.slack-edge.com/a", in: SlackHost.emoji) != nil, "hosts ignore case")
+let wrapped = "https://secure.gravatar.com/avatar/abc?s=72&d="
+for link in [wrapped + "https%3A%2F%2Fevil.example%2Fa", wrapped + "http://a.slack-edge.com/a",
+             "https://evil.example/?d=https://a.slack-edge.com/a", wrapped + "https://a.slack-edge.com@evil.example/a",
+             wrapped + "https://a.slack-edge.com:80/a", wrapped + "https://a.slack-edge.com.evil.example/a"] {
+    check(SlackHost.photo(link) == nil, "untrusted photo fallback: \(link)")
+}
+let fallback = Picture(link: wrapped + "https%3A%2F%2Fa.slack-edge.com%2Fdefault.png", pixels: 72, isPhoto: true)
+Stub.answer { _ in (200, sample(128, 128)) }
+guard case .found = await store.image(fallback) else { fatalError("missing Slack default") }
+check(Stub.calls.map { $0.url?.absoluteString } == ["https://a.slack-edge.com/default.png"], "contact only Slack")
+check(Stub.calls.first?.value(forHTTPHeaderField: "Authorization") == nil, "no token for defaults")
 
 // File names
 check(safeFileName("../a/b:c.txt") == "-a-b-c.txt", "separators: \(safeFileName("../a/b:c.txt"))")
@@ -111,6 +138,8 @@ let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissi
 check(mode == 0o600, "private file")
 check(Stub.calls.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil }, "no credentials")
 check(await store.image(emoji("a")) == first && Stub.calls.count == 1, "the second request uses the saved file")
+try Data("broken".utf8).write(to: URL(fileURLWithPath: path))
+check(await store.image(emoji("a")) == first && Stub.calls.count == 2, "replace a corrupted entry")
 
 for status in [302, 403, 404] {
     Stub.answer { _ in (status, Data()) }
@@ -126,6 +155,10 @@ check(busy == (.later, .later) && Stub.calls.count == 1, "a busy server is left 
 Stub.answer { _ in nil }
 let offline = await store.images(Set((0..<40).map { emoji("offline\($0)") }))
 check(Stub.calls.count < 15 && offline.values.allSatisfy { $0 == .later }, "gives up when offline: \(Stub.calls.count)")
+Stub.answer { _ in (200, sample(80, 80)) }
+let afterOutage = await store.images(Set(offline.keys).union([emoji("new"), emoji("a")]))
+check(Stub.calls.count == 1 && afterOutage[emoji("a")] == first && afterOutage.count == offline.count + 2,
+      "old failures do not count towards the new outage limit or conceal a cache hit")
 
 // Limits
 store.block("past", for: -5)
@@ -143,6 +176,178 @@ store.maxBytes = 1
 store.prune()
 check(!files().contains { $0.hasSuffix(".png") }, "byte limit")
 
+// Uploads: the whole path except the panel, with a stand-in for the Keychain
+unsetenv("SLACK_TOKEN")
+TestHooks.protocols = [Stub.self]
+let bytes = Data("hello \0 bytes".utf8)
+let document = folder.appendingPathComponent("plan & notes.txt")
+try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+try bytes.write(to: document)
+let threadID = "1712345678.000100"
+let ann = accountKey(Identity(team_id: "T1", user_id: "UANN"))!
+let bob = accountKey(Identity(team_id: "T1", user_id: "UBOB"))!
+
+/// Tokens name their owner, so the stand-in for auth.test can tell who is asking.
+func signIn(_ token: String, id: String?, account: String?, expiresIn seconds: TimeInterval = 3_600) {
+    try! Keychain.save(Session(
+        clientID: "1.2", accessToken: "xoxe.xoxp-" + token, refreshToken: "xoxe-" + token,
+        expiresAt: Date(timeIntervalSinceNow: seconds), cacheID: id, account: account))
+}
+/// The same sign-in, about to expire, as it is after a long wait.
+func expire() {
+    var session = try! Keychain.load()!
+    session.expiresAt = Date(timeIntervalSinceNow: 60)
+    try! Keychain.save(session)
+}
+func method(_ request: URLRequest) -> String { request.url!.lastPathComponent }
+func token(_ request: URLRequest) -> String? {
+    request.value(forHTTPHeaderField: "Authorization")?.replacingOccurrences(of: "Bearer xoxe.xoxp-", with: "")
+}
+func form(_ request: URLRequest?) -> [String: String] {
+    var parts = URLComponents()
+    parts.percentEncodedQuery = String(decoding: request?.httpBody ?? Data(), as: UTF8.self)
+    return Dictionary(uniqueKeysWithValues: (parts.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+}
+var sent: [String] { Stub.calls.map(method) }
+func call(_ name: String) -> URLRequest? { Stub.calls.first { method($0) == name } }
+
+let ticketStep = "files.getUploadURLExternal", bytesStep = "ticket", shareStep = "files.completeUploadExternal"
+let steps = [ticketStep, bytesStep, shareStep]
+let refreshed = #"{"ok":true,"access_token":"xoxe.xoxp-ann-new","refresh_token":"xoxe-new","expires_in":43200}"#
+/// `during` runs while the bytes are sent. `replacing` overrides the answer of one step.
+func serve(as user: String = "UANN", during: @escaping () -> Void = {}, replacing: [String: Stub.Answer?] = [:]) {
+    Stub.answer { url in
+        let name = url.lastPathComponent
+        if name == bytesStep { during() }
+        if let other = replacing[name] { return other }
+        let json = switch name {
+        case "auth.test": #"{"ok":true,"team_id":"T1","user_id":"\#(user)"}"#
+        case "oauth.v2.access": refreshed
+        case ticketStep: #"{"ok":true,"upload_url":"https://files.slack.com/upload/v1/ticket","file_id":"F1"}"#
+        case bytesStep: "OK"
+        case shareStep: #"{"ok":true}"#
+        default: #"{"ok":false,"error":"unexpected"}"#
+        }
+        return (200, Data(json.utf8))
+    }
+}
+/// Reports errors like `run`. `choosing` happens while the panel would be open.
+func upload(to thread: String? = threadID, account: String? = nil, choosing: () throws -> Void = {}) async -> Output {
+    Cache.removeAll()
+    do {
+        let command = try AccountCommand((account.map { ["--account=" + $0] } ?? []) + ["upload", "C1"] + (thread.map { [$0] } ?? []))
+        return try await upload(room: "C1", thread: thread, command: command) { try choosing(); return document }
+    } catch is AccountCommand.Changed {
+        return Output(accountChanged: true)
+    } catch {
+        return Output(error: describe(error))
+    }
+}
+
+for thread in [threadID, nil] {
+    signIn("ann", id: "one", account: ann)
+    serve()
+    let result = await upload(to: thread)
+    check(result.error.isEmpty && result.accountChanged == nil && sent == steps, "three requests and no more: \(sent) \(result.error)")
+    check(form(call(ticketStep)) == ["filename": "plan & notes.txt", "length": String(bytes.count)], "ticket: \(form(call(ticketStep)))")
+    check(call(bytesStep)?.httpBody == bytes && call(bytesStep)?.httpMethod == "POST", "the file as it is")
+    check(call(bytesStep).map { token($0) == nil } == true, "no token with the bytes")
+    var share = form(call(shareStep))
+    let shared = try JSONDecoder().decode([[String: String]].self, from: Data((share.removeValue(forKey: "files") ?? "").utf8))
+    check(shared == [["id": "F1", "title": "plan & notes.txt"]], "the uploaded file is shared: \(shared)")
+    check(share == (thread.map { ["channel_id": "C1", "thread_ts": $0] } ?? ["channel_id": "C1"]), "destination: \(share)")
+}
+
+// With and without --account
+for account in [ann, nil] {
+    let name = account == nil ? "standalone" : "app"
+    signIn("ann", id: "one", account: nil)
+    serve()
+    var result = await upload(account: account)
+    check(result.error.isEmpty && sent == ["auth.test"] + steps, "\(name): one check of an unconfirmed sign-in: \(sent)")
+    check(try Keychain.load()?.account == ann, "\(name): the confirmed account is kept")
+
+    signIn("ann", id: "one", account: ann)
+    serve()
+    result = await upload(account: account, choosing: expire)
+    check(result.error.isEmpty && sent.filter { $0 != "auth.test" } == ["oauth.v2.access"] + steps, "\(name): a slow choice: \(sent) \(result.error)")
+    check(call(ticketStep).flatMap(token) == "ann-new" && call(shareStep).flatMap(token) == "ann-new", "\(name): the new token")
+
+    signIn("ann", id: "one", account: ann)
+    serve(during: expire)
+    result = await upload(account: account)
+    check(result.error.isEmpty && sent.suffix(4) == [ticketStep, bytesStep, "oauth.v2.access", shareStep], "\(name): a slow upload: \(sent) \(result.error)")
+    check(call(ticketStep).flatMap(token) == "ann" && call(shareStep).flatMap(token) == "ann-new", "\(name): a new token to share")
+    check(form(call(shareStep))["thread_ts"] == threadID, "\(name): the thread survives a refresh")
+
+    for known in [bob, nil] {
+        signIn("ann", id: "one", account: ann)
+        serve()
+        result = await upload(account: account) {
+            signIn("bob", id: "two", account: known)
+            serve(as: "UBOB")
+        }
+        check(result.accountChanged == true && !sent.contains { $0.hasPrefix("files.") || $0 == bytesStep },
+              "\(name): another account while choosing gets nothing: \(sent)")
+    }
+    signIn("ann", id: "one", account: ann)
+    serve(during: { signIn("bob", id: "two", account: bob) })
+    result = await upload(account: account)
+    check(result.accountChanged == true && sent.last == bytesStep, "\(name): another account while sending shares nothing: \(sent)")
+
+    signIn("ann", id: "one", account: ann)
+    serve()
+    result = await upload(account: account) { signIn("ann-again", id: "two", account: nil) }
+    check(result.error.isEmpty && result.accountChanged == nil && call(shareStep).flatMap(token) == "ann-again",
+          "\(name): signing in to the same account again: \(sent) \(result.error)")
+
+    signIn("ann", id: "one", account: ann)
+    serve()
+    result = await upload(account: account) { TestHooks.keychain = nil }
+    check(result.error.contains("not signed in") && !sent.contains(ticketStep), "\(name): signing out while choosing: \(sent)")
+}
+
+var asked = false
+signIn("bob", id: "two", account: bob)
+serve(as: "UBOB")
+var refusal = await upload(account: ann) { asked = true }
+check(refusal.accountChanged == true && !asked && !sent.contains(ticketStep), "the wrong account is refused before choosing")
+TestHooks.keychain = nil
+serve()
+refusal = await upload { asked = true }
+check(refusal.error.contains("not signed in") && !asked && sent.isEmpty, "signed out before choosing")
+
+struct Cancelled: Error {}
+signIn("ann", id: "one", account: ann)
+serve()
+refusal = await upload { throw SlackError.usage("upload cancelled") }
+check(refusal.error == "upload cancelled" && sent.isEmpty, "cancelling sends nothing")
+
+// Only a lost answer to the last request leaves any doubt.
+for (step, answer, expected, last, doubt) in [
+    (ticketStep, (200, Data(#"{"ok":true,"upload_url":"https://evil.example/ticket","file_id":"F1"}"#.utf8)), "unexpected response", ticketStep, false),
+    (bytesStep, nil, "network error", bytesStep, false), (bytesStep, (500, Data()), "HTTP 500", bytesStep, false),
+    ("oauth.v2.access", nil, "network error", "oauth.v2.access", false),
+    (shareStep, (200, Data(#"{"ok":false,"error":"not_in_channel"}"#.utf8)), "not_in_channel", shareStep, false),
+    (shareStep, nil, "network error", shareStep, true),
+] as [(String, Stub.Answer?, String, String, Bool)] {
+    signIn("ann", id: "one", account: ann)
+    serve(during: expire, replacing: [step: answer])
+    refusal = await upload()
+    check(refusal.error.contains(expected) && sent.last == last, "\(step) fails: \(sent) \(refusal.error)")
+    check(refusal.error.contains("may have been shared") == doubt, "\(step), whether it was shared: \(refusal.error)")
+}
+
+setenv("SLACK_TOKEN", "xoxp-fixed", 1)
+serve()
+refusal = await upload { signIn("bob", id: "two", account: bob) }
+check(refusal.error.isEmpty && sent == steps, "SLACK_TOKEN is not affected by a sign-in: \(sent) \(refusal.error)")
+check([ticketStep, shareStep].allSatisfy { call($0)?.value(forHTTPHeaderField: "Authorization") == "Bearer xoxp-fixed" }, "the same SLACK_TOKEN")
+unsetenv("SLACK_TOKEN")
+
+TestHooks.keychain = nil
+try? FileManager.default.removeItem(at: TestHooks.cache)
+try? FileManager.default.removeItem(atPath: TestHooks.lock)
 try? FileManager.default.removeItem(at: folder)
 print(failures == 0 ? "all tests passed" : "\(failures) failed")
 exit(failures == 0 ? 0 : 1)

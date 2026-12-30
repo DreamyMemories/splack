@@ -38,17 +38,48 @@ priv struct ThreadWindow {
     height: f32 = 0.0
     scroll: f32 = 0.0
     gaps: Vec<f32> = []
+    /// First visible row and its top relative to the scroll view.
+    anchor: u64 = 0
+    offset: f32 = 0.0
+    bottom: bool = false
+    /// During a drag, distant rows may still have their previous heights.
+    partial: bool = false
+    realign: bool = false
 }
 
-priv fn thread_gap(w: ThreadWindow, list: ui.Id, width: f32, i: u64) -> f32 {
-    if w.list != list || w.width != width || i >= w.gaps.len() { 0.0 } else { w.gaps[i] }
+priv fn thread_resizing(s: State) -> bool {
+    s.panel_drag is .Some(drag) && drag.panel == .Thread
 }
 
-/// Renew the window before displaying a scroll that crosses the overscan.
+priv fn thread_gap(s: State, list: ui.Id, width: f32, i: u64) -> f32 {
+    let w = s.viewport
+    if w.list != list || i >= w.gaps.len() || ((w.partial || w.width != width) && !thread_resizing(s)) { 0.0 }
+    else { w.gaps[i] }
+}
+
+/// Rewrapping rows above the viewport changes the native scroll offset
+/// needed to see the same reply. Correct it before presenting the frame.
+priv fn thread_anchor(w: ThreadWindow, mut scene: ui.Scene<Msg>, view: ui.Rect, rows: Vec<PaneRow>, scroll: f32) -> bool {
+    if rows.is_empty() { return false }
+    let last = rows[rows.len() - 1].rect
+    let most = std.num.max(0.0f32, scroll + last.y + last.h + PANE_BOTTOM - view.y - view.h)
+    let to = most
+    if !w.bottom {
+        let .Some(i) = rows.find_index(|row| row.at == w.anchor) else { return false }
+        let r = rows[i].rect
+        let offset = std.num.max(w.offset, 1.0 - r.h)
+        to = std.num.clamp(scroll + r.y - view.y - offset, 0.0f32, most)
+    }
+    if std.f32.abs(to - scroll) < 0.5 || !scene.eph.scroll_by(w.list, to - scroll, most, scene.now_ns) { return false }
+    scene.invalidate()
+    true
+}
+
+/// Track the reader even in short threads. Only long lists need spacers.
 priv fn thread_window(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let count = if s.threads.selected is .Some(i) { s.threads.items[i].replies.len() + 1 }
         else if s.threads.inbox { s.threads.items.len() } else { 0u64 }
-    if count < 32 || s.settings || setup_visible(s) {
+    if count == 0 || s.settings || setup_visible(s) {
         if !s.viewport.gaps.is_empty() { s.viewport = ThreadWindow {} }
         return false
     }
@@ -64,19 +95,33 @@ priv fn thread_window(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
         scene.invalidate()
         return true
     }
-    let width = thread_width(scene.slab.v.vw)
+    let width = panel_sizes(s, scene.slab.v.vw).thread
     let scroll = scene.eph.scroll_at(list, scene.now_ns).x
-    let current = s.viewport.list == list && s.viewport.width == width && s.viewport.gaps.len() == count
-    if current && s.viewport.height == view.h && std.f32.abs(scroll - s.viewport.scroll) < view.h * 0.4 { return false }
+    let same = s.viewport.list == list && s.viewport.gaps.len() == count
+    let dragging = thread_resizing(s)
+    let rewrap = s.viewport.width != width || (s.viewport.partial && !dragging)
+    let resize = rewrap || s.viewport.height != view.h || s.viewport.realign
+    if same && !resize && scroll == s.viewport.scroll { return false }
+    let rows = pane_rows(s, scene, pane, list)
+    if same && resize && thread_anchor(s.viewport, mut scene, view, rows, scroll) { return true }
+    let partial = count >= 32 && same && dragging && (rewrap || s.viewport.partial)
     let gaps = Vec.filled(count, 0.0f32)
     let redraw = false
-    for row in pane_rows(s, scene, pane, list) {
-        if row.at >= count { continue }
+    for row in rows {
+        if count < 32 || row.at >= count { continue }
         if row.rect.y + row.rect.h < view.y - view.h || row.rect.y > view.y + 2.0 * view.h {
             gaps[row.at] = row.height
-        } else if current && s.viewport.gaps[row.at] > 0.0 { redraw = true }
+        } else if same && (!rewrap || dragging) && s.viewport.gaps[row.at] > 0.0 { redraw = true }
     }
-    s.viewport = ThreadWindow { list, width, height: view.h, scroll, gaps: move gaps }
+    // Revealing a spacer at its new width can move the anchor again.
+    let next = ThreadWindow { list, width, height: view.h, scroll, gaps: move gaps, partial, realign: redraw && resize }
+    if rows.find_index(|row| row.rect.y + row.rect.h > view.y) is .Some(i) {
+        next.anchor = rows[i].at
+        next.offset = rows[i].rect.y - view.y
+        let last = rows[rows.len() - 1].rect
+        next.bottom = (scroll > 0.0 || pane == .Replies) && last.y + last.h + PANE_BOTTOM <= view.y + view.h + 1.0
+    }
+    s.viewport = move next
     if redraw { scene.invalidate() }
     redraw
 }

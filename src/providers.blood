@@ -46,6 +46,8 @@ priv struct Account {
     history: Map<str, Vec<Post>>
     more: Map<str, bool>
     threads: Threads
+    storage: LocalStorage = LocalStorage {}
+    pace: PrefetchPace = PrefetchPace {}
 }
 
 priv fn provider_name(host: str) -> str {
@@ -77,6 +79,7 @@ priv fn reset_demo(mut s: State) {
     next.accounts = std.mem.take(mut s.accounts)
     next.recent = std.mem.take(mut s.recent)
     next.rosters = std.mem.take(mut s.rosters)
+    next.saves = std.mem.take(mut s.saves)
     s = move next
 }
 
@@ -88,6 +91,8 @@ priv fn switch_provider(mut s: State, host: str) {
         return
     }
     if s.live {
+        local_queue(mut s, 0, true)
+        remember_position(mut s)
         leave_context(mut s)
         // Switching drops this account's reads. Resume the open thread when
         // the account comes back; a failed read still waits for a manual retry.
@@ -104,6 +109,8 @@ priv fn switch_provider(mut s: State, host: str) {
             failures: std.mem.take(mut s.failures)
             more: std.mem.take(mut s.more)
             threads: std.mem.replace(mut s.threads, Threads {})
+            storage: std.mem.replace(mut s.storage, LocalStorage {})
+            pace: std.mem.replace(mut s.prefetch.pace, PrefetchPace {})
         }
         s.accounts.insert(s.host.clone(), move previous)
     }
@@ -111,7 +118,7 @@ priv fn switch_provider(mut s: State, host: str) {
     if host == "demo" { return }
     s.host = host.clone()
     if s.accounts.remove(host) is .Some(account) {
-        let Account { rooms, active, drafts, history, threads, account: key, more, locked, expired, retry, mentions, failures } = move account
+        let Account { rooms, active, drafts, history, threads, account: key, more, locked, expired, retry, mentions, failures, storage, pace } = move account
         s.locked = locked
         s.expired = expired
         s.retry = retry
@@ -125,7 +132,10 @@ priv fn switch_provider(mut s: State, host: str) {
         s.failures = move failures
         s.history = move history
         s.threads = move threads
+        s.storage = move storage
+        s.prefetch.pace = move pace
         s.live = true
+        restore_position(mut s)
         s.background_sync = true
         s.pending = if s.rooms.is_empty() { "list" } else { "history" }
     } else {
@@ -133,18 +143,23 @@ priv fn switch_provider(mut s: State, host: str) {
         s.mentions = Mentions {}
         s.history = Map.new()
         s.threads = Threads {}
+        // The demo seeds threads through the normal history path. Its dirty
+        // flag must not cause a newly restored file to be written back.
+        s.storage = LocalStorage {}
         s.pending = "list"
     }
 }
 
 priv fn cache_room(mut s: State, room: str, move posts: Vec<Post>) {
+    s.storage.history.changed = true
     let _ = s.history.shift_remove(room)
-    if s.history.len() >= 12 {
+    if s.history.len() >= SAVED_ROOMS {
         // A late response from another conversation must not evict the open one.
         let at: u64 = if s.history.keys_view()[0] == current(s) { 1 } else { 0 }
         let oldest = s.history.keys_view()[at].clone()
         let _ = s.history.shift_remove(oldest)
         let _ = s.more.remove(oldest)
+        let _ = s.storage.positions.remove(oldest)
     }
     s.history.insert(room.clone(), move posts)
 }
@@ -156,6 +171,11 @@ priv fn helper_path(s: State) -> str {
 priv fn request_for(s: State) -> Request {
     let helper = helper_path(s)
     let req = Request { helper, verb: s.pending.clone(), id: "", body: "" }
+    if !s.prefs.is_empty() && (s.host == "slack" || s.host == "google") {
+        req.restore = s.pending == "list" || (s.pending == "history" && !s.background_sync && local_unavailable(s.storage))
+    }
+    // A saved place can open with remembered names. After signing in, look everything up.
+    if s.pending == "list" && !s.live && !s.destination.is_empty() && !s.setup.signed_in { req.argument = LIST_RESUME.clone() }
     match s.pending {
         "login" | "unlock" | "logout" | "setup" | "list" => {}
         _ => if s.live { req.account = s.account.clone() }
@@ -172,8 +192,17 @@ priv fn request_for(s: State) -> Request {
         "earlier" => { req.id = current(s); req.argument = "--before=${s.before}" }
         "around" => { req.id = current(s); req.argument = "--around=${s.context}" }
         "search" => req.body = s.search.submitted.clone()
-        "history" | "huddle" | "web-huddle" | "upload" => req.id = current(s)
-        "download" | "profile" => req.id = s.action_ts.clone()
+        "history" | "huddle" | "web-huddle" => req.id = current(s)
+        "upload" => {
+            req.id = if s.threads.target.is_empty() { current(s) } else { s.threads.target_room.clone() }
+            req.argument = s.threads.target.clone()
+        }
+        "download" | "profile" => {
+            req.id = s.action_ts.clone()
+            if s.pending == "profile" && s.host == "slack" && (s.art.presence.limited > 0 || s.art.presence.people.contains(req.id) || waiting(s, "presence", "")) {
+                req.argument = "--no-presence"
+            }
+        }
         "replies" | "reply" => {
             req.id = s.threads.target_room.clone()
             req.argument = thread_arg(s)
@@ -194,5 +223,9 @@ priv fn request_for(s: State) -> Request {
         if req.verb == "send" { req.argument = move flag } else { req.extra = move flag }
     }
     if req.verb == "edit" && s.host == "google" { req.extra = "--mentions=" }
+    if req.verb == "edit" && s.host == "slack" && s.actions.sent is .Some(sent) && sent.text == req.body {
+        req.wire = links_wire(sent.text, sent.links)
+        if !req.wire.is_empty() { req.extra = "--parts" }
+    }
     move req
 }

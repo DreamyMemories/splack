@@ -1,0 +1,107 @@
+namespace splack
+
+@derive(std.Json)
+priv struct Presence { id: str, state: str }
+
+priv struct PresenceEntry { state: str, checked: u64 }
+
+priv struct PresenceCache {
+    people: Map<str, PresenceEntry> = Map.new()
+    next: u64 = 0
+    limited: u64 = 0
+}
+
+// users.getPresence is an individual Tier 3 read. At most five newly
+// visible people per eight seconds leaves headroom for opening profiles.
+priv const PRESENCE_BATCH: u64 = 5
+priv const PRESENCE_INTERVAL: u64 = 8_000_000_000
+priv const PRESENCE_REFRESH: u64 = 75_000_000_000
+priv const PRESENCE_EXPIRE: u64 = 120_000_000_000
+
+priv fn presence_id(id: str) -> bool {
+    if id.len() < 2 || id.len() > 64 || (id.byte(0) != 'U' && id.byte(0) != 'W') { return false }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        if !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn presence_label(c: ArtCache, user: str) -> str {
+    let .Some(entry) = c.presence.people.get_view(user) else { return "" }
+    match entry.state { "active" => "Active", "away" => "Away", _ => "" }
+}
+
+priv fn presence_store(mut c: PresenceCache, id: str, state: str, now: u64) {
+    if !presence_id(id) { return }
+    let _ = c.people.shift_remove(id)
+    if c.people.len() >= 128 {
+        let oldest = c.people.keys_view()[0].clone()
+        let _ = c.people.shift_remove(oldest)
+    }
+    c.people.insert(id.clone(), PresenceEntry { state: state.clone(), checked: now })
+}
+
+/// Expire stale indications even if the window has been inactive or Slack
+/// temporarily stops answering. Reuse the existing history sync clock.
+priv fn presence_expire(mut c: PresenceCache, now: u64) -> bool {
+    if now >= c.limited { c.limited = 0 }
+    let changed = false
+    while c.people.len() > 0 {
+        let first = c.people.keys_view()[0].clone()
+        if c.people.get_view(first) is .Some(entry) && entry.checked + PRESENCE_EXPIRE > now { break }
+        let _ = c.people.shift_remove(first)
+        changed = true
+    }
+    changed
+}
+
+priv fn presence_scan(mut s: State, people: Vec<str>, now: u64) {
+    if people.is_empty() || waiting(s, "presence", "") || s.work.len() >= MAX_WORKERS - 1 { return }
+    // A full screen has more people than one refresh period covers. Take the ones
+    // checked longest ago first, so the last rows are not starved by the first.
+    let due: Vec<(u64, u64)> = []
+    for i in 0..people.len() {
+        let checked = if s.art.presence.people.get_view(people[i]) is .Some(entry) { entry.checked + 1 } else { 0u64 }
+        if checked > 0 && checked + PRESENCE_REFRESH > now + 1 { continue }
+        if waiting(s, "profile", people[i]) { continue }
+        due.push((checked, i))
+    }
+    if due.is_empty() { return }
+    let ready = std.num.max(s.art.presence.next, s.art.presence.limited)
+    if now < ready { art_wake(mut s.art, ready); return }
+    due.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let users: Vec<str> = []
+    for i in 0..std.num.min(PRESENCE_BATCH, due.len()) { users.push(people[due[i].1].clone()) }
+    s.art.presence.next = now + PRESENCE_INTERVAL
+    s.serial += 1
+    s.work.push(Request { helper: s.helper.clone(), verb: "presence", id: std.text.join(users, ","), body: ""
+        account: s.account.clone(), background: true, serial: s.serial })
+}
+
+priv fn presence_receive(mut s: State, r: Request, mut reply: Reply, now: u64) {
+    if reply.error.starts_with("rate limited") && reply.error.contains("users.getPresence") {
+        let skip = history_retry(reply.error, HistoryRetry {}).skip
+        s.art.presence.limited = now + std.num.min(skip, (std.u64.MAX - now) / SYNC_INTERVAL) * SYNC_INTERVAL
+    }
+    if r.verb == "profile" {
+        if reply.profile is .Some(person) && person.id == r.id {
+            if person.presence == "active" || person.presence == "away" {
+                presence_store(mut s.art.presence, r.id, person.presence, now)
+            } else if s.art.presence.people.get_view(r.id) is .Some(entry) {
+                reply.profile = .Some(Profile { presence: entry.state.clone(), ..person.clone() })
+            }
+        }
+        return
+    }
+    for id in r.id.split(",") {
+        let state = for person in reply.presence {
+            if person.id == id && (person.state == "active" || person.state == "away") { break person.state.clone() }
+        } else { "" }
+        // An unknown answer never turns into a spurious away indicator.
+        if !state.is_empty() || s.art.presence.limited <= now { presence_store(mut s.art.presence, id, state, now) }
+        if s.profile is .Some(p) && p.id == id {
+            s.profile = .Some(Profile { presence: state, ..p.clone() })
+        }
+    }
+}

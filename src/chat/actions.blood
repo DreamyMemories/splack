@@ -1,5 +1,9 @@
 namespace splack
 
+/// A link or channel in a message of your own, with the provider's markup behind it.
+@derive(Eq, std.Json)
+priv struct PostLink { at: u64, text: str, raw: str }
+
 /// The message a dialog is about, as it was when the dialog opened. Connected messages are
 /// found again by server ID; demo messages, which have none, by place and content.
 priv struct ActionTarget {
@@ -16,13 +20,15 @@ priv struct ActionTarget {
 priv enum ActionStage { Hidden, Menu, Edit, Delete }
 
 /// A change handed to the helper, or an edit that was not saved.
-priv struct ActionChange { verb: str, target: ActionTarget, text: str = "" }
+priv struct ActionChange { verb: str, target: ActionTarget, text: str = "", links: Vec<PostLink> = [] }
 
 priv struct Actions {
     stage: ActionStage = .Hidden
     target: Option<ActionTarget> = .None
     /// The edited text. A native field holds one line, so each line has its own.
     lines: Vec<str> = []
+    /// The links in the edited text that have not been touched.
+    links: Vec<PostLink> = []
     line: u64 = 0
     selection: Option<ui.doc.Selection> = .None
     at_start: bool = false
@@ -31,6 +37,7 @@ priv struct Actions {
     /// The highlighted choice in the menu.
     choice: u64 = 0
     error: str = ""
+    popover: Popover = Popover {}
     sent: Option<ActionChange> = .None
     /// The last unsaved edit, offered again when the same message is edited.
     kept: Option<ActionChange> = .None
@@ -52,10 +59,11 @@ priv enum ActionMsg {
     Focus
 }
 
-priv const ACTIONS_WIDTH: f32 = 460.0
 priv const ACTIONS_LINE: f32 = 32.0
 priv const ACTIONS_LINES: f32 = 256.0
 priv const ACTIONS_GONE: str = "This message was deleted."
+priv const ACTIONS_BLOCKED: str = "Edit this message in Slack. Saving it here would remove content that Splack can’t keep."
+priv const ACTIONS_FLATTENS: str = "Some formatting, such as lists, dates or special links, becomes plain text when you save."
 
 /// The dialog is shown only over the room, thread and account it was opened in.
 priv fn actions_visible(s: State) -> bool {
@@ -72,14 +80,14 @@ priv fn actions_here(s: State, t: ActionTarget) -> bool {
 /// Where keyboard focus belongs: in the dialog, or back in the message field once it is closed.
 priv fn actions_focus(s: State) -> ui.Id {
     if !actions_visible(s) { return editor_focus(s) }
-    let panel = ui.key("window").child("actions").child("center").child("panel")
+    let panel = popover_id("actions")
     if actions_saving(s) { return panel.child("buttons").child("cancel") }
     match s.actions.stage {
         .Edit => panel.child("lines").child("line${s.actions.line}")
         .Delete => panel.child("buttons").child("cancel")
         _ => {
             let names = actions_choices(s)
-            if s.actions.choice < names.len() { panel.child("menu").child(names[s.actions.choice]) } else { panel.child("buttons").child("cancel") }
+            if s.actions.choice < names.len() { panel.child("menu").child(names[s.actions.choice]) } else { panel.child("menu").child("none") }
         }
     }
 }
@@ -87,7 +95,7 @@ priv fn actions_focus(s: State) -> ui.Id {
 /// The edit dialog has a field per line. Clicking a different line can move
 /// the caret without sending a `.Type` event.
 priv fn actions_settle(mut a: Actions, mut scene: ui.Scene<Msg>, id: ui.Id) -> bool {
-    let list = ui.key("window").child("actions").child("center").child("panel").child("lines")
+    let list = popover_id("actions").child("lines")
     if id != list.child("line${a.line}") {
         let at = for i in 0..a.lines.len() { if id == list.child("line$i") { break i } } else { return false }
         a.line = at
@@ -107,23 +115,40 @@ priv fn actions_same(s: State, a: Post, b: Post) -> bool {
     else { a.author == b.author && a.time == b.time && a.text == b.text && a.mine == b.mine }
 }
 
-/// The message as it is now, or none when it is no longer loaded.
-priv fn actions_find(s: State, t: ActionTarget) -> Option<Post> {
+/// Where the message is now: its place in the history, or in the thread, where 0 is the first message.
+priv fn actions_at(s: State, t: ActionTarget) -> Option<u64> {
     if t.thread.is_empty() {
         let .Some(posts) = s.history.get_view(t.room) else { return .None }
-        if t.at < posts.len() && actions_same(s, posts[t.at], t.post) { return .Some(posts[t.at].clone()) }
-        if s.live { for post in posts { if actions_same(s, post, t.post) { return .Some(post.clone()) } } }
-        return .None
+        if t.at < posts.len() && actions_same(s, posts[t.at], t.post) { return .Some(t.at) }
+        return if s.live { posts.find_index(|post| actions_same(s, post, t.post)) } else { .None }
     }
     let .Some(i) = thread_find(s, t.room, t.thread) else { return .None }
-    if actions_same(s, s.threads.items[i].root, t.post) { return .Some(s.threads.items[i].root.clone()) }
-    if !s.live && (t.at == 0 || t.at > s.threads.items[i].replies.len()) { return .None }
+    if actions_same(s, s.threads.items[i].root, t.post) { return .Some(0) }
+    let replies = s.threads.items[i].replies
     if !s.live {
-        let post = s.threads.items[i].replies[t.at - 1]
-        return if actions_same(s, post, t.post) { .Some(post.clone()) } else { .None }
+        return if t.at > 0 && t.at <= replies.len() && actions_same(s, replies[t.at - 1], t.post) { .Some(t.at) } else { .None }
     }
-    for post in s.threads.items[i].replies { if actions_same(s, post, t.post) { return .Some(post.clone()) } }
-    .None
+    if replies.find_index(|post| actions_same(s, post, t.post)) is .Some(j) { .Some(j + 1) } else { .None }
+}
+
+/// The message as it is now, or none when it is no longer loaded.
+priv fn actions_find(s: State, t: ActionTarget) -> Option<Post> {
+    let .Some(at) = actions_at(s, t) else { return .None }
+    if t.thread.is_empty() { return if s.history.get_view(t.room) is .Some(posts) { .Some(posts[at].clone()) } else { .None } }
+    let .Some(i) = thread_find(s, t.room, t.thread) else { return .None }
+    .Some(if at == 0 { s.threads.items[i].root.clone() } else { s.threads.items[i].replies[at - 1].clone() })
+}
+
+/// Keep the panel attached to the "More actions" button of its message. A right-click uses it too.
+priv fn actions_attach(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if !actions_visible(s) { return false }
+    let .Some(t) = s.actions.target else { return false }
+    let at = actions_at(s, t) ?? t.at
+    let pane = if t.thread.is_empty() { VimPane.Messages } else { VimPane.Replies }
+    let list = vim_list(s, pane)
+    let trigger = if pane == .Messages { list.child("feed").child("rows").index(at).child("tools").child("bar").child("More actions") }
+        else { list.index(at).child("content").child("meta").child("more") }
+    popover_settle(mut s.actions.popover, mut scene, "actions", trigger, list)
 }
 
 /// Split off the notes a helper adds for files, GIFs and cards. They are not part of the message,
@@ -151,10 +176,80 @@ priv fn actions_choices(s: State) -> Vec<str> {
     if actions_own(s, t.post) {
         // The helpers cut very long text short, and saving that would lose the rest.
         let cut = s.live && t.post.text.len() >= 8000 && t.post.text.contains("…")
-        if !cut && !actions_split(s, t.post.text).0.trim().is_empty() { names.push("edit") }
+        if !cut && t.post.editing != "receipt" && !actions_split(s, t.post.text).0.trim().is_empty() { names.push("edit") }
         names.push("delete")
     }
     move names
+}
+
+/// Whether a link shows more than its address, so it cannot be typed back.
+priv fn link_named(link: PostLink) -> bool { link.text.starts_with("#") || link.text.contains(" (") }
+
+/// The rest of the word that starts at `at`.
+priv fn link_tail(text: str, at: u64) -> str {
+    let end = at
+    while end < text.len() && !std.text.is_ascii_space(text.byte(end)) { end += 1 }
+    text[at..end].clone()
+}
+
+/// Whether new text right after a link still leaves it whole: "#news," does, "#newsroom" and
+/// "https://a.example/more" do not.
+priv fn link_ends(link: PostLink, tail: str) -> bool {
+    if link.text.starts_with("#") { return mention_right(tail, 0) && !tail.starts_with("-") }
+    if link_named(link) { return true }
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if b >= 128 || std.text.is_ascii_alnum(b) || b == '/' { return false }
+    }
+    true
+}
+
+/// Move the links along with an edit. One that the edit touched is dropped for good, and becomes
+/// ordinary text. Nothing that was typed can become a link here.
+priv fn links_rebase(links: Vec<PostLink>, old: str, text: str) -> Vec<PostLink> {
+    let most = std.num.min(old.len(), text.len())
+    let lo: u64 = 0
+    while lo < most && old.byte(lo) == text.byte(lo) { lo += 1 }
+    while !old.is_char_boundary(lo) || !text.is_char_boundary(lo) { lo -= 1 }
+    let same: u64 = 0
+    while same < most - lo && old.byte(old.len() - same - 1) == text.byte(text.len() - same - 1) { same += 1 }
+    while !old.is_char_boundary(old.len() - same) || !text.is_char_boundary(text.len() - same) { same -= 1 }
+    let hi = old.len() - same
+    let keep: Vec<PostLink> = []
+    for link in links {
+        let end = link.at + link.text.len()
+        if end > old.len() || (link.at < hi && end > lo) { continue }
+        let at = if link.at >= hi { text.len() - same + (link.at - hi) } else { link.at }
+        let tail = link_tail(text, at + link.text.len())
+        if tail != link_tail(old, end) && !link_ends(link, tail) { continue }
+        keep.push(PostLink { at, text: link.text.clone(), raw: link.raw.clone() })
+    }
+    move keep
+}
+
+priv fn actions_relink(mut s: State, old: str) {
+    s.actions.links = links_rebase(s.actions.links, old, actions_text(s))
+}
+
+@derive(std.Json)
+priv struct EditPart { text: str = "", raw: str = "" }
+
+/// The edit as literal text and untouched links, or empty when it is all text.
+priv fn links_wire(text: str, links: Vec<PostLink>) -> str {
+    let parts: Vec<EditPart> = []
+    let from: u64 = 0
+    let linked = false
+    for link in links {
+        let end = link.at + link.text.len()
+        if link.at < from || end > text.len() || !text.is_char_boundary(link.at) || !text.is_char_boundary(end) || text[link.at..end] != link.text { continue }
+        if link.at > from { parts.push(EditPart { text: text[from..link.at].clone() }) }
+        parts.push(EditPart { raw: link.raw.clone() })
+        from = end
+        linked = true
+    }
+    if !linked { return "" }
+    if from < text.len() { parts.push(EditPart { text: text[from..text.len()].clone() }) }
+    std.json.encode(parts)
 }
 
 priv fn actions_replies(s: State, t: ActionTarget) -> u64 {
@@ -180,12 +275,14 @@ priv fn actions_show(mut s: State, move t: ActionTarget) {
     actions_hide(mut s)
     s.actions.target = .Some(move t)
     s.actions.stage = .Menu
+    s.actions.popover = Popover {}
     s.actions.choice = 0
     s.actions.error = ""
     s.actions.moves += 1
     if actions_saving(s) && s.actions.sent is .Some(sent) {
         let lines = sent.text.split("\n")
         s.actions.stage = if sent.verb == "delete" { .Delete } else { .Edit }
+        s.actions.links = sent.links.clone()
         s.actions.lines = move lines
     }
 }
@@ -215,11 +312,12 @@ priv fn actions_hide(mut s: State) {
     if s.actions.stage == .Hidden { return }
     if s.actions.stage == .Edit && !s.actions.lines.is_empty() && s.actions.target is .Some(t) {
         let text = actions_text(s)
-        if text != actions_split(s, t.post.text).0 { s.actions.kept = .Some(ActionChange { verb: "edit", target: t.clone(), text: move text }) }
+        if text != actions_split(s, t.post.text).0 { s.actions.kept = .Some(ActionChange { verb: "edit", target: t.clone(), text: move text, links: s.actions.links.clone() }) }
     }
     s.actions.stage = .Hidden
     s.actions.target = .None
     s.actions.lines = []
+    s.actions.links = []
     s.actions.error = ""
     s.actions.moves += 1
 }
@@ -230,10 +328,10 @@ priv fn actions_sync(mut s: State) {
     if s.actions.stage != .Hidden && !actions_visible(s) { actions_hide(mut s) }
 }
 
-priv fn actions_kept(s: State, t: ActionTarget) -> Option<str> {
+priv fn actions_kept(s: State, t: ActionTarget) -> Option<ActionChange> {
     let .Some(kept) = s.actions.kept else { return .None }
     let same = kept.target.generation == t.generation && kept.target.room == t.room && actions_same(s, kept.target.post, t.post)
-    if same { .Some(kept.text.clone()) } else { .None }
+    if same { .Some(kept.clone()) } else { .None }
 }
 
 /// Check the message once more just before changing it. Returns none, with the reason shown,
@@ -256,9 +354,13 @@ priv fn actions_ready(mut s: State) -> Option<ActionTarget> {
         s.actions.error = "Another change is still being saved. Try again in a moment."
         return .None
     }
-    let old = t.post.text.clone()
+    if s.actions.stage == .Edit && now.editing == "blocked" {
+        s.actions.error = ACTIONS_BLOCKED.clone()
+        return .None
+    }
+    let old = t.post.clone()
     t.post = move now
-    let changed = t.post.text != old
+    let changed = t.post.text != old.text || t.post.formatted != old.formatted || t.post.links != old.links || t.post.editing != old.editing
     s.actions.target = .Some(t.clone())
     if changed {
         s.actions.error = if s.actions.stage == .Edit { "This message changed while you were editing. Save again to replace it." } else { "This message has changed. Check it before deleting." }
@@ -286,7 +388,7 @@ priv fn actions_line(mut a: Actions, line: u64) {
 
 priv fn actions_send(mut s: State, move t: ActionTarget, verb: str, move text: str) {
     if !s.live {
-        actions_apply(mut s, t, if verb == "edit" { .Some(text.clone()) } else { .None })
+        actions_apply(mut s, t, if verb == "edit" { .Some(text.clone()) } else { .None }, [])
         s.actions.lines = []
         actions_hide(mut s)
         return
@@ -294,7 +396,7 @@ priv fn actions_send(mut s: State, move t: ActionTarget, verb: str, move text: s
     s.action_ts = t.post.ts.clone()
     s.submitted = text.clone()
     s.pending = verb.clone()
-    s.actions.sent = .Some(ActionChange { verb: verb.clone(), target: move t, text: move text })
+    s.actions.sent = .Some(ActionChange { verb: verb.clone(), target: move t, text: move text, links: if verb == "edit" { s.actions.links.clone() } else { [] } })
     s.actions.moves += 1
 }
 
@@ -325,10 +427,16 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
     match move action {
         .Copy => { s.clipboard = t.post.text.clone(); actions_hide(mut s) }
         .Edit => if s.actions.stage == .Menu && actions_choices(s).contains("edit") {
-            let text = actions_kept(s, t) ?? actions_split(s, t.post.text).0
-            s.actions.lines = text.split("\n")
+            if s.live && t.post.editing == "blocked" {
+                s.actions.error = ACTIONS_BLOCKED.clone()
+                return
+            }
+            let from = actions_kept(s, t) ?? ActionChange { verb: "edit", target: t.clone(), text: actions_split(s, t.post.text).0, links: t.post.links.clone() }
+            s.actions.lines = from.text.split("\n")
+            s.actions.links = from.links.clone()
             s.actions.scroll = 0.0
             s.actions.stage = .Edit
+            s.actions.popover.above = .None
             s.actions.error = ""
             actions_line(mut s.actions, 0)
         }
@@ -338,6 +446,7 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
                 return
             }
             s.actions.stage = .Delete
+            s.actions.popover.above = .None
             s.actions.error = ""
             s.actions.moves += 1
         }
@@ -346,7 +455,9 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             if actions_ready(mut s) is .Some(ready) { actions_send(mut s, ready.clone(), "delete", "") }
         }
         .Type { line, text } => if s.actions.stage == .Edit && line < s.actions.lines.len() {
+            let old = actions_text(s)
             s.actions.lines[line] = move text
+            actions_relink(mut s, old)
             s.actions.line = line
             s.actions.selection = .None
             s.actions.at_start = false
@@ -365,12 +476,16 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
                 if i == at { next.push(text[0..lo].clone()); next.push(text[hi..text.len()].clone()) }
                 else { next.push(s.actions.lines[i].clone()) }
             }
+            let old = actions_text(s)
             s.actions.lines = move next
+            actions_relink(mut s, old)
             actions_line(mut s.actions, at + 1)
             s.actions.at_start = true
         }
         .Join(at) => if s.actions.stage == .Edit && at < s.actions.lines.len() && s.actions.lines.len() > 1 && s.actions.lines[at].is_empty() {
+            let old = actions_text(s)
             let _ = s.actions.lines.try_remove(at)
+            actions_relink(mut s, old)
             actions_line(mut s.actions, if at > 0 { at - 1 } else { 0 })
         }
         .Line { from, down } => {
@@ -398,15 +513,27 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
 /// What is left of a deleted message that people replied to.
 priv fn actions_tombstone(mut post: Post) {
     post.text = ACTIONS_GONE.clone()
+    post.formatted = ""
+    post.edited = false
     post.mine = false
     post.mentioned = false
+    post.links = []
+    post.editing = ""
     post.files = []
     post.reactions = []
 }
 
+priv fn actions_edited(mut post: Post, text: str, links: Vec<PostLink>) {
+    post.text = text.clone()
+    post.formatted = ""
+    post.links = links.clone()
+    post.edited = true
+}
+
 /// Show a change at once, in the timeline and in the thread. No text means the message was
 /// deleted. A thread with replies always survives the loss of its first message.
-priv fn actions_apply(mut s: State, t: ActionTarget, text: Option<str>) {
+priv fn actions_apply(mut s: State, t: ActionTarget, text: Option<str>, links: Vec<PostLink>) {
+    s.storage.history.changed = true
     s.viewport = ThreadWindow {}
     let id = actions_thread_id(t)
     let whole: Option<str> = .None
@@ -422,19 +549,22 @@ priv fn actions_apply(mut s: State, t: ActionTarget, text: Option<str>) {
         if !actions_same(s, posts[at], t.post) || (!s.live && t.thread.is_empty() && at != t.at) || (!s.live && t.at > 0 && !t.thread.is_empty()) { continue }
         // Demo threads are named after their first message, so the old name has to stay with it.
         if !s.live && thread.is_some() && posts[at].thread.is_empty() { posts[at].thread = id.clone() }
-        if whole is .Some(body) { posts[at].text = body.clone() }
+        if whole is .Some(body) { actions_edited(mut posts[at], body, links) }
         else if kept { actions_tombstone(mut posts[at]) }
         else { let _ = posts.try_remove(at) }
         s.history.insert(t.room.clone(), move posts)
         break
     }
-    let gone = if s.found is .Some(hit) { whole.is_none() && actions_same(s, hit, t.post) } else { false }
+    let gone = if s.found is .Some(hit) { whole.is_none() && hit.room == t.room && actions_same(s, hit, t.post) } else { false }
     if gone { s.found = .None }
 
     let .Some(i) = thread else { return }
     if actions_same(s, s.threads.items[i].root, t.post) && (t.thread.is_empty() || t.at == 0 || s.live) {
         if !s.live { s.threads.items[i].root.thread = id.clone() }
-        if whole is .Some(body) { s.threads.items[i].root.text = body.clone(); return }
+        if whole is .Some(body) {
+            actions_edited(mut s.threads.items[i].root, body, links)
+            return
+        }
         actions_tombstone(mut s.threads.items[i].root)
         if kept { return }
         // Nothing is left to show. The entry stays, because the others are known by their place.
@@ -449,7 +579,9 @@ priv fn actions_apply(mut s: State, t: ActionTarget, text: Option<str>) {
     }
     for at in 0..s.threads.items[i].replies.len() {
         if !actions_same(s, s.threads.items[i].replies[at], t.post) || (!s.live && at + 1 != t.at) { continue }
-        if whole is .Some(body) { s.threads.items[i].replies[at].text = body.clone() }
+        if whole is .Some(body) {
+            actions_edited(mut s.threads.items[i].replies[at], body, links)
+        }
         else {
             let _ = s.threads.items[i].replies.try_remove(at)
             if s.threads.items[i].count > 0 { s.threads.items[i].count -= 1 }
@@ -461,12 +593,12 @@ priv fn actions_apply(mut s: State, t: ActionTarget, text: Option<str>) {
 
 /// Take the answer to an edit or a deletion. Call it once `s.pending` is cleared, for errors too.
 priv fn actions_reply(mut s: State, verb: str, move reply: Reply) {
-    s.error = ""
     let sent = std.mem.take(mut s.actions.sent)
     let .Some(change) = move sent else { s.error = move reply.error; return }
     if change.verb != verb || change.target.generation != s.generation { s.error = move reply.error; return }
+    if change.target.room == current(s) { s.error = "" }
     let open = false
-    if actions_visible(s) && s.actions.target is .Some(t) { open = actions_same(s, t.post, change.target.post) }
+    if actions_visible(s) && s.actions.target is .Some(t) { open = t.room == change.target.room && actions_same(s, t.post, change.target.post) }
     if !reply.error.is_empty() {
         if open {
             s.actions.error = move reply.error
@@ -478,9 +610,8 @@ priv fn actions_reply(mut s: State, verb: str, move reply: Reply) {
     if actions_kept(s, change.target).is_some() { s.actions.kept = .None }
     if open { s.actions.lines = []; actions_hide(mut s) }
     let t = change.target.clone()
-    if t.room != current(s) { return }
-    actions_apply(mut s, t, if verb == "edit" { .Some(change.text.clone()) } else { .None })
-    if !s.live || !s.pending.is_empty() { return }
+    actions_apply(mut s, t, if verb == "edit" { .Some(change.text.clone()) } else { .None }, change.links)
+    if t.room != current(s) || !s.live || !s.pending.is_empty() { return }
     if !t.thread.is_empty() && s.threads.selected is .Some(i) && s.threads.items[i].id == t.thread && s.threads.items[i].room == t.room {
         thread_request(mut s, i, "replies")
     } else { s.pending = "history" }
@@ -493,87 +624,100 @@ priv fn actions_preview(text: str) -> str {
     thread_cut("${std.text.join(lines.slice(0, 6), "\n")}…", 240)
 }
 
-priv fn actions_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, primary: bool, move msg: ActionMsg) {
+/// A button in the editor or the confirmation. `fill` is its color and the color of its label.
+priv fn actions_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, fill: Option<(u32, u32)>, move msg: ActionMsg) {
+    let (bg, text) = fill ?? (p.panel, p.text)
     let style = v.style(ui.Style {
-        bg: .Some(ink(if primary { p.accent } else { p.panel })), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0)
-        hover_bg: .Some(if primary { ink(p.accent).with_alpha(0.86) } else { ink(p.selected) })
-        pressed_bg: .Some(if primary { ink(p.accent).with_alpha(0.72) } else { ink(p.selected) })
+        bg: .Some(ink(bg)), radius: 8.0, pad: ui.Insets.xy(11.0, 6.0)
+        hover_bg: .Some(if fill.is_some() { ink(bg).with_alpha(0.86) } else { ink(p.selected) })
+        pressed_bg: .Some(if fill.is_some() { ink(bg).with_alpha(0.72) } else { ink(p.border) })
     })
     v.row(key, ui.Box { w: .Hug, style }) { mut v =>
         v.on_click(.Actions(move msg))
         v.describe_label(label)
-        v.text("label", label, type_style(mut v, 13.0, if primary { p.bg } else { p.text }, true))
+        v.text("label", label, type_style(mut v, 12.0, text, true))
     }
 }
 
+/// The menu of a message, or the editor or confirmation that replaces it in the same place.
 priv fn actions_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     let a = s.actions
     let .Some(t) = a.target else { return }
     let saving = actions_saving(s)
-    let body = type_style(mut v, 14.0, p.text, false)
     let small = type_style(mut v, 12.0, p.muted, false)
-    let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(0x090912).with_alpha(0.52)) })
-    let panel = v.style(ui.Style {
-        overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), radius: 16.0
-        border: .Some(ink(p.border)), border_w: 1.0, shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.32
-        pad: ui.Insets.all(16.0)
-    })
-    let title = match a.stage { .Edit => "Edit message", .Delete => "Delete message?", _ => "Message" }
-    v.stack("actions", ui.Box { style: dim, h: .Fill }) { mut v =>
-        v.rect("backdrop", ui.Box.fill())
-        v.on_click(.Actions(.Close))
-        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("panel", ui.Box { style: panel, w: .Fixed(ACTIONS_WIDTH), gap: 12.0 }) { mut v =>
-                v.describe_dialog()
-                v.describe_label(title)
-                v.key(.Escape, ui.Mods {}, .Actions(.Close))
-                v.text("title", title, type_style(mut v, 13.0, p.text, true))
-                if a.stage == .Edit && !saving { actions_editor(a, mut v, p) }
-                else {
-                    let text = if a.stage == .Edit { actions_text(s) } else { t.post.text.clone() }
-                    if text.is_empty() && !t.post.files.is_empty() { text = t.post.files[0].name.clone() }
-                    v.text("body", actions_preview(text), body)
-                }
-                if a.stage == .Menu { actions_menu(s, mut v, p) }
-                if a.stage == .Delete {
-                    v.text("note", if actions_replies(s, t) > 0 { "The replies stay. This can’t be undone." } else { "This can’t be undone." }, small)
-                }
-                if a.stage == .Edit && s.live && actions_text(s).contains("@") {
-                    v.text("note", if s.host == "google" { "People mentioned here may be notified again." } else { "Mentions become plain text when you save." }, small)
-                }
-                if !a.error.is_empty() {
-                    v.text("error", a.error, type_style(mut v, 13.0, p.accent, false))
+    let title = match a.stage { .Edit => "Edit message", .Delete => "Delete message?", _ => "Message actions" }
+    let spec = match a.stage {
+        .Edit => PopoverSpec { width: 340.0, pad: 10.0, gap: 9.0 }
+        .Delete => PopoverSpec { width: 248.0, pad: 12.0, gap: 9.0 }
+        _ => PopoverSpec { width: 184.0 }
+    }
+    popover(mut v, p, "actions", title, a.popover, spec, .Actions(.Close)) { mut v =>
+        if a.stage == .Menu {
+            actions_menu(s, mut v, p)
+            if !a.error.is_empty() {
+                v.row("problem", ui.Box { pad: ui.Insets.xy(9.0, 6.0) }) { mut v =>
+                    v.text("error", a.error, type_style(mut v, 12.0, popover_danger(p), false))
                     v.describe_live_polite()
                 }
-                v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    if saving {
-                        v.text_box("saving", if a.stage == .Delete { "Deleting…" } else { "Saving…" }, .Hug, .Hug, small)
-                        v.describe_live_polite()
-                    }
-                    v.space()
-                    actions_button(mut v, p, "cancel", if saving || a.stage == .Menu { "Close" } else { "Cancel" }, false, if saving { .Close } else { .Cancel })
-                    if a.stage == .Edit && !saving { actions_button(mut v, p, "go", "Save", true, .Save) }
-                    if a.stage == .Delete && !saving { actions_button(mut v, p, "go", "Delete", true, .Confirm) }
-                }
             }
+            return
+        }
+        v.text("title", title, type_style(mut v, 13.0, p.text, true))
+        if a.stage == .Edit {
+            if saving { v.text("body", actions_preview(actions_text(s)), type_style(mut v, 14.0, p.muted, false)) }
+            else { actions_editor(a, mut v, p) }
+        } else {
+            v.text("note", if actions_replies(s, t) > 0 { "The replies stay. This can’t be undone." } else { "This can’t be undone." }, small)
+        }
+        if a.stage == .Edit && s.live && actions_text(s).contains("@") {
+            v.text("note", if s.host == "google" { "People mentioned here may be notified again." } else { "Mentions become plain text when you save." }, small)
+        }
+        if a.stage == .Edit && s.live {
+            if t.post.links.find_index(|link| link_named(link)).is_some() {
+                v.text("links", "Changing a link or channel turns it into plain text.", small)
+            }
+            if t.post.editing == "flattens" { v.text("loss", ACTIONS_FLATTENS, small) }
+        }
+        if !a.error.is_empty() {
+            v.text("error", a.error, type_style(mut v, 12.0, popover_danger(p), false))
+            v.describe_live_polite()
+        }
+        v.row("buttons", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if saving {
+                v.text_box("saving", if a.stage == .Delete { "Deleting…" } else { "Saving…" }, .Hug, .Hug, small)
+                v.describe_live_polite()
+            }
+            v.space()
+            actions_button(mut v, p, "cancel", if saving { "Close" } else { "Cancel" }, .None, if saving { .Close } else { .Cancel })
+            if a.stage == .Edit && !saving { actions_button(mut v, p, "go", "Save", .Some((p.accent, p.on_accent)), .Save) }
+            if a.stage == .Delete && !saving { actions_button(mut v, p, "go", "Delete", .Some((0xc93a32, 0xffffff)), .Confirm) }
         }
     }
 }
 
 priv fn actions_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     let names = actions_choices(s)
-    let body = type_style(mut v, 14.0, p.text, false)
     let row = v.style(ui.Style {
-        radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(ui.Color.clear())
-        hover_bg: .Some(ink(p.panel)), pressed_bg: .Some(ink(p.selected))
+        radius: 7.0, pad: ui.Insets.xy(9.0, 0.0), hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border))
     })
-    v.col("menu", ui.Box { gap: 2.0 }) { mut v =>
+    let red = popover_danger(p)
+    let risky = v.style(ui.Style {
+        radius: 7.0, pad: ui.Insets.xy(9.0, 0.0), hover_bg: .Some(ink(red).with_alpha(0.14)), pressed_bg: .Some(ink(red).with_alpha(0.22))
+    })
+    v.col("menu", ui.Box {}) { mut v =>
+        if names.is_empty() {
+            v.row("none", ui.Box { style: row, h: .Fixed(POPOVER_ROW), align: .Center }) { mut v =>
+                v.on_click(.Actions(.Close))
+                v.text("label", "No actions available", type_style(mut v, 13.0, p.muted, false))
+            }
+        }
         for i in 0..names.len() {
             let name = names[i]
-            let label = match name { "copy" => "Copy text", "edit" => "Edit", _ => "Delete" }
-            v.row(name, ui.Box { style: row, h: .Fixed(36.0), gap: 10.0, align: .Center }) { mut v =>
-                v.icon("icon", match name { "copy" => "doc.on.doc", "edit" => "pencil", _ => "trash" }, ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
-                v.text("label", label, body)
+            let label = match name { "copy" => "Copy text", "edit" => "Edit message", _ => "Delete message" }
+            let last = name == "delete"
+            v.row(name, ui.Box { style: if last { risky } else { row }, h: .Fixed(POPOVER_ROW), gap: 9.0, align: .Center }) { mut v =>
+                v.icon("icon", match name { "copy" => "doc.on.doc", "edit" => "pencil", _ => "trash" }, ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(if last { red } else { p.muted })) })
+                v.text("label", label, type_style(mut v, 13.0, if last { red } else { p.text }, false))
             }
             v.on_click(.Actions(match name { "copy" => .Copy, "edit" => .Edit, _ => .Delete }))
             v.describe_label(label)

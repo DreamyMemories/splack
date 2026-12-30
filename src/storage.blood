@@ -1,0 +1,325 @@
+namespace splack
+
+/// The writer is independent of network work: changing accounts cancels
+/// reads, but a snapshot already made for the old account can finish.
+priv struct LocalFile {
+    revision: str = ""
+    changed: bool = false
+    due: u64 = 0
+    latest: u64 = 0
+    failed: bool = false
+}
+
+priv struct LocalStorage {
+    drafts: LocalFile = LocalFile {}
+    history: LocalFile = LocalFile {}
+    deferred: Vec<SavedDraft> = []
+    base: DraftBase = DraftBase {}
+    positions: Map<str, Position> = Map.new()
+    thread_scroll: Option<f32> = .None
+    warning: str = ""
+}
+
+priv enum Document { Drafts(SavedDrafts), History(SavedHistory), EncodedHistory(str) }
+priv struct LocalSave {
+    host: str, helper: str, account: str, revision: str
+    document: Document
+    base: DraftBase = DraftBase {}
+    retry_at: u64 = 0
+}
+priv struct LocalResult {
+    host: str, account: str, previous: str, drafts: bool
+    revision: str = "", conflict: bool = false, locked: bool = false
+    base: DraftBase = DraftBase {}
+    retry: Option<LocalSave> = .None
+}
+priv struct LocalTask { save: LocalSave, window: u64, done: std.sync.Sink<bool> }
+priv struct LocalWorker { job: std.sys.Thread<LocalResult>, done: std.sync.Channel<bool> }
+
+/// Group rapid keystrokes and scrolling. Continuous input still gets a
+/// checkpoint. No timer is running while the documents are unchanged.
+priv fn local_due(mut file: LocalFile, now: u64, delay: u64, force: bool) -> bool {
+    if file.revision.is_empty() { return false }
+    if file.changed {
+        file.changed = false
+        if file.latest == 0 { file.latest = now + delay * 6 }
+        file.due = std.num.min(file.latest, now + delay)
+    }
+    if file.due == 0 || (!force && file.due > now) { return false }
+    file.latest = 0
+    file.due = 0
+    true
+}
+
+/// An unacknowledged snapshot is retried ahead of any newer one for the
+/// same file. The helper may already have replaced it on disk.
+priv fn local_next(s: State, now: u64) -> Option<u64> {
+    for i in 0..s.saves.len() {
+        if s.saves[i].retry_at != 0 && s.saves[i].retry_at <= now { return .Some(i) }
+    }
+    for i in 0..s.saves.len() {
+        let job = s.saves[i]
+        if job.retry_at != 0 { continue }
+        let blocked = s.saves.find_index(|old| old.retry_at != 0 && old.host == job.host &&
+            (old.document is .Drafts(_)) == (job.document is .Drafts(_)))
+        if blocked.is_none() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn local_wait(s: State, now: u64, wait: u64, busy: bool) -> u64 {
+    let ms = wait
+    if busy { ms = std.num.min(ms, 1500u64) }
+    else if !s.saves.is_empty() {
+        if local_next(s, now).is_some() { return 0 }
+        for save in s.saves {
+            if save.retry_at > now { ms = std.num.min(ms, (save.retry_at - now + 999_999) / 1_000_000) }
+        }
+    }
+    if !s.live || s.prefs.is_empty() || s.locked || s.setup.page == .SigningOut { return ms }
+    if (s.storage.history.changed && !s.storage.history.revision.is_empty()) ||
+       (s.storage.drafts.changed && !s.storage.drafts.revision.is_empty()) { return 0 }
+    for due in [s.storage.drafts.due, s.storage.history.due] {
+        if due == 0 { continue }
+        if due <= now { return 0 }
+        ms = std.num.min(ms, (due - now + 999_999) / 1_000_000)
+    }
+    ms
+}
+
+priv fn local_enqueue(mut s: State, revision: str, move document: Document) {
+    let drafts = document is .Drafts(_)
+    let host = s.host.clone()
+    // Keep one retry and the latest snapshot per document and provider.
+    s.saves.retain { old => old.retry_at != 0 || old.host != host || (old.document is .Drafts(_)) != drafts }
+    let base = if drafts { s.storage.base.clone() } else { DraftBase {} }
+    s.saves.push(LocalSave { host, helper: helper_path(s), account: s.account.clone(), revision: revision.clone(), document: move document, base })
+}
+
+priv fn local_queue(mut s: State, now: u64, force: bool) {
+    // Expired network credentials do not affect the account-bound local key.
+    if !s.live || s.locked || s.prefs.is_empty() || s.setup.page == .SigningOut { return }
+    if local_due(mut s.storage.drafts, now, 650_000_000, force) {
+        let revision = s.storage.drafts.revision.clone()
+        let book = local_drafts(s)
+        local_enqueue(mut s, revision, .Drafts(move book))
+    }
+    if local_due(mut s.storage.history, now, 2_500_000_000, force) {
+        remember_position(mut s)
+        let revision = s.storage.history.revision.clone()
+        let book = local_history(s)
+        local_enqueue(mut s, revision, .History(move book))
+    }
+}
+
+priv fn local_result(save: LocalSave) -> LocalResult {
+    LocalResult { host: save.host.clone(), account: save.account.clone(), previous: save.revision.clone(), drafts: save.document is .Drafts(_) }
+}
+
+/// Use stdin for the content. Only opaque account and revision identifiers
+/// appear in the argument list, including during the last flush on quit.
+priv fn local_write(move save: LocalSave) -> LocalResult needs { std.sys.Process } {
+    let result = local_result(save)
+    if !local_account(save.account) || !local_revision(save.revision) { return move result }
+    let req = Request {
+        helper: save.helper.clone(), verb: "state-save", account: save.account.clone()
+        id: if result.drafts { "drafts" } else { "history" }, argument: "--if-current=${save.revision}", body: ""
+    }
+    let cancel = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move cancel)
+    let document = match move save.document {
+        .Drafts(book) => {
+            local_write_drafts(mut result, mut req, cancel, book, save.base)
+            if req.body.len() > DRAFT_BYTES { return move result }
+            Document.Drafts(move book)
+        }
+        .History(book) => local_write_history(mut result, move req, cancel, local_history_json(move book))
+        .EncodedHistory(text) => local_write_history(mut result, move req, cancel, move text)
+    }
+    if document is .EncodedHistory(text) && text.len() > HISTORY_BYTES { return move result }
+    if result.revision.is_empty() && !result.conflict && !result.locked {
+        result.retry = .Some(LocalSave { host: move save.host, helper: move save.helper, account: move save.account,
+            revision: move save.revision, document: move document, base: move save.base })
+    }
+    move result
+}
+
+priv fn local_write_history(mut result: LocalResult, move req: Request, cancel: std.sync.Channel<bool>, move text: str) -> Document needs { std.sys.Process } {
+    req.body = move text
+    if req.body.len() <= HISTORY_BYTES { local_status(mut result, fetch(req, cancel)) }
+    .EncodedHistory(move req.body)
+}
+
+priv fn local_write_drafts(mut result: LocalResult, mut req: Request, cancel: std.sync.Channel<bool>, book: SavedDrafts, base: DraftBase) needs { std.sys.Process } {
+    let disk = base.disk.clone()
+    for _ in 0..3u64 {
+        let items = if disk is .Some(other) {
+            let .Some(merged) = merge_drafts(base.view, book.items, other) else { result.conflict = true; return }
+            move merged
+        } else { book.items.clone() }
+        let next = SavedDrafts { version: 1, account: book.account.clone(), items }
+        req.body = std.json.encode(next)
+        if req.body.len() > DRAFT_BYTES { return }
+        let reply = fetch(req, cancel)
+        if !reply.stateConflict || reply.accountChanged || reply.needsApproval {
+            local_status(mut result, reply)
+            if !result.revision.is_empty() {
+                result.base.view = book.items.clone()
+                if next.items != book.items { result.base.disk = .Some(move next.items) }
+            }
+            return
+        }
+        // Never resurrect a cleared file, cross an account boundary, or
+        // replace a damaged or newer-format document.
+        if reply.draftsRevision == "empty" || !local_revision(reply.draftsRevision) ||
+           reply.savedDrafts.len() > DRAFT_BYTES { break }
+        let .Ok(current) = (try std.json.decode<SavedDrafts>(reply.savedDrafts)) else { break }
+        if current.version != 1 || current.account != book.account { break }
+        disk = .Some(move current.items)
+        req.argument = "--if-current=${reply.draftsRevision}"
+    }
+    result.conflict = true
+}
+
+priv fn local_status(mut result: LocalResult, reply: Reply) {
+    result.conflict = reply.stateConflict || reply.accountChanged
+    result.locked = reply.needsApproval
+    if !result.conflict && !result.locked && reply.error.is_empty() {
+        let revision = if result.drafts { reply.draftsRevision } else { reply.historyRevision }
+        if revision != "empty" && local_revision(revision) { result.revision = revision.clone() }
+    }
+}
+
+priv fn local_run(move task: LocalTask) -> LocalResult needs { std.sys.Process, WindowInbox } {
+    let LocalTask { save, window, done } = move task
+    let result = local_write(move save)
+    std.sync.Sink.release(move done)
+    let _ = WindowInbox.post_event(window, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+    move result
+}
+
+priv fn local_record(mut file: LocalFile, r: LocalResult, now: u64) {
+    if file.revision != r.previous { return }
+    if r.conflict {
+        file = LocalFile { failed: true }
+    } else if r.revision.is_empty() {
+        file.failed = true
+        if r.retry.is_none() { file.due = now + 30_000_000_000 }
+    } else {
+        file.revision = r.revision.clone()
+        file.failed = false
+    }
+}
+
+priv fn local_warning(mut storage: LocalStorage) {
+    storage.warning = if storage.drafts.revision.is_empty() && storage.drafts.failed {
+        "Another window saved drafts or the file changed. Copy your changes before closing this window."
+    } else if storage.drafts.revision.is_empty() { "Drafts aren’t being saved. Press ⌘R to retry or copy your drafts before closing." }
+    else if storage.drafts.failed { "Couldn’t save drafts on this Mac. Keep this window open." }
+    else if storage.history.revision.is_empty() && storage.history.failed { "Saved messages changed elsewhere. This window won’t overwrite them." }
+    else if storage.history.revision.is_empty() { "Couldn’t open saved messages. Press ⌘R to retry." }
+    else if storage.history.failed { "Couldn’t save recent messages on this Mac." }
+    else { "" }
+}
+
+priv fn local_notice(s: State) -> str {
+    if s.locked && (s.storage.drafts.changed || s.storage.drafts.due != 0 || s.storage.drafts.failed) {
+        return "Drafts aren’t being saved. Reconnect before closing this window."
+    }
+    if s.storage.drafts.failed || (s.storage.drafts.revision.is_empty() && !s.storage.warning.is_empty()) { return s.storage.warning.clone() }
+    for host in s.accounts.keys_view() {
+        if s.accounts.get_view(host) is .Some(a) && (a.storage.drafts.failed ||
+            ((a.storage.drafts.changed || a.storage.drafts.due != 0) && (a.locked || a.storage.drafts.revision.is_empty()))) {
+            return "${provider_name(host)} drafts couldn’t be saved. Switch back before closing this window."
+        }
+    }
+    s.storage.warning.clone()
+}
+
+priv fn local_note(mut storage: LocalStorage, r: LocalResult, now: u64) {
+    if r.drafts {
+        if storage.drafts.revision != r.previous { return }
+        local_record(mut storage.drafts, r, now)
+        if !r.revision.is_empty() { storage.base = r.base.clone() }
+    } else {
+        if storage.history.revision != r.previous { return }
+        local_record(mut storage.history, r, now)
+    }
+    local_warning(mut storage)
+}
+
+priv fn local_complete(mut s: State, r: LocalResult, now: u64, closing: bool = false) {
+    let current = s.host == r.host && s.account == r.account
+    if !current && !(if s.accounts.get_view(r.host) is .Some(a) { a.account == r.account } else { false }) { return }
+    // A newer snapshot may have been queued while the previous one ran.
+    if r.conflict {
+        s.saves.retain { item => item.host != r.host || item.account != r.account || (item.document is .Drafts(_)) != r.drafts }
+    } else if !r.revision.is_empty() {
+        for i in 0..s.saves.len() {
+            if s.saves[i].host == r.host && s.saves[i].account == r.account && s.saves[i].revision == r.previous &&
+               (s.saves[i].document is .Drafts(_)) == r.drafts {
+                s.saves[i].revision = r.revision.clone()
+                if r.drafts { s.saves[i].base = r.base.clone() }
+            }
+        }
+    } else if !closing && r.retry is .Some(failed) {
+        s.saves.push(LocalSave { retry_at: now + 30_000_000_000, ..failed.clone() })
+    }
+    if current {
+        local_note(mut s.storage, r, now)
+        if r.locked { s.locked = true; s.paused = true }
+    } else if (try s.accounts.index_of(r.host)) is .Ok(i) {
+        s.accounts.with_value_mut(i) { mut account =>
+            if account.account == r.account {
+                local_note(mut account.storage, r, now)
+                if r.locked { account.locked = true }
+            }
+        }
+    }
+}
+
+priv fn local_join(move worker: LocalWorker) -> LocalResult {
+    std.sync.Channel.release(move worker.done)
+    std.sys.Thread.join(move worker.job)
+}
+
+priv fn local_keep(mut s: State, jobs: std.sync.Channel<LocalWorker>, move work: LocalWorker, now: u64) {
+    if jobs.try_send(move work) is .Err(err) {
+        let worker = match move err { .Full { item } => move item, .Closed { item } => move item }
+        local_complete(mut s, local_join(move worker), now)
+    }
+}
+
+priv fn local_advance(mut s: State, jobs: std.sync.Channel<LocalWorker>, window: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+    let warning = local_notice(s)
+    if jobs.try_recv() is .Ok(item) {
+        if item.done.is_closed() || item.job.is_finished() { local_complete(mut s, local_join(move item), now) }
+        else { local_keep(mut s, jobs, move item, now) }
+    }
+    local_queue(mut s, now, false)
+    if jobs.len() == 0 && local_next(s, now) is .Some(at) && s.saves.try_remove(at) is .Some(save) {
+        let done = std.sync.Channel.new<bool>(1)
+        let task = LocalTask { save: move save, window, done: done.sink() }
+        match std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, local_run) {
+            .Ok(job) => local_keep(mut s, jobs, LocalWorker { job: move job, done: move done }, now)
+            .Err(err) => {
+                std.sync.Sink.release(move err.arg.done)
+                std.sync.Channel.release(move done)
+                let failed = local_result(err.arg.save)
+                failed.retry = .Some(move err.arg.save)
+                local_complete(mut s, failed, now)
+            }
+        }
+    }
+    warning != local_notice(s)
+}
+
+/// No further frames will be displayed. Drain the writer before taking the
+/// last snapshot so its expected revisions include the last successful save.
+priv fn local_finish(mut s: State, jobs: std.sync.Channel<LocalWorker>) needs { std.sys.Process } {
+    if jobs.try_recv() is .Ok(item) { local_complete(mut s, local_join(move item), 0) }
+    local_queue(mut s, 0, true)
+    while local_next(s, std.u64.MAX) is .Some(at) && s.saves.try_remove(at) is .Some(save) {
+        local_complete(mut s, local_write(move save), 0, true)
+    }
+}

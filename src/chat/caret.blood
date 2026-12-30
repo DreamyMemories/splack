@@ -1,0 +1,88 @@
+namespace splack
+
+/// Until macOS reports the window's focus, show the caret without blinking.
+@derive(Copy, Eq)
+priv enum WindowFocus { Unknown, Active, Inactive }
+
+/// The composer caret. Blood draws it as tall as the field and leaves it on.
+/// Changing the finished mark keeps the click area and text clipping intact,
+/// and a blink needs no draw or layout.
+priv struct Caret {
+    blink: ui.FieldBlink = ui.FieldBlink {}
+    field: ui.Id = ui.Id.none()
+    selection: ui.doc.Selection = ui.doc.Selection {}
+    ink: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 0.0)
+    window: WindowFocus = .Unknown
+    running: bool = false
+}
+
+/// Read and clear the last batch of events. Typing restarts the blink even
+/// when the caret stays put, as with Forward Delete.
+priv fn caret_events(mut c: Caret, mut events: [ui.engine.HostEvent]) {
+    for i in 0..events.len {
+        let kind = events[i].kind
+        if kind == 0 { break }
+        events[i].kind = 0
+        if kind == ui.engine.EV_BLUR { c.window = .Inactive }
+        else if kind == ui.engine.EV_FOCUS { c.window = .Active; c.blink.wake() }
+        else if kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_COMMIT ||
+                kind == ui.engine.EV_PREEDIT || kind == ui.engine.EV_DOWN { c.blink.wake() }
+    }
+}
+
+/// The caret is the focused field's last mark. The underline of text being
+/// composed uses the same ink, but is at most 1.5 points tall.
+priv fn caret_mark(scene: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
+    let shown = scene.slab.shown
+    if id.is_none() || shown.field_paints.is_empty() { return .None }
+    let i = shown.field_paints.len() - 1
+    let item = shown.field_paints[i]
+    let node = item.node.to_u64()
+    if !item.caret_ink || item.mark.at.h <= 1.5 || node >= shown.id.len() || shown.id[node] != id { return .None }
+    .Some(i)
+}
+
+/// Apply the caret's height and blink to the current frame. Returns true when
+/// the frame must be encoded again.
+priv fn caret_sync(mut c: Caret, s: State, mut scene: ui.Scene<Msg>, now: u64) -> bool {
+    c.running = false
+    let id = scene.focused()
+    let composer = !id.is_none() && (id == main_focus(s) || (s.threads.selected.is_some() && id == thread_focus(s)))
+    let mark = if composer { caret_mark(scene, id) } else { Option<u64>.None }
+    let .Some(i) = mark else { c.field = ui.Id.none(); return false }
+    let selection = field_selection(scene, id) ?? ui.doc.Selection {}
+    if id != c.field || selection != c.selection { c.blink.wake() }
+    c.field = id
+    c.selection = selection
+    c.running = c.window == .Active && selection.is_empty() && scene.eph.preedit is .None
+    if c.running { let _ = c.blink.tick(now) } else { c.blink.wake() }
+    let item = scene.slab.shown.field_paints[i]
+    let at = item.mark.at
+    let height = std.num.min(at.h, message_size(s) + 4.0)
+    let fill = item.mark.fill
+    if fill.a > 0.0 { c.ink = fill }
+    let next = if c.blink.visible && (c.window != .Inactive || scene.eph.preedit is .Some(_)) { c.ink } else { ui.Color { a: 0.0, ..c.ink } }
+    if at.h == height && fill == next { return false }
+    item.mark.at = ui.Rect { y: at.y + (at.h - height) * 0.5, h: height, ..at }
+    item.mark.fill = next
+    scene.slab.shown.field_paints[i] = item
+    true
+}
+
+/// Step the scene and encode it once, with the caret already in place.
+priv fn caret_step(mut c: Caret, s: State, mut scene: ui.Scene<Msg>, mut window: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost, std.sys.Clock } {
+    let kind = scene.step_host_with_deferred(s, mut window, draw)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = caret_sync(mut c, s, mut scene, std.sys.Clock.now())
+        window.encode(scene, kind)
+    }
+    kind
+}
+
+/// Sleep until the next edge, and only while the caret blinks.
+priv fn caret_wait(c: Caret, now: u64, wait: u64) -> u64 {
+    if !c.running || c.blink.period_ns == 0 { return wait }
+    let past = if now > c.blink.since { now - c.blink.since } else { 0u64 }
+    let left = if c.blink.visible != ((past / c.blink.period_ns) % 2 == 0) { 0u64 } else { c.blink.period_ns - past % c.blink.period_ns }
+    std.num.min(wait, (left + 999_999) / 1_000_000)
+}

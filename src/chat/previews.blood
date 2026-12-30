@@ -1,0 +1,231 @@
+namespace splack
+
+/// Private attachments live only in the active account's window. A tiny
+/// texture and its replacement use the same box, even across a reflow.
+@derive(Copy)
+priv struct Preview { id: ui.ImageId, w: f32, h: f32, sharp: bool }
+priv struct PreviewNeed { file: str, tiny: str, visible: bool }
+priv struct PreviewUpload { file: str, sharp: bool, image: image.Image }
+@derive(Copy)
+priv struct PreviewRetry { until: u64, failures: u64 }
+priv struct Previews {
+    images: Map<str, Preview> = Map.new()
+    queue: Vec<PreviewUpload> = []
+    /// `inline:ID`, `tiny:ID` or `display:ID`, longest waiting first.
+    retry: Map<str, PreviewRetry> = Map.new()
+    /// Uploads the window refused. The next scan knows the time and backs off.
+    failed: Vec<str> = []
+    drop: u64 = 0
+    limited: u64 = 0
+}
+
+// Each display image is at most 720 × 540 RGBA. Tiny images are at most
+// 12 × 12. Keep the number of full-sized textures bounded independently.
+priv const PREVIEW_MAX: u64 = 10
+priv const PREVIEW_TINY_MAX: u64 = 24
+priv const PREVIEW_RETRY: u64 = 120_000_000_000
+priv const PREVIEW_DROP: u64 = 1_000_000_000
+
+priv fn preview_clear(mut c: ArtCache) {
+    for file in c.previews.images.keys_view() {
+        if c.previews.images.get_view(file) is .Some(item) { c.stale.push(item.id) }
+    }
+    c.previews = Previews { limited: c.previews.limited }
+}
+
+priv fn preview_size(file: FileInfo, width: f32) -> Option<ui.Size> {
+    if file.width == 0 || file.height == 0 || file.width > 20000 || file.height > 20000 || width <= 0.0 { return .None }
+    let w = file.width.to_f32()
+    let h = file.height.to_f32()
+    let scale = std.num.min(1.0f32, std.num.min(std.num.min(width, 360.0f32) / w, 248.0f32 / h))
+    .Some(ui.Size { w: std.num.max(1.0f32, w * scale), h: std.num.max(1.0f32, h * scale) })
+}
+
+priv fn preview_want(mut files: Vec<PreviewNeed>, file: FileInfo, visible: bool) {
+    if file.width == 0 || file.height == 0 || file.id.is_empty() { return }
+    if files.find_index(|n| n.file == file.id) is .Some(i) { files[i].visible = visible || files[i].visible; return }
+    if files.len() < PREVIEW_TINY_MAX || visible {
+        files.push(PreviewNeed { file: file.id.clone(), tiny: file.tiny.clone(), visible })
+    }
+}
+
+/// Check each picture, not just the top of the message: a post may contain
+/// several screens of files. Only a visible picture may request display size.
+priv fn preview_find(mut files: Vec<PreviewNeed>, scene: ui.Scene<Msg>, post: Post, content: ui.Id, view: ui.Rect) {
+    let bottom = view.y + view.h
+    for j in 0..post.files.len() {
+        let file = post.files[j]
+        if file.width == 0 || file.height == 0 { continue }
+        let .Some(box) = scene.rect_of(content.child("file$j").child("preview")) else { continue }
+        if box.y >= bottom + view.h { break }
+        if box.y + box.h <= view.y - view.h { continue }
+        preview_want(mut files, file, box.y < bottom && box.y + box.h > view.y)
+    }
+}
+
+priv fn preview_near(mut files: Vec<PreviewNeed>, post: Post) {
+    for file in post.files {
+        if file.width > 0 { preview_want(mut files, file, false); break }
+    }
+}
+
+/// Display images are decoded on a background worker, before waking the UI.
+priv fn preview_decode(text: str, sharp: bool) -> Option<image.Image> {
+    if text.is_empty() || text.len() > (if sharp { 2_796_204u64 } else { 16_384u64 }) { return .None }
+    let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return .None }
+    let w = if sharp { 720u32 } else { 12u32 }
+    let h = if sharp { 540u32 } else { 12u32 }
+    let caps = image.Caps { max_pixels: w.to_u64() * h.to_u64() }
+    let .Some(header) = image.probe(bytes.view_of(), caps) else { return .None }
+    if header.format != .Png || header.w < 1 || header.h < 1 || header.w > w || header.h > h { return .None }
+    (try image.decode(bytes.view_of(), caps)).ok()
+}
+
+/// Wait longer each time the same picture fails. A network problem says nothing
+/// about the picture, so it always waits the shortest time.
+priv fn preview_fail(mut c: Previews, key: str, now: u64, network: bool = false) {
+    let failures = if network { 0u64 } else if c.retry.lookup(key) is .Some(last) { std.num.min(3u64, last.failures + 1) } else { 0u64 }
+    let _ = c.retry.shift_remove(key)
+    if c.retry.len() >= 128 { let _ = c.retry.shift_remove(c.retry.keys_view()[0].clone()) }
+    c.retry.insert(key.clone(), PreviewRetry { until: now + (PREVIEW_RETRY << failures), failures })
+}
+
+priv fn preview_blocked(c: Previews, key: str, now: u64) -> bool {
+    if c.retry.lookup(key) is .Some(last) { last.until > now } else { false }
+}
+
+/// Free one of the two slots from a picture that has scrolled away or belongs to
+/// a room that was left. Spaced out, so a long fling does not start a helper each time.
+priv fn preview_drop(mut s: State, mut c: Previews, files: Vec<PreviewNeed>, now: u64) -> bool {
+    let .Some(at) = s.work.find_index(|r| r.verb == "thumbnail" && files.find_index(|n| n.file == r.id).is_none()) else { return false }
+    if c.drop > now { art_wake(mut s.art, c.drop); return false }
+    c.drop = now + PREVIEW_DROP
+    s.work.try_remove(at).is_some()
+}
+
+priv fn preview_scan(mut s: State, files: Vec<PreviewNeed>, now: u64) {
+    let c = std.mem.replace(mut s.art.previews, Previews {})
+    for key in std.mem.take(mut c.failed) { preview_fail(mut c, key, now) }
+    if files.is_empty() || !c.queue.is_empty() { s.art.previews = move c; return }
+    if c.retry.len() > 96 { c.retry.retain { _, last => last.until > now } }
+    let running: u64 = 0
+    for r in s.work { if r.verb == "thumbnail" { running += 1 } }
+    // Never want more than the cache holds, or the pictures would keep evicting each other.
+    let ranked: Vec<u64> = []
+    for visible in [true, false] {
+        for i in 0..files.len() {
+            if files[i].visible == visible && ranked.len() < PREVIEW_TINY_MAX { ranked.push(i) }
+        }
+    }
+    // Eviction starts with what was touched first, so touch the most important last.
+    let left = ranked.len()
+    while left > 0 {
+        left -= 1
+        let id = files[ranked[left]].file
+        if c.images.shift_remove(id) is .Some(image) { c.images.insert(id.clone(), move image) }
+    }
+    for n in 0..ranked.len() {
+        let need = files[ranked[n]]
+        let id = need.file
+        let full = need.visible && n < PREVIEW_MAX
+        let have = false
+        if c.images.get_view(id) is .Some(image) {
+            if image.sharp || !full { continue }
+            have = true
+        }
+        if waiting(s, "thumbnail", id) { continue }
+        let failed = preview_blocked(c, "tiny:$id", now)
+        if !have && !failed && !need.tiny.is_empty() && !preview_blocked(c, "inline:$id", now) {
+            if preview_decode(need.tiny, false) is .Some(image) {
+                c.queue.push(PreviewUpload { file: id.clone(), sharp: false, image: move image })
+                have = true
+            } else { preview_fail(mut c, "inline:$id", now) }
+        }
+        let sharp = have || failed
+        if !full && sharp { continue }
+        let size = if sharp { "display" } else { "tiny" }
+        if c.limited > now || preview_blocked(c, "$size:$id", now) { continue }
+        if running >= 2 && need.visible && preview_drop(mut s, mut c, files, now) { running -= 1 }
+        if running >= 2 || s.work.len() >= MAX_WORKERS - 1 { continue }
+        s.serial += 1
+        s.work.push(Request { helper: s.helper.clone(), account: s.account.clone(), verb: "thumbnail"
+            id: id.clone(), argument: size, body: "", background: true, serial: s.serial })
+        running += 1
+    }
+    s.art.previews = move c
+}
+
+priv fn preview_receive(mut c: Previews, r: Request, error: str, move decoded: Option<image.Image>, now: u64) {
+    let key = "${r.argument}:${r.id}"
+    if move decoded is .Some(image) {
+        // Forget earlier failures only once the picture is on screen.
+        c.queue.push(PreviewUpload { file: r.id.clone(), sharp: r.argument == "display", image: move image })
+        return
+    }
+    if error.starts_with("rate limited") {
+        // The limit holds back every picture. This one did nothing wrong.
+        let skip = history_retry(error, HistoryRetry {}).skip
+        c.limited = std.num.max(c.limited, now + std.num.min(skip, (std.u64.MAX - now) / SYNC_INTERVAL) * SYNC_INTERVAL)
+        return
+    }
+    preview_fail(mut c, key, now, error.starts_with("network error"))
+}
+
+priv fn preview_sync(mut c: Previews, host: u64) needs { ui.WindowHost } {
+    for item in move std.mem.take(mut c.queue) {
+        let old = c.images.shift_remove(item.file)
+        if old is .Some(image) && image.sharp && !item.sharp {
+            c.images.insert(item.file.clone(), move image)
+            continue
+        }
+        let previous = if old is .Some(image) { image.id.raw.to_u64() } else { 0u64 }
+        let picture = item.image
+        let raw = ui.WindowHost.image(host, previous, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
+        let key = "${if item.sharp { "display" } else { "tiny" }}:${item.file}"
+        if raw == 0 {
+            if !c.failed.contains(key) { c.failed.push(key) }
+            if old is .Some(image) { c.images.insert(item.file.clone(), move image) }
+            continue
+        }
+        let _ = c.retry.shift_remove(key)
+        let sharp: u64 = 0
+        let first: Option<str> = .None
+        for key in c.images.keys_view() {
+            if c.images.get_view(key) is .Some(image) && image.sharp {
+                if first.is_none() { first = .Some(key.clone()) }
+                sharp += 1
+            }
+        }
+        if c.images.len() >= PREVIEW_TINY_MAX || (item.sharp && sharp >= PREVIEW_MAX) {
+            let key = if item.sharp && sharp >= PREVIEW_MAX { first ?? "" } else { c.images.keys_view()[0].clone() }
+            if c.images.shift_remove(key) is .Some(gone) { let _ = ui.WindowHost.release_image(host, gone.id.raw.to_u64()) }
+        }
+        c.images.insert(item.file.clone(), Preview { id: ui.ImageId { raw: raw.to_u32() }, w: picture.w.to_f32(), h: picture.h.to_f32(), sharp: item.sharp })
+    }
+}
+
+priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j: u64, width: f32, top: f32) {
+    let size = preview_size(file, width)
+    v.col("file$j", ui.Box { pad: ui.Insets { top }, gap: TIMELINE_GAP }) { mut v =>
+        let box = v.style(ui.Style { bg: if size.is_some() { .None } else { .Some(ink(p.panel)) }, hover_bg: .Some(ink(p.selected)), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
+        v.row("open", ui.Box { w: .Hug, h: .Fixed(TIMELINE_FILE), gap: 7.0, align: .Center, style: box }) { mut v =>
+            if s.live { v.on_click(.Download(file.id.clone())); v.describe_label("Download ${file.name}") }
+            v.icon("icon", "arrow.down.circle", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+            v.text_box("name", thread_fit(mut v, file.name, 13.0, false, std.num.min(360.0, width - 60.0)), .Hug, .Hug, type_style(mut v, 13.0, p.text, false))
+        }
+        if size is .Some(area) {
+            let tile = v.style(ui.Style { radius: 9.0, clip_children: true, bg: .Some(ink(p.panel)) })
+            v.col("preview", ui.Box { style: tile, w: .Fixed(area.w), h: .Fixed(area.h), align: .Center, justify: .Center }) { mut v =>
+                if s.live { v.on_click(.Download(file.id.clone())); v.describe_label("Download image ${file.name}") }
+                if s.art.previews.images.get_view(file.id) is .Some(picture) {
+                    let scale = std.num.min(area.w / picture.w, area.h / picture.h)
+                    let fit = if picture.sharp { ui.Size { w: picture.w * scale, h: picture.h * scale } } else { area }
+                    v.image("picture", fit, picture.id)
+                    v.describe_image(file.name)
+                } else if area.w >= 32.0 && area.h >= 32.0 {
+                    v.icon("waiting", "photo", ui.Size { w: 24.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                }
+            }
+        }
+    }
+}

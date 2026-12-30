@@ -1,0 +1,211 @@
+namespace splack
+
+@derive(Copy, Eq)
+priv enum Format { Bold, Italic, Strike, Code, Block, Heading, Number, Bullet, Quote }
+
+@derive(Copy, Eq)
+priv enum DraftPanel { Closed, Menu, Preview }
+
+/// A format change is one splice and one undo step. Put the selection back
+/// inside its markers so typing into an empty pair works immediately.
+priv fn format_replace(mut s: State, lo: u64, hi: u64, move replacement: str, start: u64, end: u64) {
+    let key = s.composer.key.clone()
+    let sel = ui.doc.Selection { anchor: lo, caret: hi }
+    let rev = s.composer.field.rev
+    let op = if replacement.is_empty() { ui.FieldOperation.Cut } else { ui.FieldOperation.Paste }
+    compose_change(mut s, key, s.composer.reply, ui.FieldChange { operation: op, selection: sel, text: move replacement })
+    if rev != s.composer.field.rev { draft_select(mut s.composer.field, start, end) }
+}
+
+/// Continue a list or indentation with Shift-Return. A second break on an
+/// empty item finishes the list. Code is always literal.
+priv fn format_break(mut s: State) {
+    let f = s.composer.field
+    let sel = f.selection
+    let i = draft_line(f.starts, sel.start())
+    let from = draft_begin(f, i)
+    let line = f.value[from..sel.start()]
+    let marker = md_prefix(line)
+    let more = "\n"
+    more.push(line[0..marker.indent])
+    if !md_literal(f.value, from) && (marker.kind == .Bullet || marker.kind == .Number || marker.kind == .Quote) {
+        if sel.is_empty() && line[marker.end..line.len()].trim().is_empty() && sel.caret == draft_end(f, i) {
+            format_replace(mut s, from, sel.caret, "", from, from)
+            return
+        }
+        if marker.kind == .Number {
+            more.push("${marker.number + 1}")
+            more.push(line[marker.end - 2..marker.end])
+        } else {
+            more.push(line[marker.indent..marker.end])
+            if marker.kind == .Bullet {
+                let rest = line[marker.end..line.len()]
+                if rest.starts_with("[ ] ") || rest.starts_with("[x] ") || rest.starts_with("[X] ") { more.push("[ ] ") }
+            }
+        }
+    }
+    compose_insert(mut s, s.composer.reply, more)
+}
+
+priv fn format_lines(mut s: State, kind: BlockKind) {
+    let f = s.composer.field
+    let sel = f.selection
+    let first = draft_line(f.starts, sel.start())
+    let last = draft_line(f.starts, sel.end())
+    if last > first && sel.end() == draft_begin(f, last) { last -= 1 }
+    let lo = draft_begin(f, first)
+    let hi = draft_end(f, last)
+    let remove = for i in first..last + 1 {
+        let line = f.value[draft_begin(f, i)..draft_end(f, i)]
+        if !line.trim().is_empty() && md_prefix(line).kind != kind { break false }
+    } else { true }
+    let result = ""
+    let n: u64 = 1
+    let caret = sel.caret
+    for i in first..last + 1 {
+        if i != first { result.push("\n") }
+        let line = f.value[draft_begin(f, i)..draft_end(f, i)]
+        if line.trim().is_empty() && first != last { result.push(line); continue }
+        let prefix = md_prefix(line)
+        result.push(line[0..prefix.indent])
+        if !remove || prefix.kind != kind {
+            result.push(match kind { .Number => "$n. ", .Heading => "## ", .Quote => "> ", _ => "- " })
+            n += 1
+        }
+        if sel.is_empty() {
+            let old = sel.caret - lo
+            caret = lo + result.len() + (old - std.num.min(old, prefix.end))
+        }
+        result.push(line[prefix.end..line.len()])
+    }
+    let start = if sel.is_empty() { caret } else { lo }
+    let end = if sel.is_empty() { caret } else { lo + result.len() }
+    format_replace(mut s, lo, hi, move result, start, end)
+}
+
+priv fn format_apply(mut s: State, style: Format) {
+    match style {
+        .Heading => { format_lines(mut s, .Heading); return }
+        .Number => { format_lines(mut s, .Number); return }
+        .Bullet => { format_lines(mut s, .Bullet); return }
+        .Quote => { format_lines(mut s, .Quote); return }
+        _ => {}
+    }
+    let f = s.composer.field
+    let lo = f.selection.start()
+    let hi = f.selection.end()
+    let content = f.value[lo..hi]
+    let block = style == .Block || (style == .Code && content.contains("\n"))
+    let marker = match style {
+        .Bold => "**"
+        .Italic => "_"
+        .Strike => "~~"
+        _ => md_ticks(content, if block { 3 } else { 1 })
+    }
+    let left = marker.clone()
+    let right = marker.clone()
+    if block {
+        left.push("\n")
+        right = "\n$marker"
+    } else if style == .Code && (content.starts_with("`") || content.ends_with("`")) {
+        left.push(" ")
+        right = " $marker"
+    }
+    if f.value[0..lo].ends_with(left) && f.value[hi..f.value.len()].starts_with(right) {
+        let start = lo - left.len()
+        format_replace(mut s, start, hi + right.len(), content.clone(), start, start + content.len())
+        return
+    }
+    if block {
+        if lo > 0 && f.value.byte(lo - 1) != '\n' { left = "\n$left" }
+        if hi < f.value.len() && f.value.byte(hi) != '\n' { right.push("\n") }
+    }
+    let start = lo + left.len()
+    let end = start + content.len()
+    format_replace(mut s, lo, hi, "$left$content$right", start, end)
+}
+
+priv const FORMAT_COUNT: u64 = 10
+
+priv fn format_row(i: u64) -> (str, str, str, DraftAction) {
+    match i {
+        0 => ("Bold", "bold", "⌘B", .Apply(.Bold))
+        1 => ("Italic", "italic", "⌘I", .Apply(.Italic))
+        2 => ("Strikethrough", "strikethrough", "⇧⌘X", .Apply(.Strike))
+        3 => ("Inline code", "chevron.left.forwardslash.chevron.right", "⇧⌘C", .Apply(.Code))
+        4 => ("Code block", "curlybraces", "", .Apply(.Block))
+        5 => ("Heading", "textformat.size", "", .Apply(.Heading))
+        6 => ("Numbered list", "list.number", "⇧⌘7", .Apply(.Number))
+        7 => ("Bulleted list", "list.bullet", "⇧⌘8", .Apply(.Bullet))
+        8 => ("Quote", "text.quote", "", .Apply(.Quote))
+        _ => ("Preview message", "eye", "⇧⌘E", .Preview)
+    }
+}
+
+priv fn format_open(s: State) -> bool {
+    s.composer.panel != .Closed && !s.settings && !setup_visible(s) && !s.switching &&
+        !s.composer.key.is_empty() && s.composer.key == compose_key(s, s.composer.reply)
+}
+
+priv fn format_focus(s: State) -> ui.Id {
+    let panel = popover_id("format")
+    if s.composer.panel == .Preview { panel.child("header").child("close") } else { panel.index(s.composer.option) }
+}
+
+priv fn format_attach(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let tool = if s.composer.panel == .Preview && !s.composer.field.starts.is_empty() { "preview" } else { "format" }
+    let trigger = draft_tools(s, s.composer.reply).child(tool)
+    popover_settle(mut s.composer.popover, mut scene, "format", trigger, ui.Id.none())
+}
+
+priv fn format_menu(c: Composer, mut v: ui.View<Msg>, p: Palette) {
+    let row = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)), pad: ui.Insets.xy(9.0, 0.0) })
+    let title = type_style(mut v, 13.0, p.text, false)
+    let shortcut = type_style(mut v, 12.0, p.soft, false)
+    for i in 0..FORMAT_COUNT {
+        if i == 3 || i == 5 || i == 9 { v.rect("line$i", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) }) }
+        let (name, icon, keys, action) = format_row(i)
+        v.row_ix(i, ui.Box { style: row, h: .Fixed(POPOVER_ROW), align: .Center, gap: 10.0 }) { mut v =>
+            v.icon("icon", icon, ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { tint: .Color(ink(p.soft)) })
+            v.text("label", name, title)
+            if !keys.is_empty() { v.space(); v.text("keys", keys, shortcut) }
+        }
+        v.on_click(draft_msg(c.key, c.reply, action))
+        v.describe_label(name)
+        v.on_key(.Up, ui.Mods {}, draft_msg(c.key, c.reply, .Choose((i + FORMAT_COUNT - 1) % FORMAT_COUNT)))
+        v.on_key(.Down, ui.Mods {}, draft_msg(c.key, c.reply, .Choose((i + 1) % FORMAT_COUNT)))
+    }
+}
+
+priv fn format_preview(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
+    let c = s.composer
+    let size = message_size(s)
+    let names = RichNames {}
+    let limit: u64 = 512
+    let lines = rich_lines(s, mut v, mut names, c.field.value, size, width - 44.0, 0.0, limit)
+    let limited = lines.len() > limit
+    while lines.len() > limit { let _ = lines.try_remove(lines.len() - 1) }
+    v.row("header", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.text("title", if c.reply { "Reply preview" } else { "Message preview" }, type_style(mut v, 13.0, p.text, true))
+        v.space()
+        icon_action(mut v, p, IconAction { key: "close", label: "Close preview", symbol: "xmark", icon: 10.0, size: 24.0, tint: p.soft, pressed: p.border }, draft_msg(c.key, c.reply, .Close))
+    }
+    let h = std.num.clamp(lines.len().to_f32() * rich_height(size) + 24.0, 58.0f32, std.num.min(420.0f32, v.height() * 0.56))
+    v.scroll("content", ui.Box { h: .Fixed(h), pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+        if lines.is_empty() { v.text("empty", "Start typing to preview your message.", type_style(mut v, 13.0, p.soft, false)) }
+        else {
+            rich_draw(s, mut v, "body", lines, size, p.text, p)
+            if limited { v.text("limit", "Showing the first $limit lines.", type_style(mut v, 12.0, p.soft, false)) }
+        }
+    }
+}
+
+priv fn format_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let c = s.composer
+    let width = if c.panel == .Menu { 220.0f32 } else { std.num.min(624.0f32, v.width() - 32.0) }
+    let spec = PopoverSpec { width, leading: !c.reply, gap: 1.0 }
+    popover(mut v, p, "format", if c.panel == .Menu { "Formatting" } else { "Message preview" }, c.popover, spec, draft_msg(c.key, c.reply, .Close)) { mut v =>
+        if c.panel == .Menu { format_menu(c, mut v, p) }
+        else { format_preview(s, mut v, p, width) }
+    }
+}

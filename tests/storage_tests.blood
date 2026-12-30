@@ -1,0 +1,353 @@
+namespace splack
+
+priv const TEST_REVISION: str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+priv fn storage_live() -> State {
+    let s = queue_live()
+    s.prefs = "/prefs/theme"
+    s.storage.drafts.revision = "empty"
+    s.storage.history.revision = "empty"
+    move s
+}
+
+priv fn storage_read(mut s: State) -> Reply {
+    remember_position(mut s)
+    Reply {
+        savedHistory: local_history_json(local_history(s)), savedDrafts: std.json.encode(local_drafts(s))
+        historyRevision: TEST_REVISION, draftsRevision: TEST_REVISION
+    }
+}
+
+priv fn storage_reopen(original: State, move files: Reply, prefill: str = "") -> State {
+    let s = demo()
+    s.prefs = "/prefs/theme"
+    s.helper = original.helper.clone()
+    start_account(mut s, Place { host: original.host.clone(), room: current(original) }, prefill.clone())
+    s.setup.page = .Restoring
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].verb == "list" && s.work[0].restore
+    let reply = Reply { account: original.account.clone(), rooms: original.rooms.clone() }
+    let restored = local_decode(original.account, move files)
+    receive(mut s, s.serial, move reply, 0, .None, .Some(move restored))
+    move s
+}
+
+test "relaunch restores confirmed conversations, drafts and reading position before a history refresh" {
+    let first = storage_live()
+    let root = queue_post("1", "Open question")
+    root.replies = 1
+    let picture = queue_post("2", "A picture")
+    picture.files.push(FileInfo { id: "F1", name: "test.png", width: 30, height: 24, tiny: "never-save-pixels" })
+    history_page(mut first, "C1", [root.clone(), picture.clone()], true)
+    history_page(mut first, "C2", [queue_post("4", "The other room")], false)
+    queue_do(mut first, .Edit("first draft"))
+    queue_do(mut first, .Thread(.Open(0)))
+    queue_answer(mut first, "replies", "C1", Reply { messages: [root.clone(), queue_post("3", "An answer")] })
+    queue_do(mut first, .Thread(.Follow))
+    queue_do(mut first, .Thread(.Edit("second draft")))
+    first.storage.thread_scroll = .Some(120.0)
+    queue_do(mut first, .Timeline(.Scroll { at: 0, lift: 17.5, head: .Some(42.0), view: 350.0, hover: .Some(0) }))
+    first.clipboard = "never-save-clipboard"
+    let files = storage_read(mut first)
+    assert !files.savedHistory.contains("never-save") && !files.savedDrafts.contains("never-save")
+    let s = storage_reopen(first, move files)
+    assert !s.storage.history.changed && !s.storage.drafts.changed
+    assert queue_text(s, "C1") == "Open question;A picture;" && queue_text(s, "C2") == "The other room;"
+    assert s.more.lookup("C1") == .Some(true) && s.timeline.ts == "1" && s.timeline.held
+    assert s.timeline.lift == 17.5 && s.timeline.hover.is_none()
+    assert s.drafts.lookup("C1") == .Some("first draft") && s.threads.drafts.lookup("C1/1") == .Some("second draft")
+    assert s.threads.selected == .Some(0) && s.threads.items[0].following
+    assert s.threads.items[0].replies[0].text == "An answer" && !s.threads.items[0].asked && !s.threads.items[0].loaded
+    assert if s.threads.reveal is .Some(goal) { goal.scroll == .Some(120.0) } else { false }
+    assert s.work.len() == 1 && waiting(s, "history", "C1")
+    root.text = "Edited elsewhere"
+    queue_answer(mut s, "history", "C1", Reply { messages: [move root, move picture] })
+    assert queue_text(s, "C1") == "Edited elsewhere;A picture;" && waiting(s, "replies", "C1")
+    assert s.drafts.lookup("C1") == .Some("first draft")
+}
+
+test "Google room and thread resource names stay distinct and a saved chosen mention keeps its range" {
+    let first = storage_live()
+    first.host = "google"
+    first.rooms = [Room { id: "spaces/R", name: "Research" }]
+    let room = current(first)
+    let root = queue_post("spaces/R/messages/one", "One")
+    root.thread = "spaces/R/threads/one"
+    first.history.insert(room.clone(), [move root])
+    queue_do(mut first, .Thread(.Open(0)))
+    queue_do(mut first, .Edit("Hi @Ren and @Ren"))
+    let chosen = Person { id: "users/42", name: "Ren" }
+    first.mentions.marks.insert(room.clone(), [Mention { start: 3, end: 7, person: chosen }])
+    queue_do(mut first, .Thread(.Edit("Still writing 🌲")))
+    let files = storage_read(mut first)
+    let s = storage_reopen(first, move files)
+    assert s.threads.drafts.lookup("spaces/R/spaces/R/threads/one") == .Some("Still writing 🌲")
+    assert mention_payload(s, room, s.drafts.lookup(room) ?? "") == ("Hi <users/42> and @Ren", "--mentions=users/42")
+    assert s.threads.items[0].id == "spaces/R/threads/one" && s.threads.selected == .Some(0)
+    assert s.work[0].helper == "/helpers/google"
+}
+
+test "a restored draft never turns a malformed or edited range into a mention" {
+    let a = Person { id: "U1", name: "Ana" }
+    let text = "🥐 @Ana"
+    let marks: Vec<Mention> = [
+        Mention { start: 1, end: 3, person: a.clone() },
+        Mention { start: 7, end: 5, person: a.clone() },
+        Mention { start: 5, end: 9, person: Person { id: "everyone", name: "Ana" } },
+        Mention { start: 5, end: 9, person: Person { id: "U1", name: "Eve" } },
+        Mention { start: 5, end: 9, person: a.clone() },
+        Mention { start: 5, end: 9, person: a.clone() },
+        Mention { start: 7, end: std.u64.MAX, person: a.clone() }
+    ]
+    let kept = saved_mentions("slack", text, move marks)
+    assert kept.len() == 1 && kept[0].person.id == "U1"
+    assert saved_mentions("slack", "🥐 @Anaya", move kept).is_empty()
+}
+
+test "messages with uncertain delivery reopen as drafts, never as work to resend" {
+    let first = storage_live()
+    queue_do(mut first, .Edit("In flight"))
+    queue_do(mut first, .Send)
+    let before = storage_read(mut first)
+    let restored = storage_reopen(first, move before)
+    assert restored.drafts.lookup("C1") == .Some("In flight") && restored.failures.contains("C1")
+    assert !writes_pending(restored) && restored.work.len() == 1 && restored.work[0].verb == "history"
+    queue_answer(mut first, "send", "C1", Reply {})
+    let after = storage_read(mut first)
+    let clean = storage_reopen(first, move after)
+    assert !clean.drafts.contains("C1") && !clean.failures.contains("C1")
+}
+
+test "no restored content or local writes before identity and membership are confirmed" {
+    let a = storage_live()
+    a.drafts.insert("C2", "private")
+    a.history.insert("C2", [queue_post("1", "private")])
+    a.threads.items.push(Thread { id: "1", room: "C2", root: queue_post("1", "private") })
+    let files = storage_read(mut a)
+    let b = storage_live()
+    b.account = "00000000000000000000000000000000"
+    let other = storage_reopen(b, files.clone())
+    assert other.history.is_empty() && other.drafts.is_empty() && other.threads.items.is_empty()
+    assert !other.storage.warning.is_empty() && other.storage.drafts.revision.is_empty()
+    let _ = a.rooms.try_remove(1)
+    let revoked = storage_reopen(a, files.clone())
+    assert revoked.drafts.is_empty() && revoked.history.is_empty() && revoked.threads.items.is_empty()
+    let locked = storage_live()
+    locked.locked = true
+    local_restore(mut locked, local_decode(a.account, move files), false)
+    queue_do(mut locked, .Edit("not on disk"))
+    local_queue(mut locked, 0, true)
+    assert locked.history.is_empty() && locked.saves.is_empty()
+    let d = demo()
+    queue_do(mut d, .Edit("demo"))
+    local_queue(mut d, 0, true)
+    assert d.saves.is_empty()
+}
+
+test "quitting in the debounce window flushes the latest draft, including an empty one" {
+    let s = storage_live()
+    queue_do(mut s, .Edit("A"))
+    local_queue(mut s, 100, false)
+    assert local_wait(s, 100, 10000, false) == 650 && s.saves.is_empty()
+    queue_do(mut s, .Edit("AB"))
+    local_queue(mut s, 300_000_100, false)
+    local_queue(mut s, 650_000_100, false)
+    assert s.saves.is_empty()
+    local_queue(mut s, 950_000_100, false)
+    assert s.saves.len() == 1 && s.saves[0].document is .Drafts(_)
+    if s.saves[0].document is .Drafts(book) { assert book.items[0].text == "AB" }
+    queue_do(mut s, .Edit(""))
+    local_queue(mut s, 0, true)
+    assert s.saves.len() == 1
+    if s.saves[0].document is .Drafts(book) { assert book.items.is_empty() }
+    assert s.storage.drafts.due == 0
+}
+
+test "a failed or obsolete document cannot be silently overwritten by the other one" {
+    let first = storage_live()
+    queue_do(mut first, .Edit("important"))
+    for broken in ["not JSON", r#"{"version":2,"account":"11112222333344445555666677778888"}"#] {
+        let files = storage_read(mut first)
+        files.savedHistory = broken.clone()
+        let s = storage_reopen(first, move files)
+        assert s.drafts.lookup("C1") == .Some("important") && s.storage.history.revision.is_empty()
+        queue_do(mut s, .Edit("updated"))
+        queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "not cached")] })
+        local_queue(mut s, 0, true)
+        assert s.saves.len() == 1 && s.saves[0].document is .Drafts(_)
+    }
+}
+
+test "switching providers saves to the original helper and each revision follows its own account" {
+    let s = storage_live()
+    queue_do(mut s, .Edit("a private draft"))
+    s.recent.insert("google", "spaces/R")
+    queue_do(mut s, .Provider("google"))
+    assert s.host == "google"
+    assert s.saves.len() == 1 && s.saves[0].host == "slack" && s.saves[0].helper == "/helpers/slack"
+    let result = local_result(s.saves[0])
+    result.revision = TEST_REVISION
+    local_complete(mut s, result, 0)
+    assert s.storage.drafts.revision.is_empty() && s.saves[0].revision == TEST_REVISION
+    assert if s.accounts.get_view("slack") is .Some(account) { account.storage.drafts.revision == TEST_REVISION } else { false }
+    s.pending = ""
+    switch_provider(mut s, "slack")
+    assert s.storage.drafts.revision == TEST_REVISION
+    let stale = local_result(s.saves[0])
+    stale.conflict = true
+    local_complete(mut s, stale, 0)
+    assert s.storage.drafts.revision.is_empty() && s.saves.is_empty() && s.storage.warning.contains("Another window")
+    assert s.drafts.lookup("C1") == .Some("a private draft")
+}
+
+test "a saved local draft takes priority over a conflicting command-line prefill" {
+    let s = storage_live()
+    queue_do(mut s, .Edit("unfinished work"))
+    let files = storage_read(mut s)
+    let opened = storage_reopen(s, move files, "other text")
+    assert opened.drafts.lookup("C1") == .Some("unfinished work") && !writes_pending(opened)
+    assert opened.error.contains("already has a draft")
+}
+
+test "an unsent thread draft is reachable even if the history file is unavailable" {
+    let s = storage_live()
+    s.history.insert("C1", [queue_post("2", "What time?")])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_do(mut s, .Thread(.Edit("After lunch")))
+    queue_do(mut s, .Thread(.Close))
+    assert thread_rows(s).len() == 1 && nav_lines(s) == 1
+    let saved = storage_read(mut s)
+    saved.savedHistory = ""
+    saved.historyRevision = "invalid"
+    let t = storage_reopen(s, move saved)
+    assert thread_rows(t).len() == 1 && t.threads.items[0].root.ts == "2"
+    queue_do(mut t, .Thread(.Jump(0)))
+    assert waiting(t, "replies", "C1") && t.threads.drafts.lookup("C1/2") == .Some("After lunch")
+    queue_answer(mut t, "replies", "C1", Reply { messages: [queue_post("2", "What time?")] })
+    assert t.threads.items[0].root.text == "What time?" && !writes_pending(t)
+}
+
+test "signing out drops queued local work and never copies its draft to the demo" {
+    let s = storage_live()
+    queue_do(mut s, .Edit("local only"))
+    local_queue(mut s, 0, true)
+    assert s.saves.len() == 1
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Disconnect("slack")))
+    queue_do(mut s, .Setup(.Confirm))
+    queue_answer(mut s, "logout", "", Reply {})
+    assert s.host == "demo" && s.saves.is_empty() && s.drafts.is_empty()
+}
+
+test "a partial roster hides an unconfirmed draft and later recovers it without losing edits elsewhere" {
+    let s = storage_live()
+    s.drafts.insert("C2", "Unlisted")
+    s.threads.drafts.insert("C2/9", "Unlisted reply")
+    let rooms = s.rooms.clone()
+    let saved = storage_read(mut s)
+    let _ = s.rooms.try_remove(1)
+    let opened = storage_reopen(s, move saved)
+    assert opened.drafts.is_empty() && opened.threads.items.is_empty() && opened.storage.deferred.len() == 2
+    queue_do(mut opened, .Edit("Listed"))
+    let files = storage_read(mut opened)
+    let next = storage_reopen(s, move files)
+    assert next.drafts.lookup("C1") == .Some("Listed") && !next.drafts.contains("C2")
+    roster_receive(mut next, Reply { account: next.account.clone(), rooms: move rooms })
+    assert next.storage.deferred.is_empty() && next.drafts.lookup("C2") == .Some("Unlisted")
+    assert next.threads.drafts.lookup("C2/9") == .Some("Unlisted reply")
+    assert next.drafts.lookup("C1") == .Some("Listed") && !writes_pending(next)
+}
+
+test "expired access tokens do not disable encrypted drafts, but a locked Keychain pauses with a warning" {
+    let s = storage_live()
+    s.expired = true
+    queue_do(mut s, .Edit("offline"))
+    assert local_wait(s, 100, 5000, false) == 0
+    local_queue(mut s, 100, false)
+    assert local_wait(s, 100, 5000, false) == 650
+    s.locked = true
+    local_queue(mut s, 200, true)
+    assert s.saves.is_empty() && local_notice(s).contains("Reconnect")
+    s.locked = false
+    local_queue(mut s, 300, true)
+    assert s.saves.len() == 1 && s.saves[0].account == s.account && !writes_pending(s)
+}
+
+test "two windows merge changes in different conversations without resurrecting a sent draft" {
+    let first = SavedDraft { room: "C1", text: "before" }
+    let second = SavedDraft { room: "C2", text: "elsewhere" }
+    let reply = SavedDraft { room: "C1", thread: "1.2", text: "reply" }
+    let edit = SavedDraft { text: "after", ..first.clone() }
+    let remote = SavedDraft { text: "changed elsewhere", ..first.clone() }
+    assert merge_drafts([], [reply.clone()], [second.clone()]) == .Some([second.clone(), reply.clone()])
+    assert merge_drafts([first.clone()], [edit.clone()], [first.clone(), second.clone()]) == .Some([edit.clone(), second.clone()])
+    assert merge_drafts([first.clone()], [first.clone(), reply.clone()], []) == .Some([reply.clone()])
+    assert merge_drafts([first.clone()], [], [first.clone(), reply.clone()]) == .Some([reply.clone()])
+    assert merge_drafts([first.clone()], [edit.clone()], [remote.clone()]).is_none()
+    assert merge_drafts([first.clone()], [], [remote.clone()]).is_none()
+    assert merge_drafts([first.clone()], [edit.clone()], []).is_none()
+    assert merge_drafts([first.clone()], [edit.clone()], [edit.clone()]) == .Some([edit.clone()])
+}
+
+test "a missing save acknowledgement retries the original bytes before newer edits, even after switching" {
+    let s = storage_live()
+    queue_do(mut s, .Edit("A"))
+    local_queue(mut s, 0, true)
+    let .Some(first) = s.saves.try_remove(0) else { assert false; return }
+    let result = local_result(first)
+    result.retry = .Some(move first)
+    queue_do(mut s, .Edit("AB"))
+    s.recent.insert("google", "spaces/R")
+    queue_do(mut s, .Provider("google"))
+    local_complete(mut s, result, 100)
+    let due = 30_000_000_100u64
+    assert s.saves.len() == 2 && local_next(s, due - 1).is_none()
+    assert local_wait(s, due - 5_000_000, 1000, false) == 5 && local_notice(s).contains("Slack drafts")
+    let .Some(i) = local_next(s, std.u64.MAX) else { assert false; return }
+    let .Some(older) = s.saves.try_remove(i) else { assert false; return }
+    let ack = local_result(older)
+    if older.document is .Drafts(book) { assert book.items[0].text == "A"; ack.base.view = book.items.clone() } else { assert false }
+    ack.revision = TEST_REVISION
+    local_complete(mut s, ack, due)
+    assert local_notice(s).is_empty() && local_next(s, due) == .Some(0)
+    assert s.saves[0].revision == TEST_REVISION && s.saves[0].base.view[0].text == "A"
+    if s.saves[0].document is .Drafts(book) { assert book.items[0].text == "AB" } else { assert false }
+}
+
+test "a history warning cannot hide a draft conflict and stale replies do not recreate signed-out work" {
+    let s = storage_live()
+    let draft = LocalResult { host: s.host.clone(), account: s.account.clone(), previous: "empty", drafts: true, conflict: true }
+    local_complete(mut s, draft, 0)
+    local_complete(mut s, LocalResult { drafts: false, ..draft.clone() }, 0)
+    assert local_notice(s).contains("Copy your changes")
+    let late = LocalResult { conflict: false, ..draft.clone() }
+    late.retry = .Some(LocalSave { host: s.host.clone(), helper: s.helper.clone(), account: s.account.clone(), revision: "empty", document: .Drafts(local_drafts(s)) })
+    setup_logged_out(mut s, "")
+    local_complete(mut s, late, 0)
+    assert s.saves.is_empty() && local_notice(s).is_empty()
+    assert local_revision(TEST_REVISION) && local_revision("empty")
+    assert !local_revision("1234") && !local_revision("invalid") && !local_revision(std.text.ascii_upper_str(TEST_REVISION))
+}
+
+test "manual refresh retries failed local reads and keeps drafts typed in the meantime" {
+    let s = storage_live()
+    s.drafts.insert("C2", "Recovered")
+    let files = storage_read(mut s)
+    let next = storage_reopen(s, Reply { error: "Couldn’t start the account helper." })
+    queue_answer(mut next, "history", "C1", Reply {})
+    assert local_unavailable(next.storage) && local_notice(next).contains("⌘R")
+    queue_do(mut next, .Edit("typed"))
+    queue_do(mut next, .Refresh)
+    assert next.work.len() == 1 && next.work[0].restore
+    receive(mut next, next.work[0].serial, Reply { messages: [queue_post("1", "Live")] }, 0, .None, .Some(local_decode(s.account, files.clone())))
+    assert local_notice(next).is_empty() && next.storage.drafts.revision == TEST_REVISION
+    assert next.drafts.lookup("C1") == .Some("typed") && next.drafts.lookup("C2") == .Some("Recovered")
+    assert queue_text(next, "C1") == "Live;"
+    local_queue(mut next, 0, true)
+    assert next.saves[0].document is .Drafts(_) && !writes_pending(next)
+    let blocked = storage_reopen(s, Reply { error: "unavailable" })
+    blocked.drafts.insert("C2", "Unrelated")
+    local_recover(mut blocked, local_decode(s.account, move files))
+    assert blocked.drafts.lookup("C2") == .Some("Unrelated") && blocked.storage.drafts.revision.is_empty()
+    assert local_notice(blocked).contains("Copy your changes")
+}

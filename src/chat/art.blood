@@ -3,7 +3,7 @@ namespace splack
 /// A small PNG the local helper wrote. `key` is `user:ID` or `emoji:NAME`. An empty `path`
 /// removes the picture. The helper must use a new path when a picture changes.
 @derive(std.Json)
-priv struct Art { key: str, path: str }
+priv struct Art { key: str, path: str, glyph: str = "" }
 
 priv struct ArtImage { id: ui.ImageId, path: str, w: f32, h: f32 }
 
@@ -18,8 +18,12 @@ priv struct ArtCache {
     queue: Vec<Art> = []
     stale: Vec<ui.ImageId> = []
     requested: Map<str, u64> = Map.new()
+    aliases: Map<str, str> = Map.new()
+    presence: PresenceCache = PresenceCache {}
+    previews: Previews = Previews {}
     scan: bool = false
     next_scan: u64 = 0
+    wake: u64 = 0
 }
 
 priv const ART_MAX: u64 = 128
@@ -27,13 +31,16 @@ priv const ART_SIDE: u32 = 96
 /// A 96 by 96 RGBA picture is 36 KB before compression.
 priv const ART_BYTES: u64 = 65536
 
+/// Ask for a scan at `at`, unless an earlier one is already due.
+priv fn art_wake(mut c: ArtCache, at: u64) { if c.wake == 0 || at < c.wake { c.wake = at } }
+
 /// Accepts the helper's pictures. Anything past `ART_MAX` in one turn is ignored.
 priv fn art_queue(mut c: ArtCache, move items: Vec<Art>) {
     for item in items {
         if c.queue.len() >= ART_MAX { return }
         if !item.key.starts_with("user:") && !item.key.starts_with("emoji:") { continue }
         if !item.path.is_empty() && !item.path.starts_with("/") { continue }
-        c.queue.push(Art { key: item.key.clone(), path: item.path.clone() })
+        c.queue.push(item.clone())
     }
 }
 
@@ -41,8 +48,12 @@ priv fn art_queue(mut c: ArtCache, move items: Vec<Art>) {
 priv fn art_clear(mut c: ArtCache) {
     c.queue = []
     c.requested.clear()
+    c.aliases.clear()
+    c.presence.people.clear()
+    preview_clear(mut c)
     c.scan = false
     c.next_scan = 0
+    c.wake = 0
     for key in c.images.keys_view() {
         if c.images.get_view(key) is .Some(image) { c.stale.push(image.id) }
     }
@@ -58,6 +69,7 @@ priv fn art_sync(mut c: ArtCache, host: u64) needs { ui.WindowHost, std.sys.Fs }
     if host == 0 { return }
     for id in c.stale { let _ = ui.WindowHost.release_image(host, id.raw.to_u64()) }
     c.stale.clear()
+    preview_sync(mut c.previews, host)
     if c.queue.is_empty() { return }
     // Decode in small batches so a whole grid never blocks a frame.
     let items = if c.queue.len() <= 8 { std.mem.take(mut c.queue) } else {
@@ -67,6 +79,13 @@ priv fn art_sync(mut c: ArtCache, host: u64) needs { ui.WindowHost, std.sys.Fs }
     }
     for item in items {
         let old = c.images.shift_remove(item.key)
+        if item.key.starts_with("emoji:") {
+            let name = item.key[6..item.key.len()]
+            if !item.glyph.is_empty() {
+                if c.aliases.len() >= ART_MAX { let _ = c.aliases.shift_remove(c.aliases.keys_view()[0].clone()) }
+                c.aliases.insert(name.clone(), item.glyph.clone())
+            } else { let _ = c.aliases.remove(name) }
+        }
         if item.path.is_empty() {
             if old is .Some(image) { let _ = ui.WindowHost.release_image(host, image.id.raw.to_u64()) }
             continue
@@ -88,25 +107,61 @@ priv fn art_sync(mut c: ArtCache, host: u64) needs { ui.WindowHost, std.sys.Fs }
 @derive(std.Json)
 priv struct ArtBatch { emoji: Vec<str> = [], users: Vec<str> = [] }
 
-/// Missing pictures are a normal response (e.g. a user with no profile photo).
-/// Back off before trying those IDs again, and forget them on account switches.
-priv fn art_need(c: ArtCache, mut batch: ArtBatch, user: bool, name: str, now: u64) {
-    if name.is_empty() || name.len() > 200 || batch.users.len() + batch.emoji.len() >= 64 { return }
-    let key = if user { "user:$name" } else { "emoji:$name" }
-    if c.images.contains(key) || (c.requested.lookup(key) ?? 0) > now { return }
-    if user {
-        if !batch.users.contains(name) { batch.users.push(name.clone()) }
-    } else if !batch.emoji.contains(name) { batch.emoji.push(name.clone()) }
+priv struct ArtNeeds {
+    batch: ArtBatch = ArtBatch {}
+    people: Vec<str> = []
+    files: Vec<PreviewNeed> = []
+    /// Every picture on screen, in order of importance, and how many of them are loaded.
+    seen: Map<str, bool> = Map.new()
+    loaded: u64 = 0
 }
 
-priv fn art_post(c: ArtCache, mut batch: ArtBatch, post: Post, now: u64) {
-    art_need(c, mut batch, true, post.user, now)
-    for r in post.reactions {
-        if r.glyph.is_empty() && rich_locate(r.name).is_none() { art_need(c, mut batch, false, r.name, now) }
+/// Missing pictures are a normal response (e.g. a user with no profile photo).
+/// Back off before trying those IDs again, and forget them on account switches.
+priv fn art_need(c: ArtCache, mut needs: ArtNeeds, user: bool, name: str, now: u64) {
+    if name.is_empty() || name.len() > 200 { return }
+    if user && needs.people.len() < 64 && !needs.people.contains(name) && presence_id(name) { needs.people.push(name.clone()) }
+    if !user && c.aliases.contains(name) { return }
+    let key = if user { "user:$name" } else { "emoji:$name" }
+    if needs.seen.contains(key) { return }
+    needs.seen.insert(key.clone(), true)
+    if c.images.contains(key) { needs.loaded += 1; return }
+    // With a full cache of more important pictures, one more would only evict another on screen.
+    if needs.loaded >= ART_MAX || (c.requested.lookup(key) ?? 0) > now { return }
+    if needs.batch.users.len() + needs.batch.emoji.len() >= 64 { return }
+    if user { needs.batch.users.push(name.clone()) } else { needs.batch.emoji.push(name.clone()) }
+}
+
+/// Eviction starts with the picture touched first, so touch the most important last.
+priv fn art_touch(mut c: ArtCache, needs: ArtNeeds) {
+    if c.images.len() + needs.batch.users.len() + needs.batch.emoji.len() <= ART_MAX { return }
+    let left = needs.seen.len()
+    while left > 0 {
+        left -= 1
+        let key = needs.seen.keys_view()[left]
+        if c.images.shift_remove(key) is .Some(image) { c.images.insert(key.clone(), move image) }
     }
-    let text = post.text
+}
+
+/// Remember what was asked for. Only expired entries go, or the oldest when there are far too many.
+priv fn art_asked(mut c: ArtCache, batch: ArtBatch, now: u64) {
+    if c.requested.len() > 448 { c.requested.retain { _, until => until > now } }
+    while c.requested.len() > 448 { let _ = c.requested.shift_remove(c.requested.keys_view()[0].clone()) }
+    for user in batch.users { c.requested.insert("user:$user", now + 120_000_000_000) }
+    for code in batch.emoji { c.requested.insert("emoji:$code", now + 120_000_000_000) }
+}
+
+priv fn art_post(c: ArtCache, mut needs: ArtNeeds, post: Post, now: u64) {
+    art_need(c, mut needs, true, post.user, now)
+    for r in post.reactions {
+        if r.glyph.is_empty() && rich_locate(r.name).is_none() { art_need(c, mut needs, false, r.name, now) }
+    }
+    art_text(c, mut needs, post.text, now)
+}
+
+priv fn art_text(c: ArtCache, mut needs: ArtNeeds, text: str, now: u64) {
     let at: u64 = 0
-    while at < text.len() && batch.users.len() + batch.emoji.len() < 64 {
+    while at < text.len() && needs.batch.users.len() + needs.batch.emoji.len() < 64 {
         let start = text.find_from(":", at) ?? text.len()
         if start == text.len() { break }
         at = start + 1
@@ -117,12 +172,12 @@ priv fn art_post(c: ArtCache, mut batch: ArtBatch, post: Post, now: u64) {
             let b = name.byte(i)
             if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '+' { break false }
         } else { true }
-        if valid { art_need(c, mut batch, false, name, now); at = end }
+        if valid { art_need(c, mut needs, false, name, now); at = end }
     }
 }
 
-priv fn art_visible(s: State, scene: ui.Scene<Msg>, now: u64) -> ArtBatch {
-    let batch = ArtBatch {}
+priv fn art_visible(s: State, scene: ui.Scene<Msg>, now: u64) -> ArtNeeds {
+    let needs = ArtNeeds {}
     let e = s.picker
     if e.shown {
         let start = (e.scroll / EMOJI_CELL).to_u64()
@@ -130,56 +185,97 @@ priv fn art_visible(s: State, scene: ui.Scene<Msg>, now: u64) -> ArtBatch {
         for i in start..end {
             let line = e.lines[i]
             for j in line.first..line.first + line.count {
-                if e.hits[j] is .Custom(k) && e.custom[k].glyph.is_empty() { art_need(s.art, mut batch, false, e.custom[k].name, now) }
+                if e.hits[j] is .Custom(k) && e.custom[k].glyph.is_empty() { art_need(s.art, mut needs, false, e.custom[k].name, now) }
             }
         }
-        return move batch
+        return move needs
     }
     let root = ui.key("window").child("root")
-    for person in s.composer.rows { art_need(s.art, mut batch, true, person.id, now) }
+    if s.profile is .Some(person) {
+        art_need(s.art, mut needs, true, person.id, now)
+        if person.glyph.is_empty() { art_need(s.art, mut needs, false, person.emoji, now) }
+    }
+    if s.active < s.rooms.len() && s.rooms[s.active].dm { art_need(s.art, mut needs, true, s.rooms[s.active].user, now) }
+    let (first, end) = suggest_window(s.composer)
+    for i in first..end {
+        let row = s.composer.rows[i]
+        if !row.emoji || row.glyph.is_empty() { art_need(s.art, mut needs, !row.emoji, row.id, now) }
+    }
     if s.threads.selected is .Some(i) {
         let t = s.threads.items[i]
         let column = root.child("thread").child("feed${thread_draft_key(t)}")
-        art_post(s.art, mut batch, t.root, now)
         if scene.rect_of(column) is .Some(rect) {
             for row in pane_rows(s, scene, .Replies, column) {
-                if row.at > 0 && row.at <= t.replies.len() && row.rect.y + row.rect.h >= rect.y && row.rect.y < rect.y + rect.h {
-                    art_post(s.art, mut batch, t.replies[row.at - 1], now)
-                }
+                if row.at > t.replies.len() || row.rect.y + row.rect.h <= rect.y - rect.h || row.rect.y >= rect.y + rect.h * 2.0 { continue }
+                let post = if row.at == 0 { t.root } else { t.replies[row.at - 1] }
+                if row.rect.y + row.rect.h > rect.y && row.rect.y < rect.y + rect.h { art_post(s.art, mut needs, post, now) }
+                if !post.files.is_empty() { preview_find(mut needs.files, scene, post, column.index(row.at).child("content"), rect) }
+            }
+        }
+    } else if s.threads.inbox {
+        let list = root.child("thread").child("queue")
+        if scene.rect_of(list) is .Some(rect) {
+            for row in pane_rows(s, scene, .Inbox, list) {
+                if row.rect.y + row.rect.h <= rect.y || row.rect.y >= rect.y + rect.h { continue }
+                let t = s.threads.items[row.at]
+                let (_, ids) = thread_people(t)
+                for user in ids { art_need(s.art, mut needs, true, user, now) }
+                art_text(s.art, mut needs, thread_last(t).text, now)
             }
         }
     }
-    let feed = root.child("main").child("timeline").child("feed").child("rows")
-    if s.history.get_view(current(s)) is .Some(posts) {
-        for row in pane_rows(s, scene, .Messages, feed) {
-            if row.at < posts.len() { art_post(s.art, mut batch, posts[row.at], now) }
+    let timeline = root.child("main").child("timeline")
+    let feed = timeline.child("feed").child("rows")
+    if s.history.get_view(current(s)) is .Some(posts) && scene.rect_of(timeline) is .Some(rect) {
+        let rows = pane_rows(s, scene, .Messages, feed)
+        for row in rows {
+            if row.at >= posts.len() { continue }
+            let post = posts[row.at]
+            if row.rect.y + row.rect.h > rect.y && row.rect.y < rect.y + rect.h { art_post(s.art, mut needs, post, now) }
+            if !post.files.is_empty() {
+                preview_find(mut needs.files, scene, post, feed.index(row.at).child("post").child("message").child("content"), rect)
+            }
+        }
+        if !rows.is_empty() {
+            let first = rows[0].at
+            let end = rows[rows.len() - 1].at + 1
+            if first > 0 && first <= posts.len() { preview_near(mut needs.files, posts[first - 1]) }
+            if end < posts.len() { preview_near(mut needs.files, posts[end]) }
         }
     }
     if scene.rect_of(nav_list_id()) is .Some(rect) {
         let first = nav_at(s.nav, nav_rest(s, s.nav, rect.h))
         let last = std.num.min(s.nav.rows.len(), first + (rect.h / NAV_ROW).to_u64() + 3)
         for i in first..last {
-            if s.nav.rows[i] is .Room(j) && j < s.rooms.len() && s.rooms[j].dm { art_need(s.art, mut batch, true, s.rooms[j].user, now) }
+            if s.nav.rows[i] is .Room(j) && j < s.rooms.len() && s.rooms[j].dm { art_need(s.art, mut needs, true, s.rooms[j].user, now) }
         }
     }
-    move batch
+    move needs
 }
 
-priv fn art_scan(mut s: State, scene: ui.Scene<Msg>, now: u64) {
-    if !s.live || s.locked || s.expired || s.host != "slack" || s.settings || setup_visible(s) || changing_account(s) {
+priv fn art_scan(mut s: State, scene: ui.Scene<Msg>, now: u64, active: bool) {
+    if !s.live || s.account.is_empty() || s.locked || s.expired || s.host != "slack" || s.settings || setup_visible(s) || changing_account(s) {
         s.art.scan = false
+        s.art.wake = 0
         return
     }
-    if !s.art.scan || s.art.next_scan > now || !s.art.queue.is_empty() || waiting(s, "art", "") || s.work.len() >= MAX_WORKERS { return }
+    if s.art.wake > 0 && now >= s.art.wake { s.art.scan = true; s.art.wake = 0 }
+    if !s.art.scan || s.art.next_scan > now || !s.art.queue.is_empty() { return }
+    // Leave a worker free for what the user does next. A finished one starts another scan.
+    if s.work.len() >= MAX_WORKERS - 1 { return }
     s.art.scan = false
     s.art.next_scan = now + 125_000_000
-    let batch = art_visible(s, scene, now)
-    if batch.users.is_empty() && batch.emoji.is_empty() { return }
-    if s.art.requested.len() > 448 { s.art.requested.clear() }
-    for user in batch.users { s.art.requested.insert("user:$user", now + 120_000_000_000) }
-    for code in batch.emoji { s.art.requested.insert("emoji:$code", now + 120_000_000_000) }
-    s.serial += 1
-    s.work.push(Request { verb: "art", account: s.account.clone(), helper: s.helper.clone(), body: std.json.encode(batch), id: "", background: true, serial: s.serial })
+    let needs = art_visible(s, scene, now)
+    art_touch(mut s.art, needs)
+    let batch = needs.batch
+    if !waiting(s, "art", "") && (!batch.users.is_empty() || !batch.emoji.is_empty()) {
+        art_asked(mut s.art, batch, now)
+        s.serial += 1
+        s.work.push(Request { verb: "art", account: s.account.clone(), helper: s.helper.clone(), body: std.json.encode(batch), id: "", background: true, serial: s.serial })
+    }
+    // Another app is in front: load what can be seen, but nothing ahead of time.
+    if active { presence_scan(mut s, needs.people, now) } else { needs.files.retain { file => file.visible } }
+    preview_scan(mut s, needs.files, now)
 }
 
 /// Uploads `item`, reusing the texture slot `id` if there is one. `.None` leaves that slot as it was.
@@ -239,8 +335,37 @@ priv fn art_mask(mut picture: image.Image, shape: ArtShape) {
     }
 }
 
-/// `user`'s picture, or the first letter of `name` on a color while there is none.
-priv fn art_avatar(c: ArtCache, mut v: ui.View<Msg>, key: str, user: str, name: str, size: f32) {
+/// A filled dot for active, an open ring for away. The shape and accessible
+/// label carry the same information as the color, even on initials.
+priv fn art_avatar(s: State, mut v: ui.View<Msg>, key: str, user: str, name: str, size: f32, background: u32) {
+    let status = presence_label(s.art, user)
+    if status.is_empty() {
+        art_face(s.art, mut v, key, user, name, size)
+        return
+    }
+    let p = palette(s.theme)
+    let dot = std.num.clamp(size * 0.31, 6.0f32, 14.0f32)
+    let edge: f32 = if size < 30.0 { 1.5 } else { 2.0 }
+    let outer = dot + 2.0 * edge
+    let active = status == "Active"
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        art_face(s.art, mut v, "face", user, name, size)
+        v.row("corner", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+            let ring = v.style(ui.Style { bg: .Some(ink(background)), radius: outer * 0.5, pad: ui.Insets.all(edge) })
+            v.col("presence", ui.Box { style: ring, w: .Fixed(outer), h: .Fixed(outer) }) { mut v =>
+                v.describe_label(status)
+                let mark = v.style(ui.Style {
+                    bg: if active { .Some(ink(p.green)) } else { .None }
+                    border: if active { .None } else { .Some(ink(p.muted)) }
+                    border_w: if active { 0.0 } else { std.num.max(1.5f32, dot * 0.2) }, radius: dot * 0.5
+                })
+                v.rect("mark", ui.Box { style: mark, w: .Fixed(dot), h: .Fixed(dot) })
+            }
+        }
+    }
+}
+
+priv fn art_face(c: ArtCache, mut v: ui.View<Msg>, key: str, user: str, name: str, size: f32) {
     if !user.is_empty() && c.images.get_view("user:$user") is .Some(picture) {
         v.image(key, ui.Size { w: size, h: size }, picture.id)
         v.describe_image(name)

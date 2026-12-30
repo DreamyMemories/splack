@@ -3,8 +3,14 @@ namespace splack
 /// A snapshot for one query. Moving the pointer or the selection never
 /// searches history again, or reorders a result under the pointer.
 priv struct SwitchResults {
+    tab: SwitchTab = .All
+    generation: u64 = 0
+    revision: u64 = 0
     rooms: Vec<u64> = []
-    messages: Map<u64, SearchHit> = Map.new()
+    messages: Vec<SearchHit> = []
+    commands: Vec<SwitchCommand> = []
+    rows: Vec<SwitchRow> = []
+    height: f32 = 0.0
     // The roster cannot change while the switcher is open. Reuse the names
     // and their room indices until the user changes the @ or # restriction.
     scope: SwitchScope = .All
@@ -14,6 +20,69 @@ priv struct SwitchResults {
 
 @derive(Copy, Eq)
 priv enum SwitchScope { All, People, Channels }
+
+@derive(Copy, Eq)
+priv enum SwitchTab { All, Conversations, Messages, Actions }
+
+@derive(Copy, Eq)
+priv enum SwitchItem { Room(u64), Message(u64), Command(u64) }
+
+/// A heading belongs to the first result in its section. Only results have a cursor position.
+@derive(Copy)
+priv struct SwitchRow { item: SwitchItem, top: f32, heading: bool }
+
+priv const SWITCH_ROW: f32 = 36.0
+priv const SWITCH_MESSAGE: f32 = 54.0
+priv const SWITCH_HEADING: f32 = 36.0
+/// Nine single-line results or six message excerpts at rest.
+priv const SWITCH_VIEW: f32 = 324.0
+
+priv fn switch_title(tab: SwitchTab) -> str {
+    match tab { .All => "All", .Conversations => "Conversations", .Messages => "Messages", .Actions => "Actions" }
+}
+
+priv fn switch_section(item: SwitchItem) -> SwitchTab {
+    match item { .Room(_) => .Conversations, .Message(_) => .Messages, .Command(_) => .Actions }
+}
+
+priv fn switch_height(row: SwitchRow) -> f32 {
+    let h = if row.item is .Message(_) { SWITCH_MESSAGE } else { SWITCH_ROW }
+    if row.heading { h + SWITCH_HEADING } else { h }
+}
+
+priv fn switch_push(mut out: SwitchResults, item: SwitchItem) {
+    let n = out.rows.len()
+    let heading = out.tab == .All && (n == 0 || switch_section(out.rows[n - 1].item) != switch_section(item))
+    let row = SwitchRow { item, top: out.height, heading }
+    out.rows.push(row)
+    out.height += switch_height(row)
+}
+
+priv fn switch_most(out: SwitchResults) -> f32 { std.num.max(0.0f32, out.height - SWITCH_VIEW) }
+
+priv fn switch_at(out: SwitchResults, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = out.rows.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if out.rows[mid].top <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn switch_step(mut s: State, down: bool) {
+    let n = s.quick.rows.len()
+    if n == 0 { return }
+    s.cursor = if down { (s.cursor + 1) % n } else { (s.cursor + n - 1) % n }
+    let row = s.quick.rows[s.cursor]
+    s.switch_scroll = std.num.clamp(s.switch_scroll, row.top + switch_height(row) - SWITCH_VIEW, row.top)
+}
+
+priv fn switch_wheel(mut s: State, dy: f32, y: f32) {
+    if s.quick.rows.is_empty() || !std.f32.is_finite(dy) || !std.f32.is_finite(y) { return }
+    s.switch_scroll = std.num.clamp(s.switch_scroll + dy, 0.0f32, switch_most(s.quick))
+    s.cursor = switch_at(s.quick, s.switch_scroll + std.num.clamp(y, 0.0f32, SWITCH_VIEW - 1.0))
+}
 
 /// Whether a part of `name`, which is lowercase, is one typo away from the word.
 priv fn switch_near(name: str, word: str) -> bool {
@@ -40,23 +109,22 @@ priv fn switch_typo(name: str, words: Vec<str>) -> bool {
     missed
 }
 
-priv fn switch_post(mut out: SwitchResults, i: u64, room: str, thread: str, post: Post, words: Vec<str>, mut miss: u64) -> bool {
-    if out.messages.get_view(i) is .Some(hit) {
+priv fn switch_post(mut hits: Map<u64, SearchHit>, i: u64, room: str, thread: str, post: Post, words: Vec<str>, mut miss: u64) -> bool {
+    if hits.get_view(i) is .Some(hit) {
         if !(post_order(post, hit.post) is .Greater) { return true }
     }
     if !search_matches(post, words, mut miss) { return false }
     let found = post.clone()
     found.room = room.clone()
     if !thread.is_empty() { found.thread = thread.clone() }
-    out.messages.insert(i, search_hit(move found, !thread.is_empty(), words))
+    hits.insert(i, search_hit(move found, !thread.is_empty(), words))
     true
 }
 
-/// Group loaded message hits by conversation. Keep at most one excerpt per
-/// room; the full message search is available with the same query via ⌘F.
-priv fn switch_messages(s: State, mut out: SwitchResults, words: Vec<str>) {
-    let named: Set<u64> = Set.new()
-    for i in out.rooms { let _ = named.insert(i) }
+/// All shows a recent match from each room. The Messages tab can show multiple hits
+/// from the same conversation, even when the conversation name also matches.
+priv fn switch_messages(s: State, words: Vec<str>) -> Vec<SearchHit> {
+    let hits: Map<u64, SearchHit> = Map.new()
     // Look every conversation up in one pass over the list, not one pass each.
     let places: Map<str, u64> = Map.new()
     for room in s.history.keys_view() { places.insert(room.clone(), s.rooms.len()) }
@@ -70,36 +138,28 @@ priv fn switch_messages(s: State, mut out: SwitchResults, words: Vec<str>) {
     for room in s.history.keys_view() {
         let i = places.lookup(room) ?? s.rooms.len()
         if i == s.rooms.len() { continue }
-        if named.contains(i) { continue }
         let .Some(posts) = s.history.get_view(room) else { continue }
         for j in 0..posts.len() {
-            if switch_post(mut out, i, room, "", posts[posts.len() - j - 1], words, mut miss) { break }
+            if switch_post(mut hits, i, room, "", posts[posts.len() - j - 1], words, mut miss) { break }
         }
     }
     for t in s.threads.items {
         let i = places.lookup(t.room) ?? s.rooms.len()
         if i == s.rooms.len() { continue }
-        if named.contains(i) { continue }
         let hit = for j in 0..t.replies.len() {
-            if switch_post(mut out, i, t.room, t.id, t.replies[t.replies.len() - j - 1], words, mut miss) { break true }
+            if switch_post(mut hits, i, t.room, t.id, t.replies[t.replies.len() - j - 1], words, mut miss) { break true }
         } else { false }
-        if !hit { let _ = switch_post(mut out, i, t.room, "", t.root, words, mut miss) }
+        if !hit { let _ = switch_post(mut hits, i, t.room, "", t.root, words, mut miss) }
     }
-    let extras = out.messages.keys_view().to_vec()
-    extras.sort_by { a, b =>
-        let .Some(x) = out.messages.get_view(a) else { return .Equal }
-        let .Some(y) = out.messages.get_view(b) else { return .Equal }
-        post_order(y.post, x.post)
+    let results: Vec<SearchHit> = []
+    for key in hits.keys_view().to_vec() {
+        if hits.remove(key) is .Some(hit) { results.push(move hit) }
     }
-    for i in extras { out.rooms.push(i) }
+    results.sort_by { a, b => post_order(b.post, a.post) }
+    move results
 }
 
-priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
-    let typed = s.filter.trim()
-    let scope = if typed.starts_with("@") { SwitchScope.People } else if typed.starts_with("#") { SwitchScope.Channels } else { SwitchScope.All }
-    let query = if scope == .All { typed.clone() } else { typed[1..typed.len()].trim() }
-    out.rooms.clear()
-    out.messages.clear()
+priv fn switch_rooms(s: State, mut out: SwitchResults, scope: SwitchScope, query: str) {
     if query.is_empty() || out.scope != scope || out.names.is_empty() {
         if query.is_empty() {
             out.rooms.reserve(s.rooms.len())
@@ -116,20 +176,74 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
             else { out.ids.push(i); out.names.push(room.name.clone()) }
         }
     }
-    if query.is_empty() { return move out }
+    if query.is_empty() { return }
     let matcher = fuzzy.Matcher.new(.Insensitive)
     for hit in matcher.rank_lines(query, out.names, 0, .Fuzzy) { out.rooms.push(out.ids[hit.index]) }
-    let words = search_words(std.text.lower(query), false)
     if out.rooms.len() < 6 && query.len() >= 4 && query.len() <= 200 {
+        let words = search_words(std.text.lower(query), false)
         let ranked = out.rooms.clone()
         for i in out.ids {
             if !ranked.contains(i) && switch_typo(s.rooms[i].name, words) { out.rooms.push(i) }
         }
     }
-    if scope == .All && query.len() >= 2 && !words.is_empty() {
-        switch_messages(s, mut out, words)
+}
+
+/// Prefer recently viewed rooms when opening the palette. Hidden rooms are still
+/// searchable by name and remain available in the Conversations tab.
+priv fn switch_recent(s: State, mut out: SwitchResults) {
+    if s.active < s.rooms.len() && !s.nav.prefs.hidden.contains(s.rooms[s.active].id) { out.rooms.push(s.active) }
+    let history = s.history.keys_view()
+    for j in 0..history.len() {
+        let id = history[history.len() - 1 - j]
+        if !s.nav.prefs.hidden.contains(id) && nav_find(s, id) is .Some(i) && i != s.active { out.rooms.push(i) }
+        if out.rooms.len() == 3 { return }
     }
+    for i in 0..s.rooms.len() {
+        if !out.rooms.contains(i) && !s.nav.prefs.hidden.contains(s.rooms[i].id) { out.rooms.push(i) }
+        if out.rooms.len() == 3 { return }
+    }
+}
+
+priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
+    if out.revision == 0 || out.generation != s.generation {
+        out = SwitchResults { generation: s.generation, commands: switch_commands(s) }
+    }
+    out.revision += 1
+    out.rooms.clear()
+    out.messages.clear()
+    out.rows.clear()
+    out.height = 0.0
+    let typed = s.filter.trim()
+    let commands = (out.tab == .All || out.tab == .Actions) && typed.starts_with(">")
+    let scope = if typed.starts_with("@") { SwitchScope.People } else if typed.starts_with("#") { SwitchScope.Channels } else { SwitchScope.All }
+    let query = if commands || (scope != .All && out.tab != .Messages) { typed[1..typed.len()].trim() } else { typed.clone() }
+    let all = out.tab == .All && scope == .All && !commands
+    if all && query.is_empty() { switch_recent(s, mut out) }
+    else if !commands && (out.tab == .All || out.tab == .Conversations) { switch_rooms(s, mut out, scope, query) }
+    if out.tab == .Messages && !query.is_empty() {
+        let (hits, _) = search_loaded(s, search_words(query, false))
+        out.messages = move hits
+    } else if all && query.len() >= 2 {
+        out.messages = switch_messages(s, search_words(query, false))
+    }
+    let actions: Vec<u64> = []
+    if all || commands || out.tab == .Actions { actions = switch_matches(out.commands, query) }
+    // A full conversation name always wins. Explicit commands outrank loose fuzzy hits.
+    let first = !actions.is_empty() && !query.is_empty() && !out.rooms.is_empty() &&
+        search_at(s.rooms[out.rooms[0]].name, query).is_none() && search_at(out.commands[actions[0]].entry.name, query).is_some()
+    let rooms = if !actions.is_empty() || !out.messages.is_empty() { std.num.min(3u64, out.rooms.len()) } else { out.rooms.len() }
+    let count = if !out.messages.is_empty() { std.num.min(3u64, actions.len()) } else { actions.len() }
+    if first { for i in 0..count { switch_push(mut out, .Command(actions[i])) } }
+    for i in 0..rooms { let room = out.rooms[i]; switch_push(mut out, .Room(room)) }
+    if !first { for i in 0..count { switch_push(mut out, .Command(actions[i])) } }
+    for i in 0..out.messages.len() { switch_push(mut out, .Message(i)) }
     move out
+}
+
+priv fn switch_tab(mut s: State, tab: SwitchTab) {
+    if !s.switching { return }
+    s.quick.tab = tab
+    switch_filter(mut s, std.mem.take(mut s.filter))
 }
 
 priv fn switch_filter(mut s: State, move text: str) {
@@ -143,7 +257,19 @@ priv fn switch_filter(mut s: State, move text: str) {
 }
 
 priv fn switch_choose(mut s: State, i: u64) {
-    if s.switching && s.quick.messages.get_view(i) is .Some(hit) {
-        if i < s.rooms.len() && s.rooms[i].id == hit.post.room { jump_to_message(mut s, hit.post.clone(), hit.reply) }
-    } else { open_room(mut s, i) }
+    if !s.switching || s.quick.generation != s.generation || i >= s.quick.rows.len() { return }
+    match s.quick.rows[i].item {
+        .Room(index) => open_room(mut s, index)
+        .Message(index) => {
+            let hit = s.quick.messages[index]
+            jump_to_message(mut s, hit.post.clone(), hit.reply)
+        }
+        .Command(index) => {
+            let action = s.quick.commands[index].action.clone()
+            s.switching = false
+            s.filter = ""
+            if action is .Vim(.Toggle) { s.editor = .Default }
+            update(mut s, move action)
+        }
+    }
 }

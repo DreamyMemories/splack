@@ -139,3 +139,79 @@ test "the panel takes typing, arrows, the wheel, clicks and Escape" {
     scene.input_with(mut s, .Key { key: .Escape }, emoji_test_draw, emoji_test_on)
     assert !emoji_open(s)
 }
+
+priv fn emoji_react(b: NavBench, reply: bool, at: u64) -> ui.Id {
+    if reply { vim_list(b.s, .Replies).index(at).child("content").child("meta").child("react") }
+    else { vim_list(b.s, .Messages).child("feed").child("rows").index(at).child("tools").child("bar").child("React") }
+}
+
+/// The open picker is inside the window and leaves its button uncovered.
+priv fn emoji_clear(b: NavBench, react: ui.Id) -> bool {
+    let panel = nav_rect(b, popover_id("emoji"))
+    let r = nav_rect(b, react)
+    let (w, h) = (b.scene.slab.v.vw, b.scene.slab.v.vh)
+    let last = nav_rect(b, popover_id("emoji").child("grid").child("rows").index(1).index(EMOJI_COLS - 1))
+    panel.w > 0.0 && r.w > 0.0 && panel.x >= 8.0 && panel.x + panel.w <= w - 8.0 && panel.y >= 8.0 && panel.y + panel.h <= h - 8.0 &&
+        last.w > 0.0 && last.x + last.w <= panel.x + panel.w &&
+        (panel.x + panel.w <= r.x || panel.x >= r.x + r.w || panel.y + panel.h <= r.y || panel.y >= r.y + r.h)
+}
+
+test "the reaction picker never covers its button, so a double-click cannot react" {
+    for (w, h) in [(1100.0f32, 760.0f32), (820.0f32, 520.0f32), (820.0f32, 760.0f32), (1500.0f32, 1000.0f32)] {
+        for reply in [false, true] {
+            let b = nav_bench(page_live(0, 60), w, h)
+            if reply { b = nav_bench(demo(), w, h); editor_action(mut b, .Thread(.Open(2))) }
+            let list = nav_rect(b, vim_list(b.s, if reply { .Replies } else { .Messages }))
+            let seen: u64 = 0
+            for i in 0..60u64 {
+                let react = emoji_react(b, reply, i)
+                let r = nav_rect(b, react)
+                if r.w <= 0.0 || r.y < list.y || r.y + r.h > list.y + list.h { continue }
+                seen += 1
+                editor_input(mut b, .Activate { id: react })
+                assert emoji_open(b.s) && emoji_clear(b, react)
+                editor_input(mut b, .Key { key: .Escape })
+                assert !emoji_open(b.s)
+            }
+            assert seen > 0
+        }
+    }
+}
+
+test "the reaction picker stays with its message when a refresh moves the row" {
+    let b = nav_bench(page_live(20, 60), 1100.0, 760.0)
+    editor_input(mut b, .Activate { id: emoji_react(b, false, 37) })
+    assert b.s.picker.target == "57" && b.s.picker.popover.anchor == nav_rect(b, emoji_react(b, false, 37))
+    b.s.history.insert("C1", page_posts(21, 61))
+    nav_frame(mut b)
+    while view_settle(mut b.s, mut b.scene) { nav_frame(mut b) }
+    let moved = nav_rect(b, emoji_react(b, false, 36))
+    assert b.s.picker.target == "57" && moved.w > 0.0 && b.s.picker.popover.anchor == moved
+    // A message that is gone leaves the picker where it was.
+    b.s.history.insert("C1", page_posts(58, 61))
+    nav_frame(mut b)
+    while view_settle(mut b.s, mut b.scene) { nav_frame(mut b) }
+    assert emoji_open(b.s) && b.s.picker.popover.anchor == moved
+}
+
+test "Return after the wheel picks the emoji under the pointer" {
+    for (w, h) in [(1100.0f32, 760.0f32), (820.0f32, 520.0f32)] {
+        let b = nav_bench(demo(), w, h)
+        editor_input(mut b, .Activate { id: emoji_react(b, false, 2) })
+        let rows = popover_id("emoji").child("grid").child("rows")
+        let cell = nav_rect(b, rows.index(1).index(6))
+        let (x, y) = (cell.x + cell.w / 2.0, cell.y + cell.h / 2.0)
+        editor_input(mut b, .Move { x, y })
+        for dy in [130.0f32, 400.0f32, 9999999.0f32, -90.0f32, -9999999.0f32] {
+            editor_input(mut b, .Wheel { x, y, dy })
+            let e = b.s.picker
+            let at = emoji_line_of(e, e.cursor)
+            let top = at.to_f32() * EMOJI_CELL - e.scroll
+            assert e.cursor < e.hits.len() && top + EMOJI_CELL > 0.0 && top < EMOJI_VIEW
+            let under = nav_rect(b, rows.index(at).index(e.cursor))
+            // Past the end of a short row or on a heading, a neighbouring emoji is chosen.
+            assert under.w > 0.0 && std.f32.abs(under.y + under.h / 2.0 - y) <= EMOJI_CELL * 1.5
+            assert e.lines[at].count <= 6 || (x >= under.x && x < under.x + under.w)
+        }
+    }
+}

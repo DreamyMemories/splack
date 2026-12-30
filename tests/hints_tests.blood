@@ -1,0 +1,110 @@
+namespace splack
+
+priv const HINT_START: u64 = 1_000_000_000
+
+/// Rest the pointer on a control until its hint is due.
+priv fn hint_rest(mut s: State, mut scene: ui.Scene<Msg>, id: ui.Id) {
+    let r = feed_rect(scene, id)
+    scene.input_with(mut s, .Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, draw, on)
+    feed_step(s, mut scene)
+    let _ = hint_sync(mut s, scene, HINT_START)
+    let _ = hint_sync(mut s, scene, HINT_START + HINT_DELAY)
+    feed_step(s, mut scene)
+}
+
+priv fn hint_pill() -> ui.Id { ui.key("window").child("hint").child("pill") }
+
+test "a hint waits, stays while the pointer rests, and leaves the click to its control" {
+    let s = demo()
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let id = ui.key("window").child("root").child("main").child("top").child("Find messages")
+    let r = feed_rect(scene, id)
+    scene.input_with(mut s, .Move { x: r.x + 14.0, y: r.y + 14.0 }, draw, on)
+    assert !hint_sync(mut s, scene, HINT_START)
+    assert hint_wait(s.hint, HINT_START, 9000) == 350 && hint_wait(s.hint, HINT_START, 20) == 20
+    assert !hint_sync(mut s, scene, HINT_START + HINT_DELAY - 1)
+    assert hint_sync(mut s, scene, HINT_START + HINT_DELAY)
+    assert s.hint.label == "Find messages" && s.hint.keys == "⌘F"
+    assert hint_wait(s.hint, HINT_START + HINT_DELAY, 9000) == 9000
+    feed_step(s, mut scene)
+    let pill = feed_rect(scene, hint_pill())
+    assert pill.y >= r.y + r.h && feed_rect(scene, id) == r
+    // Moving within the control, or onto the hint's own area, changes nothing underneath.
+    scene.input_with(mut s, .Move { x: r.x + 20.0, y: r.y + 20.0 }, draw, on)
+    let _ = hint_sync(mut s, scene, HINT_START + HINT_DELAY * 2)
+    assert s.hint.stage == .Shown
+    scene.input_with(mut s, .Down { x: r.x + 14.0, y: r.y + 14.0 }, draw, on)
+    let _ = hint_sync(mut s, scene, HINT_START + HINT_DELAY * 3)
+    assert s.hint.stage == .Off
+    scene.input_with(mut s, .Up { x: r.x + 14.0, y: r.y + 14.0 }, draw, on)
+    assert s.search.open && s.hint.stage == .Off
+    feed_step(s, mut scene)
+    assert scene.rect_of(hint_pill()).is_none()
+}
+
+test "a hint takes no pointer input and goes when the pointer leaves" {
+    let s = demo()
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let side = ui.key("window").child("root").child("side")
+    hint_rest(mut s, mut scene, side.child("brand").child("search"))
+    assert s.hint.stage == .Shown && s.hint.keys == "⌘K"
+    let pill = feed_rect(scene, hint_pill())
+    scene.input_with(mut s, .Move { x: pill.x + pill.w / 2.0, y: pill.y + pill.h - 2.0 }, draw, on)
+    let under = scene.hovered()
+    assert hint_sync(mut s, scene, HINT_START * 2) && s.hint.stage != .Shown
+    feed_step(s, mut scene)
+    scene.input_with(mut s, .Move { x: pill.x + pill.w / 2.0, y: pill.y + pill.h - 2.0 }, draw, on)
+    assert scene.hovered() == under && !under.is_none()
+}
+
+test "hints stay inside the window in every pane" {
+    for width in [820.0f32, 1100.0f32] {
+        let s = demo()
+        thread_update(mut s, .Open(0))
+        let scene = ui.Scene.open<Msg>(512, width, 520.0)
+        feed_step(s, mut scene)
+        let root = ui.key("window").child("root")
+        let thread = root.child("thread")
+        let feed = thread.child("feed${compose_key(s, true)}")
+        for id in [
+            thread.child("header").child("close"), thread.child("composeInset").child("compose").child("send")
+            thread.child("composeInset").child("compose").child("emoji"), root.child("main").child("compose").child("Insert emoji")
+            feed.index(0).child("content").child("meta").child("more"), feed_tool(4, "More actions")
+        ] {
+            hint_rest(mut s, mut scene, id)
+            assert s.hint.stage == .Shown && s.hint.id == id
+            let r = feed_rect(scene, id)
+            let pill = feed_rect(scene, hint_pill())
+            assert pill.x >= 7.0 && pill.x + pill.w <= width - 7.0 && pill.y >= 7.0 && pill.y + pill.h <= 513.0
+            assert pill.y >= r.y + r.h || pill.y + pill.h <= r.y
+        }
+    }
+}
+
+test "Vim keys are only offered when they would do the same as a click" {
+    let s = demo()
+    s.layout.vim = true
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let threads = ui.key("window").child("root").child("main").child("top").child("Browse threads")
+    hint_rest(mut s, mut scene, threads)
+    assert s.hint.keys == "t"
+    hint_rest(mut s, mut scene, feed_tool(4, "Reply in thread"))
+    assert s.hint.label == "Reply in thread" && s.hint.keys == ""
+    vim_update(mut s, .Move(.Last))
+    feed_step(s, mut scene)
+    hint_rest(mut s, mut scene, feed_tool(3, "Reply in thread"))
+    assert s.hint.stage == .Shown && s.hint.keys == ""
+    hint_rest(mut s, mut scene, feed_tool(4, "Reply in thread"))
+    assert s.hint.keys == "r"
+    // The composer types these letters instead.
+    scene.input_with(mut s, .Focus { id: main_focus(s) }, draw, on)
+    hint_rest(mut s, mut scene, threads)
+    assert s.hint.stage == .Shown && s.hint.keys == ""
+    s.layout.vim = false
+    scene.input_with(mut s, .Cancel, draw, on)
+    hint_rest(mut s, mut scene, feed_tool(4, "Reply in thread"))
+    assert s.hint.keys == ""
+}

@@ -1,0 +1,229 @@
+namespace splack
+
+/// Each visible line uses Blood's native text input. The draft has one UTF-8
+/// selection and one undo history across all lines, including pasted newlines.
+priv struct DraftField {
+    value: str = ""
+    selection: ui.doc.Selection = ui.doc.Selection {}
+    rev: u64 = 0
+    /// Start of each line after the first.
+    starts: Vec<u64> = []
+    top: u64 = 0
+    wheel: f32 = 0.0
+    past: DraftHistory = DraftHistory {}
+    future: DraftHistory = DraftHistory {}
+    group: DraftGroup = .Separate
+    at: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum DraftGroup { Separate, Typing, Backspace, Delete }
+
+priv struct DraftSnapshot { text: str, selection: ui.doc.Selection }
+priv struct DraftHistory { entries: Vec<DraftSnapshot> = [], bytes: u64 = 0 }
+
+/// Large pastes should not pin their full undo history in memory.
+priv fn draft_remember(mut stack: DraftHistory, move item: DraftSnapshot) {
+    let n = item.text.len()
+    if n > ui.FIELD_HISTORY_BYTES { stack = DraftHistory {}; return }
+    while stack.entries.len() >= 64 || stack.bytes + n > ui.FIELD_HISTORY_BYTES {
+        stack.bytes -= stack.entries[0].text.len()
+        let _ = stack.entries.try_remove(0)
+    }
+    stack.bytes += n
+    stack.entries.push(move item)
+}
+
+priv fn draft_take(mut stack: DraftHistory) -> Option<DraftSnapshot> {
+    if stack.entries.is_empty() { return .None }
+    let last = stack.entries.len() - 1
+    stack.bytes -= stack.entries[last].text.len()
+    stack.entries.try_remove(last)
+}
+
+priv const DRAFT_LINES: u64 = 6
+/// Over the maximum UTF-8 size of either provider's message, with room for
+/// editing. Don't attempt layout of an entire large file dragged into a draft.
+priv const COMPOSER_BYTES: u64 = 262_144
+
+priv fn draft_line(starts: Vec<u64>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn draft_begin(f: DraftField, i: u64) -> u64 { if i == 0 { 0 } else { f.starts[i - 1] } }
+priv fn draft_end(f: DraftField, i: u64) -> u64 { if i == f.starts.len() { f.value.len() } else { f.starts[i] - 1 } }
+
+priv fn draft_show(mut f: DraftField) {
+    let i = draft_line(f.starts, f.selection.caret)
+    f.top = std.num.min(f.top, std.num.min(i, draft_max_top(f)))
+    if i >= f.top + DRAFT_LINES { f.top = i + 1 - DRAFT_LINES }
+    f.wheel = 0.0
+}
+
+priv fn draft_max_top(f: DraftField) -> u64 { if f.starts.len() < DRAFT_LINES { 0 } else { f.starts.len() + 1 - DRAFT_LINES } }
+
+priv fn draft_scroll(mut f: DraftField, dy: f32, height: f32) {
+    if !std.f32.is_finite(dy) || height <= 0.0 { return }
+    let offset = std.num.clamp(f.top.to_f32() * height + f.wheel + dy, 0.0f32, draft_max_top(f).to_f32() * height)
+    f.top = (offset / height).round().to_u64()
+    f.wheel = offset - f.top.to_f32() * height
+}
+
+priv fn draft_reindex(mut f: DraftField) {
+    f.starts.clear()
+    let from: u64 = 0
+    while from < f.value.len() {
+        let at = f.value.find_from("\n", from) ?? f.value.len()
+        if at == f.value.len() { break }
+        f.starts.push(at + 1)
+        from = at + 1
+    }
+    f.rev += 1
+    draft_show(mut f)
+}
+
+/// A paste can arrive from a browser, a terminal or a Windows document.
+/// Keep tabs, empty lines and indentation; discard control characters.
+priv fn draft_clean(text: str) -> str {
+    let out = ""
+    std.text.reserve(mut out, text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let item = std.text.decode_char(text, at)
+        at += item.len
+        let c = item.c
+        if c == '\r' {
+            out.push("\n")
+            if at < text.len() && text.byte(at) == '\n' { at += 1 }
+        } else if c == 0x2028 || c == 0x2029 || c == 0x85 { out.push("\n") }
+        else if c == '\n' || c == '\t' || (c >= 32 && (c < 127 || c >= 160)) { out.push_char(c) }
+    }
+    move out
+}
+
+priv fn draft_set(mut f: DraftField, text: str) {
+    let rev = f.rev
+    f = DraftField { value: draft_clean(text), rev }
+    let end = f.value.len()
+    f.selection = ui.doc.Selection { anchor: end, caret: end }
+    draft_reindex(mut f)
+}
+
+priv fn draft_select(mut f: DraftField, anchor: u64, caret: u64) {
+    f.selection = ui.doc.Selection { anchor: ui.doc.boundary(f.value, anchor, .Before), caret: ui.doc.boundary(f.value, caret, .Before) }
+    f.group = .Separate
+    draft_show(mut f)
+}
+
+/// Convert between the offsets in a native line and those in the whole
+/// document. A selection can cover lines that are outside the viewport.
+priv fn draft_local(f: DraftField, i: u64) -> ui.doc.Selection {
+    let lo = draft_begin(f, i)
+    let hi = draft_end(f, i)
+    ui.doc.Selection { anchor: std.num.clamp(f.selection.anchor, lo, hi) - lo, caret: std.num.clamp(f.selection.caret, lo, hi) - lo }
+}
+
+priv fn draft_global(f: DraftField, i: u64, local: ui.doc.Selection) -> ui.doc.Selection {
+    if draft_line(f.starts, f.selection.caret) == i && local == draft_local(f, i) { return f.selection }
+    let lo = draft_begin(f, i)
+    let n = draft_end(f, i) - lo
+    ui.doc.Selection { anchor: lo + std.num.min(local.anchor, n), caret: lo + std.num.min(local.caret, n) }
+}
+
+@derive(Copy, Eq)
+priv enum DraftMove { Left, Right, Up, Down, First, Last }
+
+/// Keep the visible column across lines of different UTF-8 byte lengths.
+priv fn draft_vertical(f: DraftField, down: bool) -> u64 {
+    let pos = f.selection.caret
+    let i = draft_line(f.starts, pos)
+    if !down && i == 0 { return 0 }
+    if down && i == f.starts.len() { return f.value.len() }
+    let next = if down { i + 1 } else { i - 1 }
+    let from = draft_begin(f, i)
+    let at = draft_begin(f, next)
+    let end = draft_end(f, next)
+    while from < pos && at < end {
+        from = f.value.next_grapheme(from)
+        at = f.value.next_grapheme(at)
+    }
+    at
+}
+
+priv fn draft_move(mut f: DraftField, direction: DraftMove, extend: bool) {
+    let sel = f.selection
+    let at = match direction {
+        .Left => if !extend && !sel.is_empty() { sel.start() } else if sel.caret == 0 { 0 } else { f.value.prev_grapheme(sel.caret) }
+        .Right => if !extend && !sel.is_empty() { sel.end() } else if sel.caret >= f.value.len() { f.value.len() } else { f.value.next_grapheme(sel.caret) }
+        .Up | .Down => draft_vertical(f, direction == .Down)
+        .First => 0
+        .Last => f.value.len()
+    }
+    draft_select(mut f, if extend { sel.anchor } else { at }, at)
+}
+
+priv fn draft_undo(mut f: DraftField, redo: bool) -> ui.FieldAction {
+    let prior = if redo { draft_take(mut f.future) } else { draft_take(mut f.past) }
+    let .Some(item) = move prior else { return .Handled }
+    let old = DraftSnapshot { text: std.mem.take(mut f.value), selection: f.selection }
+    if redo { draft_remember(mut f.past, move old) } else { draft_remember(mut f.future, move old) }
+    f.value = move item.text
+    f.selection = item.selection
+    f.group = .Separate
+    draft_reindex(mut f)
+    .Changed
+}
+
+priv fn draft_apply(mut f: DraftField, edit: ui.FieldChange) -> ui.FieldAction {
+    if edit.basis is .Some(rev) && rev != f.rev { return .Pass }
+    if edit.selection != f.selection { draft_select(mut f, edit.selection.anchor, edit.selection.caret) }
+    let lo = f.selection.start()
+    let hi = f.selection.end()
+    let group = DraftGroup.Separate
+    let added = ""
+    match edit.operation {
+        .Select => return .Handled
+        .Undo => return draft_undo(mut f, false)
+        .Redo => return draft_undo(mut f, true)
+        .Backspace => if lo == hi && lo > 0 {
+            lo = ui.doc.boundary(f.value, lo - 1, .Before)
+            group = .Backspace
+        }
+        .ForwardDelete => if lo == hi && hi < f.value.len() {
+            hi = ui.doc.boundary(f.value, hi + 1, .After)
+            group = .Delete
+        }
+        .Cut => {}
+        .Type | .Commit | .Paste => {
+            added = draft_clean(edit.text)
+            if added.is_empty() { return .Handled }
+            if edit.operation is .Type && lo == hi && added.next_grapheme(0) == added.len() { group = .Typing }
+        }
+    }
+    if f.value[lo..hi] == added { draft_select(mut f, hi, hi); return .Handled }
+    let merge = group != .Separate && f.group == group && edit.time_ns >= f.at && edit.time_ns - f.at <= 750_000_000
+    let next = ""
+    std.text.reserve(mut next, f.value.len() - (hi - lo) + added.len())
+    next.push(f.value[0..lo])
+    next.push(added)
+    next.push(f.value[hi..f.value.len()])
+    if !merge { draft_remember(mut f.past, DraftSnapshot { text: std.mem.take(mut f.value), selection: f.selection }) }
+    f.future = DraftHistory {}
+    f.value = move next
+    f.at = edit.time_ns
+    f.group = group
+    let caret = ui.doc.boundary(f.value, lo + added.len(), .After)
+    f.selection = ui.doc.Selection { anchor: caret, caret }
+    draft_reindex(mut f)
+    .Changed
+}
+
+priv fn draft_replace(mut f: DraftField, text: str) -> ui.FieldAction {
+    draft_apply(mut f, ui.FieldChange { operation: if text.is_empty() { .Cut } else { .Paste }, selection: f.selection, text: text.clone() })
+}

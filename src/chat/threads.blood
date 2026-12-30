@@ -1,6 +1,7 @@
 namespace splack
 
 /// One thread the app has seen. `room` and `id` together identify it.
+@derive(std.Json)
 priv struct Thread {
     id: str
     room: str
@@ -46,6 +47,8 @@ priv struct ThreadReveal {
     wait: bool = false
     /// Where the list was left, to notice scrolling by hand.
     at: Option<f32> = .None
+    /// Restored native scroll offset. New threads follow the last reply.
+    scroll: Option<f32> = .None
 }
 
 priv struct Threads {
@@ -63,12 +66,16 @@ priv struct Threads {
     target_room: str = ""
     submitted: str = ""
     seeded: bool = false
+    /// Sync ticks to the next check for edits to replies, and to quota recovery.
+    recheck: u64 = 3
+    limited: u64 = 0
 }
 
 priv enum ThreadMsg {
     /// Open the thread of this post in the active room's history.
     Open(u64)
     Inbox
+    Browse(ThreadFilter)
     Close
     /// From a thread to My threads if it was opened there, otherwise to closed.
     Back
@@ -79,6 +86,7 @@ priv enum ThreadMsg {
     Load
     Edit(str)
     Send
+    Upload
     Picker(ThreadPicker)
     React { post: u64, name: str }
 }
@@ -102,6 +110,12 @@ priv fn thread_mentions(s: State) -> u64 {
 
 priv fn thread_draft_key(t: Thread) -> str { "${t.room}/${t.id}" }
 
+priv fn thread_has_draft(s: State, t: Thread) -> bool {
+    !s.threads.drafts.is_empty() && s.threads.drafts.contains(thread_draft_key(t))
+}
+
+priv fn thread_listed(s: State, t: Thread) -> bool { thread_involved(t) || thread_has_draft(s, t) }
+
 priv fn thread_waiting(s: State, t: Thread, verb: str) -> bool {
     if s.pending == verb && s.threads.target_room == t.room && s.threads.target == t.id { return true }
     for r in s.work { if r.verb == verb && r.id == t.room && r.thread == t.id { return true } }
@@ -112,7 +126,7 @@ priv fn thread_waiting(s: State, t: Thread, verb: str) -> bool {
 priv fn thread_focus(s: State) -> ui.Id {
     let pane = ui.key("window").child("root").child("thread")
     if s.threads.selected is .Some(i) {
-        pane.child("composeInset").child("compose").child("input${thread_draft_key(s.threads.items[i])}")
+        draft_focus(s, thread_draft_key(s.threads.items[i]), true)
     } else { pane }
 }
 
@@ -180,8 +194,12 @@ priv fn thread_add(mut s: State, move t: Thread) -> u64 {
     for i in 0..s.threads.items.len() {
         let old = s.threads.items[i]
         if s.threads.selected == .Some(i) || (old.id == s.threads.target && old.room == s.threads.target_room) ||
-           thread_waiting(s, old, "reply") || thread_waiting(s, old, "replies") { continue }
-        if at is .Some(j) { if thread_lesser(old, s.threads.items[j]) { at = .Some(i) } }
+           thread_waiting(s, old, "reply") || thread_waiting(s, old, "replies") || thread_waiting(s, old, "upload") { continue }
+        if at is .Some(j) {
+            let protected = thread_has_draft(s, old)
+            let previous = thread_has_draft(s, s.threads.items[j])
+            if (previous && !protected) || (protected == previous && thread_lesser(old, s.threads.items[j])) { at = .Some(i) }
+        }
         else { at = .Some(i) }
     }
     let i = at ?? 0
@@ -242,7 +260,7 @@ priv fn thread_absorb(mut s: State, refresh: bool = false) {
     }
     for t in move found {
         if thread_find(s, room, t.id) is .Some(i) { thread_merge(mut s, i, move t) }
-        else if thread_involved(t) {
+        else if thread_listed(s, t) {
             t.ping = t.named
             let _ = thread_add(mut s, move t)
         }
@@ -274,6 +292,7 @@ priv fn thread_merge(mut s: State, i: u64, move t: Thread) {
 
 /// Copy a thread's reactions and reply count back to the timeline.
 priv fn thread_store(mut s: State, i: u64) {
+    s.storage.history.changed = true
     let room = s.threads.items[i].room.clone()
     let id = s.threads.items[i].id.clone()
     s.threads.items[i].root.replies = s.threads.items[i].count
@@ -340,10 +359,30 @@ priv fn thread_demo(mut s: State) {
 }
 
 priv fn thread_request(mut s: State, i: u64, verb: str) {
+    if verb == "replies" {
+        if s.threads.limited > 0 { return }
+        s.threads.items[i].asked = true
+        if s.threads.selected == .Some(i) { s.threads.recheck = 3 }
+    }
     s.threads.target = s.threads.items[i].id.clone()
     s.threads.target_room = s.threads.items[i].room.clone()
-    if verb == "replies" { s.threads.items[i].asked = true }
     s.pending = verb.clone()
+}
+
+priv fn thread_tick(mut s: State) {
+    if s.threads.limited > 0 { s.threads.limited -= 1; return }
+    if s.threads.recheck > 0 { s.threads.recheck -= 1 }
+}
+
+/// A room page can contain the same reply count even after an edit, or
+/// leave out an older parent entirely. Check only the open thread.
+priv fn thread_recheck(mut s: State) {
+    if !s.live || s.locked || s.expired || s.threads.limited > 0 || s.threads.recheck > 0 ||
+       !s.pending.is_empty() || writes_pending(s) || changing_account(s) { return }
+    let .Some(i) = s.threads.selected else { return }
+    if s.threads.items[i].room != current(s) || thread_waiting(s, s.threads.items[i], "replies") { return }
+    thread_request(mut s, i, "replies")
+    s.background_sync = true
 }
 
 /// Catch up with the room history and load the open thread if it still needs it.
@@ -363,6 +402,8 @@ priv fn thread_load(mut s: State) {
 }
 
 priv fn thread_select(mut s: State, i: u64) {
+    s.storage.history.changed = true
+    s.storage.thread_scroll = .None
     if emoji_open(s) { emoji_close(mut s) }
     if s.threads.selected != .Some(i) { thread_rest(mut s) }
     s.threads.inbox = false
@@ -376,6 +417,8 @@ priv fn thread_select(mut s: State, i: u64) {
 }
 
 priv fn thread_hide(mut s: State) {
+    s.storage.history.changed = true
+    s.storage.thread_scroll = .None
     s.viewport = ThreadWindow {}
     if emoji_open(s) { emoji_close(mut s) }
     thread_rest(mut s)
@@ -437,7 +480,15 @@ priv fn thread_reveal(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     if goal.at is .Some(old) && (now - old > 1.0 || old - now > 1.0) { return false }
     let row: Option<u64> = .None
     if goal.post is .Some(post) { row = thread_row(t, post) } else if !t.replies.is_empty() { row = .Some(t.replies.len()) }
-    let moved = if row is .Some(at) { pane_show(mut scene, list, list.index(at), list.index(t.replies.len())) } else { false }
+    let moved = false
+    if goal.scroll is .Some(y) && scene.rect_of(list) is .Some(view) && scene.rect_of(list.index(t.replies.len())) is .Some(last) {
+        let most = std.num.max(0.0f32, now + last.y + last.h + PANE_BOTTOM - view.y - view.h)
+        let delta = std.num.min(y, most) - now
+        if std.f32.abs(delta) >= 0.5 && scene.eph.scroll_by(list, delta, most, scene.now_ns) {
+            scene.invalidate()
+            moved = true
+        }
+    } else if row is .Some(at) { moved = pane_show(mut scene, list, list.index(at), list.index(t.replies.len())) }
     if goal.wait {
         goal.at = .Some(scene.eph.scroll_at(list, scene.now_ns).x)
         s.threads.reveal = .Some(move goal)
@@ -454,11 +505,20 @@ priv fn thread_enter_room(mut s: State, i: u64) -> bool {
         let at = s.rooms.len()
         for j in 0..s.rooms.len() { if s.rooms[j].id == room { at = j } }
         if at == s.rooms.len() { return false }
+        remember_position(mut s)
         leave_context(mut s)
+        history_resume(mut s)
+        s.work.retain { r => r.verb != "profile" }
         s.active = at
+        restore_position(mut s)
         s.vim = Vim {}
         let latest = s.rooms[at].active.clone()
         roster_seen(mut s, at, latest)
+        if s.live && s.pending.is_empty() && !s.account.is_empty() && !prefetch_open(mut s, false) {
+            s.pending = "history"
+            s.background_sync = s.history.contains(room)
+            capture_request(mut s)
+        }
         if emoji_open(s) { emoji_close(mut s) }
     }
     let index: Option<u64> = .None
@@ -484,7 +544,7 @@ priv fn thread_send(mut s: State) {
         thread_request(mut s, i, "reply")
         return
     }
-    s.threads.items[i].replies.push(Post { author: "You", time: "Now", text: body.trim(), mine: true })
+    s.threads.items[i].replies.push(Post { author: "You", time: "Now", text: body, mine: true })
     s.threads.items[i].count = s.threads.items[i].replies.len()
     s.threads.items[i].following = true
     s.threads.items[i].joined = true
@@ -584,9 +644,10 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
             }
         }
         .Jump(i) => if i < s.threads.items.len() {
-            thread_absorb(mut s)
             let listed = s.threads.inbox
             if thread_enter_room(mut s, i) {
+                // Select before absorbing the new page: at capacity a newly
+                // discovered thread could otherwise take the clicked slot.
                 thread_select(mut s, i)
                 s.threads.from_inbox = listed
             }
@@ -595,6 +656,10 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
             thread_hide(mut s)
             s.threads.inbox = true
             thread_sync(mut s)
+        }
+        .Browse(filter) => {
+            thread_update(mut s, .Filter(filter))
+            thread_update(mut s, .Inbox)
         }
         .Back => {
             let inbox = s.threads.selected.is_some() && s.threads.from_inbox
@@ -605,8 +670,8 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
             thread_absorb(mut s)
             thread_hide(mut s)
         }
-        .Filter(filter) => { s.threads.filter = filter; s.viewport = ThreadWindow {} }
-        .Follow => if s.threads.selected is .Some(i) { s.threads.items[i].following = !s.threads.items[i].following }
+        .Filter(filter) => { s.threads.filter = filter; s.viewport = ThreadWindow {}; s.storage.history.changed = true }
+        .Follow => if s.threads.selected is .Some(i) { s.threads.items[i].following = !s.threads.items[i].following; s.storage.history.changed = true }
         .Load => if s.live && s.pending.is_empty() {
             if s.threads.selected is .Some(i) {
                 s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), wait: true })
@@ -614,11 +679,17 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
             }
         }
         .Edit(text) => if s.threads.selected is .Some(i) {
+            s.storage.drafts.changed = true
             let key = thread_draft_key(s.threads.items[i])
             compose_forget(mut s, key)
             if text.is_empty() { let _ = s.threads.drafts.remove(key) } else { s.threads.drafts.insert(key, move text) }
         }
         .Send => thread_send(mut s)
+        .Upload => if s.live && s.pending.is_empty() && !waiting(s, "upload", "") {
+            if s.threads.selected is .Some(i) && !s.threads.items[i].id.is_empty() && s.threads.items[i].room == current(s) {
+                thread_request(mut s, i, "upload")
+            }
+        }
         .Picker(at) => thread_pick_emoji(mut s, at)
         .React { post, name } => thread_react(mut s, post, name)
     }
@@ -632,6 +703,11 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     let room = std.mem.take(mut s.threads.target_room)
     s.threads.submitted = ""
     let background = std.mem.replace(mut s.background_sync, false)
+    if verb == "replies" && reply.error.starts_with("rate limited") {
+        let delay = history_retry(reply.error, HistoryRetry {}).skip
+        s.threads.limited = std.num.max(s.threads.limited, delay + 1)
+        s.threads.recheck = 0
+    }
     let .Some(i) = thread_find(s, room, id) else { return }
     let selected = s.threads.selected == .Some(i) && current(s) == room
     if selected && (!background || s.error.is_empty()) { s.error = reply.error.clone() }
@@ -645,12 +721,19 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     if verb == "reply" {
         if s.threads.selected == .Some(i) { s.threads.reveal = .Some(ThreadReveal { key: key.clone(), wait: true }) }
         s.threads.items[i].following = true
+        s.storage.history.changed = true
         thread_request(mut s, i, "replies")
         s.background_sync = !selected
         return
     }
-    let parent = false
-    for post in reply.messages { if !post.ts.is_empty() && post.ts == s.threads.items[i].root.ts { parent = true } }
+    let parent = !reply.messages.is_empty() && !reply.messages[0].ts.is_empty() && reply.messages[0].ts == s.threads.items[i].root.ts
+    if background && !aimed && s.threads.items[i].loaded && parent && reply.messages[0] == s.threads.items[i].root &&
+       reply.messages.len() == s.threads.items[i].replies.len() + 1 {
+        let same = for j in 1..reply.messages.len() {
+            if reply.messages[j] != s.threads.items[i].replies[j - 1] { break false }
+        } else { true }
+        if same { return }
+    }
     let replies: Vec<Post> = []
     for j in 0..reply.messages.len() {
         // Both helpers return the parent first when they include it.
@@ -696,7 +779,7 @@ priv fn thread_rows(s: State) -> Vec<u64> {
     let rows: Vec<u64> = []
     for i in 0..s.threads.items.len() {
         let t = s.threads.items[i]
-        let shown = thread_involved(t) && match s.threads.filter {
+        let shown = thread_listed(s, t) && match s.threads.filter {
             .All => true
             .Mentions => t.named
             .Unread => t.ping || t.fresh
@@ -722,7 +805,7 @@ priv fn thread_nearby(s: State) -> (Vec<u64>, u64) {
     let others: Vec<u64> = []
     for i in 0..s.threads.items.len() {
         let t = s.threads.items[i]
-        if t.room == room && thread_involved(t) && !ranked.contains(i) { total += 1; thread_rank(s, mut others, i, most) }
+        if t.room == room && thread_listed(s, t) && !ranked.contains(i) { total += 1; thread_rank(s, mut others, i, most) }
     }
     for i in others { ranked.push(i) }
     let rows: Vec<u64> = []
@@ -782,20 +865,28 @@ priv fn thread_fit(mut v: ui.View<Msg>, text: str, size: f32, bold: bool, width:
     thread_cut(text, std.num.max(2u64, (n * (width - size) / w * 0.92).to_u64()))
 }
 
-/// Overlapping avatars of the people in a thread.
-priv fn thread_faces(s: State, mut v: ui.View<Msg>, t: Thread) {
+priv fn thread_people(t: Thread) -> (Vec<str>, Vec<str>) {
     let names: Vec<str> = [t.root.author.clone()]
     let ids: Vec<str> = [t.root.user.clone()]
     for r in t.replies {
         if names.len() == 4 { break }
-        if !names.contains(r.author) { names.push(r.author.clone()); ids.push(r.user.clone()) }
+        if !(if r.user.is_empty() { names.contains(r.author) } else { ids.contains(r.user) }) {
+            names.push(r.author.clone())
+            ids.push(r.user.clone())
+        }
     }
+    (move names, move ids)
+}
+
+/// Overlapping avatars of the people in a thread.
+priv fn thread_faces(s: State, mut v: ui.View<Msg>, t: Thread) {
+    let (names, ids) = thread_people(t)
     let width: f32 = 18.0
     for _ in 1..names.len() { width += 13.0 }
     v.stack("faces", ui.Box { w: .Fixed(width), h: .Fixed(18.0) }) { mut v =>
         let x: f32 = 0.0
         for i in 0..names.len() {
-            v.row_ix(i, ui.Box { pad: ui.Insets { left: x } }) { mut v => art_avatar(s.art, mut v, "face", ids[i], names[i], 18.0) }
+            v.row_ix(i, ui.Box { pad: ui.Insets { left: x } }) { mut v => art_avatar(s, mut v, "face", ids[i], names[i], 18.0, palette(s.theme).bg) }
             x += 13.0
         }
     }
@@ -838,6 +929,9 @@ priv fn thread_pick_emoji(mut s: State, at: ThreadPicker) {
     }
     emoji_show(mut s, target)
     s.picker.thread = thread_draft_key(s.threads.items[i])
+    if at == .Compose {
+        s.picker.button = draft_tools(s, true).child("emoji")
+    }
 }
 
 /// A background refresh may add or remove replies while the picker is open.
@@ -899,29 +993,23 @@ priv fn thread_post(s: State, mut v: ui.View<Msg>, mut names: RichNames, p: Pale
     let selected = !s.vim.key.is_empty() && s.vim.pane == .Replies && vim_post_key(post) == s.vim.key
     v.row_ix(at, ui.Box { gap: 10.0, style: vim_highlight(mut v, p, selected) }) { mut v =>
         v.on_right_click(.ThreadMore(at))
-        art_avatar(s.art, mut v, "avatar", post.user, post.author, 30.0)
+        art_avatar(s, mut v, "avatar", post.user, post.author, 30.0, p.bg)
+        if s.host == "slack" && !post.user.is_empty() { v.on_click(.Profile(post.user.clone(), v.scope_id().child("avatar"))); v.describe_label("Profile of ${post.author}") }
         v.col("content", ui.Box { gap: 5.0 }) { mut v =>
-            v.row("meta", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-                v.text("name", thread_fit(mut v, post.author, 13.0, true, width - 223.0), type_style(mut v, 13.0, author_color(p, post.user, post.author), true))
-                if s.host == "slack" && !post.user.is_empty() { v.on_click(.Profile(post.user.clone())) }
-                v.text("time", post.time, type_style(mut v, 12.0, p.muted, false))
+            v.row("meta", ui.Box { h: .Fixed(24.0), gap: 9.0, align: .Center }) { mut v =>
+                let room = width - (if post.edited { 267.0 } else { 223.0 })
+                v.text("name", thread_fit(mut v, post.author, 13.0, true, room), type_style(mut v, 13.0, author_color(p, post.user, post.author), true))
+                if s.host == "slack" && !post.user.is_empty() { v.on_click(.Profile(post.user.clone(), v.scope_id().child("name"))) }
+                v.text("time", if post.edited { "${post.time} · edited" } else { post.time.clone() }, type_style(mut v, 12.0, p.muted, false))
                 if post.mentioned && !post.mine && !post.text.contains("@You") { v.text("ping", "@", type_style(mut v, 12.0, p.emphasis ?? p.accent, true)) }
                 v.space()
-                let add = v.style(ui.Style { radius: 8.0, opacity: 0.5, hover_opacity: .Some(1.0), pressed_opacity: .Some(1.0), hover_bg: .Some(ink(p.selected)) })
-                v.col("react", ui.Box { w: .Fixed(24.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: add }) { mut v =>
-                    v.on_click(.Thread(.Picker(.Post(at))))
-                    v.describe_label("Add reaction")
-                    v.icon("icon", "face.smiling", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
-                }
-                v.col("more", ui.Box { w: .Fixed(24.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: add }) { mut v =>
-                    v.on_click(.ThreadMore(at))
-                    v.describe_label("More actions")
-                    v.icon("icon", "ellipsis", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
-                }
+                icon_action(mut v, p, IconAction { key: "react", label: "Add reaction", symbol: "face.smiling", size: 24.0, tint: p.muted, pressed: p.border, opacity: 0.5 }, .Thread(.Picker(.Post(at))))
+                icon_action(mut v, p, IconAction { key: "more", label: "More actions", symbol: "ellipsis", size: 24.0, tint: p.muted, pressed: p.border, opacity: 0.5 }, .ThreadMore(at))
             }
-            rich_text(s, mut v, mut names, "body", post.text, message_size(s), p.text, p, width - 76.0, std.u64.MAX)
+            let display = if post.formatted.is_empty() { post.text } else { post.formatted }
+            rich_text(s, mut v, mut names, "body", display, message_size(s), p.text, p, width - 76.0, std.u64.MAX)
             if s.live {
-                for file in post.files { control(mut v, p, "↓  ${thread_fit(mut v, file.name, 13.0, true, width - 131.0)}", false, .Download(file.id.clone())) }
+                for j in 0..post.files.len() { attachment(s, mut v, p, post.files[j], j, width - 76.0, 0.0) }
             }
             if !post.reactions.is_empty() { thread_reactions(s, mut v, p, post, at, width - 76.0) }
         }
@@ -936,7 +1024,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
         for filter in [ThreadFilter.All, ThreadFilter.Mentions, ThreadFilter.Unread, ThreadFilter.Following] {
             let on = s.threads.filter == filter
             let name = match filter { .All => "All", .Mentions => "Mentions", .Unread => "Unread", .Following => "Following" }
-            let tab = v.style(ui.Style { bg: .Some(if on { ink(p.selected) } else { ui.Color.clear() }), hover_bg: .Some(ink(p.selected)), radius: 7.0, pad: ui.Insets.xy(9.0, 5.0) })
+            let tab = v.style(ui.Style { bg: .Some(if on { ink(p.selected) } else { ui.Color.clear() }), hover_bg: .Some(ink(p.selected)), radius: 7.0, pad: ui.Insets.xy(if width < 322.0 { 6.0 } else { 9.0 }, 5.0) })
             v.row(name, ui.Box { w: .Hug, style: tab }) { mut v =>
                 v.on_click(.Thread(.Filter(filter)))
                 v.describe_radio(on)
@@ -953,7 +1041,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
         let cache = RichNames {}
         for i in rows {
             let t = s.threads.items[i]
-            let gap = thread_gap(s.viewport, list, width, i)
+            let gap = thread_gap(s, list, width, i)
             if gap > 0.0 {
                 v.col_ix(i, ui.Box { h: .Fixed(gap) }) { mut v =>
                     v.on_click(.Thread(.Jump(i)))
@@ -983,7 +1071,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
                     thread_faces(s, mut v, t)
                     v.text("count", thread_replies(t.count), small)
                     v.space()
-                    v.text("why", if t.following { "Following" } else if t.named { "Mentioned you" } else { "Participating" }, small)
+                    v.text("why", if thread_has_draft(s, t) { "Draft" } else if t.following { "Following" } else if t.named { "Mentioned you" } else { "Participating" }, small)
                 }
             }
             v.row("line$i", ui.Box { pad: ui.Insets.xy(10.0, 0.0) }) { mut v => thread_rule(mut v, "rule", p) }
@@ -995,7 +1083,7 @@ priv fn thread_header(s: State, mut v: ui.View<Msg>, p: Palette) {
     let title = type_style(mut v, 13.0, p.text, true)
     let open = s.threads.selected is .Some(_)
     // The back button's hover area starts 6 points early so that its arrow sits at 16.
-    v.row("header", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 10.0, pad: ui.Insets { left: if open { 10.0 } else { 16.0 }, right: 12.0 } }) { mut v =>
+    v.row("header", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0, pad: ui.Insets { left: if open { 10.0 } else { 16.0 }, right: 10.0 } }) { mut v =>
         if s.threads.selected is .Some(i) {
             let back = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)), pad: ui.Insets.xy(6.0, 5.0) })
             v.row("back", ui.Box { w: .Hug, style: back, gap: 7.0, align: .Center }) { mut v =>
@@ -1005,32 +1093,19 @@ priv fn thread_header(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.text_box("label", "My threads", .Hug, .Hug, title)
             }
             v.space()
-            thread_follow(mut v, p, s.threads.items[i].following)
+            let following = s.threads.items[i].following
+            icon_action(mut v, p, IconAction {
+                key: "follow", label: if following { "Unfollow thread" } else { "Follow thread" }, size: TOOLBAR_BUTTON
+                symbol: if following { "bookmark.fill" } else { "bookmark" }, checked: .Some(following)
+                tint: if following { p.accent } else { p.muted }, pressed: p.border
+            }, .Thread(.Follow))
         } else {
             v.text_box("title", "My threads", .Hug, .Hug, title)
             v.space()
         }
-        let close = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)) })
-        v.col("close", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: close }) { mut v =>
-            v.on_click(.Thread(.Close))
-            v.describe_label("Close threads")
-            v.icon("icon", "xmark", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { weight: 2, tint: .Color(ink(p.muted)) })
-        }
+        icon_action(mut v, p, IconAction { key: "close", label: "Close threads", symbol: "xmark", size: TOOLBAR_BUTTON, icon: 10.0, weight: 2, tint: p.muted, pressed: p.border }, .Thread(.Close))
     }
     v.spacer("under", .Fill, .Fixed(10.0))
-    v.row("lineInset", ui.Box { pad: ui.Insets.xy(16.0, 0.0) }) { mut v => thread_rule(mut v, "line", p) }
-}
-
-priv fn thread_follow(mut v: ui.View<Msg>, p: Palette, on: bool) {
-    let pill = v.style(ui.Style {
-        bg: .Some(if on { ink(p.green).with_alpha(0.1) } else { ink(p.panel) }), hover_bg: .Some(ink(p.selected))
-        radius: 12.0, pad: ui.Insets.xy(10.0, 4.0)
-    })
-    v.row("follow", ui.Box { w: .Hug, style: pill }) { mut v =>
-        v.on_click(.Thread(.Follow))
-        v.describe_switch(on)
-        v.text_box("label", if on { "✓ Following" } else { "Follow" }, .Hug, .Hug, type_style(mut v, 12.0, if on { p.green } else { p.accent }, false))
-    }
 }
 
 priv fn thread_detail(s: State, mut v: ui.View<Msg>, p: Palette, i: u64, width: f32) {
@@ -1057,7 +1132,7 @@ priv fn thread_detail(s: State, mut v: ui.View<Msg>, p: Palette, i: u64, width: 
         }
         let list = v.scope_id()
         for at in 1..t.replies.len() + 1 {
-            let gap = thread_gap(s.viewport, list, width, at)
+            let gap = thread_gap(s, list, width, at)
             if gap > 0.0 { v.row_ix(at, ui.Box { h: .Fixed(gap) }) { mut _v => } }
             else { thread_post(s, mut v, mut names, p, t, at, width) }
         }
@@ -1065,39 +1140,19 @@ priv fn thread_detail(s: State, mut v: ui.View<Msg>, p: Palette, i: u64, width: 
     if thread_waiting(s, t, "reply") {
         v.row("sending", ui.Box { pad: ui.Insets.xy(16.0, 4.0) }) { mut v => v.text("text", "Sending…", small) }
     }
-    let box = v.style(ui.Style { bg: .Some(ink(p.panel)), border_w: 1.0, border: .Some(ink(p.border)), radius: 14.0, pad: ui.Insets.all(7.0) })
-    let field = v.style(ui.Style { bg: .Some(ink(p.panel)), color: .Some(ink(if s.threads.drafts.contains(key) { p.text } else { p.soft })), caret_ink: .Some(ink(p.accent)), pad: ui.Insets.xy(4.0, 4.0), font: message_font(s, message_size(s), false) })
     v.spacer("above", .Fill, .Fixed(8.0))
     v.row("composeInset", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
-        v.row("compose", ui.Box { style: box, h: .Fixed(50.0), gap: 6.0, align: .Center }) { mut v =>
-            let smile = v.style(ui.Style { radius: 8.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)) })
-            v.col("emoji", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: smile }) { mut v =>
-                v.on_click(.Thread(.Picker(.Compose)))
-                v.describe_label("Insert emoji")
-                v.icon("icon", "face.smiling", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
-            }
-            compose_field(s, mut v, field, key, "Reply in thread", true)
-            let send = v.style(ui.Style { bg: .Some(ink(p.accent)), radius: 10.0 })
-            v.col("send", ui.Box { style: send, w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
-                v.on_click(.Thread(.Send))
-                v.describe_label("Send reply")
-                v.icon("icon", "paperplane", ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { tint: .Color(ink(p.on_accent)) })
-            }
-        }
+        compose_field(s, mut v, p, key, "Reply in thread", true)
     }
-}
-
-priv fn thread_width(window: f32) -> f32 {
-    if window < 1040.0 { 322.0 } else { std.num.clamp(window * 0.31, 335.0, 480.0) }
 }
 
 /// The right-hand pane. Draws nothing while closed; call it in the root row after the chat.
 priv fn thread_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     if !thread_open(s) { return }
     let window = v.width()
-    let width = thread_width(window)
+    let width = panel_sizes(s, window).thread
     // Narrow windows give the chat and the pane the whole width, like focus mode.
-    let focus = s.layout.focus || window < 1040.0
+    let focus = s.layout.focus || panel_narrow(s, window)
     v.spacer("threadGap", .Fixed(if focus { 0.0 } else { FRAME }), .Fixed(1.0))
     if focus { v.rect("threadEdge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.border)) }) }) }
     let surface = v.style(ui.Style {
@@ -1117,8 +1172,7 @@ priv fn thread_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
 priv fn thread_nested(s: State, mut v: ui.View<Msg>, p: Palette) {
     let (rows, hidden) = thread_nearby(s)
     if rows.is_empty() { return }
-    // The narrowest list, in the expanded layout, is 200 points wide.
-    let room: f32 = (if s.layout.expanded { 200.0 } else { 236.0 }) - 74.0
+    let room = panel_sizes(s, v.width()).rooms - 24.0 - 78.0
     let lines = rows.len() + (if hidden > 0 { 1u64 } else { 0u64 })
     let height: f32 = 0.0
     for _ in 0..lines { height += 30.0 }
@@ -1136,7 +1190,7 @@ priv fn thread_nested(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.row_ix(i, ui.Box { style: row, h: .Fixed(28.0), gap: 7.0, align: .Center }) { mut v =>
                     v.on_click(.Thread(.Jump(i)))
                     v.describe_label(thread_title(t))
-                    v.icon("icon", "text.bubble", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                    v.icon("icon", if thread_has_draft(s, t) { "pencil" } else { "text.bubble" }, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
                     let title = thread_fit(mut v, thread_title(t), 12.0, unread, room - (if t.ping { 33.0 } else if t.fresh { 14.0 } else { 0.0 }))
                     v.text_box("title", title, .Hug, .Hug, type_style(mut v, 12.0, if on || unread { p.text } else { p.muted }, unread))
                     v.space()

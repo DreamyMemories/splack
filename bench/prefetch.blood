@@ -1,0 +1,333 @@
+/// How long a click takes to show the right messages, with and without prefetching.
+/// Offline: it uses made-up rooms, starts no helper and draws to an offscreen Metal surface.
+///
+///   blood build splack.bench.prefetch.main -o "$TMPDIR/splack-prefetch" && "$TMPDIR/splack-prefetch" [--iters N]
+///
+/// Waiting is modeled and work is measured, and the two are reported apart. The clock is a
+/// number: every helper call answers exactly 400 ms after it starts and nothing sleeps. Work is
+/// real elapsed time from the input, or the reply, until the GPU has finished the frame.
+/// It includes layout, Core Text and Metal, but not the display's refresh, the helper process or
+/// JSON decoding. `instant_turn` follows `run_window`; keep the two in step.
+///
+/// Every presented frame is checked outside the timed region. A wrong room, an empty
+/// conversation, a late post or an extra helper call prints no timings and exits 1. Tooltips,
+/// pictures and saving are left out. "idle" counts reads of other rooms, made while the pointer rests.
+namespace splack
+
+priv const INSTANT_MS: u64 = 1_000_000
+priv const INSTANT_LATENCY: u64 = 400 * INSTANT_MS
+priv const INSTANT_ROOMS: u64 = 300
+/// Rooms to open, all on screen. Room 0 is where each sample starts.
+priv const INSTANT_TARGETS: u64 = 10
+priv const INSTANT_WARMUP: u64 = 20
+
+priv struct InstantCase {
+    name: str
+    /// Time between pointing at the room and pressing the button, and until it is released.
+    lead: u64
+    hold: u64 = 0
+    /// Expected wait from the release to the first correct frame, and helper calls for the room.
+    wait: u64
+    calls: u64 = 1
+    visited: bool = false
+}
+
+priv struct InstantJob { serial: u64, id: str, version: u64, due: u64 }
+
+priv struct InstantRig {
+    s: State
+    scene: ui.Scene<Msg>
+    caret: Caret = Caret { window: .Active }
+    now: u64 = 1_000_000_000
+    /// The next deadline of `prefetch_scan`, or 0.
+    wake: u64 = 0
+    jobs: Vec<InstantJob> = []
+    /// The room of every helper call so far, or the verb of a call that isn't a room read.
+    /// Each reply carries its own number, so old and new pages differ.
+    calls: Vec<str> = []
+    frames: u64 = 0
+}
+
+/// Real time spent on one frame, up to its submission and up to its completion.
+@derive(Copy)
+priv struct InstantCost { cpu: u64 = 0, done: u64 = 0 }
+
+@derive(Copy)
+priv struct InstantLook { right: bool = false, wrong: bool = false, empty: bool = false, loading: bool = false }
+
+priv struct InstantRow { cpu: Vec<u64> = [], click: Vec<u64> = [], reply: Vec<u64> = [], before: u64 = 0, after: u64 = 0, idle: u64 = 0 }
+
+priv fn instant_tag(room: u64, version: u64) -> str { "r$room.v$version." }
+
+priv fn instant_page(room: u64, version: u64) -> Vec<Post> {
+    let posts: Vec<Post> = []
+    for i in 0..BENCH_POSTS { posts.push(bench_post("${instant_tag(room, version)}$i", i, "${1000 + room}.${100 + i}")) }
+    move posts
+}
+
+/// What the conversation on screen says, read from the visible text and never from `State`.
+priv fn instant_look(scene: ui.Scene<Msg>, room: u64, version: u64) -> InstantLook {
+    let look = InstantLook {}
+    let decl = scene.slab.v.decl
+    let .Some(top) = decl.find(bench_pane("main")) else { return look }
+    let newest = "${instant_tag(room, version)}${BENCH_POSTS - 1}"
+    for i in top.to_u64()..decl.end[top.to_u64()].to_u64() {
+        let len = decl.text_len[i].to_u64()
+        if len == 0 { continue }
+        let at = decl.text_at[i].to_u64()
+        let text = std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
+        let post = text.starts_with("r") && text.contains(".v")
+        if !post && !text.starts_with("No messages") && !text.starts_with("Loading messages") { continue }
+        if !bench_visible(scene, i) { continue }
+        if !post { if text.starts_with("No") { look.empty = true } else { look.loading = true } }
+        else if !text.starts_with(instant_tag(room, version)) { look.wrong = true }
+        else if text.starts_with(newest) { look.right = true }
+    }
+    look
+}
+
+/// One pass of `run_window`: deliver and start work, build and present a frame, then scan.
+priv fn instant_turn(mut rig: InstantRig, mut window: ui.Window, input: Option<ui.Input> = .None) -> InstantCost needs { ui.WindowHost, std.sys.Clock } {
+    let ready: Vec<(u64, Reply)> = []
+    for job in rig.jobs {
+        if job.due > rig.now { continue }
+        let room: Option<u64> = try std.num.parse_u64(job.id[1..job.id.len()])
+        ready.push((job.serial, Reply { messages: instant_page(room ?? 0, job.version) }))
+    }
+    let now = rig.now
+    rig.jobs.retain { job => job.due > now }
+    let start = std.perf.now_ns()
+    if input is .Some(event) { rig.scene.input_with(mut rig.s, event, draw, on) }
+    for (serial, reply) in move ready {
+        receive(mut rig.s, serial, move reply, now)
+        rig.scene.invalidate()
+    }
+    while next_work(rig.s, rig.jobs.len()) is .Some(i) {
+        rig.s.work[i].started = true
+        let r = rig.s.work[i]
+        rig.calls.push(if r.verb == "history" { r.id.clone() } else { r.verb.clone() })
+        rig.jobs.push(InstantJob { serial: r.serial, id: r.id.clone(), version: rig.calls.len(), due: now + INSTANT_LATENCY })
+    }
+    nav_reveal(mut rig.s)
+    let kind = caret_step(mut rig.caret, rig.s, mut rig.scene, mut window)
+    for _ in 0..3u64 {
+        if kind is ui.engine.FrameKind.Idle || !view_settle(mut rig.s, mut rig.scene) { break }
+        kind = caret_step(mut rig.caret, rig.s, mut rig.scene, mut window)
+    }
+    let cost = InstantCost {}
+    if !(kind is ui.engine.FrameKind.Idle) {
+        cost.cpu = std.perf.now_ns() - start
+        let active = rig.scene.wants_frame()
+        let _ = window.present_offscreen(mut rig.scene, kind, active)
+        while ui.WindowHost.gpu_fence(window.host_handle(), 0) != 0 {}
+        cost.done = std.perf.now_ns() - start
+        rig.frames += 1
+    }
+    rig.wake = prefetch_scan(mut rig.s, rig.scene, now, .Active)
+    cost
+}
+
+/// The time of the next thing the window would wake for.
+priv fn instant_next(rig: InstantRig) -> u64 {
+    if next_work(rig.s, rig.jobs.len()).is_some() { return rig.now }
+    let at = std.u64.MAX
+    for job in rig.jobs { at = std.num.min(at, job.due) }
+    if rig.wake > 0 { at = std.num.min(at, rig.wake) }
+    at
+}
+
+/// Helper calls for a room since call `from`, and the number of the last one.
+priv fn instant_calls(rig: InstantRig, from: u64, id: str) -> (u64, u64) {
+    let n: u64 = 0
+    let last: u64 = 0
+    for i in from..rig.calls.len() { if rig.calls[i] == id { n += 1; last = i + 1 } }
+    (n, last)
+}
+
+/// Let modeled time pass, checking that the room and version on screen stay as they are.
+priv fn instant_idle(mut rig: InstantRig, mut window: ui.Window, until: u64, room: u64, version: u64, why: str) needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
+    loop {
+        let next = instant_next(rig)
+        if next > until { break }
+        rig.now = next
+        let _ = instant_turn(mut rig, mut window)
+        let look = instant_look(rig.scene, room, version)
+        bench_check(look.right && !look.wrong && !look.empty, "$why: the open room changed before the click")?
+    }
+    rig.now = until
+}
+
+priv fn instant_open_rig(mut window: ui.Window) -> InstantRig needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
+    let s = State { host: "slack", pending: "list" }
+    apply_reply(mut s, Reply { account: "11112222333344445555666677778888", rooms: bench_rooms(INSTANT_ROOMS) })
+    s.pending = ""
+    s.work = []
+    history_page(mut s, "C0", instant_page(0, 0), false)
+    let rig = InstantRig { s: move s, scene: ui.Scene.open<Msg>(256, BENCH_WIDTH, BENCH_HEIGHT) }
+    let _ = instant_turn(mut rig, mut window)
+    bench_check(rig.s.live && local_account(rig.s.account) && instant_look(rig.scene, 0, 0).right, "the first frame shows no messages")?
+    move rig
+}
+
+priv fn instant_row_at(rig: InstantRig, room: u64) -> (f32, f32) fails { BenchFault } {
+    let id = nav_row_id("C$room")
+    bench_check(bench_seen(rig.scene, id), "room $room is not in the sidebar")?
+    let box = rig.scene.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    (box.x + 60.0, box.y + box.h / 2.0)
+}
+
+/// Point at a room, wait, open it, and follow every frame until its messages have settled.
+priv fn instant_sample(mut rig: InstantRig, mut window: ui.Window, c: InstantCase, switcher: bool, to: u64, mut row: InstantRow) needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
+    let why = "${if switcher { "switcher" } else { "sidebar" }}, ${c.name}"
+    let id = "C$to"
+    // Three minutes later, back in room 0, with quotas and old pages expired.
+    let rested = rig.now + 3 * PREFETCH_MINUTE
+    while instant_next(rig) < rested {
+        rig.now = instant_next(rig)
+        let _ = instant_turn(mut rig, mut window)
+    }
+    rig.now = rested
+    let (hx, hy) = instant_row_at(rig, 0)?
+    let _ = instant_turn(mut rig, mut window, .Some(.Move { x: hx, y: hy }))
+    let _ = instant_turn(mut rig, mut window, .Some(.Down { x: hx, y: hy }))
+    let _ = instant_turn(mut rig, mut window, .Some(.Up { x: hx, y: hy }))
+    let home = rig.calls.len()
+    rig.now += INSTANT_LATENCY
+    let _ = instant_turn(mut rig, mut window)
+    let _ = rig.s.history.shift_remove(id)
+    let known = 1_000_000_000 + rig.calls.len()
+    if c.visited { history_page(mut rig.s, id, instant_page(to, known), false) }
+    rig.s.rooms[to].unread = true
+    bench_check(current(rig.s) == "C0" && rig.s.work.is_empty() && rig.jobs.is_empty() && rig.s.prefetch.pages.is_empty(), "$why: the sample did not start clean")?
+    let calls = rig.calls.len()
+
+    let (x, y) = instant_row_at(rig, to)?
+    if switcher {
+        let _ = instant_turn(mut rig, mut window, .Some(.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }))
+        let _ = instant_turn(mut rig, mut window, .Some(.Commit { text: bench_name(to) }))
+        bench_check(rig.s.switching && !rig.s.quick.rows.is_empty() && rig.s.quick.rows[rig.s.cursor].item == .Room(to), "$why: the search chose another room")?
+    } else { let _ = instant_turn(mut rig, mut window, .Some(.Move { x, y })) }
+    bench_check(c.visited || rig.wake == rig.now + PREFETCH_DWELL, "$why: pointing at the room did not plan a read")?
+    let from = rig.now
+    instant_idle(mut rig, mut window, from + c.lead, 0, home, why)?
+    if !switcher {
+        let _ = instant_turn(mut rig, mut window, .Some(.Down { x, y }))
+        instant_idle(mut rig, mut window, rig.now + c.hold, 0, home, why)?
+    }
+    let (before, first) = instant_calls(rig, calls, id)
+    // The page to expect: the one already here, or else the first answer.
+    let version = if c.visited { known } else if before > 0 { first } else { rig.calls.len() + 1 }
+    let old = instant_look(rig.scene, to, version)
+    bench_check(current(rig.s) == "C0" && !old.right && old.wrong && rig.s.rooms[to].unread, "$why: the check cannot tell the rooms apart")?
+
+    let opened = rig.now
+    let frames = rig.frames
+    let cost = instant_turn(mut rig, mut window, .Some(if switcher { .Key { key: .Enter } } else { .Up { x, y } }))
+    bench_check(rig.frames == frames + 1 && current(rig.s) == id && !rig.s.switching && !rig.s.rooms[to].unread, "$why: the click did not open the room")?
+    bench_check(bench_shows(rig.scene, bench_pane("main").child("top"), "# ${bench_name(to)}"), "$why: the title is not the new room’s")?
+    row.cpu.push(cost.cpu)
+    row.click.push(cost.done)
+    let look = instant_look(rig.scene, to, version)
+    bench_check(!look.wrong && !look.empty && look.right != look.loading, "$why: the first frame shows the wrong room, nothing, or both")?
+    while !look.right {
+        rig.now = instant_next(rig)
+        bench_check(rig.now <= opened + INSTANT_LATENCY, "$why: the messages never came")?
+        let before = rig.frames
+        cost = instant_turn(mut rig, mut window)
+        look = instant_look(rig.scene, to, version)
+        bench_check(!look.wrong && !look.empty && look.right != look.loading, "$why: a later frame shows the wrong room, nothing, or both")?
+        bench_check(!look.right || rig.frames > before, "$why: the messages were never presented")?
+    }
+    if rig.now > opened { row.reply.push(cost.done) }
+    bench_check(rig.now - opened == c.wait, "$why: waited ${(rig.now - opened) / INSTANT_MS} ms, expected ${c.wait / INSTANT_MS} ms")?
+
+    // A refresh may still replace the page, but only with this room's newest one.
+    let (total, newest) = instant_calls(rig, calls, id)
+    while instant_next(rig) <= opened + INSTANT_LATENCY {
+        rig.now = instant_next(rig)
+        let _ = instant_turn(mut rig, mut window)
+        let same = instant_look(rig.scene, to, version)
+        let new = instant_look(rig.scene, to, newest)
+        bench_check((same.right && !same.wrong) || (new.right && !new.wrong), "$why: a refresh broke the conversation")?
+    }
+    let (settled, _) = instant_calls(rig, calls, id)
+    bench_check(total == c.calls && settled == total, "$why: $settled helper calls for the room, expected ${c.calls}")?
+    let idle = rig.calls.len() - calls - total
+    for i in calls..rig.calls.len() { bench_check(rig.calls[i].starts_with("C"), "$why: an unexpected ${rig.calls[i]} call")? }
+    bench_check(idle <= 2, "$why: $idle idle reads")?
+    row.before += before
+    row.after += total - before
+    row.idle += idle
+    let last = if total > 0 { newest } else { version }
+    bench_check(instant_look(rig.scene, to, last).right && rig.s.work.is_empty() && rig.s.error.is_empty(), "$why: the newest page is not on screen")?
+}
+
+priv fn instant_time(mut line: str, mut samples: Vec<u64>, width: u64) {
+    samples.sort()
+    bench_cell(mut line, if samples.is_empty() { "-" } else { "${bench_rank(samples, 50) / 1000} / ${bench_rank(samples, 95) / 1000}" }, width)
+}
+
+priv fn instant_report(mut window: ui.Window, iters: u64) -> str needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
+    let dwell = PREFETCH_DWELL
+    let landed = dwell + INSTANT_LATENCY
+    let half = INSTANT_LATENCY / 2
+    let cases = [
+        InstantCase { name: "at once", lead: 0, wait: INSTANT_LATENCY }
+        InstantCase { name: "80 ms press", lead: 0, hold: 80 * INSTANT_MS, wait: INSTANT_LATENCY - 80 * INSTANT_MS }
+        InstantCase { name: "in flight", lead: dwell + half, wait: INSTANT_LATENCY - half }
+        InstantCase { name: "prefetched", lead: landed, wait: 0 }
+        InstantCase { name: "prefetched 15 s ago", lead: landed + 15_000 * INSTANT_MS, wait: 0, calls: 2 }
+        InstantCase { name: "opened before", lead: landed, wait: 0, visited: true }
+    ]
+    let out = "modeled: ${INSTANT_LATENCY / INSTANT_MS} ms per helper call, ${dwell / INSTANT_MS} ms dwell; measured: median / p95 µs until the GPU is done\n"
+    out.push_pad_end("route and case", 30, std.text.Char(32u32))
+    for title in ["samples", "lead ms", "calls", "idle", "wait ms"] { bench_cell(mut out, title, 9) }
+    for title in ["click CPU", "click frame", "reply frame"] { bench_cell(mut out, title, 15) }
+    out.push("\n")
+    let rig = instant_open_rig(mut window)?
+    for switcher in [false, true] {
+        for c in cases {
+            if switcher && c.hold > 0 { continue }
+            let row = InstantRow {}
+            for k in 0..INSTANT_WARMUP + iters {
+                if k == INSTANT_WARMUP { row = InstantRow {} }
+                instant_sample(mut rig, mut window, c, switcher, 1 + k % INSTANT_TARGETS, mut row)?
+            }
+            out.push_pad_end("${if switcher { "switcher" } else { "sidebar" }}, ${c.name}", 30, std.text.Char(32u32))
+            for value in ["$iters", "${c.lead / INSTANT_MS}", "${row.before / iters}+${row.after / iters}", "${(row.idle + iters / 2) / iters}", "${c.wait / INSTANT_MS}"] { bench_cell(mut out, value, 9) }
+            instant_time(mut out, mut row.cpu, 15)
+            instant_time(mut out, mut row.click, 15)
+            instant_time(mut out, mut row.reply, 15)
+            out.push("\n")
+        }
+    }
+    move out
+}
+
+/// The report, or why there is none.
+priv fn instant_run(mut window: ui.Window, iters: u64) -> (bool, str) needs { ui.WindowHost, std.sys.Clock } {
+    let report = instant_report(mut window, iters) catch { BenchFault { why } => return (false, why) }
+    (true, report)
+}
+
+namespace splack.bench.prefetch
+
+/// Exits 1 when a check fails and 2 for bad arguments or without a GPU.
+pub fn main() -> u8 {
+    let iters: u64 = 100
+    let args = provide { std.sys.Host } { std.os.args() }
+    if !args.is_empty() {
+        let given: Option<u64> = if args.len() == 2 && args[0] == "--iters" { try std.num.parse_u64(args[1]) } else { .None }
+        if given is .Some(n) && n >= 20 && n <= 100_000 { iters = n }
+        else { provide { std.sys.Host } { std.sys.Stdio.eprintln("usage: splack-prefetch [--iters 20..100000]") }; return 2 }
+    }
+    provide { std.sys.Host, ui.WindowHost } {
+        let window = ui.Window.open(1100.0, 760.0, "Splack benchmark", .Dark, .Headless {})
+        if !window.is_open() { std.sys.Stdio.eprintln("no offscreen Metal surface"); return 2 }
+        defer window.close()
+        let (ok, text) = splack.instant_run(mut window, iters)
+        if !ok { std.sys.Stdio.eprintln("benchmark invalid: $text"); return 1 }
+        std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

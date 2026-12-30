@@ -23,7 +23,7 @@ enum Limit {
     static let directoryPages = 5
     static let userLookups = 60
     static let refreshLookups = 10  // `list --refresh` runs often, so it only names a few new people
-    static let concurrentLookups = 10
+    static let concurrentLookups = 16  // users.info is limited per minute, so this changes the wait, not the cost
     static let editCharacters = 4_000
     static let mentions = 50
     static let people = 1_000
@@ -63,6 +63,17 @@ struct Message: Encodable, Sendable {
     var files: [FileInfo] = []
     var participating = false
     var date = ""
+    var links: [Link]?  // only for your own messages: what an edit can keep
+    var editing: String?  // "flattens" or "blocked", when an edit would lose something else
+    var edited: Bool? = nil  // true when Slack says so, and otherwise left out
+    var formatted: String?
+}
+
+/// A link or channel as it appears in `text`, with the Slack markup behind it.
+struct Link: Encodable, Equatable, Sendable {
+    var at: Int  // UTF-8 bytes from the start of `text`
+    var text: String
+    var raw: String
 }
 
 struct Emoji: Codable, Sendable {
@@ -81,14 +92,22 @@ struct Output: Encodable, Sendable {
     var error = ""
     var rooms: [Room] = []
     var messages: [Message] = []
+    var sent: Receipt?
     var emoji: [Emoji]?  // omitted except by `emoji`
     var people: [Person]?  // only from `list`, and only when there are any
     var account: String?  // only from `list`: a key for preferences that belong to one account
     var needsApproval: Bool?
     var accountChanged: Bool?
     var profile: Profile?
+    var presence: [Presence]?
     var art: [Art]?
+    var thumbnail: String?  // only from `thumbnail`: one PNG in base64
     var hasMore: Bool?  // only from `history`: whether there are older messages, when known
+    var savedDrafts: String?  // from `state-load` or a conflicting draft save
+    var savedHistory: String?
+    var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
+    var historyRevision: String?
+    var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
 }
 
 // MARK: - Errors
@@ -144,7 +163,7 @@ enum SlackError: Error {
 }
 
 func describe(_ error: any Error) -> String {
-    (error as? SlackError)?.text ?? "internal error"
+    (error as? SlackError)?.text ?? (error as? SavedState.Failure)?.text ?? "internal error"
 }
 
 // MARK: - Slack payloads
@@ -174,8 +193,96 @@ struct ConversationPage: Decodable {
 
 struct RawMessage: Decodable {
     struct Bot: Decodable { var name: String? }
-    struct Attachment: Decodable { var text: String?; var fallback: String? }
+    /// A message someone forwarded, a card from an app, or the preview of a link.
+    struct Attachment: Decodable {
+        private struct Quoted: Decodable {
+            struct Message: Decodable { var blocks: [Block]? }
+            var message: Message?
+        }
+
+        var text: String?
+        var fallback: String?
+        var author: String?
+        var blocks: [Block]
+        var isShare: Bool  // forwarded; a link pasted into the text never has this
+        var isPreview: Bool
+
+        private enum Key: CodingKey {
+            case text, fallback, author_name, blocks, message_blocks, is_share, is_msg_unfurl, from_url, original_url
+        }
+        init(from decoder: any Decoder) {
+            let values = try? decoder.container(keyedBy: Key.self)
+            func string(_ key: Key) -> String? { try? values?.decode(String.self, forKey: key) }
+            text = string(.text)
+            fallback = string(.fallback)
+            author = string(.author_name)
+            let quoted = (try? values?.decode([Quoted].self, forKey: .message_blocks)) ?? []
+            blocks = quoted.flatMap { $0.message?.blocks ?? [] }
+            if blocks.isEmpty { blocks = (try? values?.decode([Block].self, forKey: .blocks)) ?? [] }
+            isShare = (try? values?.decode(Bool.self, forKey: .is_share)) ?? false
+            let isMessagePreview = (try? values?.decode(Bool.self, forKey: .is_msg_unfurl)) ?? false
+            isPreview = !isShare && (isMessagePreview || string(.from_url) != nil || string(.original_url) != nil)
+        }
+    }
+    struct Edited: Decodable {
+        var ts: String?
+
+        private enum Key: CodingKey { case ts }
+        init(from decoder: any Decoder) { ts = try? decoder.container(keyedBy: Key.self).decode(String.self, forKey: .ts) }
+    }
     struct Reaction: Decodable { var name: String?; var count: Int?; var users: [String]? }
+    /// A block, or anything inside one. An unfamiliar shape must not cost the whole page.
+    struct Block: Decodable {
+        struct Style: Decodable {
+            var code: Bool?
+            var bold: Bool?
+            var italic: Bool?
+            var strike: Bool?
+        }
+
+        var type: String
+        var elements: [Block]
+        var fields: [Block]
+        var text: String?
+        var label: [Block]  // `text` or `title`, when it is an object: at most one
+        var alt: String?
+        var url: String?
+        var target: String?  // the ID of a person, group or channel, or the range of a broadcast
+        var name: String?
+        var fallback: String?
+        var style: Style?
+        var isCode: Bool { style?.code == true }
+        var isOrdered: Bool
+        var indent: Int
+        var offset: Int
+
+        private enum Key: CodingKey {
+            case type, elements, fields, text, title, alt_text, url, user_id, usergroup_id, channel_id, range, name
+            case fallback, style, indent, offset
+        }
+        init(from decoder: any Decoder) {
+            let values = try? decoder.container(keyedBy: Key.self)
+            func string(_ key: Key) -> String? { try? values?.decode(String.self, forKey: key) }
+            func blocks(_ key: Key) -> [Block] { (try? values?.decode([Block].self, forKey: key)) ?? [] }
+            func object(_ key: Key) -> Block? {
+                (try? values?.decode(Block.self, forKey: key)).flatMap { $0.type.isEmpty ? nil : $0 }
+            }
+            type = string(.type) ?? ""
+            elements = blocks(.elements)
+            fields = blocks(.fields)
+            text = string(.text)
+            label = [object(.text) ?? object(.title)].compactMap { $0 }
+            alt = string(.alt_text)
+            url = string(.url)
+            target = string(.user_id) ?? string(.usergroup_id) ?? string(.channel_id) ?? string(.range)
+            name = string(.name)
+            fallback = string(.fallback)
+            style = try? values?.decode(Style.self, forKey: .style)
+            isOrdered = string(.style) == "ordered"
+            indent = (try? values?.decode(Int.self, forKey: .indent)) ?? 0
+            offset = (try? values?.decode(Int.self, forKey: .offset)) ?? 0
+        }
+    }
 
     var user: String?
     var username: String?
@@ -186,9 +293,11 @@ struct RawMessage: Decodable {
     var thread_ts: String?
     var files: [SlackFile]?
     var attachments: [Attachment]?
+    var blocks: [Block]?
     var reactions: [Reaction]?
     var reply_count: Int?
     var reply_users: [String]?
+    var edited: Edited?
 }
 
 struct HistoryPage: Decodable {
@@ -238,6 +347,32 @@ struct PostBody: Encodable {
     var text: String?
     var thread_ts: String?
     var ts: String?
+    var markdown_text: String?
+}
+
+/// `ok` settles delivery. A missing or malformed receipt only means the
+/// timeline has to wait for conversations.history, as on older versions.
+struct Posted: Decodable {
+    private struct Details: Decodable { let user: String?; let thread_ts: String? }
+    private enum Key: CodingKey { case channel, ts, message }
+    let channel: String?
+    let ts: String?
+    private let details: Details?
+
+    init(from decoder: any Decoder) {
+        let values = try? decoder.container(keyedBy: Key.self)
+        channel = try? values?.decode(String.self, forKey: .channel)
+        ts = try? values?.decode(String.self, forKey: .ts)
+        details = try? values?.decode(Details.self, forKey: .message)
+    }
+
+    func receipt(in room: String, thread: String?) -> Receipt? {
+        guard channel == room, let ts, isTimestamp(ts), let seconds = Double(ts),
+              details?.thread_ts == nil || details?.thread_ts == (thread ?? ts) else { return nil }
+        let local = Clock().read(Date(timeIntervalSince1970: seconds))
+        let user = details?.user.flatMap { isSlackID($0, kinds: "UW") ? $0 : nil } ?? ""
+        return Receipt(room: room, ts: ts, thread: thread ?? ts, user: user, date: local.date, time: local.time)
+    }
 }
 
 struct ReactionBody: Encodable {
@@ -338,6 +473,12 @@ func mentionedUsers(in text: String) -> [String] {
 
 /// True when the text names this user, or everyone in the conversation.
 func mentions(_ user: String, in text: String) -> Bool {
+    if text.contains("`") {
+        // A run of three backticks also toggles code an odd number of times.
+        return text.split(separator: "`", omittingEmptySubsequences: false).enumerated().contains {
+            $0.offset.isMultiple(of: 2) && mentions(user, in: String($0.element))
+        }
+    }
     var found = false
     _ = replaceTokens(in: text) { token in
         let target = token.prefix { $0 != "|" }
@@ -345,6 +486,24 @@ func mentions(_ user: String, in text: String) -> Bool {
         return ""
     }
     return found
+}
+
+/// An app can put a mention in a block and only a summary in `text`.
+/// Quoted attachments, literal text, group names and code never identify the reader.
+func mentions(_ user: String, in message: RawMessage) -> Bool {
+    func namesReader(_ block: RawMessage.Block) -> Bool {
+        guard !block.isCode else { return false }
+        switch block.type {
+        case "user": return block.target == user
+        case "broadcast": return ["here", "channel", "everyone"].contains(block.target)
+        case "mrkdwn": return mentions(user, in: block.text ?? "")
+        case "section": return block.label.contains(where: namesReader) || block.fields.contains(where: namesReader)
+        case "context", "rich_text", "rich_text_section", "rich_text_list":
+            return block.elements.contains(where: namesReader)
+        default: return false
+        }
+    }
+    return mentions(user, in: message.text ?? "") || message.blocks?.contains(where: namesReader) == true
 }
 
 func plainText(_ text: String, names: [String: String]) -> String {
@@ -360,30 +519,233 @@ func plainText(_ text: String, names: [String: String]) -> String {
         case "#":
             return "#" + (label ?? String(target.dropFirst()))
         case "!":
-            return label ?? "@" + target.dropFirst()
+            // Without a label the ID stays as it is. Nothing here looks up a group or who is in it.
+            guard let label, target.hasPrefix("!subteam^"), !label.hasPrefix("@") else { return label ?? "@" + target.dropFirst() }
+            return "@" + label
         default:
-            guard let label, label != target else { return target }
-            return "\(label) (\(target))"
+            return linkText(target, label: label)
         }
     }
     return unescapeMarkup(replaced)
 }
 
-func body(of message: RawMessage, names: [String: String]) -> String {
-    var parts: [String] = []
-    if let text = message.text, !text.isEmpty {
-        parts.append(plainText(text, names: names))
-    } else {
-        for attachment in message.attachments ?? [] {
-            if let text = firstNonEmpty(attachment.text, attachment.fallback) {
-                parts.append(plainText(text, names: names))
-            }
+func linkText(_ target: String, label: String?) -> String {
+    guard let label, !label.isEmpty, label != target else { return target }
+    return "\(label) (\(target))"
+}
+
+func isBlank(_ text: String) -> Bool { text.allSatisfy(\.isWhitespace) }
+
+/// The words of Slack's blocks, without buttons or menus. The display copy
+/// can also restore structure that Slack flattens in its fallback text.
+func plainText(_ blocks: [RawMessage.Block], names: [String: String], styled: Bool = false) -> String {
+    typealias Block = RawMessage.Block
+
+    /// A text object. Only "mrkdwn" has tokens; "plain_text" just has escapes.
+    func words(_ object: Block) -> String {
+        guard let text = object.text else { return object.alt ?? "" }
+        return object.type == "mrkdwn" ? plainText(text, names: names) : unescapeMarkup(text)
+    }
+    /// Part of a line of rich text, which has no markup or escapes.
+    func inline(_ part: Block, literal: Bool) -> String {
+        let target = part.target ?? ""
+        let text = switch part.type {
+        case "link": linkText(part.url ?? "", label: part.text)
+        case "user": "@" + (names[target] ?? target)
+        case "usergroup": "@" + (firstNonEmpty(part.name.map { String($0.drop { $0 == "@" }) }) ?? "subteam^" + target)
+        case "channel": "#" + target
+        case "broadcast": "@" + target
+        case "emoji": part.name.map { ":\($0):" } ?? ""
+        default: part.text ?? part.fallback ?? ""
+        }
+        guard !literal, !text.isEmpty else { return text }
+        if part.isCode { return styled ? slackCode(text, block: false) : "`\(text)`" }
+        guard styled, let style = part.style else { return text }
+        let stars = (style.bold == true ? "**" : "") + (style.italic == true ? "*" : "")
+        let strike = style.strike == true ? "~~" : ""
+        return strike + stars + text + stars + strike
+    }
+    func rich(_ part: Block) -> String {
+        if part.type == "rich_text_list" {
+            // Slack counts from the offset. Neither number is to be trusted with arithmetic.
+            let first = min(max(part.offset, 0), 1_000_000) + 1
+            let margin = String(repeating: "    ", count: min(max(part.indent, 0), 8))
+            return part.elements.enumerated().map { index, item in
+                margin + (part.isOrdered ? "\(first + index). " : styled ? "- " : "• ") + rich(item)
+            }.joined(separator: "\n")
+        }
+        let pre = part.type == "rich_text_preformatted"
+        var text = part.elements.map { inline($0, literal: pre) }.joined()
+        if text.hasSuffix("\n") { text.removeLast() }
+        switch part.type {
+        case "rich_text_quote": return text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
+        case "rich_text_preformatted": return styled ? slackCode(text, block: true) : "```\(text)```"
+        default: return text
         }
     }
-    for file in message.files ?? [] where slackFileInfo([file]).isEmpty {
-        parts.append("[file: \(safeFileName(file.name, file.title))]")
+    func show(_ block: Block) -> String {
+        switch block.type {
+        case "header" where styled: return block.label.first.map { "## " + words($0) } ?? ""
+        case "divider" where styled: return "---"
+        case "rich_text": return block.elements.map(rich).joined(separator: "\n")
+        case "context": return block.elements.map(words).filter { !isBlank($0) }.joined(separator: " ")
+        case "markdown": return block.text ?? ""
+        case "image":
+            let title = firstNonEmpty(block.label.first.map(words), block.alt)
+            return title.map { "[image: \($0)]" } ?? ""
+        default:
+            var lines = block.label.map(words)
+            for field in block.fields.map(words) {
+                // Short values such as "OK" may well repeat in a table. A label with its value may not.
+                if field != lines.first || block.label.isEmpty, !(field.contains("\n") && lines.contains(field)) { lines.append(field) }
+            }
+            return lines.filter { !isBlank($0) }.joined(separator: "\n")
+        }
     }
-    return clean(parts.joined(separator: "\n"), limit: Limit.textCharacters, keepLines: true)
+    return blocks.map(show).filter { !isBlank($0) }.joined(separator: styled ? "\n\n" : "\n")
+}
+
+/// Slack stores the contents of a code block with neither fence. Pick a
+/// delimiter that won't close it early, even for an example of Markdown.
+func slackCode(_ text: String, block: Bool) -> String {
+    var size = block ? 3 : 1
+    var run = 0
+    for byte in text.utf8 {
+        run = byte == 96 ? run + 1 : 0
+        size = max(size, run + 1)
+    }
+    let ticks = String(repeating: "`", count: size)
+    let pad = block ? "\n" : text.hasPrefix("`") || text.hasSuffix("`") ? " " : ""
+    return ticks + pad + text + pad + ticks
+}
+
+/// `markdown_text` can come back with a header and the first list item on
+/// the same line in `text`, and with code touching the fences. Use rich
+/// blocks for display only when they account for the same message. Cards,
+/// forwarded messages, unknown blocks and truncated copies keep the fallback.
+func slackDisplay(_ message: RawMessage, text: String, names: [String: String]) -> String {
+    guard let blocks = message.blocks,
+          blocks.allSatisfy({ ["header", "divider", "rich_text"].contains($0.type) }),
+          blocks.contains(where: { block in
+              block.type != "rich_text" || block.elements.contains { $0.type != "rich_text_section" }
+          }) else { return ChatFormatting.display(text) }
+    let rendered = clean(plainText(blocks, names: names, styled: true), limit: Limit.textCharacters, keepLines: true)
+    func content(_ value: String) -> String {
+        value.filter { !$0.isWhitespace && !"#*_~`>-•".contains($0) }
+    }
+    guard !rendered.isEmpty, content(rendered) == content(text) else { return ChatFormatting.display(text) }
+    return rendered
+}
+
+/// What an attachment says. Its text, blocks and fallback repeat each other, so only one is used.
+func plainText(_ attachment: RawMessage.Attachment, names: [String: String]) -> String? {
+    let text = firstNonEmpty(attachment.text).map { plainText($0, names: names) }
+    guard let words = firstNonEmpty(text, plainText(attachment.blocks, names: names)) else {
+        return firstNonEmpty(attachment.fallback).map { plainText($0, names: names) }
+    }
+    guard attachment.isShare else { return words }
+    return (firstNonEmpty(attachment.author).map { "Forwarded from \(unescapeMarkup($0)):" } ?? "Forwarded message:") + "\n" + words
+}
+
+/// What to show for a message, with its own text apart from everything an edit could not write back.
+struct Readable {
+    var text: String?  // nil when Slack has none, or only a notice in place of the blocks
+    var added: [String] = []
+}
+
+func readable(_ message: RawMessage, names: [String: String]) -> Readable {
+    var result = Readable(text: firstNonEmpty(message.text))
+    // Slack writes the notice itself when an app sends blocks without text.
+    if result.text.map({ isBlank($0) || $0 == "This content can't be displayed." }) ?? true {
+        let words = plainText(message.blocks ?? [], names: names)
+        if !words.isEmpty, words != result.text { result = Readable(added: [words]) }
+    }
+    for attachment in message.attachments ?? [] {
+        // The text already has the links that are previewed, and usually what an app's card says.
+        let isNew = attachment.isShare || (result.text == nil && !(attachment.isPreview && !result.added.isEmpty))
+        guard isNew, let words = plainText(attachment, names: names), !result.added.contains(words) else { continue }
+        result.added.append(words)
+    }
+    for file in message.files ?? [] where !file.isDownloadable {
+        result.added.append("[file: \(safeFileName(file.name, file.title))]")
+    }
+    return result
+}
+
+func body(of message: RawMessage, names: [String: String]) -> String {
+    let parts = readable(message, names: names)
+    let text = parts.text.map { [plainText($0, names: names)] } ?? []
+    return clean((text + parts.added).joined(separator: "\n"), limit: Limit.textCharacters, keepLines: true)
+}
+
+// MARK: - Editing
+
+/// Exactly one link or channel token. Mentions of people, groups or everyone never qualify.
+func isLink(_ raw: String) -> Bool {
+    let scalars = raw.unicodeScalars
+    guard scalars.count > 2, scalars.first == "<", scalars.last == ">" else { return false }
+    let inside = scalars.dropFirst().dropLast()
+    guard !inside.contains(where: { $0 == "<" || $0 == ">" || $0.properties.generalCategory == .control }) else { return false }
+    let target = String(String.UnicodeScalarView(inside.prefix { $0 != "|" }))
+    if target.hasPrefix("#") { return isSlackID(String(target.dropFirst()), kinds: "CG") }
+    return ["https://", "http://", "mailto:", "tel:", "slack://"].contains { target.lowercased().hasPrefix($0) }
+}
+
+/// Finds the links in a message as shown, and whether saving it as text would lose anything else.
+/// Mentions are not reported: the app always says that they become plain text.
+func editing(_ message: RawMessage, shown: String, names: [String: String]) -> (links: [Link], loss: String?) {
+    // Slack drops the blocks when the text changes. It writes rich text into `text` itself.
+    let blocks = message.blocks ?? []
+    // Whatever is shown besides the text would be written into it.
+    let parts = readable(message, names: names)
+    guard let text = parts.text, parts.added.isEmpty, blocks.allSatisfy({ $0.type == "rich_text" }) else { return ([], "blocked") }
+    func isPlain(_ block: RawMessage.Block) -> Bool {
+        ["rich_text", "rich_text_section", "rich_text_quote", "rich_text_preformatted", "text", "link", "user",
+         "usergroup", "channel", "broadcast", "emoji"].contains(block.type) && block.elements.allSatisfy(isPlain)
+    }
+    func plain(_ part: Substring) -> String { clean(plainText(String(part), names: names), limit: .max, keepLines: true) }
+
+    var flattens = !blocks.allSatisfy(isPlain)
+    var links: [Link] = []
+    var before = ""
+    var rest = text[...]
+    while let open = rest.firstIndex(of: "<"), let close = rest[open...].firstIndex(of: ">") {
+        before += plain(rest[..<open])
+        let words = plain(rest[open...close])
+        let raw = String(rest[open...close])
+        if isLink(raw) { links.append(Link(at: before.utf8.count, text: words, raw: raw)) }
+        else if !words.hasPrefix("@") { flattens = true }
+        before += words
+        rest = rest[rest.index(after: close)...]
+    }
+    // Two channels can look the same. After an edit nobody could tell which one is left.
+    let targets = Dictionary(grouping: links, by: \.text).mapValues { Set($0.map(\.raw)).count }
+    let known = links.filter { targets[$0.text] == 1 }
+    guard known.count == links.count, shown.utf8.starts(with: (before + plain(rest)).utf8) else {
+        return (shown.utf8.starts(with: before.utf8) ? known : [], "flattens")
+    }
+    return (links, flattens ? "flattens" : nil)
+}
+
+/// An edited message in order: text to send literally, or in `raw` a link that was not touched.
+struct EditPart: Decodable {
+    var text: String
+    var raw: String
+}
+
+func readEdit(parts: Bool) throws -> String {
+    guard parts else { return try readMessage(limit: Limit.editCharacters) }
+    guard let parts = try? JSONDecoder().decode([EditPart].self, from: Data(try readInput().utf8)) else {
+        throw SlackError.usage("--parts takes a JSON list of text and raw links")
+    }
+    let result = try parts.map { part in
+        guard !part.raw.isEmpty else { return escapeMarkup(part.text) }
+        guard part.text.isEmpty, isLink(part.raw) else { throw SlackError.usage("an edit can only keep links and channels") }
+        return part.raw
+    }.joined()
+    guard result.contains(where: { !$0.isWhitespace }) else { throw SlackError.usage("message is empty") }
+    guard result.unicodeScalars.count <= Limit.editCharacters else { throw SlackError.usage("message too long") }
+    return result
 }
 
 /// URLComponents leaves "+" alone, which corrupts cursors, so encode strictly.
@@ -437,8 +799,11 @@ struct Client: Sendable {
     }
 
     func post(_ method: String, _ body: some Encodable) async throws {
-        let _: Ignored = try await post(
-            method, body: try JSONEncoder().encode(body), type: "application/json; charset=utf-8")
+        let _: Ignored = try await postJSON(method, body)
+    }
+
+    func postJSON<Reply: Decodable>(_ method: String, _ body: some Encodable) async throws -> Reply {
+        try await post(method, body: JSONEncoder().encode(body), type: "application/json; charset=utf-8")
     }
 
     func postForm<Reply: Decodable>(_ method: String, _ fields: KeyValuePairs<String, String>) async throws -> Reply {
@@ -702,8 +1067,8 @@ func accountKey(_ identity: Identity) -> String? {
     return SHA256.hash(data: Data("\(team):\(user)".utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
 }
 
-/// `refresh` is for an app that already shows the list: known names are good for a week, few are looked up.
-func list(refresh: Bool = false, client: Client, cache: Cache) async -> Output {
+/// Known names are good for a week, or for a day in a full list. A refresh looks up only a few.
+func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Output {
     async let identity = identify(client: client, cached: cache.people.identity)
     var cache = cache
     var output = Output()
@@ -729,7 +1094,7 @@ func list(refresh: Bool = false, client: Client, cache: Cache) async -> Output {
 
     let people = Set(conversations.filter { $0.is_im == true }.compactMap(\.user))
     let names = await resolveNames(
-        people, client: client, cache: &cache, maxAge: refresh ? 7 * Cache.day : Cache.day, refresh: refresh)
+        people, client: client, cache: &cache, maxAge: mode == .full ? Cache.day : 7 * Cache.day, refresh: mode == .refresh)
     // The rooms are complete without an account key, so failing to get one is not reported.
     if case .success(let me) = await identity, let key = accountKey(me) {
         output.account = key
@@ -956,7 +1321,7 @@ func replies(channel: String, thread: String, client: Client, cache: Cache) asyn
     } catch {
         problem = describe(error)
     }
-    var messages = byTime.sorted { (Double($0.key) ?? 0) < (Double($1.key) ?? 0) }.map(\.value)
+    var messages = byTime.sorted { isEarlier($0.key, $1.key) }.map(\.value)
     if messages.count > Limit.replies { messages.removeSubrange(1...(messages.count - Limit.replies)) }
     return await present(messages, error: problem, identity: await identity, client: client, cache: cache)
 }
@@ -984,19 +1349,17 @@ func present(
     let names = await resolveNames(people, client: client, cache: &cache, maxAge: 7 * Cache.day)
     cache.save()
     if output.error.isEmpty, let error = names.error { output.error = error.text }
+    // Blocks and forwarded messages name more people. They get names already saved, but cost no requests.
+    let known = cache.people.names.compactMapValues { firstNonEmpty($0.text) }
 
     let glyphs = glyphs(for: Set(messages.flatMap { $0.reactions ?? [] }.compactMap(\.name)), cache: cache)
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.dateFormat = "HH:mm"
-    let day = DateFormatter()
-    day.locale = Locale(identifier: "en_US_POSIX")
-    day.dateFormat = "yyyy-MM-dd"
+    let clock = Clock()
     output.messages = messages.map { message in
         let author = firstNonEmpty(
             message.username, message.user.flatMap { names.byID[$0] }, message.bot_profile?.name,
             message.user, message.bot_id) ?? "unknown"
-        let time = message.ts.flatMap(Double.init).map { formatter.string(from: Date(timeIntervalSince1970: $0)) }
+        let ts = message.ts.flatMap { isTimestamp($0) ? $0 : nil } ?? ""
+        let local = Double(ts).map { clock.read(Date(timeIntervalSince1970: $0)) }
         let reactions = (message.reactions ?? []).compactMap { reaction in
             firstNonEmpty(reaction.name).map { name in
                 Reaction(
@@ -1004,17 +1367,23 @@ func present(
                     glyph: glyphs[name] ?? "", mine: me.map { reaction.users?.contains($0) ?? false } ?? false)
             }
         }
-        let ts = message.ts.flatMap { isTimestamp($0) ? $0 : nil } ?? ""
+        let text = body(of: message, names: known)
+        let formatted = slackDisplay(message, text: text, names: known)
+        let mine = me != nil && message.user == me
+        let edit: (links: [Link], loss: String?) = mine ? editing(message, shown: text, names: known) : ([], nil)
         return Message(
-            author: clean(author, limit: Limit.nameCharacters), time: time ?? "",
-            text: body(of: message, names: names.byID), reactions: reactions,
+            author: clean(author, limit: Limit.nameCharacters), time: local?.time ?? "",
+            text: text, reactions: reactions,
             replies: UInt(max(0, message.reply_count ?? 0)),
             ts: ts, thread: message.thread_ts.flatMap { isTimestamp($0) ? $0 : nil } ?? ts,
-            mine: me != nil && message.user == me,
-            mentioned: me.map { mentions($0, in: message.text ?? "") } ?? false,
+            mine: mine,
+            mentioned: me.map { mentions($0, in: message) } ?? false,
             user: message.user ?? "", files: slackFileInfo(message.files),
             participating: me.map { message.reply_users?.contains($0) == true } ?? false,
-            date: Double(ts).map { day.string(from: Date(timeIntervalSince1970: $0)) } ?? "")
+            date: local?.date ?? "",
+            links: edit.links.isEmpty ? nil : edit.links, editing: edit.loss,
+            edited: firstNonEmpty(message.edited?.ts) == nil ? nil : true,
+            formatted: formatted == text ? nil : formatted)
     }
     return output
 }
@@ -1032,10 +1401,29 @@ func change(_ warning: String, done: Set<String> = [], _ request: () async throw
     }
 }
 
-func send(channel: String, thread: String? = nil, text: String, client: Client) async -> Output {
-    await change("message may have been sent") {
-        try await client.post("chat.postMessage", PostBody(channel: channel, text: text, thread_ts: thread))
+/// `text` has already passed outgoing()'s explicit mention allowlist. Only
+/// choose Slack's separate Markdown field for unambiguous, untagged posts.
+/// Keep raw tables outside that parser; Splack sends safe tables as code.
+func slackPost(channel: String, thread: String?, text: String) -> PostBody {
+    let source = unescapeMarkup(text)
+    guard ChatFormatting.usesMarkdown(source) else { return PostBody(channel: channel, text: text, thread_ts: thread) }
+    if source.unicodeScalars.count <= 12_000, !source.utf8.contains(60), !source.utf8.contains(64),
+       !source.contains("&#"), !source.localizedCaseInsensitiveContains("&lt;"),
+       !ChatFormatting.hasBarePipe(source) {
+        return PostBody(channel: channel, thread_ts: thread, markdown_text: source)
     }
+    return PostBody(channel: channel, text: ChatFormatting.chat(text), thread_ts: thread)
+}
+
+func send(channel: String, thread: String? = nil, text: String, client: Client) async -> Output {
+    var receipt: Receipt?
+    var output = await change("message may have been sent") {
+        let posted: Posted = try await client.postJSON(
+            "chat.postMessage", slackPost(channel: channel, thread: thread, text: text))
+        receipt = posted.receipt(in: channel, thread: thread)
+    }
+    output.sent = receipt
+    return output
 }
 
 func edit(channel: String, ts: String, text: String, client: Client) async -> Output {
@@ -1094,7 +1482,7 @@ func openHuddle(channel: String, client: Client, cache: Cache, browserOnly: Bool
     guard await openInBrowser(url) else { throw SlackError.usage("cannot open the browser") }
 }
 
-func readMessage(limit: Int = Limit.sendCharacters, mentions: [String] = []) throws -> String {
+func readInput() throws -> String {
     var data = Data()
     do {
         while data.count <= Limit.sendBytes,
@@ -1106,6 +1494,11 @@ func readMessage(limit: Int = Limit.sendCharacters, mentions: [String] = []) thr
     }
     guard data.count <= Limit.sendBytes else { throw SlackError.usage("message too long") }
     guard let text = String(data: data, encoding: .utf8) else { throw SlackError.usage("message is not valid UTF-8") }
+    return text
+}
+
+func readMessage(limit: Int = Limit.sendCharacters, mentions: [String] = []) throws -> String {
+    let text = try readInput()
     guard text.contains(where: { !$0.isWhitespace }) else { throw SlackError.usage("message is empty") }
     let escaped = try outgoing(text, mentions: mentions)
     guard escaped.unicodeScalars.count <= limit else { throw SlackError.usage("message too long") }
@@ -1505,12 +1898,18 @@ struct Session: Codable, Sendable {
     var refreshToken: String?
     var expiresAt: Date?
     var cacheID: String?  // survives token refreshes, changes on every sign-in
+    var account: String?  // confirmed by Slack for this sign-in; survives token refreshes
+    var state: SavedState.Key?  // survives token refreshes and signing in to the same account again
 }
+
+extension SavedState { static let provider = "slack" }
 
 /// A token, and the cache that belongs to the same sign-in.
 struct Access: Sendable {
     var token: String
     var cacheKey: String
+    private(set) var needsAccount = false  // the saved session does not say whose it is yet
+    private(set) var account: String?
     private var loaded: Cache?
 
     /// The cache that confirmed the account, if one did, rather than reading the same file again.
@@ -1522,7 +1921,11 @@ struct Access: Sendable {
         cacheKey = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    init(_ session: Session) { self.init(token: session.accessToken, cacheID: session.cacheID) }
+    init(_ session: Session) {
+        self.init(token: session.accessToken, cacheID: session.cacheID)
+        needsAccount = session.account == nil
+        account = session.account
+    }
 
     func keeping(_ cache: Cache) -> Access {
         var access = self
@@ -1547,11 +1950,11 @@ enum Keychain {
     }
 
     #if SLACK_TESTS
-    private static func read() throws -> Data? { TestHooks.keychain }
+    static func read() throws -> Data? { TestHooks.keychain }
     static func save(_ session: Session) throws { TestHooks.keychain = try JSONEncoder().encode(session) }
     static func delete() throws { TestHooks.keychain = nil }
     #else
-    private static func read() throws -> Data? {
+    static func read() throws -> Data? {
         var query = item
         query[kSecReturnData] = true
         query.merge(KeychainPolicy.readOptions(Array(CommandLine.arguments.dropFirst()))) { _, option in option }
@@ -1559,7 +1962,8 @@ enum Keychain {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         try check(status)
-        return result as? Data ?? Data()
+        guard let data = result as? Data else { throw SlackError.usage("cannot read the Slack session from Keychain") }
+        return data
     }
 
     static func save(_ session: Session) throws {
@@ -1630,8 +2034,26 @@ func currentAccess() async throws -> Access {
     ])
     var refreshed = try reply.session(clientID: session.clientID)
     refreshed.cacheID = session.cacheID
+    refreshed.account = session.account
+    refreshed.state = session.state
     try Keychain.save(refreshed)
     return Access(refreshed)
+}
+
+/// Asks Slack once per sign-in whose session this is, and keeps the answer in the Keychain. The cache is
+/// an ordinary file, so the list must wait for a confirmed account before it can open saved drafts.
+func confirmAccount(_ access: Access, client: Client) async throws -> Identity {
+    let me = try await identify(client: client, cached: nil).get()
+    guard let account = accountKey(me) else { throw AccountCommand.Changed() }
+    let lock = try lockSession()
+    defer { close(lock) }
+    // Another sign-in may have replaced the session meanwhile.
+    guard var session = try Keychain.load(), Access(session).cacheKey == access.cacheKey else { throw AccountCommand.Changed() }
+    session.account = account
+    if session.state?.account != account { session.state = nil }
+    try Keychain.save(session)
+    if session.state == nil { SavedState.forget() }
+    return me
 }
 
 func needsRefresh(_ session: Session) -> Bool {
@@ -1760,7 +2182,7 @@ func login(clientID given: String?) async throws {
     session.cacheID = try OAuth.randomToken()
     let lock = try lockSession()
     defer { close(lock) }
-    try Keychain.save(session)
+    try SavedState.saveSignIn(session)
     Cache.removeAll()
 }
 
@@ -1770,6 +2192,7 @@ func logout() async throws {
     defer { close(lock) }
     let session = try? Keychain.load()
     try Keychain.delete()
+    SavedState.forget()
     Cache.removeAll()
     guard let session else { return }
     do {
@@ -2045,6 +2468,7 @@ enum TestHooks {
     static let cache = FileManager.default.temporaryDirectory
         .appendingPathComponent("slack-tests-\(UUID().uuidString)", isDirectory: true)
     static let lock = cache.path + ".lock"
+    static let support = cache.appendingPathExtension("support")  // must exist before anything is saved
 }
 #endif
 
@@ -2066,20 +2490,20 @@ enum Command {
     case setup
     case login(String?)
     case logout
-    case list(refresh: Bool)
+    case list(ListMode)
     case emoji
     case history(String, HistoryRange)
     case replies(String, thread: String)
     case send(String, mentions: [String])
     case reply(String, thread: String, mentions: [String])
-    case edit(String, ts: String)
+    case edit(String, ts: String, parts: Bool)
     case delete(String, ts: String)
     case react(String, ts: String, name: String, add: Bool)
     case huddle(String, browserOnly: Bool)
 
     private static let usage = """
-        usage: slack setup | login [CLIENT_ID] | logout | list [--refresh] | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
-        send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
+        usage: slack setup | login [CLIENT_ID] | logout | list [--refresh or --resume] | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
+        send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--parts] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
         """
 
     init(_ arguments: [String]) throws {
@@ -2092,8 +2516,10 @@ enum Command {
             }
             self = .login(arguments[1])
         case ("logout", 1): self = .logout
-        case ("list", 1): self = .list(refresh: false)
-        case ("list", 2) where arguments[1] == "--refresh": self = .list(refresh: true)
+        case ("list", 1): self = .list(.full)
+        case ("list", 2):
+            guard let mode = ListMode(rawValue: arguments[1]), mode != .full else { throw SlackError.usage(Self.usage) }
+            self = .list(mode)
         case ("emoji", 1): self = .emoji
         case ("history", 2), ("history", 3):
             self = .history(try Self.channel(arguments[1]), try Self.range(arguments.dropFirst(2).first))
@@ -2104,7 +2530,9 @@ enum Command {
             self = .reply(
                 try Self.channel(arguments[1]), thread: try Self.timestamp(arguments[2]),
                 mentions: try Self.mentions(arguments.dropFirst(3).first))
-        case ("edit", 3): self = .edit(try Self.channel(arguments[1]), ts: try Self.timestamp(arguments[2]))
+        case ("edit", 3),
+             ("edit", 4) where arguments[3] == "--parts":
+            self = .edit(try Self.channel(arguments[1]), ts: try Self.timestamp(arguments[2]), parts: arguments.count == 4)
         case ("delete", 3): self = .delete(try Self.channel(arguments[1]), ts: try Self.timestamp(arguments[2]))
         case ("react", 4), ("unreact", 4):
             guard let name = reactionName(arguments[3]) else {
@@ -2166,11 +2594,27 @@ enum Command {
 extension AccountCommand {
     func access() async throws -> Access {
         let access = try await currentAccess()
-        guard account != nil else { return access }
+        guard account != nil || arguments.first == "list" && (access.needsAccount || access.account != nil) else { return access }
+        if let owner = access.account { try check(owner) }
         var cache = access.cache
         let known = cache.people.identity
-        let identity = await identify(client: Client(token: access.token), cached: known)
-        guard case .success(let me) = identity else { throw Changed() }
+        let client = Client(token: access.token)
+        let me: Identity
+        if access.needsAccount {
+            me = try await confirmAccount(access, client: client)
+        } else {
+            // Cached names may be stale or missing. Never let their identity
+            // override the account that Slack confirmed for this session.
+            let trusted = access.account == nil || known.flatMap(accountKey) == access.account
+            let result = await identify(client: client, cached: trusted ? known : nil)
+            if let owner = access.account {
+                me = try result.get()
+                guard accountKey(me) == owner else { throw Changed() }
+            } else {
+                guard case .success(let identity) = result else { throw Changed() }
+                me = identity
+            }
+        }
         try check(accountKey(me))
         // Confirmed above, so the command need not ask Slack again. Whatever saves the cache keeps it.
         if known?.team_id != me.team_id || known?.user_id != me.user_id { cache.remember(me) }
@@ -2187,6 +2631,12 @@ func run(_ input: [String]) async -> Output {
         if arguments == ["unlock"] {
             guard try Keychain.load() != nil else { throw SlackError.usage("not signed in; run `slack login`") }
             return Output()
+        }
+        if let command = try SavedState.Command(request) {
+            guard environmentValue("SLACK_TOKEN") == nil else {
+                throw SlackError.usage("drafts and history are not saved while SLACK_TOKEN is set")
+            }
+            return try SavedState.run(command, request)
         }
         if let result = try await slackFeature(request) { return result }
         let command = try Command(arguments)
@@ -2217,7 +2667,7 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
     var text = ""
     switch command {
     case .send(_, let mentions), .reply(_, _, let mentions): text = try readMessage(mentions: mentions)
-    case .edit: text = try readMessage(limit: Limit.editCharacters)
+    case .edit(_, _, let parts): text = try readEdit(parts: parts)
     default: break
     }
     let access = try await request.access()
@@ -2226,8 +2676,8 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
     switch command {
     case .setup, .login, .logout:
         return Output()  // handled by run
-    case .list(let refresh):
-        return await list(refresh: refresh, client: client, cache: access.cache)
+    case .list(let mode):
+        return await list(mode, client: client, cache: access.cache)
     case .emoji:
         return await listEmoji(client: client, cache: access.cache)
     case .history(let channel, let range):
@@ -2238,7 +2688,7 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
         return await send(channel: channel, text: text, client: client)
     case .reply(let channel, let thread, _):
         return await send(channel: channel, thread: thread, text: text, client: client)
-    case .edit(let channel, let ts):
+    case .edit(let channel, let ts, _):
         return await edit(channel: channel, ts: ts, text: text, client: client)
     case .delete(let channel, let ts):
         return await delete(channel: channel, ts: ts, client: client)

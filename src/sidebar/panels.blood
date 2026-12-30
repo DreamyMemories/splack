@@ -1,0 +1,158 @@
+namespace splack
+
+/// Widths are in points. A zero preference follows the original automatic
+/// layout. A smaller window can temporarily constrain a saved width.
+priv const ROOMS_MIN: f32 = 200.0
+priv const ROOMS_MAX: f32 = 520.0
+priv const THREAD_MIN: f32 = 300.0
+priv const THREAD_MAX: f32 = 840.0
+priv const PANEL_HIT: f32 = 10.0
+
+@derive(Copy, Eq)
+priv enum Panel { Rooms, Thread }
+
+@derive(Copy)
+priv struct Panels {
+    rail: f32
+    rooms: f32
+    main: f32
+    thread: f32
+    spare: f32
+}
+
+@derive(Copy)
+priv struct PanelDrag {
+    panel: Panel
+    x: f32
+    start: f32
+    width: f32
+    limit: f32
+    window: f32
+}
+
+@derive(Copy)
+priv enum PanelMsg {
+    Start { panel: Panel, x: f32, window: f32 }
+    Move(f32), End(f32), Cancel
+    Step { panel: Panel, window: f32, dx: f32 }
+    Reset(Panel), ResetBoth
+}
+
+priv fn panel_narrow(s: State, window: f32) -> bool { window < 1040.0 && thread_open(s) }
+
+/// The sidebar, message layout, popovers and virtualized replies must all
+/// agree about the available width, including during pointer capture.
+priv fn panel_sizes(s: State, window: f32) -> Panels {
+    let focus = s.layout.focus || panel_narrow(s, window)
+    let rail: f32 = if !focus && s.layout.expanded { RAIL_WIDTH + 1.0 } else { 0.0 }
+    let gap: f32 = if !thread_open(s) { 0.0 } else if focus { 1.0 } else { FRAME }
+    let available = window - rail - gap - (if focus { 0.0 } else { FRAME })
+    // Focus mode also puts the window controls and search in the main pane.
+    let minimum: f32 = if focus { 384.0 } else { 348.0 }
+    let rooms: f32 = if s.layout.rooms > 0 { s.layout.rooms.to_f32() } else if s.layout.expanded { 224.0 } else { 260.0 }
+    let thread: f32 = if s.layout.thread > 0 { s.layout.thread.to_f32() }
+        else if window < 1040.0 { 322.0 } else { std.num.clamp(window * 0.31, 335.0, 480.0) }
+    if s.panel_drag is .Some(drag) && drag.window == window {
+        if drag.panel == .Rooms { rooms = drag.width } else { thread = drag.width }
+    }
+    let room_limit = available - minimum - (if thread_open(s) { THREAD_MIN } else { 0.0 })
+    rooms = if focus { 0.0 } else { std.num.clamp(rooms, ROOMS_MIN, std.num.clamp(room_limit, ROOMS_MIN, ROOMS_MAX)) }
+    let thread_limit = std.num.clamp(available - rooms - minimum, THREAD_MIN, THREAD_MAX)
+    thread = if thread_open(s) { std.num.clamp(thread, THREAD_MIN, thread_limit) } else { 0.0 }
+    let main = available - rooms - thread
+    Panels { rail, rooms, main, thread, spare: std.num.max(0.0f32, main - minimum) }
+}
+
+priv fn panel_limits(p: Panels, panel: Panel) -> (f32, f32, f32) {
+    if panel == .Rooms { (p.rooms, ROOMS_MIN, std.num.min(ROOMS_MAX, p.rooms + p.spare)) }
+    else { (p.thread, THREAD_MIN, std.num.min(THREAD_MAX, p.thread + p.spare)) }
+}
+
+priv fn panel_store(mut layout: Layout, panel: Panel, width: f32) {
+    if panel == .Rooms { layout.rooms = width.round().to_u64() }
+    else { layout.thread = width.round().to_u64() }
+}
+
+/// Work from the original press, even after hitting a limit or leaving the
+/// window. Only commit the preference on release, never on every mouse move.
+priv fn panel_update(mut s: State, msg: PanelMsg) {
+    match msg {
+        .Start { panel, x, window } => {
+            let (start, _, limit) = panel_limits(panel_sizes(s, window), panel)
+            if start > 0.0 && std.f32.is_finite(x) {
+                s.panel_drag = .Some(PanelDrag { panel, x, start, width: start, limit, window })
+            }
+        }
+        .Move(x) | .End(x) => if s.panel_drag is .Some(old) {
+            let drag = old
+            let min = if drag.panel == .Rooms { ROOMS_MIN } else { THREAD_MIN }
+            let dx = if drag.panel == .Rooms { x - drag.x } else { drag.x - x }
+            if std.f32.is_finite(dx) { drag.width = std.num.clamp((drag.start + dx).round(), min, drag.limit.floor()) }
+            if msg is .End(_) {
+                if drag.width != drag.start.round() { panel_store(mut s.layout, drag.panel, drag.width) }
+                s.panel_drag = .None
+            } else { s.panel_drag = .Some(drag) }
+        }
+        .Cancel => s.panel_drag = .None
+        .Step { panel, window, dx } => {
+            let (width, min, max) = panel_limits(panel_sizes(s, window), panel)
+            if width > 0.0 {
+                let next = std.num.clamp(width + (if panel == .Rooms { dx } else { -dx }), min, max.floor())
+                if next != width { panel_store(mut s.layout, panel, next) }
+            }
+        }
+        .Reset(panel) => { s.panel_drag = .None; panel_store(mut s.layout, panel, 0.0) }
+        .ResetBoth => { s.panel_drag = .None; s.layout.rooms = 0; s.layout.thread = 0 }
+    }
+}
+
+priv fn panel_id(panel: Panel) -> ui.Id {
+    ui.key("window").child(if panel == .Rooms { "roomDivider" } else { "threadDivider" }).child("handle")
+}
+
+priv fn panel_handle(s: State, mut v: ui.View<Msg>, p: Palette, sizes: Panels, panel: Panel, x: f32) {
+    let rooms = panel == .Rooms
+    let active = s.panel_drag is .Some(drag) && drag.panel == panel
+    let window = v.width()
+    let (width, min, max) = panel_limits(sizes, panel)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x - PANEL_HIT / 2.0, top: FRAME, bottom: FRAME } })
+    v.row(if rooms { "roomDivider" } else { "threadDivider" }, ui.Box { style: layer, h: .Fill }) { mut v =>
+        v.col("handle", ui.Box { w: .Fixed(PANEL_HIT), h: .Fill, align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+            // Pointer capture is handled below; Return and accessibility press reset.
+            v.on_click(.Panel(.Reset(panel)))
+            v.describe_label(if rooms { "Resize conversation sidebar" } else { "Resize thread panel" })
+            v.describe_click_label("Reset width")
+            v.describe_range(width, min, max, true, true)
+            v.on_key(.Left, ui.Mods {}, .Panel(.Step { panel, window, dx: -16.0 }))
+            v.on_key(.Right, ui.Mods {}, .Panel(.Step { panel, window, dx: 16.0 }))
+            v.on_key(.Escape, ui.Mods {}, .Panel(.Cancel))
+            let bar = v.style(ui.Style {
+                bg: .Some(if active { ink(p.accent) } else { ui.Color.clear() })
+                hover_bg: .Some(ink(p.accent).with_alpha(if active { 1.0 } else { 0.6 })), inherit_hover: true, radius: 1.0
+            })
+            v.rect("bar", ui.Box { style: bar, w: .Fixed(2.0), h: .Fill })
+        }
+        v.on_input_masked(ui.InputMask.pointer()) { move e =>
+            let at = e.rect.x + e.x
+            match e.kind {
+                .Down { button: .Left, clicks: 2, .. } => .Send(.Panel(.Reset(panel)))
+                .Down { button: .Left, .. } => .Send(.Panel(.Start { panel, x: at, window }))
+                .Move => if active { .Send(.Panel(.Move(at))) } else { .Pass }
+                .Up { button: .Left } => .Send(.Panel(.End(at)))
+                .Cancel => .Send(.Panel(.Cancel))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn panel_handles(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if s.settings || setup_visible(s) { return }
+    let widths = panel_sizes(s, v.width())
+    if widths.rooms > 0.0 { panel_handle(s, mut v, p, widths, .Rooms, widths.rail + widths.rooms) }
+    if widths.thread > 0.0 {
+        let inset = if widths.rooms > 0.0 { FRAME * 1.5 } else { 0.5 }
+        let x = v.width() - widths.thread - inset
+        panel_handle(s, mut v, p, widths, .Thread, x)
+    }
+}

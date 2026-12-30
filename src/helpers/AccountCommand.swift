@@ -1,3 +1,10 @@
+/// How much `list` may look up before it answers. The rooms themselves always come from the provider.
+enum ListMode: String {
+    case full = ""
+    case refresh = "--refresh"  // for an app that already shows the list and asks often
+    case resume = "--resume"  // for opening a saved place: what is remembered will do for now
+}
+
 /// A leading option makes older helpers reject the entire command. The key
 /// comes from `list` and refers to an account across token refreshes.
 struct AccountCommand {
@@ -18,7 +25,7 @@ struct AccountCommand {
         let key = option.dropFirst(prefix.count)
         guard key.utf8.count == 32, key.allSatisfy({ $0.isASCII && $0.isHexDigit }),
               input.count >= 2, !["login", "logout", "unlock", "setup"].contains(input[1]),
-              input[1] != "list" || input.dropFirst().elementsEqual(["list", "--refresh"]) else {
+              input[1] != "list" || !input.contains(ListMode.resume.rawValue) else {
             throw Changed()
         }
         account = key.lowercased()

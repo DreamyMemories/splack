@@ -1,0 +1,280 @@
+namespace splack
+
+priv const SUGGEST_ROW: f32 = 36.0
+priv const SUGGEST_SHOWN: u64 = 6
+priv const SUGGEST_MAX: u64 = 40
+/// Longer than any standard or workspace name.
+priv const SUGGEST_NAME: u64 = 100
+
+/// An emoji with a name that contains the query. `from..to` is that name in `EMOJI_DATA`, or in the
+/// workspace emoji's own name, and `match` is where the query starts in it. Lower keys come first.
+@derive(Copy)
+priv struct EmojiHit { key: u64, item: EmojiRef, from: u64, to: u64, match_at: u64, known: bool }
+
+priv fn emoji_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '+' }
+
+/// Names are compared without case, and `-` stands for `_`.
+priv fn emoji_fold(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else if b == '-' { '_' } else { b } }
+
+/// The colon of the emoji name being typed at `caret`. Ordinary words stop at their first letter's
+/// left side, so this reads no more than the word and allocates nothing for it.
+priv fn emoji_token(text: str, caret: u64) -> Option<u64> {
+    if caret > text.len() { return .None }
+    let at = caret
+    let digits = true
+    while at > 0 && caret - at <= SUGGEST_NAME && emoji_name_byte(text.byte(at - 1)) {
+        at -= 1
+        if !std.text.is_ascii_digit(text.byte(at)) { digits = false }
+    }
+    // One letter is more often a face, such as :D or :p.
+    if at == 0 || text.byte(at - 1) != ':' || caret - at < 2 || !mention_right(text, caret) { return .None }
+    if caret < text.len() && (text.byte(caret) == ':' || emoji_name_byte(text.byte(caret))) { return .None }
+    let first = text.byte(at)
+    // `:-D` is a face too, but `:-1` and `:+1` are names.
+    if (first == '-' || first == '+') && !std.text.is_ascii_digit(text.byte(at + 1)) { return .None }
+    // `:30` is a time, but `:100` is a name.
+    if digits && rich_locate(text[at..caret]).is_none() { return .None }
+    let start = at - 1
+    if !emoji_left(text, start) { return .None }
+    // Not in an address, whose word can hold brackets and commas, and not in code.
+    let word = start
+    while word > 0 && !std.text.is_ascii_space(text.byte(word - 1)) {
+        word -= 1
+        if text.byte(word) == ':' && text[word..start].starts_with("://") { return .None }
+    }
+    if md_literal(text, start) { .None } else { .Some(start) }
+}
+
+/// Not in `10:30`, `a:b`, `std::x` or a path. An emoji can touch the one before it.
+priv fn emoji_left(text: str, start: u64) -> bool {
+    if start == 0 { return true }
+    let b = text.byte(start - 1)
+    if b < 128 { return b != ':' && (mention_left(text, start) || b == '"' || b == '\'' || b == '*' || b == '_' || b == '~' || b == '!' || b == '>') }
+    let at = start - 1
+    while !text.is_char_boundary(at) { at -= 1 }
+    !std.text.is_alphanumeric(std.text.decode_char(text, at).c)
+}
+
+/// How well `query`, already folded, matches the name `text[from..to]`, and where. 0 is the whole
+/// name, 1 its start, 2 the start of a word, 3 anywhere and 4 nowhere.
+priv fn emoji_match(text: str, from: u64, to: u64, query: str) -> (u64, u64) {
+    let n = query.len()
+    if n == 0 || to - from < n { return (4, 0) }
+    let best: (u64, u64) = (4, 0)
+    let first = query.byte(0)
+    for i in from..to - n + 1 {
+        if emoji_fold(text.byte(i)) != first { continue }
+        let same = for j in 1..n { if emoji_fold(text.byte(i + j)) != query.byte(j) { break false } } else { true }
+        if !same { continue }
+        if i == from { return (if to - from == n { 0 } else { 1 }, 0) }
+        let rank: u64 = if emoji_fold(text.byte(i - 1)) == '_' { 2 } else { 3 }
+        if rank < best.0 { best = (rank, i - from) }
+    }
+    best
+}
+
+/// Emoji with a name that contains `query`. Within each kind of match, recent ones come first, then
+/// popular ones, the workspace's own and the rest. The recent and popular ones also follow the best
+/// match directly, so a common emoji is not lost below many rare names.
+priv fn emoji_matches(e: EmojiPicker, query: str) -> Vec<Suggestion> {
+    let folded = ""
+    for i in 0..query.len() { folded.push_byte(emoji_fold(query.byte(i)) & 127) }
+    let recent: Vec<EmojiRef> = []
+    for name in e.recent { if emoji_ref(e, name) is .Some(item) { recent.push(item) } }
+    let hits: Vec<EmojiHit> = []
+    for i in 0..e.custom.len() {
+        let name = e.custom[i].name
+        let (rank, match_at) = emoji_match(name, 0, name.len(), folded)
+        if rank < 4 { emoji_hit(mut hits, recent, EmojiHit { key: rank, item: .Custom(i), from: 0, to: name.len(), match_at, known: false }, 2) }
+    }
+    // One pass over the table, with nothing allocated for a line that does not match.
+    let section: u64 = 0
+    let at: u64 = 0
+    while at < EMOJI_DATA.len() {
+        if EMOJI_DATA.byte(at) == '#' {
+            section += 1
+            while at < EMOJI_DATA.len() && EMOJI_DATA.byte(at) != '\n' { at += 1 }
+            at += 1
+            continue
+        }
+        let line = at
+        while EMOJI_DATA.byte(at) != ' ' { at += 1 }
+        let best = EmojiHit { key: 4, item: .Standard(line), from: 0, to: 0, match_at: 0, known: section == 1 }
+        while at < EMOJI_DATA.len() && EMOJI_DATA.byte(at) != '\n' {
+            at += 1
+            let from = at
+            while at < EMOJI_DATA.len() && EMOJI_DATA.byte(at) != ' ' && EMOJI_DATA.byte(at) != '\n' { at += 1 }
+            let (rank, match_at) = emoji_match(EMOJI_DATA, from, at, folded)
+            if rank < best.key { best = EmojiHit { key: rank, from, to: at, match_at, ..best } }
+        }
+        if best.key < 4 { emoji_hit(mut hits, recent, best, if best.known { 1 } else { 3 }) }
+        at += 1
+    }
+    hits.sort_by_key(|hit| hit.key)
+    let rows: Vec<Suggestion> = []
+    for known in [true, false] {
+        for i in 0..hits.len() {
+            if rows.len() >= SUGGEST_MAX { break }
+            // The best match goes first, whichever kind it is.
+            if (if i == 0 { !known } else { hits[i].known != known }) { continue }
+            emoji_row(e, mut rows, hits[i])
+        }
+    }
+    move rows
+}
+
+/// Turn the rank in `hit.key` into its place in the list.
+priv fn emoji_hit(mut hits: Vec<EmojiHit>, recent: Vec<EmojiRef>, hit: EmojiHit, kind: u64) {
+    let group = kind
+    let place = hits.len()
+    for i in 0..recent.len() { if recent[i] == hit.item { group = 0; place = i } }
+    hits.push(EmojiHit { key: (hit.key * 4 + group) * 1_000_000 + place, known: hit.known || group == 0, ..hit })
+}
+
+priv fn emoji_row(e: EmojiPicker, mut rows: Vec<Suggestion>, hit: EmojiHit) {
+    let row = match hit.item {
+        .Standard(at) => {
+            let name: str = EMOJI_DATA[hit.from..hit.to].clone()
+            Suggestion { id: name.clone(), name, glyph: emoji_glyph(emoji_line(at), e.tone) }
+        }
+        .Custom(i) => Suggestion { id: e.custom[i].name.clone(), name: e.custom[i].name.clone(), glyph: e.custom[i].glyph.clone() }
+    }
+    // A workspace emoji replaces the standard one of the same name.
+    if hit.item is .Standard(_) && e.custom.find_index(|item| item.name == row.id).is_some() { return }
+    row.emoji = true
+    row.match_at = hit.match_at
+    rows.push(move row)
+}
+
+/// Suggest emoji for the name at the caret, if there is one.
+priv fn emoji_suggest(mut s: State) {
+    let field = s.composer.field
+    let token = if field.selection.is_empty() { emoji_token(field.value, field.selection.caret) } else { Option<u64>.None }
+    if s.composer.hushed != token { s.composer.hushed = .None }
+    let .Some(start) = token else { return }
+    if s.composer.hushed.is_some() { return }
+    let rows = emoji_matches(s.picker, field.value[start + 1..field.selection.caret])
+    s.composer.rows = move rows
+    s.composer.cursor = 0
+    s.composer.scroll = 0.0
+    s.composer.start = start
+    s.composer.naming = true
+    emoji_fetch(mut s)
+}
+
+/// Ask for the workspace's emoji the first time a name is typed. The background worker is tied to
+/// this account and never asks for Keychain access. A failure is silent and leaves the picker's own
+/// request, which reports it.
+priv fn emoji_fetch(mut s: State) {
+    if !s.live || s.host != "slack" || s.emoji_loaded || s.picker.asked || s.locked || s.expired || s.account.is_empty() { return }
+    if !s.pending.is_empty() || changing_account(s) || waiting(s, "emoji", "") || s.work.len() >= MAX_WORKERS - 1 { return }
+    s.picker.asked = true
+    s.serial += 1
+    s.work.push(Request { helper: helper_path(s), account: s.account.clone(), verb: "emoji", id: "", body: "", serial: s.serial, background: true })
+}
+
+priv fn emoji_receive(mut s: State, move reply: Reply) {
+    if reply.error.is_empty() { s.emoji_loaded = true }
+    // With an error, this is the list saved earlier.
+    if !reply.emoji.is_empty() { emoji_set(mut s, move reply.emoji) }
+}
+
+/// Another account has its own emoji.
+priv fn emoji_forget(mut s: State) {
+    s.emoji_loaded = false
+    s.picker.asked = false
+    s.picker.custom = []
+}
+
+/// Add emoji that arrived while a name is being typed, and keep the highlight on the same one, so
+/// Return never takes another.
+priv fn emoji_resuggest(mut s: State) {
+    if !s.composer.naming || s.composer.live.is_some() || s.composer.key != compose_key(s, s.composer.reply) { return }
+    if s.switching || s.search.open || s.settings || setup_visible(s) || s.account_menu || emoji_open(s) || actions_visible(s) ||
+       s.profile.is_some() || s.nav.menu.is_some() { return }
+    let chosen = if s.composer.cursor < s.composer.rows.len() { s.composer.rows[s.composer.cursor].id.clone() } else { "" }
+    s.composer.rows = []
+    emoji_suggest(mut s)
+    if s.composer.rows.find_index(|row| row.id == chosen) is .Some(i) { s.composer.cursor = i; suggest_reveal(mut s.composer) }
+}
+
+/// Insert what the picker would: the emoji itself, or `:name:` for a picture.
+priv fn emoji_accept(mut s: State, row: Suggestion) {
+    let start = s.composer.start
+    let text = if row.glyph.is_empty() { ":${row.id}:" } else { row.glyph.clone() }
+    if compose_replace(mut s, start, text) && emoji_ref(s.picker, row.id) is .Some(item) { emoji_remember(mut s.picker, item) }
+}
+
+priv fn suggest_most(c: Composer) -> f32 {
+    if c.rows.len() > SUGGEST_SHOWN { (c.rows.len() - SUGGEST_SHOWN).to_f32() * SUGGEST_ROW } else { 0.0 }
+}
+
+/// Scroll only when the highlight would leave the list.
+priv fn suggest_reveal(mut c: Composer) {
+    let top = c.cursor.to_f32() * SUGGEST_ROW
+    let y = std.num.clamp(c.scroll, top - (SUGGEST_SHOWN - 1).to_f32() * SUGGEST_ROW, top)
+    c.scroll = std.num.clamp(y, 0.0f32, suggest_most(c))
+}
+
+/// Highlight the row that is now under the pointer, so Return never takes one out of sight.
+priv fn suggest_scroll(mut c: Composer, dy: f32, y: f32) {
+    if c.rows.is_empty() || !std.f32.is_finite(dy) { return }
+    c.scroll = std.num.clamp(c.scroll + dy, 0.0f32, suggest_most(c))
+    let at = std.num.clamp(y, 0.0f32, SUGGEST_SHOWN.to_f32() * SUGGEST_ROW - 1.0) + c.scroll
+    c.cursor = std.num.min(c.rows.len() - 1, (at / SUGGEST_ROW).to_u64())
+}
+
+/// The rows in view, for drawing and for loading pictures.
+priv fn suggest_window(c: Composer) -> (u64, u64) {
+    let first = (c.scroll / SUGGEST_ROW).to_u64()
+    (first, std.num.min(c.rows.len(), first + SUGGEST_SHOWN + 1))
+}
+
+priv fn emoji_suggestions(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let c = s.composer
+    let (first, end) = suggest_window(c)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * SUGGEST_ROW - c.scroll, sticky: .None, count: c.rows.len() }
+    let plain = type_style(mut v, 13.0, p.text, false)
+    let strong = type_style(mut v, 13.0, p.accent, true)
+    let glyph = type_style(mut v, 19.0, p.text, false)
+    let blank = v.style(ui.Style { bg: .Some(ink(p.border)), radius: 6.0 })
+    let typed = c.field.selection.caret - std.num.min(c.start + 1, c.field.selection.caret)
+    v.col("emoji", ui.Box { h: .Fixed(std.num.min(c.rows.len(), SUGGEST_SHOWN).to_f32() * SUGGEST_ROW) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+            for i in first..end {
+                let r = c.rows[i]
+                let style = v.style(ui.Style {
+                    radius: 8.0, bg: .Some(if i == c.cursor { ink(p.selected) } else { ui.Color.clear() }), pad: ui.Insets.xy(9.0, 0.0)
+                })
+                v.row_ix(i, ui.Box { style, h: .Fixed(SUGGEST_ROW), gap: 9.0, align: .Center }) { mut v =>
+                    v.on_click(.Compose(.Pick(r.id.clone())))
+                    v.describe_label(":${r.name}:")
+                    v.col("art", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                        if !r.glyph.is_empty() { v.text_box("glyph", r.glyph, .Hug, .Hug, glyph) }
+                        else if !art_emoji(s.art, mut v, "image", r.id, 22.0) { v.rect("blank", ui.Box { style: blank, w: .Fixed(20.0), h: .Fixed(20.0) }) }
+                    }
+                    // The match is a little wider than plain letters.
+                    let label = fit_line(mut v, ":${r.name}:", 13.0, false, 180.0)
+                    let from = label.floor_char_boundary(std.num.min(r.match_at + 1, label.len()))
+                    let to = label.floor_char_boundary(std.num.min(from + typed, label.len()))
+                    v.row("name", ui.Box { w: .Hug }) { mut v =>
+                        v.text_box("before", label[0..from], .Hug, .Hug, plain)
+                        if to > from { v.text_box("found", label[from..to], .Hug, .Hug, strong) }
+                        if to < label.len() { v.text_box("after", label[to..label.len()], .Hug, .Hug, plain) }
+                    }
+                    if i == c.cursor {
+                        v.space()
+                        v.icon("return", "return", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                    }
+                }
+                v.on_input_masked(ui.InputMask.of(.Move)) { move _event => if i == c.cursor { .Pass } else { .Send(.Compose(.Hover(i))) } }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move event =>
+        match event.kind {
+            .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.Compose(.Scroll { dy, y: event.y })) }
+            _ => .Pass
+        }
+    }
+}

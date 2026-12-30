@@ -1,0 +1,292 @@
+namespace splack
+
+/// The tables in `text`, as `row/row` with `a,b` cells, and `*` before one from a provider.
+priv fn tables_seen(text: str) -> str {
+    let out: Vec<str> = []
+    for t in table_find(text) {
+        let rows: Vec<str> = []
+        for row in t.rows { rows.push(std.text.join(row, ",")) }
+        out.push("${if t.fenced { "*" } else { "" }}${std.text.join(rows, "/")}")
+    }
+    std.text.join(out, " & ")
+}
+
+/// Every character other than spaces, dashes, colons, pipes and backquotes, which is what a
+/// conversion may add or move.
+priv fn tables_letters(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '-' || c == ':' || c == '|' || c == '`' || c == '\n' || c == '\r' || c == '\t' { continue }
+        let end = i + 1
+        while !text.is_char_boundary(end) { end += 1 }
+        if text.is_char_boundary(i) { out.push(text[i..end]) }
+    }
+    out
+}
+
+test "tables are recognized in the forms people and models write them" {
+    assert tables_seen("| A | B |\n|---|---|\n| 1 | 2 |") == "A,B/1,2"
+    assert tables_seen("A | B\n:-- | --:\n1 | 2\n") == "A,B/1,2"
+    assert tables_seen("Intro\n|A|B|\n|-|-|\n|1|2|\nOutro") == "A,B/1,2"
+    assert tables_seen("  | A | B |  \r\n| :---: | - |\r\n| 1 | 2 |\r\n\r\nend") == "A,B/1,2"
+    assert tables_seen("| A |\n| - |\n| 1 |") == "A/1" && tables_seen("| A | B |\n| - | - |") == "A,B"
+    assert tables_seen("| A | B |\n|-|-|\n| 1 | 2 |\n\n| C |\n|-|\n| 3 |") == "A,B/1,2 & C/3"
+    let aligns = table_find("|a|b|c|d|\n|-|:-|:-:|-:|")[0].aligns.clone()
+    assert aligns == [TableAlign.None, TableAlign.Left, TableAlign.Center, TableAlign.Right]
+}
+
+test "text that only looks like a table stays text" {
+    for text in [
+        "", "|", "a | b", "cat log | grep x | wc -l\nls | sort", "a | b\nc | d", "| A | B |\n| --- |\n| 1 | 2 |", "| A |\n| --- | --- |"
+        "| A | B |\n| -- - | --- |", "| A | B |\n| : | --- |", "| A | B |\n|  | --- |", "| A | B |\n| === | === |", "A\n---\nB", "A | B\n---\nC"
+        "> | A | B |\n> |---|---|\n> | 1 | 2 |", "    | A | B |\n    |---|---|", "\t| A | B |\n\t|---|---|", "- a | b\n--- | ---", "| A | B |\n\n|---|---|"
+        "```\n| A | B |\n|---|---|\n| 1 | 2 |\n```", "```md\n| A   | B   |\n| --- | --- |\n| 1   | 2   |\n```", "~~~\n| A | B |\n|---|---|\n~~~", "~~~\n| A | B |\n|---|---|", "```text\nopen\n| A | B |\n|---|---|"
+        "```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```", "```\n$ x\n| A   | B   |\n| --- | --- |\n```", "┌───┬───┐\n│ a │ b │\n└───┴───┘", "+---+---+\n| a | b |\n+---+---+", "--- | ---", "|---|---|"
+    ] {
+        assert tables_seen(text) == ""
+        assert table_wire(text) == text
+    }
+}
+
+test "pipes in cells, short rows and long rows keep all their text" {
+    assert tables_seen("| A | B |\n|-|-|\n| x \\| y | `p \\| q` |") == "A,B/x \\| y,`p \\| q`"
+    assert table_shown("`p \\| q`") == "`p | q`" && table_shown("C:\\dir") == "C:\\dir"
+    // GitHub would drop the last cell.
+    assert tables_seen("| A | B |\n|-|-|\n| `a || b` | or |") == "A,B/`a || b`,or"
+    assert tables_seen("| A | B |\n|-|-|\n| ``a ` | b`` | end |") == "A,B/``a ` | b``,end"
+    assert tables_seen("| A | B |\n|-|-|\n| slash\\\\| end |") == "A,B/slash\\\\,end"
+    assert tables_seen("| A | B |\n|-|-|\n| ` | ` |") == "A,B/`,`"
+    assert tables_seen("| A | B |\n|-|-|\n| 1 |\n| 1 | 2 | 3 |\n||\n| | |") == "A,B,/1,,/1,2,3/,,/,,"
+    assert tables_seen("| A | B |\n|-|-|\n| 1 | 2 |\n> quote | x\n") == "A,B/1,2"
+    assert table_shown("a<br>b <br/> c") == "a\nb\nc" && table_shown("`a<br>b` <i>") == "`a<br>b` <i>"
+}
+
+test "tables follow the preview's code fences even with nested Markdown examples" {
+    let t = "| A | B |\n|-|-|\n| x | y |"
+    for start in ["~~~~lang\n~~~", "~~~~\n~~~ extra", "````md\n```", "```md\n``` example", "```\n~~~"] {
+        let literal = "$start\n$t"
+        assert tables_seen(literal).is_empty() && table_wire(literal) == literal
+        let both = "$t\n\n$literal"
+        assert tables_seen(both) == "A,B/x,y" && table_wire(both) == both
+    }
+    assert tables_seen("~~~~md\n~~~\n$t\n~~~~~\n$t") == "A,B/x,y"
+    assert tables_seen("````\n```\n$t\n```\n````\n$t") == "A,B/x,y"
+    assert tables_seen("~~~\n```md\n$t\n~~~\n$t") == "A,B/x,y"
+    assert tables_seen("````\n${table_wire(t)}\n````").is_empty()
+}
+
+test "other apps get an aligned code block" {
+    assert table_wire("Hi\n|Name|Qty|Mid|\n|:-|-:|:-:|\n|Pear|7|a|\n|文字|1200|✅|\nBye") ==
+        "Hi\n```\n| Name |  Qty | Mid |\n| :--- | ---: | :-: |\n| Pear |    7 |  a  |\n| 文字 | 1200 | ✅  |\n```\nBye"
+    // One long cell does not widen its column for every row.
+    let long = ""
+    for _ in 0..30u64 { long.push("wordy ") }
+    let wire = table_wire("| Id | Note | Ok |\n|-|-|-|\n| 1 | $long| y |\n| 2 | short | n |")
+    let lines = wire.split("\n")
+    assert lines[1].len() == lines[4].len() && lines[1].len() < TABLE_FIT + 10 && lines[3].contains(long.trim()) && lines[3].ends_with(" | y   |")
+    // In the last column it moves nothing, and a table that is a little wide stays aligned.
+    let last = table_wire("| Id | Ok | Note |\n|-|-|-|\n| 1 | y | $long|\n| 2 | n | short |").split("\n")
+    assert last[1].len() == TABLE_FIT && last[4].len() == TABLE_FIT && last[3].starts_with("| 1   | y   | wordy")
+    let money = table_wire("| Region | Gross revenue | Refunds | Chargebacks | Net revenue | Change | Margin |\n|-|-:|-:|-:|-:|-:|-:|\n| Europe, Middle East and Africa | 964,120.40 | -51,008.90 | -12,775.00 | 900,336.50 | +2.1% | 28.9% |\n| Japan | 1 | 2 | 3 | 4 | 5 | 6 |").split("\n")
+    assert money[1].len() > TABLE_FIT && money[2].len() == money[1].len() && money[3].len() == money[1].len() && money[4].len() == money[1].len()
+    assert table_width("e\u{301}") == 1 && table_width("👩‍💻🇬🇧⚠️") == 6 && table_width("สวัสดี") == 4 && table_width("한국") == 4
+}
+
+test "a table that comes back from a provider is still a table" {
+    let text = "Intro\n\n| Fruit | Cost | Note |\n|:--|--:|---|\n| Pear | 1.20 | a \\| b |\n| Fig | | `x || y` |\n\nOutro"
+    let seen = "Fruit,Cost,Note/Pear,1.20,a \\| b/Fig,,`x || y`"
+    let wire = table_wire(text)
+    assert tables_seen(text) == seen && tables_seen(wire) == "*$seen" && table_wire(wire) == wire
+    // Slack leaves out the line breaks inside the block, or the one after it.
+    assert tables_seen(wire.replace("```\n|", "```|").replace("|\n```", "|```")) == "*$seen"
+    assert tables_seen(wire.replace("|\n```\n\n", "|```")) == "*$seen"
+    // It names emoji, and adds the address to what looks like one.
+    let status = table_wire("| Site | Up |\n|-|-|\n| example.com | ✅ |\n| ana@example.com | ❌ |")
+    let back = status.replace("✅", ":white_check_mark:").replace("❌", ":x:").replace("| example.com", "| example.com (http://example.com)").replace("ana@example.com", "ana@example.com (mailto:ana@example.com)")
+    assert back != status && tables_seen(back) == "*Site,Up/example.com,:white_check_mark:/ana@example.com,:x:"
+    assert table_unlink("a (b) c (http://d) e (http://") == "a (b) c (http://d) e (http://"
+}
+
+priv fn tables_make(cell: str) -> str { "| A | B |\n|-|-|\n| x | $cell |" }
+
+test "a table is only converted when that is safe" {
+    for cell in ["<@U123>", "< @U123>", "<!here>", "<#C1>", "<users/12>", "<USERS/all>", "<chat-user x>", "``` x", "```x```", "a\tb", "a\u{202e}b", "a\u{2028}b", "a\u{1}b"] {
+        assert table_wire(tables_make(cell)) == tables_make(cell)
+    }
+    for cell in ["@here", "@You", "<b>x</b>", "a < b", "`code`", "``", "<https://example.com>", "&amp;"] {
+        let wire = table_wire(tables_make(cell))
+        assert wire.starts_with("```\n| A ") && wire.ends_with("|\n```") && wire.contains(" $cell ")
+    }
+    // Only the unsafe one stays.
+    assert table_wire("${tables_make("<@U1>")}\n\n${tables_make("y")}").starts_with("| A | B |\n|-|-|\n| x | <@U1> |\n\n```\n| A ")
+    // An open code block before or after it would swallow the new one.
+    for text in ["``` open\n${tables_make("y")}", "${tables_make("y")}\n``` open", "```` x\n${tables_make("y")}"] { assert table_wire(text) == text }
+    assert table_wire("```js\nx\n```\n${tables_make("y")}").starts_with("```js\nx\n```\n```\n| A ")
+    // Nothing is made too long to send or edit in one piece.
+    let big = "| A | B |\n|-|-|\n"
+    for i in 0..200u64 { big.push("| $i | some words here, $i |\n") }
+    assert table_wire(big) == big && tables_seen(big) != ""
+    assert table_wire("${tables_make("y")}\n\n$big") == "${tables_make("y")}\n\n$big"
+    let long = ""
+    for _ in 0..833u64 { long.push("abc ") }
+    // A second table that does not fit does not hold back the first.
+    let most = "${tables_make("y")}\n$long\n${big[0..600]}"
+    assert table_wire(most).starts_with("```\n| A ") && table_wire(most).ends_with(big[0..600]) && table_size(table_wire(most)) <= TABLE_WIRE
+}
+
+test "conversion keeps every character and can be repeated" (seed: u64) {
+    let parts = ["|", "|", "|", " ", "\n", "\n", "-", "--", ":", "|-|-|", "\n|-|-|\n", "`", "```", "\\", "a", "é", "文", "✅", "<@U1>", "~~~", "> ", "@You", "\t", " (http://a)", "<br>", "\r\n", "| a | b |"]
+    let r = seed * 7919 + 17
+    for _ in 0..400u64 {
+        let text = ""
+        for _ in 0..30u64 { r = (r * 1103515245 + 12345) % 2147483648; text.push(parts[r / 65536 % parts.len()]) }
+        let wire = table_wire(text)
+        assert tables_letters(wire) == tables_letters(text) && table_wire(wire) == wire
+        let before = tables_seen(text).replace("*", "")
+        assert tables_seen(wire).replace("*", "") == before
+        let last: u64 = 0
+        for t in table_find(text) {
+            assert t.start >= last && t.end > t.start && t.end <= text.len()
+            for row in t.rows { assert row.len() == t.aligns.len() }
+            last = t.end
+        }
+    }
+}
+
+priv struct TableProbe { state: State, text: str, width: f32, most: u64 }
+
+priv fn tables_draw(probe: TableProbe, mut v: ui.View<Msg>) {
+    let names = RichNames {}
+    v.col("box", ui.Box { w: .Fixed(probe.width) }) { mut v => rich_text(probe.state, mut v, mut names, "text", probe.text, 14.0, 0xffffff, palette(0), probe.width, probe.most) }
+}
+
+/// Draw `text` and return the lines it has. Every line has the usual height and stays inside.
+priv fn tables_step(text: str, width: f32, most: u64, mut scene: ui.Scene<Msg>) -> u64 {
+    let state = State {}
+    let probe = TableProbe { state: move state, text: text.clone(), width, most }
+    let shell = ui.FakeShell {}
+    scene.invalidate()
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, tables_draw)
+    let body = ui.key("box").child("text")
+    let n: u64 = 0
+    while scene.rect_of(body.index(n)) is .Some(line) {
+        assert feed_near(line.h, 20.0) && feed_near(line.y, feed_rect(scene, body).y + 20.0 * n.to_f32())
+        let cells = line_cells(scene, body.index(n))
+        assert cells <= width + 0.6
+        n += 1
+    }
+    assert feed_near(feed_rect(scene, body).h, 20.0 * n.to_f32())
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig {}) { assert !(f.rule is .ContentOverflow | .SiblingOverlap | .DuplicateSiblingKey) }
+    n
+}
+
+/// Width of the cells of a line.
+priv fn line_cells(scene: ui.Scene<Msg>, line: ui.Id) -> f32 {
+    let w: f32 = 0.0
+    for k in 0..200u64 { if scene.rect_of(line.child("cells").child("cell$k")) is .Some(cell) { w += cell.w } }
+    w
+}
+
+/// All drawn text, in order.
+priv fn tables_words(scene: ui.Scene<Msg>) -> str {
+    let decl = scene.slab.v.decl
+    let out = ""
+    for i in 0..decl.text_len.len() {
+        let at = decl.text_at[i].to_u64()
+        if decl.text_len[i] > 0 { out.push((std.bytes.to_str(decl.bytes[at..at + decl.text_len[i].to_u64()]) ?? "?").clone()) }
+    }
+    out
+}
+
+test "columns line up and follow their alignment" {
+    let scene = ui.Scene.open<Msg>(512, 600.0, 600.0)
+    let n = tables_step("Before\n| Name | Total |\n|---|--:|\n| Maya | 7 |\n| Jon | 1200 |\nAfter", 500.0, std.u64.MAX, mut scene)
+    let body = ui.key("box").child("text")
+    assert n == 5 && tables_words(scene) == "BeforeNameTotalMaya7Jon1200After"
+    let edge: f32 = -1.0
+    for i in 1..4u64 {
+        let cells = body.index(i).child("cells")
+        let (name, total) = (feed_rect(scene, cells.child("cell0")), feed_rect(scene, cells.child("cell2")))
+        assert name.x == feed_rect(scene, body).x && total.x == name.x + name.w
+        assert feed_rect(scene, cells.child("cell0").child("run0")).x == name.x + TABLE_PAD
+        let text = feed_rect(scene, cells.child("cell2").child("run0"))
+        assert feed_near(text.x + text.w, total.x + total.w - TABLE_PAD)
+        if edge < 0.0 { edge = total.x }
+        assert total.x == edge && scene.rect_of(body.index(i).child("rule")).is_some()
+    }
+}
+
+test "long cells wrap, and a narrow pane shows rows as lists" {
+    let scene = ui.Scene.open<Msg>(2048, 900.0, 4000.0)
+    let text = "| Area | What changed |\n|---|---|\n| Search | It now ranks names first and keeps the words you typed in the same order |\n| Vim | Fine |"
+    assert tables_step(text, 800.0, std.u64.MAX, mut scene) == 3
+    let wrapped = tables_step(text, 300.0, std.u64.MAX, mut scene)
+    let body = ui.key("box").child("text")
+    assert wrapped > 4 && scene.rect_of(body.index(1).child("rule")).is_none() && scene.rect_of(body.index(wrapped - 1).child("rule")).is_some()
+    let wide = "| Aardvark | Butterfly | Caterpillar | Dragonfly | Elephant | Flamingo |\n|---|---|---|---|---|---|\n| one | two | three | four | five | six |\n| 1 | | 3 | 4 | 5 | 6 |"
+    assert tables_step(wide, 700.0, std.u64.MAX, mut scene) == 3
+    assert tables_step(wide, 260.0, std.u64.MAX, mut scene) == 12
+    assert tables_words(scene).starts_with("AardvarkoneButterflytwoCaterpillarthree")
+    // Shortened like other text.
+    assert tables_step(text, 300.0, 2, mut scene) == 2 && tables_words(scene).ends_with("…")
+}
+
+test "links, mentions, code and emoji work in cells" {
+    let scene = ui.Scene.open<Msg>(512, 900.0, 600.0)
+    let _ = tables_step("| Who | Where | How | Mood |\n|---|---|---|---|\n| @You | https://example.com/a | `a \\| b` | :tada: ok |", 800.0, std.u64.MAX, mut scene)
+    let row = ui.key("box").child("text").index(1).child("cells")
+    assert scene.rect_of(row.child("cell0").child("mention0")).is_some() && scene.rect_of(row.child("cell2").child("link0")).is_some()
+    assert scene.rect_of(row.child("cell4").child("inline0")).is_some() && tables_words(scene).ends_with("a | b🎉 ok")
+}
+
+test "tables fit every width without losing text" {
+    let header = "|"
+    let marks = "|"
+    let row = "|"
+    for i in 0..TABLE_COLUMNS { header.push(" C$i |"); marks.push("-|"); row.push(" v$i |") }
+    let texts = [
+        "| Sprache | 状態 | الحالة |\n|---|:-:|--:|\n| Benachrichtigungseinstellungen | 文字がたくさんあるメッセージです | نور الهدى عبد الرحمن |\n| Đặng Thị Ngọc Hân | 👩🏽‍💻 | שלום |"
+        "| | |\n|-|-|\n| | |\n| | x |", "| File | Hash |\n|-|-|\n| https://example.com/workspaces/acme/projects/q3-launch/docs?tab=comments | 9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f |"
+        "$header\n$marks\n$row", "| Only |\n|-|\n| incomprehensibilities and other very long words |", "| A | B |\n|-|-|"
+    ]
+    for text in texts {
+        let whole = ""
+        for t in table_find(text) { for r in t.rows { for cell in r { whole.push(cell) } } }
+        for width in [120.0f32, 200.0, 263.0, 334.0, 700.0, 1400.0] {
+            let scene = ui.Scene.open<Msg>(4096, 1500.0, 9000.0)
+            assert tables_step(text, width, std.u64.MAX, mut scene) > 0
+            // Wrapping puts the parts of a row next to each other, so compare what is there.
+            let shown = tables_words(scene)
+            for i in 0..whole.len() { if whole.is_char_boundary(i) { let end = rich_next(whole, i); if whole.byte(i) != ' ' { assert shown.contains(whole[i..end]) || whole.byte(i) >= 128 } } }
+        }
+    }
+}
+
+test "messages with tables keep their measured height" {
+    let s = feed(40)
+    let posts = s.history.lookup("A") ?? []
+    let table = "| Step | Owner | Notes |\n|:--|:-:|--:|\n"
+    for i in 0..20u64 { table.push("| $i | Maya Chen | a note that is long enough to wrap in a narrow window, again and again |\n") }
+    posts[39].text = "Plan:\n${table}Done."
+    posts[38].text = table_wire("| A | B |\n|-|-|\n| 1 | 2 |")
+    posts[37].text = table
+    s.history.insert("A", move posts)
+    for width in [820.0f32, 1100.0, 1800.0] {
+        let scene = ui.Scene.open<Msg>(2048, width, 760.0)
+        feed_step(s, mut scene)
+        assert feed_faults(s, scene, 40) == ""
+        timeline_update(mut s, .Expand { at: 39, lift: 400.0, head: 20.0 })
+        feed_step(s, mut scene)
+        assert feed_faults(s, scene, 40) == ""
+        timeline_update(mut s, .Expand { at: 39, lift: 400.0, head: 20.0 })
+        s.timeline = Timeline {}
+    }
+}
+
+test "a table with too many rows stays text and costs little" {
+    let text = "| A |\n|-|\n"
+    for _ in 0..12000u64 { text.push("|-|\n") }
+    assert table_find(text).is_empty() && table_wire(text) == text
+    assert tables_seen("$text\n| B |\n|-|\n| 1 |") == "B/1"
+}

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a release archive, optionally labelled with the Git commit for CI.
+# Build a release ZIP and disk image, optionally labelled with the Git commit for CI.
 set -eu
 cd "$(dirname "$0")/.."
 suffix=${1:-}
@@ -10,21 +10,18 @@ esac
 sh scripts/test-helpers.sh
 sh build.sh
 version=$(plutil -extract CFBundleShortVersionString raw resources/Info.plist)
-name="Splack-$version${suffix:+-$suffix}-macos-arm64.zip"
+base="Splack-$version${suffix:+-$suffix}-macos-arm64"
+name=$base.zip
 mkdir -p dist
 stage=$(mktemp -d .build/archive.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 ditto -c -k --norsrc --noextattr --noacl --keepParent Splack.app "$stage/$name"
 ditto -x -k "$stage/$name" "$stage/unpacked"
 app="$stage/unpacked/Splack.app"
-codesign --verify --deep --strict "$app"
-for executable in Splack slack google; do
-    binary="$app/Contents/MacOS/$executable"
-    test -x "$binary"
-    lipo "$binary" -verify_arch arm64
-    otool -l "$binary" | grep -Eq '^[[:space:]]*minos 15\.0$'
-done
-mv "$stage/$name" dist/
+sh scripts/verify-app.sh "$app"
+# The disk image carries the exact bundle that came out of the ZIP.
+sh scripts/package-dmg.sh "$app" "$stage/$base.dmg"
+mv "$stage/$name" "$stage/$base.dmg" "$stage/$base.dmg.sha256" dist/
 (
     cd dist
     shasum -a 256 "$name" > "$name.sha256"

@@ -6,13 +6,14 @@ priv const MAX_WORKERS: u64 = 4
 priv const SYNC_INTERVAL: u64 = 20_000_000_000
 
 /// Delivery problems stay with the draft even if a later background read succeeds.
-priv struct SendFailure { room: str, reply: bool, reason: str }
+priv struct SendFailure { room: str, reply: bool, reason: str, file: bool = false }
 
 priv fn send_failure(s: State, id: str) -> Option<str> {
     if s.failures.len() == 0 { return .None }
     if s.threads.selected is .Some(i) {
         let key = thread_draft_key(s.threads.items[i])
         if s.failures.contains(key) { return .Some(key) }
+        if s.failures.contains("file:$key") { return .Some("file:$key") }
     }
     if s.failures.contains(id) { return .Some(id.clone()) }
     for key in s.failures.keys_view() {
@@ -30,8 +31,10 @@ priv struct Worker {
     serial: u64
     stop: std.sync.Sink<bool>
     done: std.sync.Channel<bool>
-    job: std.sys.Thread<Reply>
+    job: std.sys.Thread<WorkerResult>
 }
+
+priv struct WorkerResult { reply: Reply, picture: Option<image.Image> = .None, restored: Option<Restored> = .None }
 
 priv struct WindowTask { task: Task, host: u64, done: std.sync.Sink<bool> }
 
@@ -41,18 +44,27 @@ shareable extern service WindowInbox {
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
 }
 
+/// Convert tables only after the chosen mention ranges have become provider
+/// IDs. Delivery still compares against the original, editable draft.
+priv fn posting_text(r: Request) -> str {
+    let source = if r.wire.is_empty() { r.body } else { r.wire }
+    if (r.verb == "send" || r.verb == "reply") && source.contains("|") { return table_wire(source) }
+    source.clone()
+}
+
 priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(r.helper)
     if !r.account.is_empty() { std.sys.arg(mut cmd, "--account=${r.account}") }
     std.sys.arg(mut cmd, match r.verb { "earlier" | "around" => "history", "roster" => "list", _ => r.verb })
-    if r.verb == "roster" { std.sys.arg(mut cmd, "--refresh") }
     if !r.id.is_empty() { std.sys.arg(mut cmd, r.id) }
     if !r.argument.is_empty() { std.sys.arg(mut cmd, r.argument) }
     if !r.extra.is_empty() { std.sys.arg(mut cmd, r.extra) }
-    let seconds: u64 = match r.verb { "login" | "unlock" => 360, "upload" | "download" => 3700, _ => 75 }
+    let seconds: u64 = match r.verb { "login" | "unlock" => 360, "upload" | "download" => 3700, "state-load" | "state-save" => 4, _ => 75 }
     std.sys.timeout(mut cmd, seconds * 1_000_000_000)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    child.write_all(if r.wire.is_empty() { r.body } else { r.wire }) catch { std.sys.IoError { .. } => {
+    let posting = r.verb == "send" || r.verb == "reply"
+    let body = if posting { posting_text(r) } else { "" }
+    child.write_all(if posting { body } else if r.wire.is_empty() { r.body } else { r.wire }) catch { std.sys.IoError { .. } => {
         std.sys.IoChild.abort(move child)
         return ""
     } }
@@ -72,9 +84,7 @@ priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { s
     move out.stdout
 }
 
-priv fn fetch(move task: Task) -> Reply needs { std.sys.Process } {
-    let Task { req, cancelled } = move task
-    defer std.sync.Channel.release(move cancelled)
+priv fn fetch(req: Request, cancelled: std.sync.Channel<bool>) -> Reply needs { std.sys.Process } {
     if changes_server(req.verb) && req.verb != "logout" && req.account.is_empty() {
         return Reply { error: "Couldn’t confirm the signed-in account. Reopen Splack before trying again." }
     }
@@ -133,13 +143,13 @@ priv fn capture_request(mut s: State) {
         s.paused = true
         return
     }
-    if r.verb == "replies" || r.verb == "reply" || r.verb == "react" || r.verb == "unreact" {
+    if r.verb == "replies" || r.verb == "reply" || r.verb == "react" || r.verb == "unreact" || r.verb == "upload" {
         r.thread = std.mem.take(mut s.threads.target)
         s.threads.target_room = ""
         s.threads.submitted = ""
     }
     if r.verb == "send" || r.verb == "edit" { s.submitted = "" }
-    if !r.wire.is_empty() && r.body.contains(if s.host == "google" { "<users/" } else { "<@" }) {
+    if r.verb != "edit" && !r.wire.is_empty() && r.body.contains(if s.host == "google" { "<users/" } else { "<@" }) {
         s.error = "Remove pasted mention codes before sending a selected mention."
         return
     }
@@ -150,13 +160,25 @@ priv fn capture_request(mut s: State) {
         if r.verb == "search" { s.search.submitted = ""; s.search.error = "Reconnect in Settings → Accounts." }
         return
     }
+    if r.verb == "history" && s.work.find_index(|job| job.prefetch && job.id == r.id) is .Some(i) {
+        // A click caught the speculative read in flight. Promote the same
+        // worker, including its serial, rather than starting a second one.
+        s.work[i].prefetch = false
+        s.work[i].background = false
+        s.error = ""
+        return
+    }
     for active in s.work {
         if active.verb == r.verb && active.id == r.id && active.argument == r.argument && active.extra == r.extra && active.body == r.body && active.wire == r.wire { return }
     }
     if r.verb == "history" {
         let count: u64 = 0
         for active in s.work { if active.verb == "history" { count += 1 } }
-        if count >= 2 && s.work.find_index(|item| item.verb == "history") is .Some(at) { let _ = s.work.try_remove(at) }
+        if count >= 2 {
+            let guess = s.work.find_index(|item| item.prefetch)
+            let oldest = if guess.is_some() { guess } else { s.work.find_index(|item| item.verb == "history") }
+            if oldest is .Some(at) { let _ = s.work.try_remove(at) }
+        }
     }
     if r.verb == "profile" || r.verb == "search" { s.work.retain { old => old.verb != r.verb } }
     if s.work.len() >= 12 {
@@ -166,11 +188,14 @@ priv fn capture_request(mut s: State) {
     if !r.background { s.error = "" }
     s.serial += 1
     r.serial = s.serial
-    if r.verb == "send" || r.verb == "reply" { r.trail = delivery_start(r.body) }
+    if r.verb == "send" || r.verb == "reply" {
+        r.trail = delivery_start(r.body)
+        s.storage.drafts.changed = true
+    }
     s.work.push(move r)
 }
 
-priv fn receive(mut s: State, serial: u64, move reply: Reply) {
+priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None) {
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return }
     let .Some(r) = s.work.try_remove(index) else { return }
     if !r.account.is_empty() && r.account != s.account { return }
@@ -186,8 +211,28 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     if s.live && r.verb != "login" && r.verb != "logout" && r.verb != "setup" {
         if reply.accountChanged || signed_out(reply.error) { s.expired = true; s.paused = true }
     }
+    if r.verb == "thumbnail" {
+        preview_receive(mut s.art.previews, r, reply.error, move picture, now)
+        return
+    }
+    if r.verb == "profile" || r.verb == "presence" {
+        presence_receive(mut s, r, mut reply, now)
+        if r.verb == "presence" { return }
+    }
+    if r.verb == "emoji" && r.background { emoji_receive(mut s, move reply); return }
     let here = current(s)
+    if r.verb == "upload" {
+        let key = if r.thread.is_empty() { "file:${r.id}" } else { "file:${r.id}/${r.thread}" }
+        if reply.error == "upload cancelled" { return }
+        if !reply.error.is_empty() {
+            s.failures.insert(key, SendFailure { room: r.id.clone(), reply: !r.thread.is_empty(), file: true, reason: reply.error.clone() })
+            if here != r.id && nav_find(s, r.id) is .Some(i) { s.error = "Check the file upload in ${s.rooms[i].name} before retrying." }
+            return
+        }
+        let _ = s.failures.remove(key)
+    }
     if r.verb == "send" || r.verb == "reply" {
+        s.storage.drafts.changed = true
         let key = delivery_key(r)
         // Google can deliver a reply outside its thread. It is an error, but it was sent.
         let misplaced = reply.error.starts_with("message sent, but")
@@ -206,7 +251,9 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     if (r.verb == "history" || r.verb == "earlier" || r.verb == "around") && reply.error.starts_with("rate limited") {
         s.retry = history_retry(reply.error, s.retry)
         s.paused = true
+        s.prefetch.pace.resume = now + 5 * PREFETCH_MINUTE
     }
+    if r.prefetch { prefetch_receive(mut s, r.id, move reply, now); return }
     if r.verb == "earlier" || r.verb == "around" {
         history_context(mut s, r, move reply)
         return
@@ -218,6 +265,7 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
         return
     }
     if changes_server(r.verb) && !r.id.is_empty() && reply.error.is_empty() {
+        let _ = s.prefetch.pages.shift_remove(r.id)
         // An older read must not undo an acknowledgement that arrived first.
         // A post to the room leaves independent thread reads valid.
         let thread = r.thread.clone()
@@ -232,15 +280,34 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
             (old.verb != "replies" || old.thread != thread)) }
         if !thread.is_empty() && thread_find(s, r.id, thread) is .Some(i) {
             s.threads.items[i].asked = false
+            if r.verb == "upload" {
+                s.threads.items[i].loaded = false
+                s.threads.items[i].following = true
+                s.storage.history.changed = true
+            }
         }
         if here == r.id && !s.context.is_empty() { leave_context(mut s); s.found = .None }
+        let shown = if reply.sent is .Some(sent) { delivery_show(mut s, r, sent) } else { false }
+        if r.verb == "upload" && !thread.is_empty() && here == r.id && s.threads.selected is .Some(i) &&
+           s.threads.items[i].room == r.id && s.threads.items[i].id == thread {
+            s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), wait: true })
+            thread_request(mut s, i, "replies")
+            // Slack can acknowledge a share before it appears in conversations.replies.
+            if s.host == "slack" { s.threads.recheck = 1 }
+            capture_request(mut s)
+            return
+        }
         if r.verb != "reply" && here != r.id {
-            let _ = s.history.shift_remove(r.id)
             if r.verb == "edit" || r.verb == "delete" { actions_reply(mut s, r.verb, move reply) }
+            else if !shown {
+                let _ = s.history.shift_remove(r.id)
+                s.storage.history.changed = true
+            }
             return
         }
     }
-    if r.verb == "profile" && (s.settings || setup_visible(s) || s.switching || s.search.open || actions_visible(s) || emoji_open(s)) { return }
+    if r.verb == "profile" && (s.settings || setup_visible(s) || s.switching || s.search.open || actions_visible(s) ||
+       emoji_open(s) || s.account_menu || s.nav.menu.is_some() || s.nav.drag.is_some()) { return }
     s.pending = r.verb.clone()
     s.background_sync = r.background
     if r.verb == "edit" { s.submitted = r.body.clone() }
@@ -249,19 +316,44 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
         s.threads.target_room = r.id.clone()
         s.action_ts = r.argument.clone()
     }
+    let restore = r.restore && r.verb == "list" && (!s.live || s.account != reply.account) && !reply.rooms.is_empty()
+    let prefill = !s.prefill.is_empty()
+    let limited = reply.error.starts_with("rate limited")
+    let loaded = r.verb == "history" && reply.error.is_empty()
     apply_reply(mut s, move reply)
+    if r.verb == "list" && r.argument == LIST_RESUME && s.live { roster_owed(mut s, limited) }
+    if move restored is .Some(data) {
+        if restore { local_restore(mut s, move data, prefill) }
+        else if r.restore && (r.verb == "history" || r.verb == "list") { local_recover(mut s, move data) }
+    }
     search_sync(mut s)
     capture_request(mut s)
+    if loaded { roster_settle(mut s) }
 }
 
-priv fn fetch_and_wake(move work: WindowTask) -> Reply needs { std.sys.Process, WindowInbox } {
+priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Process, WindowInbox } {
     let WindowTask { task, host, done } = move work
-    let reply = fetch(move task)
+    let Task { req, cancelled } = move task
+    defer std.sync.Channel.release(move cancelled)
+    let preview = req.verb == "thumbnail"
+    let sharp = req.argument == "display"
+    let reply = fetch(req, cancelled)
+    let restored: Option<Restored> = .None
+    if req.restore && !reply.accountChanged && !reply.needsApproval && !cancelled.is_closed() {
+        let key = if req.verb == "list" && !reply.rooms.is_empty() { reply.account.clone() }
+            else if req.verb == "history" { req.account.clone() } else { "" }
+        if local_account(key) {
+            let load = Request { helper: req.helper.clone(), verb: "state-load", account: key.clone(), id: "", body: "" }
+            restored = .Some(local_decode(key, fetch(load, cancelled)))
+        }
+    }
+    let picture: Option<image.Image> = if preview && reply.error.is_empty() { preview_decode(reply.thumbnail, sharp) } else { .None }
+    reply.thumbnail = ""
     // Signal completion before posting. The main thread may handle the event
     // before this thread finishes returning.
     std.sync.Sink.release(move done)
     let _ = WindowInbox.post_event(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
-    move reply
+    WorkerResult { reply: move reply, picture: move picture, restored: move restored }
 }
 
 priv fn start_worker(r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
@@ -299,7 +391,18 @@ priv fn enqueue(jobs: std.sync.Channel<Worker>, move worker: Worker) {
     }
 }
 
-priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64) -> bool needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+/// Both the worker launcher and the sleep decision must agree on what's
+/// runnable. A prefetch never occupies the last foreground slot.
+priv fn next_work(s: State, count: u64) -> Option<u64> {
+    if count >= MAX_WORKERS { return .None }
+    let first = s.work.find_index(|r| !r.started && !r.background)
+    if first.is_some() { return first }
+    let normal = s.work.find_index(|r| !r.started && !r.prefetch)
+    if normal.is_some() || count >= MAX_WORKERS - 1 { return normal }
+    s.work.find_index(|r| !r.started)
+}
+
+priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, WindowInbox } {
     let dirty = false
     for _ in 0..jobs.len() {
         if jobs.try_recv() is .Ok(item) {
@@ -307,7 +410,8 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64) ->
                 let Worker { serial, stop, done, job } = move item
                 std.sync.Sink.release(move stop)
                 std.sync.Channel.release(move done)
-                receive(mut s, serial, std.sys.Thread.join(move job))
+                let WorkerResult { reply, picture, restored } = std.sys.Thread.join(move job)
+                receive(mut s, serial, move reply, now, move picture, move restored)
                 dirty = true
             } else {
                 let serial = item.serial
@@ -317,11 +421,11 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64) ->
         }
     }
     while jobs.len() < MAX_WORKERS {
-        let .Some(i) = s.work.find_index(|r| !r.started) else { break }
+        let .Some(i) = next_work(s, jobs.len()) else { break }
         s.work[i].started = true
         if start_worker(s.work[i], host) is .Some(job) { enqueue(jobs, move job) }
         else {
-            receive(mut s, s.work[i].serial, Reply { error: "Couldn’t start the account worker." })
+            receive(mut s, s.work[i].serial, Reply { error: "Couldn’t start the account worker." }, now)
             dirty = true
         }
     }
@@ -331,10 +435,7 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64) ->
 /// Keep only opaque room identifiers and section choices. Unconfirmed identities,
 /// including a helper whose identity check failed, never share a preference file.
 priv fn sidebar_file(s: State) -> str {
-    if s.prefs.is_empty() || !s.live || (s.host != "slack" && s.host != "google") || s.account.len() != 32 { return "" }
-    for i in 0..s.account.len() {
-        if !std.text.is_ascii_hexdigit(s.account.byte(i)) { return "" }
-    }
+    if s.prefs.is_empty() || !s.live || (s.host != "slack" && s.host != "google") || !local_account(s.account) { return "" }
     "${s.prefs}.${s.host}.${s.account}.rooms"
 }
 
@@ -369,10 +470,98 @@ priv fn save_prefs(mut s: State, theme: u64, layout: Layout, connected: bool, ro
     }
 }
 
+/// Use the frontmost enabled control. Move and wheel handlers also get a
+/// press route, but only a click binding should turn the arrow into a hand.
+priv fn pointer_cursor(scene: ui.Scene<Msg>, resizing: bool = false) -> ui.PointerCursor {
+    let id = scene.hovered()
+    if resizing || id == panel_id(.Rooms) || id == panel_id(.Thread) { return .ResizeEW }
+    if id.is_none() { return .Default }
+    let .Some(pick) = scene.control(id) else { return .Default }
+    if pick.target.action == ui.engine.Action.Field.to_u32() { return .Text }
+    let d = scene.slab.v.decl
+    let .Some(node) = d.find(id) else { return .Default }
+    let i = node.to_u64()
+    if d.msg[i].is_none() { return .Default }
+    let parent = d.parent[i].to_u64()
+    if parent < d.len() && id == d.id[parent].child("backdrop") { return .Default }
+    .Pointer
+}
+
+/// Blood's single-line field folds tabs and line endings before it sends a
+/// change. The scene still holds the original paste, read by the host *after*
+/// focus, the field revision and the clipboard shortcut have been checked.
+priv fn original_paste(move msg: Msg, clipboard: str) -> Msg {
+    if msg is .Compose(.Change { key, reply, edit }) && edit.operation is .Paste {
+        return .Compose(.Change { key: key.clone(), reply, edit: ui.FieldChange { text: clipboard.clone(), ..edit } })
+    }
+    move msg
+}
+
+/// The host handles single-line copies. For a selection across lines, write
+/// the whole range before allowing a cut. Windowless tests have no OS board.
+priv fn draft_clipboard(window: ui.Window, mut scene: ui.Scene<Msg>, mut s: State, msg: Msg) -> bool needs { ui.WindowHost } {
+    let .Compose(.Draft { key, reply, action }) = msg else { return true }
+    if !(action is .Copy) && !(action is .Cut) { return true }
+    if s.composer.key != key || key != compose_key(s, reply) { return false }
+    let f = s.composer.field
+    let sel = f.selection
+    if sel.is_empty() { return false }
+    let text = f.value[sel.start()..sel.end()]
+    if window.host_handle() != 0 && !window.clipboard_write(text) {
+        s.error = "Couldn’t copy the selection."
+        scene.invalidate()
+        return false
+    }
+    scene.clipboard = text.clone()
+    scene.clipboard_dirty = false
+    true
+}
+
+/// Use the same step driver as Window.poll_inputs_with. In particular a burst
+/// of keys can change focus before the paste, all in one native event batch.
+priv fn window_event(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+    let (driver, pump) = ui.engine.RouteDriver.begin_step(mut window, ev, mut scene)
+    let done = false
+    defer { if !done { driver.abort(mut scene) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(s, mut scene.draft)
+                let (next, action) = ui.engine.RouteDriver.after_step_draw(move driver, mut window, mut scene)
+                driver = move next
+                pump = move action
+            }
+            .On { msg } => {
+                if msg is .Compose(.Draft { .. }) { let _ = editor_settle(mut s, mut scene) }
+                if draft_clipboard(window, mut scene, mut s, msg) {
+                    let sink = ui.dispatch_prepare(mut scene)
+                    let next = on(mut s, original_paste(move msg, scene.clipboard), move sink)
+                    ui.dispatch_enqueue(mut scene, move next)
+                }
+                pump = driver.after_on(mut scene)
+            }
+        }
+    }
+    done = true
+    driver.alive()
+}
+
+priv fn window_inputs(mut window: ui.Window, wait: u64, mut events: [ui.engine.HostEvent], mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+    if scene.quit { return false }
+    let n = window.poll_window(wait, mut events, mut scene, ui.OutlineText {})
+    for i in 0..n {
+        if !window_event(mut window, events[i], mut scene, mut s) { return false }
+    }
+    true
+}
+
 /// Let macOS block until input arrives. Network deadlines never keep the display
 /// link running; only motion requests another frame.
 priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, WindowInbox, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let scene = ui.Scene.open<Msg>(256, 1100.0, 760.0)
+    let _ = window.font(MD_ITALIC, "HelveticaNeue-Italic", ui.FACE_REGULAR)
+    let _ = window.font(MD_BOLD_ITALIC, "HelveticaNeue-BoldItalic", ui.FACE_BOLD)
     font_restore(mut window, mut s)
     let resources = std.path.join(std.path.parent(std.path.parent(s.helper) ?? "") ?? "", "Resources/Mark.png")
     if (try std.sys.Fs.read_regular_bounded_nofollow(resources, 131072)) is .Ok(bytes) {
@@ -382,9 +571,12 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
     }
     let jobs = std.sync.Channel.new<Worker>(MAX_WORKERS)
     defer std.sync.Channel.close_drain(move jobs) { move item => stop_worker(move item) }
+    let writer = std.sync.Channel.new<LocalWorker>(1)
+    defer std.sync.Channel.close_drain(move writer) { move item => let _ = local_join(move item) }
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let next = std.sys.Clock.now() + SYNC_INTERVAL
     let animating = false
+    let caret = Caret {}
     let theme = s.theme
     let layout = s.layout
     let client = s.slack_client.clone()
@@ -397,13 +589,19 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         let now = std.sys.Clock.now()
         if now >= next {
             next = now + SYNC_INTERVAL
+            s.art.scan = true
+            if presence_expire(mut s.art.presence, now) { scene.invalidate() }
             update(mut s, .Sync(s.generation))
             capture_request(mut s)
         }
         let moves = s.actions.moves
         if s.fonts.pending.is_some() { font_apply(mut window, mut s); scene.invalidate() }
         let restoring = s.setup.page == .Restoring || s.setup.page == .Unlocking
-        if advance_work(mut s, jobs, window.host_handle()) { scene.invalidate() }
+        let profile = s.profile.is_some()
+        if !profile && waiting(s, "profile", "") && s.profile_panel.anchor.w == 0.0 && scene.rect_of(s.profile_button) is .Some(box) {
+            s.profile_panel.anchor = box
+        }
+        if advance_work(mut s, jobs, window.host_handle(), now) { scene.invalidate() }
         if restoring && !setup_visible(s) && s.live { first = true }
         if moves != s.actions.moves { ui.dispatch_with(mut scene, mut s, .Actions(.Focus), draw, on) }
         if s.setup.choosing {
@@ -419,7 +617,7 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
             let body = std.mem.take(mut s.clipboard)
             if !window.clipboard_write(body) { s.error = "Couldn’t copy the message."; scene.invalidate() }
         }
-        if !s.art.queue.is_empty() || !s.art.stale.is_empty() {
+        if !s.art.queue.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() {
             // A newly available emoji can change line wrapping.
             if !s.viewport.gaps.is_empty() && s.art.queue.find_index(|item| item.key.starts_with("emoji:")).is_some() { s.viewport = ThreadWindow {} }
             art_sync(mut s.art, window.host_handle())
@@ -427,6 +625,7 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         }
         sidebar_sync(mut s)
         if roster_apply(mut s) { scene.invalidate() }
+        if local_advance(mut s, writer, window.host_handle(), now) { scene.invalidate() }
         nav_reveal(mut s)
         save_prefs(mut s, theme, layout, connected, room, provider)
         slack_client_sync(mut s, client)
@@ -436,38 +635,67 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         connected = s.live
         provider = s.host.clone()
         room = current(s)
-        let kind = scene.step_host_with(s, mut window, draw)
+        let kind = caret_step(mut caret, s, mut scene, mut window)
+        if !profile && s.profile.is_some() {
+            scene.input_with(mut s, .Focus { id: initial_focus(s) }, draw, on)
+            let focused = caret_step(mut caret, s, mut scene, mut window)
+            if !(focused is ui.engine.FrameKind.Idle) { kind = focused }
+        }
         if first && !changing_account(s) {
             first = false
             let target = initial_focus(s)
             if !target.is_none() && scene.focused().is_none() {
                 scene.input_with(mut s, .Focus { id: target }, draw, on)
-                kind = scene.step_host_with(s, mut window, draw)
+                // A focus request can be a no-op. The original layout still
+                // needs its scroll offsets and popover anchors before display.
+                let focused = caret_step(mut caret, s, mut scene, mut window)
+                if !(focused is ui.engine.FrameKind.Idle) { kind = focused }
             }
         }
         // Scrolling to a row needs its laid out position. Place it before the frame is shown.
         for _ in 0..3u64 {
             if kind is ui.engine.FrameKind.Idle || !view_settle(mut s, mut scene) { break }
-            kind = scene.step_host_with(s, mut window, draw)
+            kind = caret_step(mut caret, s, mut scene, mut window)
         }
+        if hint_sync(mut s, scene, now) {
+            scene.invalidate()
+            kind = caret_step(mut caret, s, mut scene, mut window)
+        }
+        let _ = window.set_cursor(pointer_cursor(scene, s.panel_drag.is_some()))
         let active = scene.wants_frame()
-        if !(kind is ui.engine.FrameKind.Idle) || window.has_pending_submit() || animating != active {
-            let _ = window.present(mut scene, kind, active)
+        let frame = kind
+        if kind is ui.engine.FrameKind.Idle && caret_sync(mut caret, s, mut scene, std.sys.Clock.now()) {
+            frame = .Paint
+            window.encode(scene, frame)
+        }
+        if !(frame is ui.engine.FrameKind.Idle) || window.has_pending_submit() || animating != active {
+            let _ = window.present(mut scene, frame, active)
         }
         animating = active
         if !(kind is ui.engine.FrameKind.Idle) { s.art.scan = true }
-        art_scan(mut s, scene, now)
+        art_scan(mut s, scene, now, caret.window != .Inactive)
+        let prefetch = prefetch_scan(mut s, scene, now, caret.window)
         let time = std.sys.Clock.now()
         let wait = if next > time { (next - time + 999_999) / 1_000_000 } else { 0u64 }
-        if animating || !s.art.queue.is_empty() { wait = std.num.min(wait, 16u64) }
-        else if jobs.len() < MAX_WORKERS && s.work.len() > jobs.len() { wait = 0 }
+        if prefetch > 0 { wait = std.num.min(wait, if prefetch > time { (prefetch - time + 999_999) / 1_000_000 } else { 0 }) }
+        if !s.art.previews.queue.is_empty() || next_work(s, jobs.len()).is_some() { wait = 0 }
+        else if animating || !s.art.queue.is_empty() { wait = std.num.min(wait, 16u64) }
         else if s.art.scan && s.art.next_scan > now {
             wait = if s.art.next_scan > time { std.num.min(wait, (s.art.next_scan - time + 999_999) / 1_000_000) } else { 0 }
         }
+        if s.art.wake > 0 { wait = std.num.min(wait, if s.art.wake > time { (s.art.wake - time + 999_999) / 1_000_000 } else { 0 }) }
         // Workers wake the window themselves; this also bounds the delay if
         // the native event inbox happened to be full at completion.
         if jobs.len() > 0 { wait = std.num.min(wait, 1500u64) }
+        wait = local_wait(s, time, wait, writer.len() != 0)
+        wait = hint_wait(s.hint, time, caret_wait(caret, time, wait))
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-        if !window.poll_inputs_with(wait, mut into, mut scene, mut s, ui.OutlineText {}, draw, on) { break }
+        if !window_inputs(mut window, wait, mut into, mut scene, mut s) { break }
+        let previous_focus = caret.window
+        caret_events(mut caret, mut into)
+        if previous_focus != caret.window { s.art.scan = true }
     }
+    sidebar_sync(mut s)
+    save_prefs(mut s, theme, layout, connected, room, provider)
+    local_finish(mut s, writer)
 }

@@ -14,6 +14,8 @@ priv struct EmojiLine { title: str = "", first: u64 = 0, count: u64 = 0 }
 
 priv struct EmojiPicker {
     shown: bool = false
+    button: ui.Id = ui.Id.none()
+    popover: Popover = Popover {}
     target: str = ""
     room: str = ""
     thread: str = ""
@@ -23,6 +25,8 @@ priv struct EmojiPicker {
     scroll: f32 = 0.0
     recent: Vec<str> = []
     custom: Vec<Emoji> = []
+    /// The workspace emoji were requested once for typed names.
+    asked: bool = false
     hits: Vec<EmojiRef> = []
     lines: Vec<EmojiLine> = []
 }
@@ -30,7 +34,7 @@ priv struct EmojiPicker {
 @derive(Copy, Eq)
 priv enum EmojiMove { Left, Right, Up, Down, PageUp, PageDown }
 
-priv enum EmojiMsg { Search(str), Tone(u64), Move(EmojiMove), Hover(u64), Scroll(f32), Jump(u64), Pick(u64), Choose, Close }
+priv enum EmojiMsg { Search(str), Tone(u64), Move(EmojiMove), Hover(u64), Scroll { dy: f32, y: f32, col: u64 }, Jump(u64), Pick(u64), Choose, Close }
 
 /// The variation selector that a skin tone replaces.
 priv const EMOJI_VS16: str = "️"
@@ -45,6 +49,8 @@ priv fn emoji_open(s: State) -> bool { s.picker.shown }
 /// Focus `emoji_focus()` afterwards.
 priv fn emoji_show(mut s: State, target: str) {
     s.picker.shown = true
+    s.picker.button = draft_tools(s, false).child("Insert emoji")
+    s.picker.popover = Popover {}
     s.picker.target = target.clone()
     s.picker.room = current(s)
     s.picker.thread = ""
@@ -75,6 +81,7 @@ priv fn emoji_set(mut s: State, move items: Vec<Emoji>) {
     s.picker.custom = move kept
     s.viewport = ThreadWindow {}
     if s.picker.shown { emoji_refresh(mut s.picker) }
+    emoji_resuggest(mut s)
 }
 
 /// The glyph for `item`, following aliases. Empty for images and for aliases that loop.
@@ -111,6 +118,7 @@ priv fn emoji_find(s: State, code: str) -> Option<str> {
             tone = i
         }
     }
+    if s.art.aliases.get_cloned(name) is .Some(glyph) { return .Some(move glyph) }
     for item in s.picker.custom {
         if item.name == name { return if item.glyph.is_empty() { .None } else { .Some(item.glyph.clone()) } }
     }
@@ -296,6 +304,18 @@ priv fn emoji_scroll(mut e: EmojiPicker, y: f32) {
     e.scroll = std.num.clamp(y, 0.0f32, most)
 }
 
+/// Highlight the emoji `y` points below the top of the grid, so Return never picks one out of sight.
+/// A heading stands for the row under it.
+priv fn emoji_point(mut e: EmojiPicker, y: f32, col: u64) {
+    let at = std.num.min(e.lines.len() - 1, ((std.num.clamp(y, 0.0f32, EMOJI_VIEW - 1.0) + e.scroll) / EMOJI_CELL).to_u64())
+    if e.lines[at].count == 0 {
+        // The row under a heading at the very bottom is not in view yet.
+        let shown = (at + 1).to_f32() * EMOJI_CELL < e.scroll + EMOJI_VIEW
+        at = if shown || at == 0 { at + 1 } else { at - 1 }
+    }
+    e.cursor = e.lines[at].first + std.num.min(col, e.lines[at].count - 1)
+}
+
 /// Moves the cursor and scrolls just enough to show it, with its heading.
 priv fn emoji_step(mut e: EmojiPicker, step: EmojiMove) {
     if e.hits.is_empty() { return }
@@ -345,9 +365,10 @@ priv fn emoji_update(mut s: State, move action: EmojiMsg) -> Option<(str, str, s
         .Tone(tone) => if tone < 6 { s.picker.tone = tone }
         .Move(step) => emoji_step(mut s.picker, step)
         .Hover(i) => if i < s.picker.hits.len() { s.picker.cursor = i }
-        .Scroll(dy) => {
-            let y = s.picker.scroll + dy
-            emoji_scroll(mut s.picker, y)
+        .Scroll { dy, y, col } => if std.f32.is_finite(dy) && !s.picker.hits.is_empty() {
+            let to = s.picker.scroll + dy
+            emoji_scroll(mut s.picker, to)
+            emoji_point(mut s.picker, y, col)
         }
         .Jump(i) => if i + 1 < s.picker.lines.len() {
             s.picker.cursor = s.picker.lines[i + 1].first
@@ -363,78 +384,104 @@ priv fn emoji_update(mut s: State, move action: EmojiMsg) -> Option<(str, str, s
 priv fn emoji_pick(mut s: State, i: u64) -> Option<(str, str, str)> {
     if i >= s.picker.hits.len() { return .None }
     let (code, glyph) = emoji_entry(s.picker, s.picker.hits[i])
-    let name = code[0..code.find("::") ?? code.len()].clone()
-    let recent: Vec<str> = [name.clone()]
-    for old in s.picker.recent {
-        if old != name && recent.len() < EMOJI_RECENT { recent.push(old.clone()) }
-    }
-    s.picker.recent = move recent
+    emoji_remember(mut s.picker, s.picker.hits[i])
     let target = s.picker.target.clone()
     emoji_close(mut s)
     let shown = if glyph.is_empty() { ":$code:" } else { move glyph }
     .Some((target, code, shown))
 }
 
+/// Move `item` to the front of the recent emoji.
+priv fn emoji_remember(mut e: EmojiPicker, item: EmojiRef) {
+    let code = emoji_entry(e, item).0
+    let name = code[0..code.find("::") ?? code.len()].clone()
+    let recent: Vec<str> = [name.clone()]
+    for old in e.recent {
+        if old != name && recent.len() < EMOJI_RECENT { recent.push(old.clone()) }
+    }
+    e.recent = move recent
+}
+
 priv fn emoji_focus() -> ui.Id {
     ui.key("window").child("emoji").child("center").child("panel").child("search").child("filter")
 }
 
-/// The picker, over the whole window. Call it inside the `window` stack while `emoji_open`.
+/// The button the picker belongs to. A refresh can move the message to another row, so its row is
+/// looked up by ID. None while it is not loaded, which leaves the picker where it is.
+priv fn emoji_button(s: State) -> ui.Id {
+    let e = s.picker
+    if e.target.is_empty() { return e.button }
+    if e.thread.is_empty() {
+        let .Some(posts) = s.history.get_view(e.room) else { return ui.Id.none() }
+        let .Some(i) = posts.find_index(|post| emoji_targets(s, post)) else { return ui.Id.none() }
+        return vim_list(s, .Messages).child("feed").child("rows").index(i).child("tools").child("bar").child("React")
+    }
+    let .Some(i) = s.threads.selected else { return ui.Id.none() }
+    let t = s.threads.items[i]
+    if thread_draft_key(t) != e.thread { return ui.Id.none() }
+    let row: u64 = if emoji_targets(s, t.root) { 0 } else if t.replies.find_index(|post| emoji_targets(s, post)) is .Some(j) { j + 1 } else { return ui.Id.none() }
+    vim_list(s, .Replies).index(row).child("content").child("meta").child("react")
+}
+
+priv fn emoji_targets(s: State, post: Post) -> bool {
+    s.picker.target == (if s.live { post.ts.clone() } else { thread_id(post) })
+}
+
+/// The picker is taller than the space around most messages. Next to its button it can be narrower.
+priv fn emoji_width(o: Popover, vw: f32, vh: f32) -> f32 {
+    let full = EMOJI_COLS.to_f32() * EMOJI_CELL + 26.0
+    if !popover_covers(o, vh) { return full }
+    let (left, right) = popover_sides(o, vw)
+    std.num.clamp(std.num.max(left, right), 320.0f32, full)
+}
+
+/// Attach reactions to the message toolbar and insertions to the composer.
 priv fn emoji_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     let e = s.picker
-    let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(0x090912).with_alpha(0.52)) })
-    let panel = v.style(ui.Style {
-        overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), radius: 16.0
-        border: .Some(ink(p.border)), border_w: 1.0, shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.32
-        pad: ui.Insets.all(12.0)
-    })
+    let width = emoji_width(e.popover, v.width(), v.height())
+    let spec = PopoverSpec { width, pad: 12.0, gap: 8.0, leading: e.target.is_empty(), beside: true }
     let field = v.style(ui.Style { bg: .Some(ink(p.panel)), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
     let line = v.style(ui.Style { bg: .Some(ink(p.border)) })
     let muted = type_style(mut v, 13.0, p.muted, false)
-    v.stack("emoji", ui.Box { style: dim, h: .Fill }) { mut v =>
-        v.rect("backdrop", ui.Box.fill())
-        v.on_click(.Picker(.Close))
-        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("panel", ui.Box { style: panel, w: .Fixed(EMOJI_COLS.to_f32() * EMOJI_CELL + 26.0), gap: 8.0 }) { mut v =>
-                v.describe_dialog()
-                v.describe_label(if e.target.is_empty() { "Insert emoji" } else { "Add reaction" })
-                v.key(.Escape, ui.Mods {}, .Picker(.Close))
-                v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(40.0) }) { mut v =>
-                    v.field("filter", if e.target.is_empty() { "Search emoji" } else { "Search reactions" }, e.query, ui.FieldSpec { h: .Fixed(38.0), style: field }, |move text| .Picker(.Search(move text)))
-                    v.on_key(.Left, ui.Mods {}, .Picker(.Move(.Left)))
-                    v.on_key(.Right, ui.Mods {}, .Picker(.Move(.Right)))
-                    v.on_key(.Up, ui.Mods {}, .Picker(.Move(.Up)))
-                    v.on_key(.Down, ui.Mods {}, .Picker(.Move(.Down)))
-                    v.on_key(.PageUp, ui.Mods {}, .Picker(.Move(.PageUp)))
-                    v.on_key(.PageDown, ui.Mods {}, .Picker(.Move(.PageDown)))
-                    v.on_key(.Enter, ui.Mods {}, .Picker(.Choose))
-                }
-                if emoji_query(e.query).is_empty() { emoji_tabs(e, mut v, p) }
-                else {
-                    // As tall as the tabs, so the panel keeps its size.
-                    v.row("found", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
-                        v.spacer("inset", .Fixed(8.0), .Fixed(1.0))
-                        v.text("count", if e.hits.len() == 1 { "1 result" } else { "${e.hits.len()} results" }, muted)
-                    }
-                }
-                if e.hits.is_empty() {
-                    v.col("none", ui.Box { h: .Fixed(EMOJI_VIEW), align: .Center, justify: .Center }) { mut v =>
-                        v.text("text", "No matching emoji", muted)
-                    }
-                } else { emoji_grid(e, s.art, mut v, p) }
-                v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
-                emoji_footer(e, s.art, mut v, p)
+    let label = if e.target.is_empty() { "Insert emoji" } else { "Add reaction" }
+    popover(mut v, p, "emoji", label, e.popover, spec, .Picker(.Close)) { mut v =>
+        v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(40.0) }) { mut v =>
+            v.field("filter", if e.target.is_empty() { "Search emoji" } else { "Search reactions" }, e.query, ui.FieldSpec { h: .Fixed(38.0), style: field }, |move text| .Picker(.Search(move text)))
+            v.on_key(.Left, ui.Mods {}, .Picker(.Move(.Left)))
+            v.on_key(.Right, ui.Mods {}, .Picker(.Move(.Right)))
+            v.on_key(.Up, ui.Mods {}, .Picker(.Move(.Up)))
+            v.on_key(.Down, ui.Mods {}, .Picker(.Move(.Down)))
+            v.on_key(.PageUp, ui.Mods {}, .Picker(.Move(.PageUp)))
+            v.on_key(.PageDown, ui.Mods {}, .Picker(.Move(.PageDown)))
+            v.on_key(.Enter, ui.Mods {}, .Picker(.Choose))
+        }
+        if emoji_query(e.query).is_empty() { emoji_tabs(e, mut v, p, width - 24.0) }
+        else {
+            // As tall as the tabs, so the panel keeps its size.
+            v.row("found", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+                v.spacer("inset", .Fixed(8.0), .Fixed(1.0))
+                v.text("count", if e.hits.len() == 1 { "1 result" } else { "${e.hits.len()} results" }, muted)
             }
         }
+        if e.hits.is_empty() {
+            v.col("none", ui.Box { h: .Fixed(EMOJI_VIEW), align: .Center, justify: .Center }) { mut v =>
+                v.text("text", "No matching emoji", muted)
+            }
+        } else { emoji_grid(e, s.art, mut v, p, (width - 26.0) / EMOJI_COLS.to_f32()) }
+        v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
+        emoji_footer(e, s.art, mut v, p)
     }
 }
 
 /// Jumps to each section, marking the one at the top of the grid.
-priv fn emoji_tabs(e: EmojiPicker, mut v: ui.View<Msg>, p: Palette) {
+priv fn emoji_tabs(e: EmojiPicker, mut v: ui.View<Msg>, p: Palette, width: f32) {
     let top = (e.scroll / EMOJI_CELL).to_u64()
     let current: u64 = 0
     for i in 0..e.lines.len() { if i <= top && e.lines[i].count == 0 { current = i } }
     let icon = type_style(mut v, 16.0, p.text, false)
+    let count: u64 = 0
+    for line in e.lines { if line.count == 0 { count += 1 } }
+    let side = std.num.min(32.0f32, width / std.num.max(count, 1u64).to_f32())
     v.row("tabs", ui.Box { justify: .SpaceBetween }) { mut v =>
         for i in 0..e.lines.len() {
             if e.lines[i].count > 0 { continue }
@@ -442,7 +489,7 @@ priv fn emoji_tabs(e: EmojiPicker, mut v: ui.View<Msg>, p: Palette) {
                 bg: .Some(if i == current { ink(p.selected) } else { ui.Color.clear() })
                 hover_bg: .Some(ink(if i == current { p.selected } else { p.panel })), radius: 8.0
             })
-            v.col_ix(i, ui.Box { style: tab, w: .Fixed(32.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
+            v.col_ix(i, ui.Box { style: tab, w: .Fixed(side), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
                 v.on_click(.Picker(.Jump(i)))
                 v.describe_label(e.lines[i].title)
                 v.text("icon", match e.lines[i].title {
@@ -456,7 +503,7 @@ priv fn emoji_tabs(e: EmojiPicker, mut v: ui.View<Msg>, p: Palette) {
 }
 
 /// Only the rows in view are declared, so the size of the table does not affect a frame.
-priv fn emoji_grid(e: EmojiPicker, art: ArtCache, mut v: ui.View<Msg>, p: Palette) {
+priv fn emoji_grid(e: EmojiPicker, art: ArtCache, mut v: ui.View<Msg>, p: Palette, cell: f32) {
     let glyph_style = type_style(mut v, 25.0, p.text, false)
     let image_style = type_style(mut v, 12.0, p.muted, true)
     let title = type_style(mut v, 12.0, p.muted, true)
@@ -476,7 +523,7 @@ priv fn emoji_grid(e: EmojiPicker, art: ArtCache, mut v: ui.View<Msg>, p: Palett
                     }
                     for hit in line.first..line.first + line.count {
                         let (code, glyph) = emoji_entry(e, e.hits[hit])
-                        v.col_ix(hit, ui.Box { style: if hit == e.cursor { chosen } else { plain }, w: .Fixed(EMOJI_CELL), h: .Fixed(EMOJI_CELL), align: .Center, justify: .Center }) { mut v =>
+                        v.col_ix(hit, ui.Box { style: if hit == e.cursor { chosen } else { plain }, w: .Fixed(cell), h: .Fixed(EMOJI_CELL), align: .Center, justify: .Center }) { mut v =>
                             v.on_click(.Picker(.Pick(hit)))
                             v.describe_label(code)
                             if !glyph.is_empty() { v.text("glyph", glyph, glyph_style) }
@@ -492,7 +539,7 @@ priv fn emoji_grid(e: EmojiPicker, art: ArtCache, mut v: ui.View<Msg>, p: Palett
     }
     v.on_input_masked(ui.InputMask.of(.Wheel)) { move event =>
         match event.kind {
-            .Wheel { dy, .. } => .Send(.Picker(.Scroll(dy)))
+            .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.Picker(.Scroll { dy, y: event.y, col: (std.num.max(0.0f32, event.x) / cell).to_u64() })) }
             _ => .Pass
         }
     }

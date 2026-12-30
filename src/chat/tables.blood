@@ -1,0 +1,683 @@
+namespace splack
+
+// Markdown tables: finding them in a message, drawing them as columns, and writing them as an
+// aligned code block for people who read the message in Slack or Google Chat.
+
+@derive(Copy, Eq, Show)
+priv enum TableAlign { None, Left, Center, Right }
+
+/// A table in `text[start..end]`, without the line break after it. `rows[0]` is the header. Every
+/// row has a cell for each of `aligns`. Cells are as written, so `\|` is still two characters.
+priv struct Table {
+    start: u64
+    end: u64
+    /// It came back from a provider inside the code block `table_wire` made.
+    fenced: bool = false
+    aligns: Vec<TableAlign> = []
+    rows: Vec<Vec<str>> = []
+}
+
+/// Larger tables stay text.
+priv const TABLE_COLUMNS: u64 = 40
+priv const TABLE_ROWS: u64 = 2000
+/// Characters across that fit a code block in a normal Slack or Google Chat window, and in a large
+/// one. Columns stay aligned up to the second. Beyond it, long cells stick out of their column.
+priv const TABLE_FIT: u64 = 96
+priv const TABLE_LARGE: u64 = 140
+/// No column is made narrower than this for its longest cell, nor the last one than `TABLE_LAST`.
+priv const TABLE_LEAST: u64 = 24
+priv const TABLE_LAST: u64 = 20
+/// Longest message to make, in characters as Slack counts them. It can still be edited there, and
+/// is not split. Google Chat allows more.
+priv const TABLE_WIRE: u64 = 4000
+/// Space at each side of a cell.
+priv const TABLE_PAD: f32 = 10.0
+/// Rows that decide the widths of the columns, and how much of each cell.
+priv const TABLE_SAMPLE: u64 = 50
+priv const TABLE_MEASURE: u64 = 400
+
+// ---- reading
+
+priv fn table_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+priv fn table_trim(text: str, from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && table_blank(text.byte(a)) { a += 1 }
+    while b > a && table_blank(text.byte(b - 1)) { b -= 1 }
+    (a, b)
+}
+
+/// Split a line at its pipes. `.None` if it has none, or too many. A pipe after a backslash is
+/// text, also in code. With `literal`, so is every other pipe between backquotes.
+priv fn table_split(line: str, literal: bool) -> Option<Vec<str>> {
+    let (from, to) = table_trim(line, 0, line.len())
+    let code: Vec<(u64, u64)> = if literal { rich_code(line) } else { [] }
+    let span: u64 = 0
+    let cells: Vec<str> = []
+    let pipes: u64 = 0
+    let start = from
+    let escape = false
+    for i in from..to {
+        if escape { escape = false; continue }
+        if line.byte(i) == '\\' { escape = true; continue }
+        if line.byte(i) != '|' { continue }
+        while span < code.len() && code[span].1 <= i { span += 1 }
+        if span < code.len() && code[span].0 < i { continue }
+        pipes += 1
+        if i > from {
+            if cells.len() == TABLE_COLUMNS { return .None }
+            let (a, b) = table_trim(line, start, i)
+            cells.push(line[a..b].clone())
+        }
+        start = i + 1
+    }
+    if pipes == 0 { return .None }
+    // Nothing follows a closing pipe.
+    if start < to || cells.is_empty() {
+        if cells.len() == TABLE_COLUMNS { return .None }
+        let (a, b) = table_trim(line, start, to)
+        cells.push(line[a..b].clone())
+    }
+    .Some(move cells)
+}
+
+/// The cells of a row in a table of `want` columns. GitHub drops what follows a forgotten `\` in
+/// code such as `a || b`. Keep such code whole if the row then fits.
+priv fn table_cells(line: str, want: u64) -> Option<Vec<str>> {
+    let plain = table_split(line, false)
+    if !line.contains("`") { return move plain }
+    if plain is .Some(cells) && cells.len() <= want { return .Some(cells.clone()) }
+    if table_split(line, true) is .Some(cells) && cells.len() == want { return .Some(cells.clone()) }
+    move plain
+}
+
+priv fn table_divider(line: str) -> Option<Vec<TableAlign>> {
+    let dash = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '-' { dash = true } else if c != '|' && c != ':' && !table_blank(c) { return .None }
+    }
+    if !dash { return .None }
+    let .Some(cells) = table_split(line, false) else { return .None }
+    let aligns: Vec<TableAlign> = []
+    for cell in cells {
+        let n = cell.len()
+        if n == 0 { return .None }
+        let left = cell.byte(0) == ':'
+        let right = n > 1 && cell.byte(n - 1) == ':'
+        let from: u64 = if left { 1 } else { 0 }
+        let to = if right { n - 1 } else { n }
+        if from >= to { return .None }
+        for i in from..to { if cell.byte(i) != '-' { return .None } }
+        aligns.push(if left && right { .Center } else if right { .Right } else if left { .Left } else { .None })
+    }
+    .Some(move aligns)
+}
+
+/// Whether a line starts something else: indented code, a quote, a heading, a fence or a list.
+priv fn table_other(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    if i > 3 || i == line.len() || line.byte(i) == '\t' { return true }
+    let rest: view str = line[i..line.len()]
+    if rest.starts_with(">") || rest.starts_with("```") || rest.starts_with("~~~") { return true }
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") { return true }
+    let k: u64 = 0
+    while k < rest.len() && k < 7 && rest.byte(k) == '#' { k += 1 }
+    if k > 0 && k < 7 && k < rest.len() && rest.byte(k) == ' ' { return true }
+    k = 0
+    while k < rest.len() && k < 10 && rest.byte(k) >= '0' && rest.byte(k) <= '9' { k += 1 }
+    k > 0 && k + 1 < rest.len() && (rest.byte(k) == '.' || rest.byte(k) == ')') && rest.byte(k + 1) == ' '
+}
+
+priv fn table_line(text: str, at: u64, to: u64) -> u64 { std.num.min(to, text.find_from("\n", at) ?? to) }
+
+/// The table whose header is the line at `at`, with all of it before `to`. One with too many rows
+/// has none here, but still says where it ends.
+priv fn table_read(text: str, at: u64, to: u64) -> Option<Table> {
+    let first = table_line(text, at, to)
+    if first == to { return .None }
+    let second = table_line(text, first + 1, to)
+    // Most lines end here.
+    let divider: view str = text[first + 1..second]
+    let .Some(aligns) = table_divider(divider) else { return .None }
+    let head: view str = text[at..first]
+    if table_other(head) || table_other(divider) { return .None }
+    let .Some(header) = table_cells(head, aligns.len()) else { return .None }
+    if header.len() != aligns.len() { return .None }
+    let want = aligns.len()
+    let most = want
+    let rows: Vec<Vec<str>> = [move header]
+    let count: u64 = 0
+    let end = second
+    while end < to {
+        let next = table_line(text, end + 1, to)
+        let line: view str = text[end + 1..next]
+        // GitHub also takes a line without a pipe. In chat that is the sentence after the table.
+        if table_other(line) { break }
+        let .Some(cells) = table_cells(line, want) else { break }
+        count += 1
+        end = next
+        if count > TABLE_ROWS { rows.clear(); continue }
+        most = std.num.max(most, cells.len())
+        rows.push(move cells)
+    }
+    if count > TABLE_ROWS { return .Some(Table { start: at, end }) }
+    // Extra cells are shown under an empty header instead of dropped.
+    if aligns.len() < most {
+        aligns.reserve(most - aligns.len())
+        while aligns.len() < most { aligns.push(.None) }
+    }
+    for i in 0..rows.len() { while rows[i].len() < most { rows[i].push("") } }
+    .Some(Table { start: at, end, aligns: move aligns, rows: move rows })
+}
+
+/// Slack repeats a web address without a scheme, or an email address: `a.com (http://a.com)`.
+priv fn table_unlink(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from(" (", at) ?? text.len()
+        if open == text.len() { break }
+        let from = open + 2
+        let rest: view str = text[from..text.len()]
+        let skip: u64 = if rest.starts_with("http://") || rest.starts_with("mailto:") { 7 } else { 0 }
+        let close = if skip == 0 { from } else { table_line(text, from, text.len()) }
+        for i in from..close { if text.byte(i) == ')' { close = i; break } }
+        out.push(text[at..open])
+        at = from
+        if skip > 0 && close < text.len() && text.byte(close) == ')' && close > from + skip && text[0..open].ends_with(text[from + skip..close]) { at = close + 1 }
+        else { out.push(" (") }
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Whether `text` has the exact shape `table_text` gives a table, so that other code stays code.
+/// Slack may have replaced an emoji by its name, so only the header has to line up.
+priv fn table_shaped(text: str, t: Table) -> bool {
+    let lines = text.split("\n")
+    if lines.len() < 2 || lines.len() != t.rows.len() + 1 { return false }
+    for line in lines { if !line.starts_with("| ") || !line.ends_with(" |") { return false } }
+    let inner: str = lines[1][std.num.min(2u64, lines[1].len())..std.num.max(2u64, lines[1].len() - 2)].clone()
+    let marks = inner.split(" | ")
+    if marks.len() != t.aligns.len() { return false }
+    let at: u64 = 1
+    for c in 0..marks.len() {
+        if marks[c].len() < 3 || marks[c].contains(" ") { return false }
+        let cell = t.rows[0][c]
+        let w = table_width(cell)
+        let most = if c + 1 == marks.len() { TABLE_LAST } else { TABLE_LEAST }
+        if w > marks[c].len() { if marks[c].len() < most && !cell.contains(":") { return false } }
+        // Built again, a header with the same padding is the same text.
+        let whole = if w > marks[c].len() { " $cell |" } else { " ${table_padded(cell, w, marks[c].len(), t.aligns[c])} |" }
+        if !lines[0][at..lines[0].len()].starts_with(whole) && !cell.contains(":") { return false }
+        let next = lines[0].find_from(if cell.is_empty() { "|" } else { cell }, at) ?? lines[0].len()
+        next = lines[0].find_from("|", next + cell.len()) ?? lines[0].len()
+        at = std.num.min(next + 1, lines[0].len())
+    }
+    true
+}
+
+/// The table in a code block, if it holds nothing else.
+priv fn table_fenced(inner: str) -> Option<Table> {
+    let from: u64 = if inner.starts_with("\n") { 1 } else { 0 }
+    let to = if inner.len() > from && inner.ends_with("\n") { inner.len() - 1 } else { inner.len() }
+    if from >= to || !inner[from..to].starts_with("| ") { return .None }
+    let body: str = inner[from..to].clone()
+    let .Some(t) = table_read(body, 0, body.len()) else { return .None }
+    if t.end != body.len() || t.rows.is_empty() || !table_shaped(body, t) { return .None }
+    // Not exactly as sent, so Slack may have added addresses.
+    if body.contains(" (") && table_text(t) != body {
+        let text = table_unlink(body)
+        if text != body && table_read(text, 0, text.len()) is .Some(short) && short.end == text.len() {
+            return .Some(Table { start: 0, end: 0, fenced: true, aligns: short.aligns.clone(), rows: short.rows.clone() })
+        }
+    }
+    .Some(move t)
+}
+
+/// Slack sometimes puts a table right against one or both fences, even
+/// appending the next paragraph directly to the closing backticks.
+priv fn table_returned(text: str, start: u64) -> Option<Table> {
+    let from = start + 3
+    let rest = text[from..text.len()]
+    if !rest.starts_with("| ") && !rest.starts_with("\n| ") { return .None }
+    let close = text.find_from("```", from) ?? text.len()
+    if close == text.len() { return .None }
+    if close + 3 < text.len() && text.byte(close + 3) == '`' { return .None }
+    let .Some(t) = table_fenced(text[from..close]) else { return .None }
+    .Some(Table { start, end: close + 3, fenced: true, aligns: move t.aligns, rows: move t.rows })
+}
+
+/// Use the same fence rules as the composer and renderer. A short or
+/// mismatched fence is part of the example, not a new table. Only add new
+/// fences on send when every block in the original message is closed.
+priv fn table_scan(text: str) -> (Vec<Table>, bool) {
+    let out: Vec<Table> = []
+    if !text.contains("|") || !text.contains("\n") || !text.contains("-") { return (move out, true) }
+    let fence = MdFence {}
+    let safe = true
+    let at: u64 = 0
+    while at < text.len() {
+        let end = table_line(text, at, text.len())
+        let line = text[at..end]
+        if fence.count == 0 && line.starts_with("```") && table_returned(text, at) is .Some(t) {
+            at = t.end
+            out.push(move t)
+            if at < text.len() && text.byte(at) == '\n' { at += 1 }
+            continue
+        }
+        let next = md_fence(line, fence)
+        if line.contains("```") && (next == fence || line.contains("````")) { safe = false }
+        if fence.count == 0 && next.count == 0 && table_read(text, at, text.len()) is .Some(t) {
+            at = t.end + 1
+            if !t.rows.is_empty() { out.push(move t) }
+            continue
+        }
+        fence = next
+        at = end + 1
+    }
+    (move out, safe && fence.count == 0)
+}
+
+priv fn table_find(text: str) -> Vec<Table> { table_scan(text).0 }
+
+// ---- for other apps
+
+@inline
+priv fn table_within(c: u32, ranges: [u32]) -> bool {
+    for i in 0..ranges.len() / 2 { if c >= ranges[i * 2] && c <= ranges[i * 2 + 1] { return true } }
+    false
+}
+
+/// Marks that take no space of their own.
+priv const TABLE_MARKS: [u32; 48] = [
+    0x300, 0x36f, 0x483, 0x489, 0x591, 0x5bd, 0x5bf, 0x5c7, 0x610, 0x61a, 0x64b, 0x65f, 0x670, 0x670, 0x6d6, 0x6dc
+    0x900, 0x902, 0x93a, 0x93a, 0x93c, 0x93c, 0x941, 0x948, 0x94d, 0x94d, 0x951, 0x957, 0xe31, 0xe31, 0xe34, 0xe3a
+    0xe47, 0xe4e, 0x1ab0, 0x1aff, 0x1dc0, 0x1dff, 0x200b, 0x200f, 0x2060, 0x2064, 0x20d0, 0x20ff, 0xfe00, 0xfe0f, 0xfeff, 0xfeff
+]
+/// Characters as wide as two letters: Chinese, Japanese, Korean and emoji.
+priv const TABLE_WIDE: [u32; 88] = [
+    0x1100, 0x115f, 0x231a, 0x231b, 0x23e9, 0x23ec, 0x23f0, 0x23f0, 0x23f3, 0x23f3, 0x25fd, 0x25fe, 0x2614, 0x2615, 0x2648, 0x2653
+    0x267f, 0x267f, 0x2693, 0x2693, 0x26a1, 0x26a1, 0x26aa, 0x26ab, 0x26bd, 0x26be, 0x26c4, 0x26c5, 0x26ce, 0x26ce, 0x26d4, 0x26d4
+    0x26ea, 0x26ea, 0x26f2, 0x26f3, 0x26f5, 0x26f5, 0x26fa, 0x26fa, 0x26fd, 0x26fd, 0x2705, 0x2705, 0x270a, 0x270b, 0x2728, 0x2728
+    0x274c, 0x274c, 0x274e, 0x274e, 0x2753, 0x2755, 0x2757, 0x2757, 0x2795, 0x2797, 0x27b0, 0x27b0, 0x27bf, 0x27bf, 0x2b1b, 0x2b1c
+    0x2b50, 0x2b50, 0x2b55, 0x2b55, 0x2e80, 0x303e, 0x3041, 0xa4cf, 0xac00, 0xd7a3, 0xf900, 0xfaff, 0xfe30, 0xfe6f, 0xff01, 0xff60
+    0xffe0, 0xffe6, 0x1f1e6, 0x1f1ff, 0x1f300, 0x1faff, 0x20000, 0x3fffd
+]
+
+/// Columns that `text` takes in a monospace font.
+priv fn table_width(text: str) -> u64 {
+    let w: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) < 128 && (at + 1 == text.len() || text.byte(at + 1) < 128) { w += 1; at += 1; continue }
+        let next = rich_next(text, at)
+        let one = at + 1
+        while !text.is_char_boundary(one) { one += 1 }
+        let c = rich_point(text, at, one)
+        // A variation selector makes an emoji of a sign such as ⚠.
+        if table_within(c, TABLE_WIDE) || (next > one && text[one..next].contains("\u{fe0f}")) { w += 2 }
+        else if !table_within(c, TABLE_MARKS) { w += 1 }
+        at = next
+    }
+    w
+}
+
+priv fn table_spaces(mut out: str, n: u64) { for _ in 0..n { out.push(" ") } }
+
+priv fn table_padded(cell: str, w: u64, width: u64, align: TableAlign) -> str {
+    let free = width - std.num.min(width, w)
+    let left = match align { .Right => free, .Center => free / 2, _ => 0u64 }
+    let out = ""
+    table_spaces(mut out, left)
+    out.push(cell)
+    table_spaces(mut out, free - left)
+    out
+}
+
+/// The same table with its columns lined up. If it is too wide, long cells stick out of their
+/// column, so that one long cell does not make every line wrap. In the last column that moves nothing.
+priv fn table_text(t: Table) -> str {
+    let n = t.aligns.len()
+    let sizes: Vec<Vec<u64>> = []
+    let widths: Vec<u64> = Vec.filled(n, 3u64)
+    for row in t.rows {
+        let line: Vec<u64> = []
+        for c in 0..n {
+            let w = table_width(row[c])
+            widths[c] = std.num.max(widths[c], w)
+            line.push(w)
+        }
+        sizes.push(move line)
+    }
+    let most = TABLE_LEAST
+    let before: u64 = 1
+    for c in 0..n - 1 { most = std.num.max(most, widths[c]); before += widths[c] + 3 }
+    if before > TABLE_LARGE {
+        let low = TABLE_LEAST
+        while low < most {
+            let cap = (low + most + 1) / 2
+            let total: u64 = 1
+            for c in 0..n - 1 { total += std.num.min(widths[c], cap) + 3 }
+            if total <= TABLE_FIT { low = cap } else { most = cap - 1 }
+        }
+        before = 1
+        for c in 0..n - 1 { widths[c] = std.num.min(widths[c], low); before += widths[c] + 3 }
+    }
+    widths[n - 1] = std.num.min(widths[n - 1], std.num.max(TABLE_LAST, TABLE_FIT - std.num.min(TABLE_FIT, before + 3)))
+    let out = ""
+    for i in 0..t.rows.len() {
+        if i > 0 { out.push("\n") }
+        out.push("|")
+        for c in 0..n { out.push(" ${table_padded(t.rows[i][c], sizes[i][c], widths[c], t.aligns[c])} |") }
+        if i > 0 { continue }
+        out.push("\n|")
+        for c in 0..n {
+            let align = t.aligns[c]
+            let left: u64 = if align == .Left || align == .Center { 1 } else { 0 }
+            let right: u64 = if align == .Right || align == .Center { 1 } else { 0 }
+            out.push(if left > 0 { " :" } else { " " })
+            for _ in 0..widths[c] - left - right { out.push("-") }
+            out.push(if right > 0 { ": |" } else { " |" })
+        }
+    }
+    out
+}
+
+/// Whether a cell can go in a code block. A chosen mention must stay outside to reach anyone, and
+/// characters that move the text around them would spoil the columns.
+priv fn table_plain(cell: str) -> bool {
+    if cell.contains("```") { return false }
+    let at: u64 = 0
+    while at < cell.len() {
+        let c = cell.byte(at)
+        if c < 32 || c == 127 { return false }
+        let end = at + 1
+        while !cell.is_char_boundary(end) { end += 1 }
+        if c >= 128 {
+            let point = rich_point(cell, at, end)
+            if (point >= 0x80 && point < 0xa0) || (point >= 0x2028 && point <= 0x202e) || (point >= 0x2066 && point <= 0x2069) { return false }
+        }
+        if c == '<' {
+            while end < cell.len() && cell.byte(end) == ' ' { end += 1 }
+            let rest: view str = cell[end..cell.len()]
+            if rest.starts_with("@") || rest.starts_with("!") || rest.starts_with("#") { return false }
+            for word in ["users/", "chat-user"] {
+                if rest.len() < word.len() { continue }
+                let same = for i in 0..word.len() {
+                    let b = rest.byte(i)
+                    if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != word.byte(i) { break false }
+                } else { true }
+                if same { return false }
+            }
+        }
+        at = end
+    }
+    true
+}
+
+/// `text` with its Markdown tables as aligned code blocks, which Slack and Google Chat show in a
+/// monospace font. Splack recognizes them again. Nothing else changes, and a table that cannot be
+/// written safely, or would make the message too long, stays as it is.
+priv fn table_wire(text: str) -> str {
+    let size = table_size(text)
+    if size > TABLE_WIRE { return text.clone() }
+    let (found, closed) = table_scan(text)
+    if !closed || found.find_index(|t| !t.fenced).is_none() { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    for t in found {
+        if t.fenced { continue }
+        let safe = true
+        for row in t.rows { for cell in row { if safe && !table_plain(cell) { safe = false } } }
+        if !safe { continue }
+        let block = "```\n${table_text(t)}\n```"
+        let next = size - table_size(text[t.start..t.end]) + table_size(block)
+        if next > TABLE_WIRE { continue }
+        size = next
+        out.push(text[at..t.start])
+        out.push(block)
+        at = t.end
+    }
+    if at == 0 { return text.clone() }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Characters as Slack counts them, after `&`, `<` and `>` are escaped.
+priv fn table_size(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        n += if c == '&' { 5 } else if c == '<' || c == '>' { 4 } else if c >= 128 && c < 192 { 0 } else { 1 }
+    }
+    n
+}
+
+// ---- drawing
+
+/// A cell as it is read: without the backslash before a pipe, and with its line breaks.
+priv fn table_shown(cell: str) -> str {
+    let text = cell.replace("\\|", "|")
+    if !text.contains("<") { return text }
+    let code = rich_code(text)
+    let span: u64 = 0
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        while span < code.len() && code[span].1 <= at { span += 1 }
+        if text.byte(at) == '<' && !(span < code.len() && code[span].0 < at) {
+            let size: u64 = 0
+            for tag in ["<br>", "<br/>", "<br />", "<BR>"] { if text[at..text.len()].starts_with(tag) { size = tag.len() } }
+            if size > 0 {
+                out.push(text[from..at].trim())
+                out.push("\n")
+                at += size
+                from = at
+                continue
+            }
+        }
+        at += 1
+    }
+    if from == 0 { return text }
+    out.push(text[from..text.len()].trim())
+    out
+}
+
+/// The width of a cell on one line, and that of its longest word.
+priv fn table_measure(mut v: ui.View<Msg>, mut names: RichNames, text: str) -> (f32, f32) {
+    let line: f32 = 0.0
+    let word: f32 = 0.0
+    let natural: f32 = 0.0
+    let least: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() && at < TABLE_MEASURE {
+        let end = rich_next(text, at)
+        let c = text.byte(at)
+        if c == '\n' { line = 0.0; word = 0.0; at = end; continue }
+        let w = rich_advance(mut v, mut names, text, at, end)
+        // Chinese and Japanese can be broken anywhere.
+        word = if c == ' ' { 0.0 } else if c >= 0xe3 { w } else { word + w }
+        line += w
+        natural = std.num.max(natural, line)
+        least = std.num.max(least, word)
+        at = end
+    }
+    // A mention has a bold name and some space around it.
+    if text.contains("@You") { natural += 10.0; least += 10.0 }
+    (natural.ceil() + 1.0, least.ceil() + 1.0)
+}
+
+/// Share `room` between the columns. Narrow ones keep their width and wide ones wrap.
+/// `.None` if not even the words fit.
+priv fn table_columns(natural: Vec<f32>, least: Vec<f32>, room: f32) -> Option<Vec<f32>> {
+    let all: f32 = 0.0
+    let low: f32 = 0.0
+    for w in natural { all += w }
+    for w in least { low += w }
+    if all <= room { return .Some(natural.clone()) }
+    if low > room { return .None }
+    let a: f32 = 0.0
+    let b = room
+    for _ in 0..20u64 {
+        let level = (a + b) / 2.0
+        let total: f32 = 0.0
+        for c in 0..natural.len() { total += std.num.clamp(level, least[c], natural[c]) }
+        if total <= room { a = level } else { b = level }
+    }
+    let out: Vec<f32> = []
+    for c in 0..natural.len() { out.push(std.num.clamp(a, least[c], natural[c]).floor()) }
+    .Some(move out)
+}
+
+/// Start a cell `width` points wide. The runs after it, up to the next cell, are inside it.
+/// `target` has its alignment, and `_` if a line is drawn below it.
+priv fn table_cell(kind: RichKind, width: f32, align: TableAlign, last: bool) -> RichRun {
+    let side = match align { .Right => "r", .Center => "c", _ => "l" }
+    RichRun { text: "", kind, target: if last { "${side}_" } else { side.clone() }, space: width }
+}
+
+/// Add one row. Its cells are already wrapped, and it is as tall as the tallest.
+priv fn table_row(mut lines: Vec<Vec<RichRun>>, cells: Vec<Vec<Vec<RichRun>>>, kinds: Vec<RichKind>, widths: Vec<f32>, aligns: Vec<TableAlign>, ends: bool, most: u64) {
+    let tall: u64 = 1
+    for cell in cells { tall = std.num.max(tall, cell.len()) }
+    for j in 0..tall {
+        if lines.len() > most { return }
+        let line: Vec<RichRun> = []
+        for c in 0..cells.len() {
+            line.push(table_cell(kinds[c], widths[c] + TABLE_PAD * 2.0, aligns[c], ends && j + 1 == tall))
+            if j < cells[c].len() {
+                for run in cells[c][j] { line.push(run.clone()) }
+            }
+        }
+        lines.push(move line)
+    }
+}
+
+/// Add a table to `lines`, `width` points wide at most. Where its columns do not fit, each row
+/// becomes a list of its cells, with the header beside them.
+priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lines: Vec<Vec<RichRun>>, t: Table, size: f32, width: f32, most: u64) {
+    let n = t.aligns.len()
+    let regular = message_font(s, size, false)
+    if names.font != regular { names.font = regular; names.ascii = [-1.0f32; 128] }
+    let bold = RichNames { font: message_font(s, size, true) }
+    let natural: Vec<f32> = Vec.filled(n, 0.0f32)
+    let least: Vec<f32> = Vec.filled(n, 0.0f32)
+    let titles: Vec<f32> = []
+    for i in 0..std.num.min(t.rows.len(), TABLE_SAMPLE) {
+        for c in 0..n {
+            let text = table_shown(t.rows[i][c])
+            let (all, word) = if i == 0 { table_measure(mut v, mut bold, text) } else { table_measure(mut v, mut names, text) }
+            if i == 0 { titles.push(all) }
+            natural[c] = std.num.max(natural[c], all)
+            least[c] = std.num.max(least[c], word)
+        }
+    }
+    let room = width - n.to_f32() * TABLE_PAD * 2.0
+    let columns: Option<Vec<f32>> = .None
+    // Keep words whole if they fit, and otherwise break only the long ones.
+    for words in [16.0f32, 7.0] {
+        if columns.is_some() { break }
+        let low: Vec<f32> = []
+        for c in 0..n { low.push(std.num.min(natural[c], std.num.clamp(least[c], size * 2.0, size * words))) }
+        columns = table_columns(natural, low, room)
+    }
+    if n == 1 && columns.is_none() { columns = .Some([std.num.max(room, size)]) }
+    if columns is .Some(widths) {
+        for i in 0..t.rows.len() {
+            if lines.len() > most { return }
+            let left = if most == std.u64.MAX { most } else { most - lines.len() }
+            let cells: Vec<Vec<Vec<RichRun>>> = []
+            for c in 0..n {
+                // The words are measured in the regular weight, and the header is a little wider.
+                let full = if i == 0 && widths[c] < titles[c] { widths[c] * 0.92 } else { widths[c] }
+                cells.push(rich_prose(s, mut v, mut names, table_shown(t.rows[i][c]), size, full, 0.0, left))
+            }
+            table_row(mut lines, cells, Vec.filled(n, if i == 0 { RichKind.TableHeader } else { RichKind.Table }), widths, t.aligns, true, most)
+        }
+        return
+    }
+    let title: f32 = 0.0
+    let word: f32 = 0.0
+    for c in 0..n {
+        title = std.num.max(title, titles[c])
+        word = std.num.max(word, table_measure(mut v, mut bold, table_shown(t.rows[0][c])).1)
+    }
+    // Do not break a word of the header if a little more room is enough.
+    let inner = width - TABLE_PAD * 4.0
+    title = std.num.min(title, std.num.max(inner * 0.4, std.num.min(word * 1.09, inner * 0.55)).floor())
+    let widths: Vec<f32> = [title, std.num.max(inner - title, size)]
+    let aligns: Vec<TableAlign> = [TableAlign.None, TableAlign.None]
+    // A table without rows still has its header to show.
+    for i in std.num.min(1u64, t.rows.len() - 1)..t.rows.len() {
+        for c in 0..n {
+            if lines.len() > most { return }
+            let left = if most == std.u64.MAX { most } else { most - lines.len() }
+            let label = table_shown(t.rows[0][c])
+            let value = if i == 0 { "" } else { table_shown(t.rows[i][c]) }
+            let cells: Vec<Vec<Vec<RichRun>>> = [
+                rich_prose(s, mut v, mut names, label, size, if title < titles[c] { title * 0.92 } else { title }, 0.0, left)
+                rich_prose(s, mut v, mut names, value, size, widths[1], 0.0, left)
+            ]
+            table_row(mut lines, cells, [RichKind.TableHeader, RichKind.Table], widths, aligns, c + 1 == n, most)
+        }
+    }
+}
+
+/// Wrap a message that has tables. The text between them is wrapped by `rich_prose`.
+priv fn table_flow(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: str, found: Vec<Table>, size: f32, width: f32, reserve: f32, most: u64) -> Vec<Vec<RichRun>> {
+    let lines: Vec<Vec<RichRun>> = []
+    let at: u64 = 0
+    for t in found {
+        if t.start > at { table_between(s, mut v, mut names, mut lines, text[at..t.start], size, width, reserve, most) }
+        if lines.len() > most { return move lines }
+        // The actions are over the first line, and all lines of a table are equally wide.
+        table_lines(s, mut v, mut names, mut lines, t, size, if lines.is_empty() { width - reserve } else { width }, most)
+        if lines.len() > most { return move lines }
+        at = t.end
+        if at < text.len() && text.byte(at) == '\n' { at += 1 }
+    }
+    if at < text.len() { table_between(s, mut v, mut names, mut lines, text[at..text.len()], size, width, reserve, most) }
+    move lines
+}
+
+priv fn table_between(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lines: Vec<Vec<RichRun>>, text: str, size: f32, width: f32, reserve: f32, most: u64) {
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    // Only an empty line.
+    if end == 0 { lines.push([]); return }
+    let left = if most == std.u64.MAX { most } else { most - lines.len() }
+    let part: str = text[0..end].clone()
+    for line in move rich_prose(s, mut v, mut names, part, size, width, if lines.is_empty() { reserve } else { 0.0 }, left) { lines.push(move line) }
+}
+
+/// Draw one line of a table. All lines are equally high, so messages can be measured as before.
+priv fn table_draw(s: State, mut v: ui.View<Msg>, i: u64, line: Vec<RichRun>, size: f32, rgb: u32, p: Palette) {
+    let height = rich_height(size)
+    let ends = line[0].target.ends_with("_")
+    let plain = message_style(s, mut v, size, rgb, false)
+    let strong = message_style(s, mut v, size, rgb, true)
+    let tint = v.style(ui.Style { bg: .Some(ink(p.panel)) })
+    let total: f32 = 0.0
+    v.col_ix(i, ui.Box { h: .Fixed(height) }) { mut v =>
+        v.row("cells", ui.Box { h: .Fixed(if ends { height - 1.0 } else { height }) }) { mut v =>
+            let at: u64 = 0
+            while at < line.len() {
+                let cell = line[at]
+                let end = at + 1
+                while end < line.len() && line[end].kind != .Table && line[end].kind != .TableHeader { end += 1 }
+                let head = cell.kind == .TableHeader
+                let justify: ui.Justify = if cell.target.starts_with("r") { .End } else if cell.target.starts_with("c") { .Center } else { .Start }
+                v.row("cell$at", ui.Box { w: .Fixed(cell.space), h: .Fill, align: .Center, justify, style: if head { tint } else { ui.StyleId.none() }, pad: ui.Insets.xy(TABLE_PAD, 0.0) }) { mut v =>
+                    for j in at + 1..end { rich_piece(s, mut v, j - at - 1, line[j], size, rgb, if head { strong } else { plain }, p) }
+                }
+                total += cell.space
+                at = end
+            }
+        }
+        if ends { v.rect("rule", ui.Box { w: .Fixed(total), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) }) }
+    }
+}

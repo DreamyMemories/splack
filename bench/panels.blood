@@ -1,0 +1,60 @@
+/// Drag both dividers with 1,000 rooms, 100 threads and 200 replies.
+/// Uses native text metrics and offscreen Metal, without starting a helper.
+///   blood build splack.bench.panels.main -o .build/splack-panels
+namespace splack
+
+priv fn panel_sample(mut window: ui.Window, panel: Panel) -> str needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
+    let rig = InstantRig { s: bench_long_thread()?, scene: ui.Scene.open<Msg>(256, BENCH_WIDTH, BENCH_HEIGHT) }
+    let _ = instant_turn(mut rig, mut window)
+    let _ = instant_turn(mut rig, mut window, .Some(.Focus { id: thread_focus(rig.s) }))
+    let .Some(handle) = rig.scene.rect_of(panel_id(panel)) else { fail BenchFault { why: "missing divider" } }
+    let name = if panel == .Rooms { "sidebar" } else { "thread" }
+    let start = handle.x + handle.w / 2.0
+    let _ = instant_turn(mut rig, mut window, .Some(.Down { x: start, y: 270.0 }))
+    let cpu: Vec<u64> = []
+    let done: Vec<u64> = []
+    let x = start
+    for i in 0..340u64 {
+        rig.now += 16 * INSTANT_MS
+        // Both tracks fit without ever hitting their limits.
+        let step = i % 68
+        x = start + (if step < 34 { step } else { 68 - step }).to_f32() * 3.0 - (if panel == .Rooms { 38.0 } else { 68.0 })
+        let cost = instant_turn(mut rig, mut window, .Some(.Move { x, y: 270.0 }))
+        let .Some(actual) = rig.scene.rect_of(panel_id(panel)) else { fail BenchFault { why: "divider disappeared" } }
+        bench_check(rig.s.panel_drag.is_some() && std.f32.abs(actual.x + actual.w / 2.0 - x) <= 0.51, "$name: missed pointer")?
+        bench_check(bench_shows(rig.scene, bench_pane("thread"), "reply199"), "$name: latest reply disappeared")?
+        bench_check(cost.done > 0 && rig.jobs.is_empty(), "$name: no new frame or unexpected read")?
+        if i >= 40 { cpu.push(cost.cpu); done.push(cost.done) }
+    }
+    let end = instant_turn(mut rig, mut window, .Some(.Up { x, y: 270.0 }))
+    bench_check(rig.s.panel_drag.is_none() && bench_shows(rig.scene, bench_pane("thread"), "reply199"), "$name: bad release")?
+    let out = "$name: ${cpu.len()} moves, median / p95 µs, CPU"
+    instant_time(mut out, mut cpu, 15)
+    out.push(", through GPU")
+    instant_time(mut out, mut done, 15)
+    out.push(", release ${end.done / 1000} µs\n")
+    move out
+}
+
+priv fn panel_report(mut window: ui.Window) -> (bool, str) needs { ui.WindowHost, std.sys.Clock } {
+    let report = ""
+    for panel in [Panel.Rooms, Panel.Thread] {
+        let line = panel_sample(mut window, panel) catch { BenchFault { why } => return (false, why) }
+        report.push(line)
+    }
+    (true, move report)
+}
+
+namespace splack.bench.panels
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let window = ui.Window.open(1100.0, 760.0, "Splack benchmark", .Dark, .Headless {})
+        if !window.is_open() { std.sys.Stdio.eprintln("no offscreen Metal surface"); return 2 }
+        defer window.close()
+        let (ok, result) = splack.panel_report(mut window)
+        if !ok { std.sys.Stdio.eprintln("benchmark invalid: $result"); return 1 }
+        std.sys.Stdio.write_out(result) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

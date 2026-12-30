@@ -4,7 +4,7 @@
 // Run with sh scripts/test-helpers.sh.
 
 #if GOOGLE_TESTS
-final class Stub: URLProtocol {
+final class Stub: URLProtocol, @unchecked Sendable {
     struct Call {
         var url: URLComponents; var method: String; var body: Data; var authorization: String?; var type: String?
     }
@@ -12,12 +12,17 @@ final class Stub: URLProtocol {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var recorded: [Call] = []
     nonisolated(unsafe) private static var handler: (Call) -> Answer? = { _ in nil }
+    nonisolated(unsafe) private static var finished: [String] = []
+    /// Seconds before the answer arrives. Zero answers at once.
+    nonisolated(unsafe) static var latency: (Call) -> TimeInterval = { _ in 0 }
 
+    /// Paths in the order they were answered, with "?more" after later pages.
+    static var answered: [String] { lock.withLock { finished } }
     static var calls: [Call] { lock.withLock { recorded } }
     /// For use inside a handler, where the lock is already held.
     static var callNumber: Int { recorded.count }
     /// Returning nil simulates a dropped connection.
-    static func answer(_ new: @escaping (Call) -> Answer?) { lock.withLock { recorded = []; handler = new } }
+    static func answer(_ new: @escaping (Call) -> Answer?) { lock.withLock { recorded = []; finished = []; handler = new } }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -35,6 +40,12 @@ final class Stub: URLProtocol {
             body: body, authorization: request.value(forHTTPHeaderField: "Authorization"),
             type: request.value(forHTTPHeaderField: "Content-Type"))
         let answer = Self.lock.withLock { Self.recorded.append(call); return Self.handler(call) }
+        let delay = Self.latency(call)
+        guard delay > 0 else { return respond(call, answer) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { self.respond(call, answer) }
+    }
+    private func respond(_ call: Call, _ answer: Answer?) {
+        Self.lock.withLock { Self.finished.append(call.url.path + (call.query("pageToken") == nil ? "" : "?more")) }
         guard let answer else {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
             return
@@ -131,7 +142,9 @@ if let key = result.account {
             check(false, "a changed or unconfirmed Google identity cannot send")
         } catch is AccountCommand.Changed {}
     }
-    for command in ["unlock", "login", "logout", "list", "setup"] {
+    check(try AccountCommand(["--account=" + key, "list"]).account == key, "so is the full list that follows a resumed one")
+    check((try? AccountCommand(["--account=" + key, "list", "--resume"])) == nil, "resuming finds out whose account it is")
+    for command in ["unlock", "login", "logout", "setup"] {
         check((try? AccountCommand(["--account=" + key, command])) == nil, "account flag excluded on \(command)")
     }
 }
@@ -210,14 +223,42 @@ do {
         if call.url.path.hasSuffix("/spaceReadState") { return (200, #"{"lastReadTime":"2026-01-02T09:00:00Z"}"#) }
         return (200, "{}")
     }
-    let output = await list(me: me, refresh: true, client: api, cache: &local)
+    let output = await list(me: me, .refresh, client: api, cache: &local)
     let states = Stub.calls.filter { $0.url.path.hasSuffix("/spaceReadState") }.map(\.url.path)
     check(states.count == Limit.refreshUnreadLookups && states.allSatisfy { $0.contains("/W") }, "new activity first: \(states.count)")
     check(Stub.calls.count == 1 + Limit.refreshMemberLookups + 2 * Limit.refreshUnreadLookups, "refresh cost: \(Stub.calls.count)")
     check(output.error.isEmpty && output.rooms.filter(\.unread).count == old.count, "unchecked rooms keep their state")
     check(output.rooms.first { $0.id == "spaces/W0" }?.active == "2026-01-02T09:30:00.000", "activity is reported")
-    _ = await list(me: me, refresh: true, client: api, cache: &local)
+    _ = await list(me: me, .refresh, client: api, cache: &local)
     check(new.allSatisfy { local.unread["spaces/" + $0.name] != nil }, "the rest follow next time")
+}
+
+// Resume: the rooms and any unknown names are fetched, and the rest is remembered
+check((try? Command(["list", "--resume"])) != nil && (try? Command(["list", ""])) == nil, "resume option")
+do {
+    var local = Cache(account: me)
+    local.unread["spaces/A"] = Cache.Unread(active: "2026-01-02T09:00:00.000", read: "", unread: true)
+    local.unread["spaces/GONE"] = local.unread["spaces/A"]
+    local.rooms["spaces/OLD"] = Cache.Entry(name: "Old name", user: "users/2", at: .distantPast)
+    local.rooms["spaces/GONE"] = Cache.Entry(name: "Left", user: "users/3", at: Date())
+    let direct = (["OLD"] + (0..<25).map { "D\($0)" }).map { #"{"name":"spaces/\#($0)","spaceType":"DIRECT_MESSAGE"}"# }
+    let server: (Stub.Call) -> Stub.Answer? = { call in
+        if call.url.path == "/v1/spaces" { return (200, #"{"spaces":["# + ([space("A", "10:00:00"), space("B", "10:00:00")] + direct).joined(separator: ",") + "]}") }
+        if call.url.path.hasSuffix("/members") { return (200, #"{"memberships":[{"member":{"name":"users/2","displayName":"Bea"}}]}"#) }
+        return (200, call.url.path.hasSuffix("/messages") ? #"{"messages":[{"sender":{"name":"users/2"}}]}"# : "{}")
+    }
+    Stub.answer(server)
+    var output = await list(me: me, .resume, client: api, cache: &local)
+    check(Stub.calls.count == 1 + 25 && Stub.calls.allSatisfy { !$0.url.path.hasSuffix("/spaceReadState") }, "resume cost: \(Stub.calls.count)")
+    check(output.rooms.filter(\.unread).map(\.id) == ["spaces/A"], "remembered unread states")
+    check(!output.rooms.contains { $0.id == "spaces/GONE" }, "a remembered room is never shown without access")
+    check(output.rooms.first { $0.id == "spaces/OLD" }?.name == "Old name" && output.rooms.filter { $0.name == "Bea" }.count == 25, "every unknown name is found")
+    Stub.answer(server)
+    output = await list(me: me, client: api, cache: &local)
+    check(output.rooms.filter(\.unread).map(\.id) == ["spaces/A", "spaces/B"] && !output.rooms.contains { $0.name == "Old name" }, "the full list catches up")
+    Stub.answer { _ in nil }
+    output = await list(me: me, .resume, client: api, cache: &local)
+    check(output.rooms.isEmpty && !output.error.isEmpty, "nothing is shown without an answer")
 }
 
 // History: replies are folded into exact counts across pages
@@ -252,7 +293,93 @@ check(cache.users["users/2"] == "User 2", "sender names are cached")
 let keys = try JSONSerialization.jsonObject(with: encode(result)) as! [String: Any]
 check(Set(keys.keys) == ["error", "rooms", "messages", "active"] && result.active == "2026-01-02T09:05:06.123", "envelope")
 check(Set((keys["messages"] as! [[String: Any]])[0].keys)
-    == ["ts", "created", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files"], "message keys")
+    == ["ts", "created", "createTime", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files"], "message keys")
+
+// Older roots can have replies newer than the boundary, even on another API page.
+do {
+    let stamp = "2026-01-02T09:05:06.123456789Z"
+    let rows = (1...81).reversed().map { message("\($0)", "T\($0)").replacingOccurrences(of: "123456Z", with: "123456789Z") }
+    let recent = message("R", "T41", from: "1", reply: true).replacingOccurrences(of: "09:05:", with: "10:05:")
+    let server: (Stub.Call) -> Stub.Answer? = { call in
+        let first = call.query("pageToken") == nil
+        let items = first ? [recent] + rows.prefix(40) : [recent] + rows.dropFirst(40)
+        return (200, #"{"messages":["# + items.joined(separator: ",") + (first ? #"],"nextPageToken":"more"}"# : "]}"))
+    }
+    var local = Cache(account: me)
+    Stub.answer(server)
+    var page = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(page.messages.count == 40 && page.hasMore == true && page.messages.first?.createTime == stamp, "exact history cursor")
+    for start in [2, 1] {
+        let first = page.messages[0]
+        let command = try Command(["history", "spaces/A", "--before=\(first.createTime!),\(first.ts)"])
+        page = try await perform(command, text: "", me: me, unread: false, client: api, cache: &local)
+        check(page.error.isEmpty && page.messages.map(\.ts) == (start...(start == 2 ? 41 : 1)).map { "spaces/A/messages/\($0)" },
+              "equal timestamps keep every root in order")
+        check((page.hasMore == true) == (start == 2) && page.active == "2026-01-02T10:05:06.123", "more and latest activity")
+        if start == 2 {
+            check(page.messages.last?.replies == 1 && page.messages.last?.participating == true, "newer reply counted once")
+        }
+    }
+    let id = "spaces/A/messages/42"
+    for bad in [stamp, "\(stamp),spaces/B/messages/42", "\(stamp),\(id)/x", "\(stamp) OR x,\(id)",
+                "2026-01-02T09:05:06.1234567890Z,\(id)", "2026-13-02T09:05:06Z,\(id)"] {
+        check((try? Command(["history", "spaces/A", "--before=" + bad])) == nil, "bad cursor \(bad)")
+    }
+    let stale = await history(room: "spaces/A", before: "2026-01-02T09:05:06.123Z,\(id)", me: me, client: api, cache: &local)
+    check(!stale.error.isEmpty && stale.messages.isEmpty, "rounded or changed boundary never joins another page")
+    Stub.answer { call in call.query("pageToken") == nil ? server(call) : (429, "{}") }
+    let failed = await history(room: "spaces/A", before: "\(stamp),\(id)", me: me, client: api, cache: &local)
+    check(failed.error.hasPrefix("rate limited") && failed.messages.isEmpty, "failed page can be retried")
+    Stub.answer { _ in (200, #"{"nextPageToken":"more"}"#) }
+    let bounded = await history(room: "spaces/A", before: "\(stamp),\(id)", me: me, client: api, cache: &local)
+    check(Stub.calls.count == Limit.messagePages && !bounded.error.isEmpty && bounded.messages.isEmpty, "bounded scan")
+}
+
+// Reactions on the first page are looked up while later pages load. The requests and the result stay the same.
+do {
+    let page = "/v1/spaces/A/messages", more = page + "?more"
+    func reacted(_ id: Int, _ thread: String = "T") -> String {
+        message("\(id)", thread, extra: #","emojiReactionSummaries":[{"emoji":{"unicode":"👍"},"reactionCount":1}]"#)
+    }
+    /// The first page has messages 100, 99 and so on; the second has 50 and 49.
+    func server(_ count: Int, second: Stub.Answer? = (200, #"{"messages":[\#(reacted(50)),\#(reacted(49))]}"#), reactions: Stub.Answer = (200, #"{"reactions":[{"emoji":{"unicode":"👍"}}]}"#)) -> (Stub.Call) -> Stub.Answer? {
+        { call in
+            if call.url.path.hasSuffix("/reactions") { return reactions }
+            guard call.query("pageToken") == nil else { return second }
+            return (200, #"{"messages":["# + (0..<count).map { reacted(100 - $0) }.joined(separator: ",") + #"],"nextPageToken":"n"}"#)
+        }
+    }
+    func lookups() -> [String] { Stub.calls.map(\.url.path).filter { $0.hasSuffix("/reactions") } }
+    func names(_ ids: some Sequence<Int>) -> Set<String> { Set(ids.map { "\(page)/\($0)/reactions" }) }
+    Stub.latency = { $0.query("pageToken") == nil ? 0 : 0.3 }
+
+    var local = Cache(account: me)
+    Stub.answer(server(3))
+    var output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(Stub.answered.firstIndex(of: more) == 4, "the first page's reactions do not wait for the second: \(Stub.answered)")
+    check(Set(lookups()) == names([100, 99, 98, 50, 49]) && lookups().count == 5 && Stub.calls.count == 7, "each message once: \(lookups())")
+    check(output.error.isEmpty && output.messages.count == 5 && output.messages.allSatisfy { $0.reactions.first?.mine == true }, "own reactions from both pages")
+
+    local = Cache(account: me)
+    Stub.answer(server(12))
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(Set(lookups()) == names(91...100) && lookups().count == Limit.reactionLookups, "still the ten newest: \(lookups())")
+    check(Stub.answered.firstIndex(of: more) == 1 + Limit.earlyReactionLookups, "few enough beside the pages: \(Stub.answered)")
+    check(output.messages.filter { $0.reactions.first?.mine == true }.count == Limit.reactionLookups, "the rest follow on a later run")
+
+    local = Cache(account: me)
+    Stub.answer(server(3, second: nil))
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(output.error.contains("connection lost") && output.messages.count == 3 && output.messages.allSatisfy { $0.reactions.first?.mine == true },
+          "a failed second page keeps the first and its reactions")
+
+    local = Cache(account: me)
+    Stub.answer(server(3, reactions: (429, "{}")))
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(output.error.isEmpty && output.messages.count == 5 && local.reactions.isEmpty, "messages survive a rate limit on reactions")
+    check(Set(lookups()) == names([100, 99, 98]) && lookups().count == 3, "and no lookups follow it: \(lookups())")
+    Stub.latency = { _ in 0 }
+}
 
 @MainActor func participation(_ replyFrom: String, _ extra: String = "") async -> [Bool] {
     Stub.answer { _ in (200, #"{"messages":["# + [message("2", "T", from: replyFrom, reply: true, extra: extra), message("1", "T", from: "3")].joined(separator: ",") + "]}") }
@@ -267,6 +394,27 @@ took = await participation("2", rich); check(took == [true], "mentioned in a rep
 took = await participation("2", everyone); check(took == [false], "@all does not make a thread mine")
 let encoded = try encode(result)
 check(encoded.firstIndex(of: 0x0A) == encoded.count - 1, "one line of output")
+
+Stub.answer { _ in
+    (200, #"{"messages":["# + message("1", "T", extra: #","lastUpdateTime":"2026-01-03T09:05:06Z""#) + "]}")
+}
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(result.messages.first?.edited == true && first.edited == nil && Stub.calls[0].query("fields")?.contains("lastUpdateTime") == true,
+      "only user-edited messages get an edited marker")
+
+let styled = message("S", "SS", from: "1", extra: #","formattedText":"**text** [S](https://example.org)\n","attachment":[{"contentName":"guide.pdf"}]"#)
+let internalUser = message("U", "UU", extra: #","formattedText":"<chat-user data-user=\"users/1234\">""#)
+let same = message("P", "PP", from: "1", extra: #","formattedText":"text P\n""#)
+Stub.answer { _ in (200, #"{"messages":["# + [styled, internalUser, same].joined(separator: ",") + "]}") }
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(Stub.calls[0].query("fields")?.contains("formattedText") == true && Stub.calls[0].query("markupSyntax") == "MARKUP_SYNTAX_MARKDOWN",
+      "request the Markdown dialect explicitly")
+check(result.messages.last?.text == "text S\n[file: guide.pdf]" &&
+      result.messages.last?.formatted == "**text** [S](https://example.org)\n[file: guide.pdf]" &&
+      result.messages.last?.editing == "flattens", "display styling and attachment, preserve edit text and warn about formatting loss")
+check(result.messages.count == 3 && result.messages[1].formatted == nil && result.messages[1].text == "text U",
+      "provider tags never replace readable names")
+check(result.messages.first?.formatted == nil && result.messages.first?.editing == nil, "do not duplicate unstyled text")
 
 Stub.answer { _ in (200, "{}") }
 result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
@@ -283,15 +431,25 @@ check(Stub.calls[0].query("filter") == "thread.name = spaces/A/threads/T", "thre
 
 // Send and reply
 let thread = "spaces/A/threads/T"
-Stub.answer { _ in (200, #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"}}"#) }
-result = await send(room: "spaces/A", text: "a & <b>", client: api)
+Stub.answer { _ in (200, #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"},"createTime":"2026-09-10T10:11:12.123456Z"}"#) }
+result = await send(room: "spaces/A", text: "a & <b>", me: me, client: api)
 check(result.error.isEmpty && Stub.calls[0].json == ["text": "a & <b>"], "send body")
+check(result.sent?.ts == "spaces/A/messages/9" && result.sent?.room == "spaces/A" && result.sent?.user == me, "post receipt")
+check(result.sent?.created == "2026-09-10T10:11:12.123" && result.sent?.time.count == 5 && result.sent?.date.count == 10, "receipt includes local and sortable time")
 check(Stub.calls[0].method == "POST" && Stub.calls[0].query("messageReplyOption") == nil, "send starts a thread")
 result = await send(room: "spaces/A", thread: thread, text: "hi", client: api)
 check(result.error.isEmpty && Stub.calls[1].json == ["text": "hi", "thread": ["name": thread]], "reply body")
 check(Stub.calls[1].query("messageReplyOption") == "REPLY_MESSAGE_OR_FAIL", "reply never falls back")
+check(result.sent?.thread == thread && Stub.calls.count == 2, "reply receipt without a separate request")
 result = await send(room: "spaces/A", thread: "spaces/A/threads/Other", text: "hi", client: api)
-check(result.error.contains("do not resend"), "misplaced reply is reported")
+check(result.error.contains("do not resend") && result.sent == nil, "misplaced reply is reported")
+for response in [#"{"name":"spaces/B/messages/9","thread":{"name":"spaces/A/threads/T"},"createTime":"2026-09-10T10:11:12Z"}"#,
+                 #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/B/threads/T"},"createTime":"2026-09-10T10:11:12Z"}"#,
+                 #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"},"createTime":false}"#] {
+    Stub.answer { _ in (200, response) }
+    result = await send(room: "spaces/A", text: "hi", client: api)
+    check(result.error.isEmpty && result.sent == nil && Stub.calls.count == 1, "ignore unusable metadata without resending")
+}
 Stub.answer { _ in Stub.callNumber == 1 ? nil : (200, #"{"name":"spaces/A/messages/9"}"#) }
 result = await send(room: "spaces/A", text: "hi", client: api)
 check(result.error.isEmpty && Stub.calls.count == 2, "one retry")
@@ -415,6 +573,26 @@ for command in [["send", "spaces/A"], ["reply", "spaces/A", thread], ["edit", "s
 }
 check(Stub.calls[0].query("updateMask") == "text", "Google refuses markupSyntax in the mask")
 
+let markdown = "## Changes\n\n1. **Ready** :tada:\n2. `:tada:`\n\n```swift\n:heart: **test**\n```\n\n```\n| :joy: | 💡 |\n```"
+for command in [["send", "spaces/A"], ["reply", "spaces/A", thread], ["edit", "spaces/A", target]] {
+    Stub.answer(roomServer(namesakes))
+    failure = await attempt(command + ["--mentions="], markdown)
+    let json = Stub.calls.first?.json
+    check(failure.isEmpty && Stub.calls.count == 1 && json?["markupSyntax"] as? String == "MARKUP_SYNTAX_MARKDOWN" &&
+          json?["text"] as? String == markdown.replacingOccurrences(of: "Ready** :tada:", with: "Ready** 🎉"),
+          "format \(command[0]) and leave inline code, fences and aligned tables alone: \(failure)")
+}
+check(Stub.calls[0].query("updateMask") == "text", "even Markdown edits change only the text")
+Stub.answer(roomServer(namesakes))
+failure = await attempt(["send", "spaces/A", "--mentions=users/4"], "**Review** <users/4> `**keep**`")
+check(failure.isEmpty && Stub.calls.last?.json == ["text": "*Review* <users/4> `**keep**`", "markupSyntax": chat] as NSDictionary,
+      "selected people stay in Chat syntax")
+check(expandShortcodes("`x :wave:` :tada::heart: a:joy:b std::joy::x https://example.org/:heart: HTTP://e/:joy:") ==
+      "`x :wave:` 🎉❤️ a:joy:b std::joy::x https://example.org/:heart: HTTP://e/:joy:", "adjacent, embedded and linked shortcodes")
+for code in ["``:joy: ` :wave:``", "~~~~py\n~~~\n:wave:\n~~~~", "````\n```\n:joy:\n````", "```\n:wave:", "`:wave:"] {
+    check(expandShortcodes(code) == code, "protect incomplete, nested and long code delimiters")
+}
+
 // Refused before any request
 for (ids, text, reason) in [
     ("", "<users/2>", "not chosen"), ("", "<users/all>", "not chosen"), ("", "x `<users/all>`", "not chosen"),
@@ -430,6 +608,7 @@ for (ids, text, reason) in [
     ("users/2", "users/2", "does not contain"), ("users/2", "&lt;users/2&gt;", "does not contain"),
     ("users/2", "`<users/2>`", "backquotes"), ("users/2", "```\n<users/2>\n```", "backquotes"),
     ("users/2", "<users/2> `a <users/2>`", "backquotes"),
+    ("users/2", "~~~\n<users/2>\n~~~", "code block"), ("users/2", "````\n```\n<users/2>\n````", "code block"),
 ] {
     Stub.answer(roomServer(directory))
     failure = await attempt(["send", "spaces/A", "--mentions=" + ids], text)
@@ -613,6 +792,56 @@ check(Cache.load(account: me, from: cacheFile).users == cache.users, "cache roun
 check(Cache.load(account: "users/5", from: cacheFile).users.isEmpty, "another account's cache is ignored")
 let mode = try FileManager.default.attributesOfItem(atPath: cacheFile.path)[.posixPermissions] as? Int
 check(mode == 0o600, "cache is private")
+
+// Resource identity must match before rendering, caching or looking up reactions.
+do {
+    var local = Cache(account: me)
+    for foreign in [message("x", "U", extra: rich),
+                    message("x", "T", extra: rich).replacingOccurrences(of: "spaces/A/messages", with: "spaces/B/messages")] {
+        Stub.answer { _ in (200, #"{"messages":[\#(foreign)]}"#) }
+        let page = await replies(room: "spaces/A", thread: thread, me: me, client: api, cache: &local)
+        check(!page.error.isEmpty && page.messages.isEmpty && Stub.calls.count == 1 && local.users.isEmpty,
+              "reject foreign thread results before enrichment")
+    }
+    Stub.answer { _ in (200, #"{"messages":[\#(message("x", "T").replacingOccurrences(of: "spaces/A", with: "spaces/B"))]}"#) }
+    let page = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(!page.error.isEmpty && page.messages.isEmpty, "reject foreign history")
+    Stub.answer { _ in (200, #"{"messages":[\#(message("2", "T", extra: #","attachment":[\#(stored)]"#))]}"#) }
+    let attachments = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(attachments.messages.first?.files.isEmpty == true, "a different message's attachment is not downloadable")
+}
+
+// An observed change invalidates ownership even when a later count matches again.
+do {
+    var local = Cache(account: me)
+    for phase in 0...2 {
+        Stub.answer { call in
+            if call.url.path.hasSuffix("/reactions") {
+                return (200, phase == 0 ? #"{"reactions":[{"emoji":{"unicode":"👍"}}]}"# : "{}")
+            }
+            let row = message("m", "T", extra: phase == 1 ? "" : #","emojiReactionSummaries":[{"emoji":{"unicode":"👍"},"reactionCount":1}]"#)
+            return (200, #"{"messages":[\#(row)]}"#)
+        }
+        let page = await history(room: "spaces/A", me: me, client: api, cache: &local)
+        if phase == 2 {
+            check(Stub.calls.count == 2 && page.messages.first?.reactions.first?.mine == false,
+                  "someone else's new reaction is not the old one")
+        }
+    }
+}
+
+// The app pauses the account on UNAUTHENTICATED. A room-level denial is different.
+for (status, payload, expected) in [
+    (401, "{}", "UNAUTHENTICATED"),
+    (403, #"{"error":{"status":"PERMISSION_DENIED","message":"private"}}"#, "PERMISSION_DENIED"),
+    (403, #"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#, "run `google login`"),
+    (429, "{}", "rate limited"),
+] {
+    Stub.answer { _ in (status, payload) }
+    let output = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+    check(output.error.contains(expected) && !output.error.contains("private") && Stub.calls.count == 1,
+          "history refusal \(status): \(output.error)")
+}
 
 // OAuth
 let authorize = URLComponents(url: OAuth.authorizeURL(

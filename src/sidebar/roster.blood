@@ -10,7 +10,13 @@ priv struct RosterClock {
     due: u64
     /// Someone else signed in, so nothing is asked until the list is loaded afresh.
     stopped: bool = false
+    /// The open list only has remembered unread states, so the next one looks everything up.
+    full: bool = false
 }
+
+/// Options of the helpers' `list`.
+priv const LIST_REFRESH: str = "--refresh"
+priv const LIST_RESUME: str = "--resume"
 
 // `.Sync` runs every 20 seconds: one and five minutes, or five and thirty after a problem.
 priv const ROSTER_HOLD: u64 = 3
@@ -22,6 +28,23 @@ priv const ROSTER_DUE_FAILED: u64 = 90
 priv fn roster_wait(mut s: State, ok: bool) {
     s.rosters.insert(s.host.clone(), if ok { RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE } }
         else { RosterClock { hold: ROSTER_HOLD_FAILED, due: ROSTER_DUE_FAILED } })
+}
+
+/// After resuming with remembered Google unread states. The conversation loads first; `.Sync` asks
+/// if that fails or takes long. A quota that is already used up keeps its longer wait.
+priv fn roster_owed(mut s: State, limited: bool) {
+    if s.host != "google" { return }
+    let clock = s.rosters.get_cloned(s.host) ?? RosterClock { hold: 0, due: 0 }
+    s.rosters.insert(s.host.clone(), if limited { RosterClock { full: true, ..clock } } else { RosterClock { hold: 0, due: 2, full: true } })
+}
+
+/// The open conversation has loaded, so a list that is owed need not wait for `.Sync`.
+priv fn roster_settle(mut s: State) {
+    let .Some(clock) = s.rosters.get_cloned(s.host) else { return }
+    // A hold means that a quota was used up.
+    if !clock.full || clock.hold > 0 { return }
+    s.rosters.insert(s.host.clone(), RosterClock { due: 0, ..clock })
+    roster_request(mut s, false)
 }
 
 priv fn roster_tick(mut s: State) {
@@ -36,7 +59,8 @@ priv fn roster_tick(mut s: State) {
 /// Whether something on screen refers to rooms by place, or would move under the pointer.
 priv fn roster_blocked(s: State) -> bool {
     s.switching || s.search.open || s.settings || setup_visible(s) || s.account_menu || s.nav.drag.is_some() || s.nav.menu.is_some() ||
-        s.actions.stage != .Hidden || emoji_open(s) || s.profile.is_some() || !s.composer.rows.is_empty() || !s.pending.is_empty()
+        s.panel_drag.is_some() || format_open(s) || s.actions.stage != .Hidden || emoji_open(s) || s.profile.is_some() ||
+        !s.composer.rows.is_empty() || !s.pending.is_empty()
 }
 
 /// Ask for the list again without touching `pending`, so the conversation can load alongside it.
@@ -48,7 +72,7 @@ priv fn roster_request(mut s: State, manual: bool) {
     // Counted from here as well, in case the request is cancelled.
     roster_wait(mut s, true)
     s.serial += 1
-    s.work.push(Request { helper: helper_path(s), account: s.account.clone(), verb: "roster", id: "", body: "", serial: s.serial, background: true })
+    s.work.push(Request { helper: helper_path(s), account: s.account.clone(), verb: "roster", id: "", body: "", argument: if clock.full { "" } else { LIST_REFRESH.clone() }, serial: s.serial, background: true })
 }
 
 /// The answer never touches `error`, except when the account itself is no longer the same.
@@ -92,7 +116,7 @@ priv fn roster_merge(old: Room, new: Room, complete: bool) -> Room {
 /// A room that is gone stays while it is open, or holds something unsent.
 priv fn roster_keeps(s: State, id: str) -> bool {
     if id == current(s) || s.drafts.contains(id) { return true }
-    for r in s.work { if r.id == id { return true } }
+    for r in s.work { if r.id == id && !r.prefetch { return true } }
     for key in s.failures.keys_view() { if s.failures.get_view(key) is .Some(item) && item.room == id { return true } }
     for key in s.threads.drafts.keys_view() { if key.starts_with("$id/") { return true } }
     if s.actions.kept is .Some(edit) && edit.target.room == id { return true }
@@ -152,6 +176,7 @@ priv fn roster_apply(mut s: State) -> bool {
     roster_seen(mut s, s.active, latest)
     if !reply.people.is_empty() { s.mentions.people = std.mem.take(mut reply.people) }
     roster_forget(mut s, gone)
+    restore_deferred(mut s)
 
     nav.built = .None
     nav_build(s, mut nav, "")
@@ -166,9 +191,13 @@ priv fn roster_apply(mut s: State) -> bool {
 /// Drop what was loaded of rooms that are gone. The open thread is in the open room, which stays.
 priv fn roster_forget(mut s: State, gone: Map<str, bool>) {
     if gone.is_empty() { return }
+    s.work.retain { job => !job.prefetch || !gone.contains(job.id) }
+    s.storage.history.changed = true
     for id in gone.keys_view() {
+        let _ = s.prefetch.pages.shift_remove(id)
         let _ = s.history.shift_remove(id)
         let _ = s.more.remove(id)
+        let _ = s.storage.positions.remove(id)
     }
     let items: Vec<Thread> = []
     let selected: Option<u64> = .None

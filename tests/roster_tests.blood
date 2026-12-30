@@ -202,3 +202,99 @@ test "Google rooms read here stay read until something newer is posted" {
     queue_answer(mut s, "history", "C", Reply { active: "2026-01-03T00:00:00.000" })
     assert s.rooms[2].seen == "2026-01-02T09:05:00.001"
 }
+
+/// Google opened at a saved place, with its list answered and the conversation loading.
+priv fn roster_resumed(error: str = "") -> State {
+    let s = demo()
+    s.helper = "/helpers/slack"
+    start_account(mut s, Place { host: "google", room: "C2" }, "")
+    s.setup.page = .Restoring
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].argument == LIST_RESUME && s.work[0].account.is_empty()
+    let reply = roster_reply(["C1", "C2"])
+    reply.error = error.clone()
+    queue_answer(mut s, "list", "", move reply)
+    assert current(s) == "C2" && queue_serial(s, "history", "C2") != 0 && roster_count(s) == 0
+    move s
+}
+
+priv fn roster_argument(s: State) -> str {
+    for r in s.work { if r.verb == "roster" { return "${r.account} ${r.argument}" } }
+    "none"
+}
+
+test "a resumed Google list is completed once, after the conversation has loaded" {
+    for failure in ["", "offline"] {
+        let s = roster_resumed()
+        queue_answer(mut s, "history", "C2", Reply { error: failure.clone() })
+        if !failure.is_empty() {
+            // Asking right away would likely fail too, and start the long wait.
+            assert roster_count(s) == 0
+            s.work = []
+            let at = s.generation
+            for _ in 0..2u64 { queue_do(mut s, .Sync(at)) }
+        }
+        assert roster_argument(s) == "$ROSTER_ME "
+        queue_do(mut s, .Refresh)
+        queue_answer(mut s, "history", "C2", Reply { messages: [queue_post("1", "hello")] })
+        assert roster_count(s) == 1
+        let reply = roster_reply(["C1", "C2"])
+        reply.rooms[0].unread = true
+        queue_answer(mut s, "roster", "", move reply)
+        assert s.rooms[0].unread && s.rosters.get_cloned("google") == .Some(RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE })
+        for _ in 0..3u64 { queue_do(mut s, .Refresh); queue_answer(mut s, "history", "C2", Reply { messages: [queue_post("1", "hello")] }) }
+        assert roster_count(s) == 0
+        s.rosters.insert("google", RosterClock { hold: 0, due: 0 })
+        queue_do(mut s, .Refresh)
+        assert roster_argument(s) == "$ROSTER_ME $LIST_REFRESH"
+    }
+}
+
+test "a resumed list still catches up when the conversation is slow, or something is open" {
+    let s = roster_resumed()
+    let at = s.generation
+    queue_do(mut s, .Sync(at))
+    assert roster_count(s) == 0
+    queue_do(mut s, .Sync(at))
+    assert roster_argument(s) == "$ROSTER_ME "
+    s = roster_resumed()
+    at = s.generation
+    update(mut s, .Switch)
+    queue_answer(mut s, "history", "C2", Reply { messages: [queue_post("1", "hello")] })
+    assert roster_count(s) == 0
+    update(mut s, .Close)
+    queue_do(mut s, .Sync(at))
+    assert roster_argument(s) == "$ROSTER_ME "
+    // ⌘R does not have to wait for it.
+    s = roster_resumed()
+    queue_do(mut s, .Refresh)
+    assert roster_argument(s) == "$ROSTER_ME "
+}
+
+test "a resumed list that met a quota waits as long as any other" {
+    let s = roster_resumed("rate limited by Google (members.list); retry later")
+    queue_answer(mut s, "history", "C2", Reply { messages: [queue_post("1", "hello")] })
+    queue_do(mut s, .Refresh)
+    assert roster_count(s) == 0
+    assert s.rosters.get_cloned("google") == .Some(RosterClock { hold: ROSTER_HOLD_FAILED, due: ROSTER_DUE_FAILED, full: true })
+}
+
+test "only a saved place resumes, and Slack needs no second list" {
+    let s = demo()
+    s.helper = "/helpers/slack"
+    start_account(mut s, Place { host: "slack", room: "C1" }, "")
+    s.setup.page = .Restoring
+    capture_request(mut s)
+    assert s.work[0].argument == LIST_RESUME
+    queue_answer(mut s, "list", "", roster_reply(["C1"]))
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "hello")] })
+    assert roster_count(s) == 0
+    // Without a place, or right after signing in, names are looked up.
+    for signed_in in [false, true] {
+        let fresh = demo()
+        start_account(mut fresh, Place { host: "google", room: if signed_in { "C1" } else { "" } }, "")
+        fresh.setup.signed_in = signed_in
+        capture_request(mut fresh)
+        assert fresh.work[0].verb == "list" && fresh.work[0].argument.is_empty()
+    }
+}

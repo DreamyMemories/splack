@@ -142,6 +142,8 @@ priv fn setup_logged_out(mut s: State, error: str) {
         return
     }
     let _ = s.recent.remove(s.host)
+    let host = s.host.clone()
+    s.saves.retain { job => job.host != host }
     reset_demo(mut s)
     if !s.accounts.keys_view().is_empty() {
         let host = s.accounts.keys_view()[0].clone()
@@ -157,15 +159,21 @@ priv fn setup_logged_out(mut s: State, error: str) {
 /// threads. Returns false when the list belongs to another account and must replace everything.
 priv fn setup_resume(mut s: State, mut reply: Reply) -> bool {
     if !s.live || s.setup.page != .Waiting || s.account.is_empty() || reply.rooms.is_empty() { return false }
-    if reply.account.is_empty() && (s.drafts.len() > 0 || s.threads.drafts.len() > 0) {
+    if reply.account.is_empty() && (!s.drafts.is_empty() || !s.threads.drafts.is_empty() || !s.storage.deferred.is_empty()) {
         s.setup.page = .Problem
         s.error = "Couldn’t confirm this is the same account. Your drafts are still here."
         return true
     }
     if reply.account != s.account { return false }
     let here = current(s)
+    let listed: Set<str> = Set.new()
+    for room in reply.rooms { let _ = listed.insert(room.id.clone()) }
+    let gone: Map<str, bool> = Map.new()
     let seen: Map<str, str> = Map.new()
-    for room in s.rooms { if !room.seen.is_empty() { seen.insert(room.id.clone(), room.seen.clone()) } }
+    for room in s.rooms {
+        if !listed.contains(room.id) { gone.insert(room.id.clone(), true) }
+        else if !room.seen.is_empty() { seen.insert(room.id.clone(), room.seen.clone()) }
+    }
     for i in 0..reply.rooms.len() {
         if seen.get_cloned(reply.rooms[i].id) is .Some(at) {
             if reply.rooms[i].active <= at { reply.rooms[i].unread = false }
@@ -173,30 +181,51 @@ priv fn setup_resume(mut s: State, mut reply: Reply) -> bool {
         }
     }
     s.roster = .None
-    s.work.retain { r => r.verb != "roster" }
+    // The previous session's reads cannot repopulate a room we just lost.
+    s.work.retain { r => changes_server(r.verb) }
+    if !s.context.is_empty() { leave_context(mut s) }
+    defer_unlisted(mut s, gone)
+    roster_forget(mut s, gone)
+    s.search = Search {}
+    s.quick = SwitchResults {}
+    s.viewport = ThreadWindow {}
+    s.composer = Composer {}
+    s.vim = Vim {}
+    s.before = ""
     roster_wait(mut s, reply.error.is_empty())
     s.rooms = std.mem.take(mut reply.rooms)
     s.mentions.people = std.mem.take(mut reply.people)
+    restore_deferred(mut s)
     s.active = 0
     if s.rooms.find_index(|r| r.id == here) is .Some(i) { s.active = i }
-    if current(s) != here { s.threads.selected = .None }
-    s.history = Map.new()
-    s.more = Map.new()
-    s.context = ""
+    if current(s) != here {
+        thread_hide(mut s)
+        restore_position(mut s)
+    } else if s.threads.selected is .Some(i) {
+        s.threads.items[i].asked = false
+        s.threads.items[i].loaded = false
+    }
     s.found = .None
     s.generation += 1
     s.locked = false
     s.expired = false
-    s.paused = false
-    s.retry = HistoryRetry {}
-    s.history_error = ""
+    history_resume(mut s)
     s.setup.page = .Ready
+    if s.history.contains(current(s)) {
+        s.pending = "history"
+        s.background_sync = true
+    }
     true
 }
 
 /// Nothing of the previous account may reach the next one, including the file its
 /// conversation order is saved in.
 priv fn setup_replace(mut s: State) {
+    let host = s.host.clone()
+    s.saves.retain { queued => queued.host != host }
+    s.storage = LocalStorage {}
+    s.timeline = Timeline {}
+    s.actions = Actions {}
     s.work.retain { r => changes_server(r.verb) }
     s.nav = RoomNav {}
     s.nav_file = ""
@@ -206,7 +235,7 @@ priv fn setup_replace(mut s: State) {
     s.profile = .None
     s.found = .None
     s.context = ""
-    s.emoji_loaded = false
+    emoji_forget(mut s)
 }
 
 /// The Client ID of the last successful sign-in, or else the one a team put in `shared`.
@@ -473,7 +502,7 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
         .Problem => "Try again, or sign in again if that doesn’t help."
         .Keychain => "macOS needs permission to use your saved sign-in."
         .Unlocking => "Review the request from the ${s.host} helper on your Mac."
-        .Disconnect => "Unsent drafts for this account will be removed."
+        .Disconnect => "This removes local drafts and saved messages from this Mac."
         .SigningOut => "Removing the saved sign-in from Keychain."
         .Ready => if s.rooms.len() == 1 { "Your conversation is ready." } else { "${s.rooms.len()} conversations are ready." }
         _ => ""

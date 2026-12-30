@@ -4,7 +4,7 @@
 // Run with sh scripts/test-helpers.sh.
 
 #if SLACK_TESTS
-final class Stub: URLProtocol {
+final class Stub: URLProtocol, @unchecked Sendable {
     struct Call {
         var method: String
         var host: String
@@ -16,11 +16,17 @@ final class Stub: URLProtocol {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var recorded: [Call] = []
     nonisolated(unsafe) private static var handler: (Call) -> Answer? = { _ in nil }
+    nonisolated(unsafe) private static var waiting = 0
+    nonisolated(unsafe) private static var most = 0
+    /// Seconds before the answer arrives. Zero answers at once.
+    nonisolated(unsafe) static var latency: (Call) -> TimeInterval = { _ in 0 }
 
+    /// The most delayed requests that were open together.
+    static var peak: Int { lock.withLock { most } }
     static var calls: [Call] { lock.withLock { recorded } }
     static var methods: [String] { calls.map(\.method).sorted() }
     /// Returning nil simulates a dropped connection.
-    static func answer(_ new: @escaping (Call) -> Answer?) { lock.withLock { recorded = []; handler = new } }
+    static func answer(_ new: @escaping (Call) -> Answer?) { lock.withLock { recorded = []; most = 0; handler = new } }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -48,6 +54,15 @@ final class Stub: URLProtocol {
             method: url.path.replacingOccurrences(of: "/api/", with: ""), host: url.host ?? "", fields: fields,
             authorization: request.value(forHTTPHeaderField: "Authorization"), isPost: request.httpMethod == "POST")
         let answer = Self.lock.withLock { Self.recorded.append(call); return Self.handler(call) }
+        let delay = Self.latency(call)
+        guard delay > 0 else { return respond(answer) }
+        Self.lock.withLock { Self.waiting += 1; Self.most = max(Self.most, Self.waiting) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+            Self.lock.withLock { Self.waiting -= 1 }
+            self.respond(answer)
+        }
+    }
+    private func respond(_ answer: Answer?) {
         guard let answer else {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
             return
@@ -69,7 +84,7 @@ func check(_ passed: Bool, _ name: @autoclosure () -> String, line: Int = #line)
     if passed { passes += 1 } else { failures += 1; print("FAILED line \(line): \(name())") }
 }
 
-for command in ["history", "list", "art", "search", "profile", "replies", "send", "reply", "upload", "download", "setup"] {
+for command in ["history", "list", "art", "presence", "thumbnail", "search", "profile", "replies", "send", "reply", "upload", "download", "setup"] {
     check(!KeychainPolicy.interactive([command]), "no Keychain panel for \(command)")
     check(!KeychainPolicy.readOptions([command]).isEmpty, "non-interactive context for \(command)")
 }
@@ -174,6 +189,78 @@ check(output.error.isEmpty && Stub.methods == ["chat.postMessage"], "send: \(out
 check(call?.fields == ["channel": "C1", "text": "hi <@U1>, <@W2>; not &lt;@U3&gt; or &lt;!here&gt;\n*bold* _it_ `x`"],
       "exactly these fields, so nothing turns on name linking: \(call?.fields ?? [:])")
 check(call?.authorization == "Bearer xoxp-test" && call?.host == "slack.com" && call?.isPost == true, "sent to Slack")
+check(output.sent == nil, "success without receipt still succeeds")
+let markdown = "## Changes\n\n1. **Deploy**\n2. ~~Wait~~\n\n```sh\necho ':wave: & ready'\n```\n\n```\n| A   | B   |\n| --- | --- |\n| Red |  42 |\n```"
+Stub.answer { _ in ok() }
+output = await slack("reply", "C1", ts, text: markdown)
+check(output.error.isEmpty && Stub.calls.first?.fields == ["channel": "C1", "thread_ts": ts, "markdown_text": markdown],
+      "a formatted reply uses only markdown_text and keeps literal code, tables and ampersands")
+for (source, expected) in [
+    ("# Changelog\n**Status** <@U2>", "# Changelog\n*Status* &lt;@U2&gt;"),
+    ("**Status** @here <!channel> `<@U1>`", "*Status* @here &lt;!channel&gt; `&lt;@U1&gt;`"),
+    ("**Test** &lt;!here&gt;", "*Test* &amp;lt;!here&amp;gt;"),
+    ("**Test** &#60;!here&#62;", "*Test* &amp;#60;!here&amp;#62;"),
+    ("**Test** <\u{301}!here>", "*Test* &lt;\u{301}!here&gt;"),
+    ("# Raw table\nA|B\n---|---\nx|y", "# Raw table\nA|B\n---|---\nx|y"),
+    ("@me ~~gone~~ `**literal**` https://example.org/**path**", "@me ~gone~ `**literal**` https://example.org/**path**"),
+] {
+    Stub.answer { _ in ok() }
+    output = await slack("send", "C1", text: source)
+    check(output.error.isEmpty && Stub.calls.first?.fields == ["channel": "C1", "text": expected], "safe Chat syntax for \(source)")
+}
+Stub.answer { _ in ok() }
+output = await slack("send", "C1", "--mentions=U1", text: "**Review** <@U1> `**keep**`")
+check(output.error.isEmpty && Stub.calls.first?.fields == ["channel": "C1", "text": "*Review* <@U1> `**keep**`"],
+      "selected people stay on the checked markup path")
+for count in [12_000, 12_001] {
+    let source = "# " + String(repeating: "🍐", count: count - 2)
+    let body = slackPost(channel: "C1", thread: nil, text: source)
+    check(count == 12_000 ? body.markdown_text == source && body.text == nil : body.text == source && body.markdown_text == nil,
+          "Slack Markdown scalar limit \(count)")
+}
+check(ChatFormatting.display("*Ready* `*literal*` **also**\n* item\n2 * 3 * 4\n```\n*raw*\n```") ==
+      "**Ready** `*literal*` **also**\n* item\n2 * 3 * 4\n```\n*raw*\n```", "display Slack bold without changing math, lists or code")
+Stub.answer { _ in ok(#"{"ok":true,"channel":"C1","ts":"1712345690.000200","message":{"user":"UME","text":"private"}}"#) }
+output = await slack("send", "C1", text: "private")
+check(output.sent?.ts == "1712345690.000200" && output.sent?.thread == output.sent?.ts && output.sent?.room == "C1",
+      "a post receipt identifies the new thread")
+check(output.sent?.user == "UME" && output.sent?.time.count == 5 && output.sent?.date == day(1_712_345_690), "same local time as history")
+check(!String(describing: object(output)).contains("private") && Stub.methods == ["chat.postMessage"], "receipt contains no message text or extra read")
+Stub.answer { _ in ok(#"{"ok":true,"channel":"C1","ts":"1712345690.000200","message":{"thread_ts":"\#(ts)"}}"#) }
+output = await slack("reply", "C1", ts, text: "private")
+check(output.sent?.thread == ts && output.sent?.ts != ts && output.error.isEmpty, "thread receipt")
+for response in [#"{"ok":true,"channel":"C2","ts":"1712345690.000200"}"#,
+                 #"{"ok":true,"channel":"C1","ts":"1712345690.000200","message":{"thread_ts":"1.000000"}}"#,
+                 #"{"ok":true,"channel":"C1","ts":"bad"}"#, #"{"ok":true,"ts":false}"#] {
+    Stub.answer { _ in ok(response) }
+    output = await slack("reply", "C1", ts, text: "sent")
+    check(output.error.isEmpty && output.sent == nil && Stub.calls.count == 1, "ignore unusable metadata without resending")
+}
+
+Stub.answer { call in
+    guard call.method == "users.getPresence" else { return nil }
+    switch call.fields["user"] {
+    case "U1": return ok(#"{"ok":true,"presence":"active"}"#)
+    case "W2": return ok(#"{"ok":true,"presence":"away"}"#)
+    case "U3": return ok(#"{"ok":true,"presence":"other"}"#)
+    default: return (429, "{}", ["Retry-After": "123"])
+    }
+}
+for invalid in ["", "C1", "U1,,U2", "U1,U2,U3,U4,U5,U6", "U1&x="] {
+    let refused = await slack("presence", invalid)
+    check(!refused.error.isEmpty && Stub.calls.isEmpty, "invalid presence input")
+}
+let presentUsers = await slack("presence", "U1,U1,W2,U3,U4")
+check(Stub.calls.count == 4 && Stub.calls.allSatisfy { !$0.isPost && $0.authorization == "Bearer xoxp-test" }, "deduplicated presence reads")
+check(presentUsers.presence?.map { $0.id + $0.state }.sorted() == ["U1active", "W2away"], "only known presence")
+check(presentUsers.error.contains("retry after 123s"), "partial presence retains the cooldown")
+Stub.answer { _ in ok(#"{"ok":true,"profile":{"display_name":"Ann"}}"#) }
+let savedPresence = await slack("profile", "U1", "--no-presence")
+check(savedPresence.profile?.name == "Ann" && Stub.methods == ["users.profile.get"], "opening a profile during a cooldown")
+Stub.answer { _ in ok(#"{"ok":true,"emoji":{"hello_local":"alias:wave"}}"#) }
+let alias = await slack("art", input: Data(#"{"emoji":["hello_local"]}"#.utf8))
+check(alias.art?.first?.glyph == "👋" && Stub.methods == ["emoji.list"], "resolves a workspace alias without the picker")
+Cache.removeAll()
 
 Stub.answer { _ in ok() }
 output = await slack("reply", "C1", ts, "--mentions=U1", text: "<@U1> ok")
@@ -184,6 +271,145 @@ check(Stub.calls.first?.fields["text"] == "&lt;@U1&gt; ok", "a pasted mention in
 Stub.answer { _ in ok() }
 output = await slack("edit", "C1", ts, text: "<@U1> <!here>")
 check(Stub.calls.first?.fields == ["channel": "C1", "ts": ts, "text": "&lt;@U1&gt; &lt;!here&gt;"], "edit never mentions")
+
+// MARK: Links in edits
+
+for raw in ["<https://a.example>", "<https://a.example/?a=1&amp;b=2|site>", "<http://a.example|a.example>", "<mailto:a@b.example|a@b.example>",
+            "<#C1>", "<#C1|>", "<#C1|alpha>", "<#G1|alpha>", "<https://a.example|@channel>"] {
+    check(isLink(raw), "kept: \(raw)")
+}
+for raw in ["", "<>", "<@U1>", "<@U1|Ann>", "<!here>", "<!channel|x>", "<!everyone>", "<!subteam^S1|@eng>", "<!date^1^{date}|x>", "<#U1>",
+            "<# C1>", "<|https://a.example>", "< https://a.example>", "<javascript:x|y>", "https://a.example", "<https://a.example><@U1>",
+            "<https://a.example|<!here>>", "<https://a.example>\u{301}", "<\u{338}https://a.example>", "<https://a.example\n|x>", "x<#C1>"] {
+    check(!isLink(raw), "never raw: \(raw)")
+    let part = String(decoding: try JSONEncoder().encode([["text": "a", "raw": ""], ["text": "", "raw": raw]]), as: UTF8.self)
+    Stub.answer { _ in ok() }
+    output = await slack("edit", "C1", ts, "--parts", text: part)
+    if !raw.isEmpty { check(output.error.contains("only keep links") && Stub.calls.isEmpty, "refused before sending: \(raw)") }
+}
+Stub.answer { _ in ok() }
+output = await slack("edit", "C1", ts, "--parts", text:
+    ##"[{"text":"<@U1> <!here> <#C2|x> & see ","raw":""},{"text":"","raw":"<https://a.example/?a=1&amp;b=2|site>"},{"text":"<","raw":""},{"text":"","raw":"<#C1|alpha>"},{"text":">","raw":""}]"##)
+check(output.error.isEmpty && Stub.calls.first?.fields == ["channel": "C1", "ts": ts, "text":
+    "&lt;@U1&gt; &lt;!here&gt; &lt;#C2|x&gt; &amp; see <https://a.example/?a=1&amp;b=2|site>&lt;<#C1|alpha>&gt;"], "only links are markup")
+for bad in ["", "hello", "{}", "[]", #"[{"text":" ","raw":""}]"#, ##"[{"text":"x","raw":"<#C1>"}]"##,
+            #"[{"text":"\#(String(repeating: "a", count: 4_001))","raw":""}]"#] {
+    Stub.answer { _ in ok() }
+    output = await slack("edit", "C1", ts, "--parts", text: bad)
+    check(!output.error.isEmpty && Stub.calls.isEmpty, "bad parts: \(bad.prefix(20))")
+}
+
+func raw(_ json: String) -> RawMessage { try! JSONDecoder().decode(RawMessage.self, from: Data(json.utf8)) }
+func edits(_ json: String, _ names: [String: String] = [:]) -> (shown: String, links: [Link], loss: String?) {
+    let message = raw(json)
+    let shown = body(of: message, names: names)
+    let result = editing(message, shown: shown, names: names)
+    for link in result.links {
+        check(Array(shown.utf8.dropFirst(link.at).prefix(link.text.utf8.count)) == Array(link.text.utf8), "offset of \(link.raw)")
+    }
+    return (shown, result.links, result.loss)
+}
+var edited = edits(#"{"text":"é &lt;b&gt;\u0007 <@U1> <https://a.example/?a&amp;b|A &amp; B>, <#C1|alpha> <https://b.example>"}"#, ["U1": "Zoë <x>"])
+check(edited.shown == "é <b> @Zoë <x> A & B (https://a.example/?a&b), #alpha https://b.example" && edited.loss == nil, "shown: \(edited)")
+check(edited.links.map(\.raw) == ["<https://a.example/?a&amp;b|A &amp; B>", "<#C1|alpha>", "<https://b.example>"], "the original markup")
+edited = edits(#"{"text":"<#C1|a> <#C2|a> <#C3|b>"}"#)
+check(edited.links.map(\.raw) == ["<#C3|b>"] && edited.loss == "flattens", "channels that look alike are not guessed")
+check(edits(#"{"text":"<!date^1^{date}|1 Jan>"}"#).loss == "flattens" && edits(#"{"text":"<@U1> <!here> <!subteam^S1|@eng>"}"#).loss == nil, "dates")
+let rich = #"{"text":"a","blocks":[{"type":"rich_text","elements":[{"type":"%","elements":[{"type":"text","text":"a","style":{"bold":true}}]}]}]}"#
+check(edits(rich.replacingOccurrences(of: "%", with: "rich_text_section")).loss == nil, "ordinary messages edit as before")
+check(edits(rich.replacingOccurrences(of: "%", with: "rich_text_list")).loss == "flattens", "lists")
+for blocked in [#"{"text":"a","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"a"}}]}"#, #"{"text":"a","blocks":[{"type":"image"}]}"#,
+                #"{"text":"a","blocks":[7,{"elements":"x"}]}"#, #"{"text":"","attachments":[{"fallback":"card"}]}"#, #"{"attachments":[{"text":"card"}]}"#] {
+    check(edits(blocked).loss == "blocked", "blocked: \(blocked)")
+}
+check(edits(#"{"text":"see","attachments":[{"fallback":"preview"}]}"#).loss == nil, "Slack keeps previews")
+
+// MARK: Blocks and forwarded messages
+
+let fromMarkdown = raw(#"""
+    {"text":"Try this 1. *Bold* and `peek`\n2. More\n```| A   |\n| --- |\n| 42  |```\n```let label = \":wave: &amp; test\"```",
+     "blocks":[{"type":"header","text":{"type":"plain_text","text":"Try this"}},
+     {"type":"rich_text","elements":[{"type":"rich_text_list","style":"ordered","elements":[
+        {"type":"rich_text_section","elements":[{"type":"text","text":"Bold","style":{"bold":true}},{"type":"text","text":" and "},{"type":"text","text":"peek","style":{"code":true}}]},
+        {"type":"rich_text_section","elements":[{"type":"text","text":"More"}]}]},
+        {"type":"rich_text_section","elements":[{"type":"text","text":"\n"}]},
+        {"type":"rich_text_preformatted","elements":[{"type":"text","text":"| A   |\n| --- |\n| 42  |"}]},
+        {"type":"rich_text_section","elements":[]},
+        {"type":"rich_text_preformatted","elements":[{"type":"text","text":"let label = \":wave: & test\""}]}]}]}
+    """#)
+let flattened = body(of: fromMarkdown, names: [:])
+check(slackDisplay(fromMarkdown, text: flattened, names: [:]) ==
+      "## Try this\n\n1. **Bold** and `peek`\n2. More\n\n```\n| A   |\n| --- |\n| 42  |\n```\n\n```\nlet label = \":wave: & test\"\n```",
+      "Slack rich blocks recover paragraphs and literal code around an aligned table")
+check(flattened.hasPrefix("Try this 1. *Bold*") && editing(fromMarkdown, shown: flattened, names: [:]).loss == "blocked",
+      "a formatted header cannot change copy or edit safety")
+check(slackDisplay(fromMarkdown, text: "Different *body*", names: [:]) == "Different **body**",
+      "a distinct fallback is not overwritten with partial blocks")
+check(slackCode("```\n*a*\n```", block: true) == "````\n```\n*a*\n```\n````" &&
+      slackCode("`x`", block: false) == "`` `x` ``", "backticks inside code stay literal")
+
+func shows(_ json: String, _ expected: String, _ names: [String: String] = [:], line: Int = #line) {
+    let result = edits(json, names)
+    check(result.shown == expected, "shown: \(result.shown)", line: line)
+    check(result.loss == "blocked" && result.links.isEmpty, "display-only text cannot be edited: \(result.loss ?? "nil")", line: line)
+}
+let card = ##"""
+    {"text":"%","blocks":[
+    {"type":"header","text":{"type":"plain_text","text":"Build &amp; test <@U1>"}},{"type":"divider"},
+    {"type":"section","text":{"type":"mrkdwn","text":"By <@U1> in <#C1|alpha>: <https://a.example|log>"},
+     "fields":[{"type":"mrkdwn","text":"Env\nprod"},{"type":"mrkdwn","text":"Env\nprod"},{"type":"plain_text","text":"OK"},{"type":"plain_text","text":"OK"},
+      {"type":"mrkdwn","text":"By <@U1> in <#C1|alpha>: <https://a.example|log>"}],
+     "accessory":{"type":"button","text":{"type":"plain_text","text":"Open"}}},
+    {"type":"context","elements":[{"type":"image","image_url":"https://a.example/i.png","alt_text":"bot"},{"type":"mrkdwn","text":"&lt;v2&gt;"}]},
+    {"type":"actions","elements":[{"type":"button","text":{"type":"plain_text","text":"Approve"}}]},
+    {"type":"image","alt_text":"graph","title":{"type":"plain_text","text":"Load"}},{"type":"image","alt_text":"graph"},
+    {"type":"markdown","text":"**a** < b > c"},
+    7,{"type":"section","text":7,"fields":{}},{"type":"new","elements":"x"}]}
+    """##
+let cardText = "Build & test <@U1>\nBy @Ann in #alpha: log (https://a.example)\nEnv\nprod\nOK\nOK\nbot <v2>\n[image: Load]\n[image: graph]\n**a** < b > c"
+for text in ["", " ", "This content can't be displayed."] {
+    shows(card.replacingOccurrences(of: "%", with: text), cardText, ["U1": "Ann"])
+}
+check(edits(card.replacingOccurrences(of: "%", with: "Build passed")).shown == "Build passed", "blocks do not repeat Slack's own text")
+shows(##"""
+    {"blocks":[{"type":"rich_text","elements":[
+    {"type":"rich_text_section","elements":[{"type":"text","text":"a &amp; <b> "},{"type":"text","text":"x","style":{"code":true}},{"type":"user","user_id":"U1"},
+     {"type":"text","text":" "},{"type":"user","user_id":"U2"},{"type":"text","text":" "},{"type":"usergroup","usergroup_id":"S1"},{"type":"channel","channel_id":"C1"},
+     {"type":"broadcast","range":"here"},{"type":"emoji","name":"tada"},{"type":"link","url":"https://a.example","text":"site"},{"type":"link","url":"https://b.example"},
+     {"type":"date","timestamp":1,"format":"{date}","fallback":" 1 Jan"},{"type":"odd"},{"type":"text","text":"\n"}]},
+    {"type":"rich_text_list","style":"ordered","offset":2,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"three"}]},{"type":"rich_text_section","elements":[{"type":"text","text":"four"}]}]},
+    {"type":"rich_text_list","style":"bullet","indent":1,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"in"}]}]},
+    {"type":"rich_text_quote","elements":[{"type":"text","text":"q\nr"}]},{"type":"rich_text_preformatted","elements":[{"type":"text","text":"let a"}]}]}]}
+    """##, "a &amp; <b> `x`@Zoë <x> @U2 @subteam^S1#C1@here:tada:site (https://a.example)https://b.example 1 Jan\n3. three\n4. four\n    • in\n> q\n> r\n```let a```",
+    ["U1": "Zoë <x>"])
+shows(#"{"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_list","style":"ordered","offset":9223372036854775807,"indent":-5,"elements":[{"type":"x"}]}]}]}"#,
+      "1000001. ")
+check(edits(#"{"text":"This content can't be displayed.","blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"This content can't be displayed."}]}]}]}"#).loss == nil,
+      "someone may type the notice")
+shows(#"{"text":"","blocks":[{"type":"actions"}]}"#, "")
+
+let share = #"{"is_share":true,"is_msg_unfurl":true,"author_name":"Jane &amp; Co","text":"quoted <@U1> <https://a.example>","fallback":"[1 Jan] Jane: quoted","from_url":"https://x.slack.com/p1","message_blocks":[{"message":{"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"quoted"}]}]}]}}]}"#
+let forwarded = "Forwarded from Jane & Co:\nquoted @Ann https://a.example"
+shows(#"{"text":"look <https://b.example>","attachments":[\#(share),\#(share)]}"#, "look https://b.example\n" + forwarded, ["U1": "Ann"])
+shows(#"{"text":"","attachments":[\#(share)]}"#, forwarded, ["U1": "Ann"])
+shows(#"{"text":"look","attachments":[\#(share.replacingOccurrences(of: #""text":"quoted <@U1> <https://a.example>","#, with: ""))]}"#,
+      "look\nForwarded from Jane & Co:\nquoted")
+shows(#"{"text":"look","attachments":[{"is_share":true,"text":7,"fallback":"[1 Jan] Jane: photo"}]}"#, "look\n[1 Jan] Jane: photo")
+shows(#"{"text":"look","attachments":[{"is_share":true,"text":"words"}]}"#, "look\nForwarded message:\nwords")
+for preview in [#"{"text":"page","from_url":"https://a.example"}"#, #"{"is_msg_unfurl":true,"author_name":"Jane","text":"linked"}"#] {
+    let result = edits(#"{"text":"see <https://a.example>","attachments":[\#(preview)]}"#)
+    check(result.shown == "see https://a.example" && result.loss == nil && result.links.count == 1, "previews are left out: \(result)")
+    shows(#"{"blocks":[{"type":"markdown","text":"post"}],"attachments":[\#(preview),{"text":"detail"},{"fallback":"post"}]}"#, "post\ndetail")
+}
+shows(#"{"attachments":[{"fallback":"no preview","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"inside"}}]}]}"#, "inside")
+shows(#"{"text":"see","files":[{"id":"F1","name":"plan","is_external":true}]}"#, "see\n[file: plan]")
+let long = edits(#"{"text":"\#(String(repeating: "a", count: Limit.textCharacters))","attachments":[\#(share)]}"#)
+check(long.shown.count == Limit.textCharacters + 1 && long.shown.hasSuffix("…") && long.loss == "blocked", "the limit covers quotes too")
+
+// Groups: Slack's label if there is one, otherwise the ID as it is. Neither says who is in the group.
+check(plainText("<!subteam^S1|@eng> <!subteam^S1|eng> <!subteam^S1> <!here|here>", names: ["S1": "wrong"]) == "@eng @eng @subteam^S1 here", "group labels")
+check(edits(#"{"text":"<!subteam^S1|eng>"}"#).loss == nil && !mentions("UME", in: "<!subteam^S1|@UME> <!subteam^UME>"), "a group is not me")
+
 Stub.answer { _ in ok() }
 output = await slack("send", "C1", "--mentions=U1", text: "no token")
 check(!output.error.isEmpty && Stub.calls.isEmpty, "nothing is sent when a chosen person is missing")
@@ -302,10 +528,50 @@ if output.messages.count == 3 {
     check(other.reactions.map(\.mine) == [true, false, false], "own reactions")
     check(mine.mine && !mine.mentioned && mine.thread == ts && mine.text == "<b> &amp; site (https://a.example) #alpha", "markup: \(mine.text)")
     check(mine.date == day(1_712_345_690), "date: \(mine.date)")
+    check(mine.links?.map(\.raw) == ["<https://a.example|site>", "<#C1|alpha>"] && mine.editing == nil, "own links can be kept")
+    check(other.links == nil && other.editing == nil, "nothing extra for other people's messages")
 }
 Stub.answer(workspace)
 output = await slack("history", "C1")
 check(Stub.methods == ["conversations.history"], "a second visit needs one request: \(Stub.methods)")
+
+// Names in blocks and forwarded messages come from the cache alone, and quoting me does not mention me.
+Stub.answer { call in
+    guard call.method == "conversations.history" else { return workspace(call) }
+    return ok("""
+        {"ok":true,"messages":[
+        {"user":"UME","text":"fyi","ts":"\(ts)","reply_count":3,"edited":{"user":"UME","ts":"\(ts)"},
+         "attachments":[{"is_share":true,"author_name":"Jane","text":"<@UME> <@UNEW> <!channel>"}]},
+        {"user":"U3","text":"<!subteam^S1|@eng>","ts":"\(ts)","edited":{}},{"user":"U3","text":"b","ts":"\(ts)","edited":false},
+        {"user":"U3","text":"c","ts":"\(ts)","edited":null},{"user":"U3","text":"d","ts":"\(ts)"}]}
+        """)
+}
+output = await slack("history", "C1")
+check(output.error.isEmpty && Stub.methods == ["conversations.history"], "no extra requests: \(Stub.methods) \(output.error)")
+check(output.messages.last?.text == "fyi\nForwarded from Jane:\n@Name UME @UNEW @channel", "quoted names: \(output.messages.last?.text ?? "")")
+check(output.messages.last?.editing == "blocked" && output.messages.last?.replies == 3, "own forwarded message")
+check(output.messages.count == 5 && output.messages.allSatisfy { !$0.mentioned }, "neither a quote nor a group mentions me")
+let editedFlags = (object(output)["messages"] as? [[String: Any]])?.map { $0["edited"] as? Bool }
+check(editedFlags == [nil, nil, nil, nil, true], "edited only when Slack says so: \(editedFlags ?? [])")
+check((object(output)["messages"] as? [[String: Any]])?.first?.keys.contains("edited") == false, "otherwise left out")
+
+Stub.answer { call in
+    guard call.method == "conversations.history" else { return workspace(call) }
+    return ok(#"""
+        {"ok":true,"messages":[
+        {"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"Please check <@UME>."}}]},
+        {"text":"Build","blocks":[{"type":"section","fields":[{"type":"mrkdwn","text":"<!channel>"}]}]},
+        {"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_list","elements":[{"type":"rich_text_section","elements":[{"type":"user","user_id":"UME"}]}]}]}]},
+        {"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"broadcast","range":"here"}]}]}]},
+        {"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_preformatted","elements":[{"type":"user","user_id":"UME"}]}]}]},
+        {"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"user","user_id":"UME2"},{"type":"usergroup","usergroup_id":"S1","name":"UME"},{"type":"text","text":"@UME"}]}]}]},
+        {"blocks":[{"type":"context","elements":[{"type":"plain_text","text":"<@UME>"},{"type":"mrkdwn","text":"`<@UME>`"}]}]},
+        {"text":"```<!channel>```","attachments":[{"is_share":true,"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"<@UME>"}}]}]}]}
+        """#)
+}
+output = await slack("history", "C1")
+check(output.messages.map(\.mentioned) == [false, false, false, false, true, true, true, true], "mentions in message blocks")
+check(Stub.methods == ["conversations.history"], "block mentions require no lookups")
 
 Stub.answer(workspace)
 output = await slack("search", input: Data("found".utf8))
@@ -331,6 +597,30 @@ for round in 1...2 {
     let expected = (round == 1 ? ["auth.test"] : []) + ["users.conversations"] + Array(repeating: "users.info", count: Limit.refreshLookups)
     check(output.error.isEmpty && output.rooms.count == 80 && Stub.methods == expected, "refresh cost: \(Stub.methods)")
     check(output.rooms.filter { $0.name.hasPrefix("Name ") }.count == round * Limit.refreshLookups, "names add up")
+}
+// Resuming keeps names for a week, and still finds every missing one.
+check(!isRefused("list", "--resume") && isRefused("list", ""), "resume option")
+do {
+    let people = (100..<140).map { "U\($0)" }
+    let direct = people.map { #"{"id":"D\#($0)","user":"\#($0)","is_im":true}"# }.joined(separator: ",")
+    func names(_ days: Double, _ mode: ListMode, missing: Int = 0) async -> Output {
+        let old = Cache.Name(text: "Old", fetched: Date(timeIntervalSinceNow: -days * Cache.day))
+        let saved = Cache.People(
+            identity: Identity(team_id: "T1", user_id: "UME"),
+            names: Dictionary(uniqueKeysWithValues: people.dropFirst(missing).map { ($0, old) }))
+        let key = "resume-\(UUID().uuidString)"
+        try? JSONEncoder().encode(saved).write(to: TestHooks.cache.appendingPathComponent("\(key).people.json"))
+        Stub.answer { $0.method == "users.conversations" ? ok(#"{"ok":true,"channels":[\#(direct)]}"#) : workspace($0) }
+        return await list(mode, client: Client(token: "xoxp-resume"), cache: Cache(key: key))
+    }
+    output = await names(3, .resume)
+    check(Stub.methods == ["users.conversations"] && output.rooms.allSatisfy { $0.name == "Old" }, "resume cost: \(Stub.methods)")
+    output = await names(3, .resume, missing: 30)
+    check(Stub.calls.count == 31 && output.rooms.filter { $0.name.hasPrefix("Name ") }.count == 30, "missing names: \(Stub.calls.count)")
+    for (days, mode) in [(3, .full), (8, .resume)] as [(Double, ListMode)] {
+        output = await names(days, mode)
+        check(output.rooms.allSatisfy { $0.name.hasPrefix("Name ") }, "names are looked up again after \(days) days: \(mode)")
+    }
 }
 setenv("SLACK_TOKEN", "xoxp-test", 1)
 
@@ -441,6 +731,29 @@ Stub.answer { _ in refused("invalid_auth") }
 output = await slack("--account=" + expectedKey, "send", "C1", text: "unknown")
 check(output.accountChanged == true && Stub.methods == ["auth.test"], "missing identity stops before a write")
 setenv("SLACK_TOKEN", "xoxp-test", 1)
+
+// Names are looked up side by side, up to a limit, and once each. A rate limit stops the rest.
+do {
+    let count = 30
+    let crowd: (Stub.Call) -> Stub.Answer? = { call in
+        guard call.method == "conversations.history" else { return workspace(call) }
+        return ok(#"{"ok":true,"messages":["# + (0..<count).map { #"{"user":"UX\#($0)","text":"m","ts":"\#(ts)"}"# }.joined(separator: ",") + "]}")
+    }
+    Stub.latency = { $0.method == "users.info" ? 0.1 : 0 }
+    setenv("SLACK_TOKEN", "xoxp-crowd-limited", 1)
+    Stub.answer { $0.method == "users.info" ? (429, "{}", ["Retry-After": "9"]) : crowd($0) }
+    output = await slack("history", "C1")
+    check(output.messages.count == count && output.messages.allSatisfy { $0.author.hasPrefix("UX") } && output.error.contains("retry after 9s"), "messages without names")
+    check(Stub.methods.filter { $0 == "users.info" }.count == Limit.concurrentLookups, "nothing starts after a rate limit: \(Stub.methods.count)")
+    setenv("SLACK_TOKEN", "xoxp-crowd", 1)
+    Stub.answer(crowd)
+    output = await slack("history", "C1")
+    let asked = Stub.calls.filter { $0.method == "users.info" }.compactMap { $0.fields["user"] }
+    check(asked.count == count && Set(asked).count == count && Stub.peak == Limit.concurrentLookups, "bounded, once each: \(asked.count), \(Stub.peak)")
+    check(output.error.isEmpty && output.messages.map(\.author) == (0..<count).reversed().map { "Name UX\($0)" }, "every author is named")
+    Stub.latency = { _ in 0 }
+    setenv("SLACK_TOKEN", "xoxp-test", 1)
+}
 
 // Older messages and context. The stub pages like Slack: newest first, and partial pages carry a cursor.
 let base = 1_712_345_000

@@ -78,7 +78,7 @@ test "Undo and Redo keep the new words and never bring back the delivered ones" 
         delivery_put(mut s, reply, 9, 9, " two")
         delivery_put(mut s, reply, 13, 13, " three")
         delivery_undo(mut s, reply, .Undo)
-        s.composer.field.select(7, 9)
+        draft_select(mut s.composer.field, 7, 9)
         let rev = s.composer.field.rev
         queue_answer(mut s, if reply { "reply" } else { "send" }, "C1", Reply {})
         assert delivery_text(s, reply) == " one two" && s.composer.field.value == " one two"
@@ -118,12 +118,12 @@ test "text added before a pending message keeps its mention and position" {
     mention_type(mut s, "done", false)
     delivery_send(mut s, false)
     delivery_put(mut s, false, 0, 0, "@zo")
-    s.composer.field.select(3, 3)
+    draft_select(mut s.composer.field, 3, 3)
     compose_suggest(mut s)
     assert s.composer.rows.is_empty()
     delivery_put(mut s, false, 3, 3, " ")
     delivery_put(mut s, false, 0, 4, "@ then ")
-    s.composer.field.select(1, 1)
+    draft_select(mut s.composer.field, 1, 1)
     compose_suggest(mut s)
     compose_pick(mut s, "U45")
     assert delivery_text(s, false) == "@Zoë then done"
@@ -247,13 +247,81 @@ test "an answer for another account leaves this one's draft alone" {
     assert delivery_text(s, false) == "hello" && s.failures.len() == 0
 }
 
-test "a draft with line breaks is confirmed after the editor joins its lines" {
+test "a draft with line breaks is confirmed after the editor normalizes CRLF" {
     let s = delivery_live(false)
     queue_do(mut s, .Edit("one\r\ntwo"))
     delivery_send(mut s, false)
     assert s.work[0].body == "one\r\ntwo"
     delivery_put(mut s, false, 7, 7, " three")
-    assert delivery_text(s, false) == "one two three"
+    assert delivery_text(s, false) == "one\ntwo three"
     queue_answer(mut s, "send", "C1", Reply {})
     assert delivery_text(s, false) == " three"
+}
+
+test "a receipt shows a confirmed message before its read, even after typing the next one" {
+    for google in [true, false] {
+        let s = delivery_live(false)
+        let room = if google { "spaces/R" } else { "C1" }
+        let ts = if google { "spaces/R/messages/M" } else { "2.000000" }
+        let thread = if google { "spaces/R/threads/T" } else { ts.clone() }
+        if google { s.host = "google"; s.rooms[0].id = room.clone() }
+        let sent = Receipt { room: room.clone(), ts: ts.clone(), thread: thread.clone(), user: "U1", time: "12:35", date: "2026-12-30" }
+        let earlier = queue_post("1", "before")
+        earlier.mine = true
+        earlier.user = "U1"
+        s.history.insert(room.clone(), [earlier.clone()])
+        mention_type(mut s, "hello", false)
+        delivery_send(mut s, false)
+        mention_type(mut s, " next", false)
+        assert queue_text(s, room) == "before;"
+        queue_answer(mut s, "send", room, Reply { sent: .Some(move sent) })
+        assert queue_text(s, room) == "before;hello;" && s.drafts.lookup(room) == .Some(" next")
+        assert waiting(s, "history", room) && !writes_pending(s) && s.storage.history.changed
+        let delivered = s.history.lookup(room) ?? []
+        assert delivered[1].ts == ts && delivered[1].thread == thread && delivered[1].mine && delivered[1].author == earlier.author
+        let canonical = queue_post(ts, "provider text")
+        canonical.thread = thread
+        queue_answer(mut s, "history", room, Reply { messages: [move earlier, move canonical] })
+        assert queue_text(s, room) == "before;provider text;" && s.drafts.lookup(room) == .Some(" next")
+    }
+}
+
+test "a receipt for another room cannot appear here, and a racing refresh wins without a duplicate" {
+    for away in [true, false] {
+        let s = delivery_live(false)
+        s.history.insert("C1", [queue_post("1", "older")])
+        queue_do(mut s, .Edit("posted"))
+        delivery_send(mut s, false)
+        if away { queue_do(mut s, .Open(1)) }
+        else {
+            queue_do(mut s, .Refresh)
+            queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "older"), queue_post("2", "canonical")] })
+        }
+        let sent = Receipt { room: "C1", ts: "2", thread: "2", user: "U1", time: "12:35", date: "2026-12-30" }
+        queue_answer(mut s, "send", "C1", Reply { sent: .Some(move sent) })
+        assert queue_text(s, "C1") == (if away { "older;posted;" } else { "older;canonical;" })
+        assert !s.history.contains("C2")
+        if !away {
+            queue_do(mut s, .Edit("hidden"))
+            delivery_send(mut s, false)
+            queue_answer(mut s, "send", "C1", Reply { sent: .Some(Receipt { room: "C2", ts: "3", thread: "3", user: "", time: "", date: "" }) })
+            assert !queue_text(s, "C1").contains("hidden")
+        }
+    }
+}
+
+test "a confirmed reply stays in its original thread through a failed follow-up read" {
+    for away in [true, false] {
+        let s = delivery_live(true)
+        queue_do(mut s, .Thread(.Edit("posted")))
+        delivery_send(mut s, true)
+        if away { queue_do(mut s, .Open(1)) }
+        let sent = Receipt { room: "C1", ts: "2", thread: "1", user: "U1", time: "12:35", date: "2026-12-30" }
+        queue_answer(mut s, "reply", "C1", Reply { sent: .Some(move sent) })
+        assert s.threads.items[0].replies[0].text == "posted" && s.threads.items[0].count == 1
+        assert s.threads.items[0].following && !writes_pending(s) && s.threads.drafts.is_empty()
+        queue_answer(mut s, "replies", "C1", Reply { error: "offline" })
+        assert s.threads.items[0].replies[0].ts == "2" && s.threads.items[0].root.replies == 1
+        assert s.failures.is_empty() && !s.history.contains("C2")
+    }
 }

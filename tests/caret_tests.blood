@@ -1,0 +1,86 @@
+namespace splack
+
+priv const BLINK: u64 = 530_000_000
+
+priv fn caret_shown(b: NavBench) -> bool {
+    let .Some(i) = caret_mark(b.scene, b.scene.focused()) else { return false }
+    b.scene.slab.shown.field_paints[i].mark.fill.a > 0.0
+}
+
+priv fn caret_event(mut c: Caret, kind: u32) {
+    let events = std.buf.filled<ui.engine.HostEvent>(2, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let batch = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 2)
+    batch[0].kind = kind
+    caret_events(mut c, mut batch)
+    assert batch[0].kind == 0
+}
+
+test "the caret blinks in both composers and restarts on typing, movement and focus" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    editor_action(mut b, .Thread(.Open(0)))
+    let c = Caret { window: .Active }
+    let now: u64 = 1_000_000_000
+    for id in [main_focus(b.s), thread_focus(b.s)] {
+        editor_input(mut b, .Focus { id })
+        editor_input(mut b, .Commit { text: "hello" })
+        let _ = caret_sync(mut c, b.s, mut b.scene, now)
+        assert caret_shown(b) && caret_wait(c, now, 5000) == 530
+        assert !caret_sync(mut c, b.s, mut b.scene, now + BLINK - 1) && caret_shown(b)
+        assert caret_sync(mut c, b.s, mut b.scene, now + BLINK) && !caret_shown(b)
+        // Another frame keeps the phase; the next edge brings the ink back.
+        nav_frame(mut b)
+        assert caret_sync(mut c, b.s, mut b.scene, now + BLINK + 1) && !caret_shown(b)
+        assert caret_sync(mut c, b.s, mut b.scene, now + 2 * BLINK) && caret_shown(b)
+        now += 3 * BLINK
+        assert caret_sync(mut c, b.s, mut b.scene, now) && !caret_shown(b)
+        editor_input(mut b, .Key { key: .Left })
+        let _ = caret_sync(mut c, b.s, mut b.scene, now)
+        assert caret_shown(b) && caret_wait(c, now, 5000) == 530
+        now += BLINK
+        assert caret_sync(mut c, b.s, mut b.scene, now) && !caret_shown(b)
+        caret_event(mut c, ui.engine.EV_KEY)
+        assert caret_sync(mut c, b.s, mut b.scene, now) && caret_shown(b)
+        now += BLINK
+        assert caret_sync(mut c, b.s, mut b.scene, now) && !caret_shown(b)
+    }
+}
+
+test "the caret schedules no wakeups for an inactive window, a selection or another field" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    editor_input(mut b, .Commit { text: "hello" })
+    let c = Caret {}
+    let now: u64 = 1_000_000_000
+    let _ = caret_sync(mut c, b.s, mut b.scene, now)
+    assert caret_shown(b) && caret_wait(c, now, 5000) == 5000
+    caret_event(mut c, ui.engine.EV_BLUR)
+    assert caret_sync(mut c, b.s, mut b.scene, now) && !caret_shown(b) && caret_wait(c, now, 5000) == 5000
+    assert !caret_sync(mut c, b.s, mut b.scene, now + BLINK)
+    caret_event(mut c, ui.engine.EV_FOCUS)
+    assert caret_sync(mut c, b.s, mut b.scene, now) && caret_shown(b) && caret_wait(c, now, 5000) == 530
+    editor_input(mut b, .Key { key: .Left, mods: ui.Mods { shift: true } })
+    let _ = caret_sync(mut c, b.s, mut b.scene, now + BLINK)
+    let marks = b.scene.slab.shown.field_paints.len()
+    assert marks == 2 && caret_shown(b) && caret_wait(c, now, 5000) == 5000
+    assert !caret_sync(mut c, b.s, mut b.scene, now + 2 * BLINK)
+    editor_action(mut b, .Search(.Open))
+    assert !caret_sync(mut c, b.s, mut b.scene, now + 3 * BLINK) && caret_wait(c, now, 5000) == 5000
+}
+
+test "composing text never blinks its marks, then resumes blinking after the commit" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    let c = Caret { window: .Active }
+    let now: u64 = 1_000_000_000
+    let _ = caret_sync(mut c, b.s, mut b.scene, now)
+    editor_input(mut b, .Preedit { text: "にほ", cursor_start: 6, cursor_end: 6 })
+    assert !b.scene.slab.shown.field_paints.is_empty()
+    for at in [now, now + BLINK] {
+        let _ = caret_sync(mut c, b.s, mut b.scene, at)
+        assert caret_wait(c, at, 5000) == 5000
+        for item in b.scene.slab.shown.field_paints { assert item.mark.fill.a > 0.0 }
+    }
+    editor_input(mut b, .Commit { text: "日本", composed: true })
+    let _ = caret_sync(mut c, b.s, mut b.scene, now + BLINK)
+    assert caret_shown(b) && caret_wait(c, now + BLINK, 5000) == 530
+}

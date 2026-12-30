@@ -1,32 +1,47 @@
 namespace splack
 
-@derive(std.Json)
+@derive(Eq, std.Json)
 priv struct Person { id: str, name: str }
 
 /// An identity belongs to a selected range of this draft. A typed or pasted
 /// display name has no identity, even when two people have identical names.
+@derive(Eq, std.Json)
 priv struct Mention { start: u64, end: u64, person: Person }
 priv struct Mentions {
     people: Vec<Person> = []
     marks: Map<str, Vec<Mention>> = Map.new()
 }
 
+/// A person or an emoji offered at the caret. `glyph` is empty for a workspace picture, and
+/// `match_at` is where the typed letters are in an emoji's name.
+priv struct Suggestion { id: str, name: str, emoji: bool = false, glyph: str = "", match_at: u64 = 0 }
+
 /// Keep undo and selection for the active editor only. Inactive rooms retain
 /// their plain drafts and chosen identities, never a copy of the undo stack.
 priv struct Composer {
     key: str = ""
     reply: bool = false
-    field: ui.TextField = ui.TextField {}
+    field: DraftField = DraftField {}
     /// A selection moved by the native control since the last text edit.
     live: Option<ui.doc.Selection> = .None
-    rows: Vec<Person> = []
+    rows: Vec<Suggestion> = []
     cursor: u64 = 0
     start: u64 = 0
+    /// How far emoji suggestions are scrolled.
+    scroll: f32 = 0.0
+    /// An emoji name is at the caret, even if nothing matches it yet.
+    naming: bool = false
+    /// The name at this colon was dismissed with Escape. Typing more of it stays quiet.
+    hushed: Option<u64> = .None
+    panel: DraftPanel = .Closed
+    popover: Popover = Popover {}
+    option: u64 = 0
 }
 
 priv enum ComposeMsg {
     Change { key: str, reply: bool, edit: ui.FieldChange }
-    Step(bool), Pick(str), Dismiss, Clear(str)
+    Draft { key: str, reply: bool, action: DraftAction }
+    Step(bool), Hover(u64), Scroll { dy: f32, y: f32 }, Pick(str), Dismiss, Clear(str)
 }
 
 priv fn compose_key(s: State, reply: bool) -> str {
@@ -141,20 +156,21 @@ priv fn compose_suggest(mut s: State) {
     }
     if field.value.byte(start) != '@' || !mention_left(field.value, start) { return }
     if caret > start + 1 && field.value.byte(start + 1) == ' ' { return }
-    let quoted = false
-    for i in 0..start { if field.value.byte(i) == '`' { quoted = !quoted } }
-    if quoted { return }
+    if md_literal(field.value, start) { return }
     if s.mentions.marks.get_view(s.composer.key) is .Some(marks) {
         if marks.len() >= 50 || marks.find_index(|m| m.start == start).is_some() { return }
     }
     let query = std.text.lower(field.value[start + 1..caret])
-    let rows = mention_matches(s, query, s.composer.reply)
+    let rows: Vec<Suggestion> = []
+    for person in mention_matches(s, query, s.composer.reply) { rows.push(Suggestion { id: person.id.clone(), name: person.name.clone() }) }
     s.composer.rows = move rows
     s.composer.cursor = 0
+    s.composer.scroll = 0.0
     s.composer.start = start
 }
 
 priv fn compose_store(mut s: State) {
+    s.storage.drafts.changed = true
     let key = s.composer.key.clone()
     let value = s.composer.field.value.clone()
     if s.composer.reply {
@@ -168,11 +184,11 @@ priv fn compose_bind(mut s: State, key: str, reply: bool) {
     if s.composer.key == key && s.composer.reply == reply { return }
     let old = if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" }
     s.composer = Composer { key: key.clone(), reply }
-    s.composer.field.set(old)
+    draft_set(mut s.composer.field, old)
 }
 
 priv fn compose_remember(mut c: Composer) {
-    if std.mem.take(mut c.live) is .Some(sel) { c.field.select(sel.anchor, sel.caret) }
+    if std.mem.take(mut c.live) is .Some(sel) { draft_select(mut c.field, sel.anchor, sel.caret) }
 }
 
 /// Picker input follows the same path as a paste, including selection replacement,
@@ -186,18 +202,31 @@ priv fn compose_insert(mut s: State, reply: bool, text: str) {
     compose_change(mut s, key, reply, edit)
 }
 
+priv fn compose_fits(mut s: State, added: u64, removed: u64) -> bool {
+    let size = s.composer.field.value.len()
+    if added == 0 || (added <= COMPOSER_BYTES && size - std.num.min(removed, size) <= COMPOSER_BYTES - added) { return true }
+    s.error = "That draft is too long. Split the text or attach it as a file."
+    false
+}
+
 priv fn compose_change(mut s: State, key: str, reply: bool, edit: ui.FieldChange) {
     if key.is_empty() || key != compose_key(s, reply) { return }
     compose_bind(mut s, key, reply)
+    if edit.basis is .Some(rev) && rev != s.composer.field.rev { return }
+    if !compose_fits(mut s, edit.text.len(), edit.selection.end() - edit.selection.start()) { return }
     let old = s.composer.field.value.clone()
     s.composer.live = .None
     s.composer.rows = []
-    let action = s.composer.field.apply_change(edit)
+    s.composer.naming = false
+    let action = draft_apply(mut s.composer.field, edit)
     if action == .Pass || edit.operation is .Select { return }
     if edit.operation is .Undo || edit.operation is .Redo {
         if action == .Changed { let _ = s.mentions.marks.remove(key) }
     } else {
         let caret = s.composer.field.selection.caret
+        // Pasting the same name can remove a selected identity without
+        // changing a byte. Save that change before reopening the draft.
+        if action == .Handled && !edit.selection.is_empty() && s.mentions.marks.contains(key) { s.storage.drafts.changed = true }
         mention_splice(mut s.mentions, key, old, s.composer.field.value, std.num.min(edit.selection.start(), caret), caret)
     }
     if action != .Changed { return }
@@ -205,42 +234,69 @@ priv fn compose_change(mut s: State, key: str, reply: bool, edit: ui.FieldChange
     let history = edit.operation is .Undo || edit.operation is .Redo
     delivery_edit(mut s, key, reply, old, s.composer.field.value, std.num.min(edit.selection.start(), caret), caret, history)
     compose_store(mut s)
-    if !(edit.operation is .Paste) && !(edit.operation is .Undo) && !(edit.operation is .Redo) { compose_suggest(mut s) }
+    if !(edit.operation is .Paste) && !(edit.operation is .Undo) && !(edit.operation is .Redo) {
+        compose_suggest(mut s)
+        // `.Commit` is text from an input method, which has its own suggestions.
+        if s.composer.rows.is_empty() && !(edit.operation is .Commit) { emoji_suggest(mut s) }
+    }
+}
+
+/// Replace the draft from `start` to the caret as one step for Undo. Mentions elsewhere and a send
+/// in flight keep up.
+priv fn compose_replace(mut s: State, start: u64, text: str) -> bool {
+    let caret = s.composer.field.selection.caret
+    if start > caret || !compose_fits(mut s, text.len(), caret - start) { return false }
+    let key = s.composer.key.clone()
+    let old = s.composer.field.value.clone()
+    s.composer.rows = []
+    s.composer.naming = false
+    draft_select(mut s.composer.field, start, caret)
+    let _ = draft_replace(mut s.composer.field, text)
+    let end = s.composer.field.selection.caret
+    delivery_edit(mut s, key, s.composer.reply, old, s.composer.field.value, start, end, false)
+    mention_splice(mut s.mentions, key, old, s.composer.field.value, start, end)
+    compose_store(mut s)
+    true
 }
 
 priv fn compose_pick(mut s: State, id: str) {
     let .Some(i) = s.composer.rows.find_index(|r| r.id == id) else { return }
     let key = s.composer.key.clone()
     if key != compose_key(s, s.composer.reply) { return }
-    let person = s.composer.rows[i].clone()
+    let row = s.composer.rows[i].clone()
+    if row.emoji { emoji_accept(mut s, row); return }
+    let person = Person { id: row.id.clone(), name: row.name.clone() }
     let start = s.composer.start
-    let old = s.composer.field.value.clone()
-    let caret = s.composer.field.selection.caret
     let name = "@${person.name}"
-    let suffix = if caret == old.len() { " " } else { "" }
-    s.composer.rows = []
-    s.composer.field.select(start, caret)
-    let _ = s.composer.field.paste("$name$suffix")
-    delivery_edit(mut s, key, s.composer.reply, old, s.composer.field.value, start, s.composer.field.selection.caret, false)
+    let suffix = if s.composer.field.selection.caret == s.composer.field.value.len() { " " } else { "" }
+    if !compose_replace(mut s, start, "$name$suffix") { return }
     let end = start + name.len()
     if end > s.composer.field.value.len() || s.composer.field.value[start..end] != name { return }
-    mention_splice(mut s.mentions, key, old, s.composer.field.value, start, s.composer.field.selection.caret)
     let marks = s.mentions.marks.remove(key) ?? []
     marks.push(Mention { start, end, person })
     marks.sort_by_key(|m| m.start)
     s.mentions.marks.insert(key, move marks)
-    compose_store(mut s)
 }
 
-priv fn compose_update(mut s: State, move action: ComposeMsg) {
-    match move action {
+priv fn compose_update(mut s: State, move msg: ComposeMsg) {
+    match move msg {
         .Change { key, reply, edit } => compose_change(mut s, key, reply, edit)
-        .Dismiss => s.composer.rows = []
-        .Clear(key) => { let _ = s.mentions.marks.remove(key); s.composer.rows = [] }
+        .Draft { key, reply, action } => draft_action(mut s, key, reply, action)
+        .Dismiss => {
+            if s.composer.naming { s.composer.hushed = .Some(s.composer.start) }
+            s.composer.rows = []
+            s.composer.naming = false
+        }
+        .Hover(i) => if i < s.composer.rows.len() { s.composer.cursor = i }
+        .Scroll { dy, y } => suggest_scroll(mut s.composer, dy, y)
+        .Clear(key) => { let _ = s.mentions.marks.remove(key); s.composer.rows = []; s.storage.drafts.changed = true }
         .Pick(id) => compose_pick(mut s, id)
         .Step(down) => {
             let n = s.composer.rows.len()
-            if n > 0 { s.composer.cursor = if down { (s.composer.cursor + 1) % n } else { (s.composer.cursor + n - 1) % n } }
+            if n > 0 {
+                s.composer.cursor = if down { (s.composer.cursor + 1) % n } else { (s.composer.cursor + n - 1) % n }
+                if s.composer.rows[0].emoji { suggest_reveal(mut s.composer) }
+            }
         }
     }
 }
@@ -254,7 +310,7 @@ priv fn mention_payload(s: State, key: str, text: str) -> (str, str) {
     if s.mentions.marks.get_view(key) is .Some(marks) {
         for m in marks {
             if m.start < at || m.end > text.len() || !text.is_char_boundary(m.start) || !text.is_char_boundary(m.end) { continue }
-            if text[m.start..m.end] != "@${m.person.name}" || !mention_id(s.host, m.person.id) { continue }
+            if text[m.start..m.end] != "@${m.person.name}" || !mention_id(s.host, m.person.id) || md_literal(text, m.start) { continue }
             body.push(text[at..m.start])
             body.push(if s.host == "google" { "<${m.person.id}>" } else { "<@${m.person.id}>" })
             if !ids.contains(m.person.id) { ids.push(m.person.id.clone()) }
@@ -265,28 +321,7 @@ priv fn mention_payload(s: State, key: str, text: str) -> (str, str) {
     (move body, if ids.is_empty() && s.host != "google" { "" } else { "--mentions=${std.text.join(ids, ",")}" })
 }
 
-priv fn compose_field(s: State, mut v: ui.View<Msg>, style: ui.StyleId, key: str, label: str, reply: bool) {
-    let text = if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" }
-    let current_field = s.composer.key == key && s.composer.field.value == text
-    let fallback = ui.TextField {}
-    if !current_field { fallback.set(text) }
-    let spec = ui.FieldSpec { h: .Fixed(36.0), style }
-    if current_field {
-        v.text_field("input$key", label, s.composer.field, spec, |move edit| .Compose(.Change { key: key.clone(), reply, edit: move edit }))
-    } else {
-        v.text_field("input$key", label, fallback, spec, |move edit| .Compose(.Change { key: key.clone(), reply, edit: move edit }))
-    }
-    if current_field && !s.composer.rows.is_empty() {
-        let id = s.composer.rows[s.composer.cursor].id.clone()
-        v.on_key(.Enter, ui.Mods {}, .Compose(.Pick(id.clone())))
-        v.on_key(.Tab, ui.Mods {}, .Compose(.Pick(id)))
-        v.on_key(.Up, ui.Mods {}, .Compose(.Step(false)))
-        v.on_key(.Down, ui.Mods {}, .Compose(.Step(true)))
-        v.on_key(.Escape, ui.Mods {}, .Compose(.Dismiss))
-    } else {
-        v.on_key(.Enter, ui.Mods {}, if reply { .Thread(.Send) } else { .Send })
-        if s.layout.vim { v.on_key(.Escape, ui.Mods {}, .Vim(.Normal(reply))) }
-    }
+priv fn mention_badge(s: State, mut v: ui.View<Msg>, key: str) {
     if s.mentions.marks.get_view(key) is .Some(marks) {
         let p = palette(s.theme)
         let names: Vec<str> = []
@@ -303,11 +338,13 @@ priv fn compose_field(s: State, mut v: ui.View<Msg>, style: ui.StyleId, key: str
 priv fn mention_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     let c = s.composer
     if c.rows.is_empty() || c.key != compose_key(s, c.reply) { return }
-    let focus = s.layout.focus || (thread_open(s) && v.width() < 1040.0)
-    let left: f32 = if c.reply { v.width() - thread_width(v.width()) - (if focus { 0.0 } else { FRAME }) }
-        else if focus { 0.0 } else if s.layout.expanded { 305.0 } else { 260.0 }
+    let widths = panel_sizes(s, v.width())
+    let focus = widths.rooms == 0.0
+    let left: f32 = if c.reply { v.width() - widths.thread - (if focus { 0.0 } else { FRAME }) }
+        else { widths.rail + widths.rooms }
     // A non-modal overlay keeps keyboard focus and arrow keys in the editor.
-    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: left + 16.0, bottom: if focus { 72.0 } else { 82.0 } } })
+    let bottom = draft_height(s, c.field) + (if focus { 22.0 } else { 32.0 })
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: std.num.min(left + 16.0, v.width() - 296.0), bottom } })
     let panel = v.style(ui.Style {
         overlay: true, blocks_input: false, bg: .Some(ink(p.bg)), radius: 12.0
         border: .Some(ink(p.border)), border_w: 1.0, pad: ui.Insets.all(5.0)
@@ -315,6 +352,7 @@ priv fn mention_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     })
     v.col("mentions", ui.Box { style: layer, h: .Fill, justify: .End }) { mut v =>
         v.col("people", ui.Box { style: panel, w: .Fixed(288.0) }) { mut v =>
+            if c.rows[0].emoji { emoji_suggestions(s, mut v, p); return }
             for i in 0..c.rows.len() {
                 let r = c.rows[i]
                 let style = v.style(ui.Style {
@@ -324,7 +362,7 @@ priv fn mention_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.row("person${r.id}", ui.Box { style, h: .Fixed(36.0), gap: 9.0, align: .Center }) { mut v =>
                     v.on_click(.Compose(.Pick(r.id.clone())))
                     v.describe_label("Mention ${r.name}, ${r.id}")
-                    art_avatar(s.art, mut v, "avatar", r.id, r.name, 24.0)
+                    art_avatar(s, mut v, "avatar", r.id, r.name, 24.0, if i == c.cursor { p.selected } else { p.bg })
                     let same = c.rows.find_index(|other| other.id != r.id && other.name == r.name).is_some()
                     let label = thread_fit(mut v, r.name, 13.0, false, if same { 116.0 } else { 220.0 })
                     v.text("name", label, type_style(mut v, 13.0, p.text, false))

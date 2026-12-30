@@ -58,6 +58,9 @@ priv enum NavMsg {
     Toggle { section: RoomSection, view: f32 }
     Pin(str)
     Hide(str)
+    /// ⌘⇧P, or ⌘⇧H when `hide`. `follow` keeps keyboard focus in the list; without it, focus stays
+    /// where it is, such as in the composer.
+    Shortcut { room: str, hide: bool, follow: bool, view: f32 }
     /// Move a room one place within its section.
     Move { room: str, down: bool, view: f32 }
     /// Move keyboard focus to the next or previous room.
@@ -110,7 +113,7 @@ priv fn nav_lines(s: State) -> u64 {
     if s.settings || s.rooms.is_empty() { return 0 }
     let n: u64 = 0
     for i in 0..s.threads.items.len() {
-        if s.threads.items[i].room == s.rooms[s.active].id && (s.threads.selected == .Some(i) || thread_involved(s.threads.items[i])) {
+        if s.threads.items[i].room == s.rooms[s.active].id && (s.threads.selected == .Some(i) || thread_listed(s, s.threads.items[i])) {
             n += 1
             if n > THREADS_NESTED { break }
         }
@@ -127,7 +130,7 @@ priv fn nav_stamp(s: State, nav: RoomNav) -> NavBuilt {
 /// The list's height: the window without the frame, the sidebar's header and padding, and the
 /// connect button. An open account menu covers part of it instead of changing it.
 priv fn nav_view(s: State, window: f32) -> f32 {
-    let button: f32 = if !s.live && s.pending.is_empty() && !changing_account(s) { 40.0 } else { 0.0 }
+    let button: f32 = if !s.layout.expanded && !s.live && s.pending.is_empty() && !changing_account(s) { 40.0 } else { 0.0 }
     std.num.max(0.0f32, window - FRAME * 2.0 - 12.0 - HEADER - 8.0 - button)
 }
 
@@ -391,6 +394,35 @@ priv fn nav_actions(s: State, nav: RoomNav, room: u64) -> Vec<NavAction> {
     move list
 }
 
+/// The room in the row after `r`, or else the one before it.
+priv fn nav_beside(nav: RoomNav, r: u64) -> Option<u64> {
+    if r == NAV_NONE { return .None }
+    for k in r + 1..nav.rows.len() { if nav.rows[k] is .Room(i) { return .Some(i) } }
+    for k in 0..r { if nav.rows[r - k - 1] is .Room(i) { return .Some(i) } }
+    .None
+}
+
+/// Whether the workspace takes shortcuts: nothing is open over it and no room is being dragged.
+/// The room menu is left to the caller.
+priv fn nav_ready(s: State) -> bool {
+    !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !s.account_menu &&
+        !emoji_open(s) && s.profile.is_none() && !actions_visible(s) && s.nav.drag.is_none()
+}
+
+/// The pin and hide shortcuts for whatever is focused in the row of `room`.
+priv fn nav_row_keys(s: State, mut v: ui.View<Msg>, room: str, view: f32) {
+    if !nav_ready(s) { return }
+    v.on_key(.Char { ch: 'p' }, ui.Mods { cmd: true, shift: true }, .Nav(.Shortcut { room: room.clone(), hide: false, follow: true, view }))
+    v.on_key(.Char { ch: 'h' }, ui.Mods { cmd: true, shift: true }, .Nav(.Shortcut { room: room.clone(), hide: true, follow: true, view }))
+}
+
+/// The same shortcuts for a whole window or menu.
+priv fn nav_keys(s: State, mut v: ui.View<Msg>, room: str, follow: bool, view: f32) {
+    if room.is_empty() || !nav_ready(s) { return }
+    v.key(.Char { ch: 'p' }, ui.Mods { cmd: true, shift: true }, .Nav(.Shortcut { room: room.clone(), hide: false, follow, view }))
+    v.key(.Char { ch: 'h' }, ui.Mods { cmd: true, shift: true }, .Nav(.Shortcut { room: room.clone(), hide: true, follow, view }))
+}
+
 priv fn nav_toggle(mut list: Vec<str>, id: str) {
     if list.contains(id) { list.retain { x => x != id } } else { list.push(id.clone()) }
 }
@@ -444,6 +476,23 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
             nav_toggle(mut nav.prefs.hidden, id)
             nav_changed(s, mut nav, id)
             if nav.spots[i] != NAV_NONE { nav.focus = .Some(nav_row_id(id)) }
+        }
+        .Shortcut { room, hide, follow, view } => {
+            nav_settle(s, mut nav, view)
+            let .Some(i) = nav_find(s, room) else { return .None }
+            // As in the menu, a hidden room has to be shown before it can be pinned.
+            if !hide && nav.prefs.hidden.contains(room) { return .None }
+            let next = nav_beside(nav, nav.spots[i])
+            nav.menu = .None
+            if hide { nav_toggle(mut nav.prefs.hidden, room) } else { nav_toggle(mut nav.prefs.pins, room) }
+            nav_changed(s, mut nav, room)
+            if !follow { return .None }
+            // A room that went into a closed section leaves focus on its neighbor.
+            let at: Option<u64> = if nav.spots[i] != NAV_NONE { .Some(i) } else { next }
+            if at is .Some(to) && nav.spots[to] != NAV_NONE {
+                nav_show(mut nav, nav.spots[to], view)
+                nav.focus = .Some(nav_row_id(s.rooms[to].id))
+            }
         }
         .Move { room, down, view } => {
             nav_settle(s, mut nav, view)
@@ -631,7 +680,7 @@ priv fn nav_inbox(s: State, mut v: ui.View<Msg>, p: Palette) {
         let pill = v.style(ui.Style { radius: 15.0, hover_bg: .Some(ink(p.panel)), inherit_hover: true, focus_for: v.scope_id(), pad: ui.Insets { left: 8.0, right: 12.0 } })
         v.row("pill", ui.Box { style: pill, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
             v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
-                v.icon("icon", "bubble.left.and.bubble.right", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                v.icon("icon", "bubble.left.and.bubble.right", ui.Size { w: 22.0, h: 22.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             }
             v.text("title", "My threads", type_style(mut v, 13.0, p.text, false))
             v.space()
@@ -655,7 +704,7 @@ priv fn nav_head(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, sectio
             v.text("label", title, v.style(ui.Style {
                 color: .Some(ink(if p.emphasis.is_some() { p.accent } else { p.muted })), hover_color: .Some(ink(p.text)), inherit_hover: true, font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
             }))
-            v.icon("chevron", if closed { "chevron.right" } else { "chevron.down" }, ui.Size { w: 8.0, h: 8.0 }, ui.IconSpec { weight: 2, tint: .Color(ink(p.muted)) })
+            v.icon("chevron", if closed { "chevron.right" } else { "chevron.down" }, ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { weight: 2, tint: .Color(ink(p.muted)) })
             v.space()
             if unread > 0 { v.text("unread", "$unread", type_style(mut v, 11.0, p.emphasis ?? p.accent, true)) }
             else if closed { v.text("count", "${nav.sections[list].len()}", type_style(mut v, 11.0, p.muted, false)) }
@@ -675,12 +724,14 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
     v.row("room${room.id}", ui.Box { style: v.style(ui.Style { animate: slide }), h: .Fixed(NAV_ROW), pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
         v.on_click(.Nav(.Open(room.id.clone())))
         v.on_right_click(.Nav(.Menu { room: room.id.clone(), view }))
-        v.describe_label("${if room.group { "Group chat" } else if room.dm { "Direct message" } else { "Channel" }}: ${room.name}${if room.unread { ", unread" } else { "" }}${if draft { ", draft" } else { "" }}")
+        let status = if room.dm && !room.group { presence_label(s.art, room.user) } else { "" }
+        v.describe_label("${if room.group { "Group chat" } else if room.dm { "Direct message" } else { "Channel" }}: ${room.name}${if status.is_empty() { "" } else { ", $status" }}${if room.unread { ", unread" } else { "" }}${if draft { ", draft" } else { "" }}")
         v.on_key(.Down, ui.Mods {}, .Nav(.Step { room: room.id.clone(), down: true, view }))
         v.on_key(.Up, ui.Mods {}, .Nav(.Step { room: room.id.clone(), down: false, view }))
         // A window shortcut switches Blood to keyboard focus. Release the
         // clicked row on rail changes without disturbing drafts in either pane.
         v.on_key(.Char { ch: '/' }, ui.Mods { cmd: true }, .Nav(.ToggleRail))
+        nav_row_keys(s, mut v, room.id, view)
         if s.layout.vim { vim_room_keys(mut v, room.id, view) }
         v.on_key(.Down, ui.Mods { opt: true }, .Nav(.Move { room: room.id.clone(), down: true, view }))
         v.on_key(.Up, ui.Mods { opt: true }, .Nav(.Move { room: room.id.clone(), down: false, view }))
@@ -708,12 +759,11 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
             let content = v.style(ui.Style { focus_for: owner, radius: 11.0, pad: ui.Insets { left: 4.0, right: 8.0 } })
             v.row("content", ui.Box { style: content, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
                 v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
-                    if room.group { v.icon("group", "person.2", ui.Size { w: 20.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) }) }
-                    else if room.dm { art_avatar(s.art, mut v, "avatar", room.user, room.name, 22.0) }
-                    else { v.text("mark", "#", type_style(mut v, 17.0, if selected { p.accent } else { p.muted }, false)) }
+                    if room.group { v.icon("group", "person.2", ui.Size { w: 22.0, h: 22.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) }) }
+                    else if room.dm { art_avatar(s, mut v, "avatar", room.user, room.name, 22.0, if selected { p.selected } else { p.sidebar }) }
+                    else { v.text("mark", "#", type_style(mut v, 19.0, if selected { p.link } else { p.muted }, false)) }
                 }
-                // The narrowest list, in the expanded layout, is 200 points wide.
-                let width: f32 = (if s.layout.expanded { 200.0 } else { 236.0 }) - 50.0 - (if room.unread { 18.0 } else { 0.0 }) - (if draft { 22.0 } else { 0.0 })
+                let width = panel_sizes(s, v.width()).rooms - 24.0 - 50.0 - (if room.unread { 18.0 } else { 0.0 }) - (if draft { 22.0 } else { 0.0 })
                 v.text_box("name", nav_name(mut v, room.name, room.unread, width), .Hug, .Hug, type_style(mut v, 13.0, p.text, room.unread))
                 v.space()
                 if draft { v.text("draft", "✎", type_style(mut v, 11.0, p.muted, true)) }
@@ -724,10 +774,11 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
                     v.space()
                     // A press belongs to either the room or its options button.
                     let more = v.style(ui.Style { radius: 12.0, hover_bg: .Some(ink(p.border)) })
-                    v.col("more", ui.Box { w: .Fixed(28.0), h: .Fixed(24.0), style: more, align: .Center, justify: .Center }) { mut v =>
+                    v.col("more", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), style: more, align: .Center, justify: .Center }) { mut v =>
                         v.on_click(.Nav(.Menu { room: room.id.clone(), view }))
+                        nav_row_keys(s, mut v, room.id, view)
                         v.describe_label("Options for ${room.name}")
-                        v.text("dots", "•••", v.style(ui.Style {
+                        v.text(HINT_MARK, "•••", v.style(ui.Style {
                             color: .Some(ui.Color.clear()), hover_color: .Some(ink(p.muted)), pressed_color: .Some(ink(p.text)), inherit_hover: true
                             font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD)
                         }))
@@ -760,7 +811,8 @@ priv fn nav_menu(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
     let row = FRAME + HEADER + 8.0 + nav.tops[nav.spots[i]] - offset
     let below = row + NAV_ROW
     let y = std.num.clamp(if below + height > window - 8.0 { row - height } else { below }, 8.0f32, std.num.max(8.0f32, window - height - 8.0))
-    let x: f32 = if s.layout.expanded { 81.0 + 224.0 - 40.0 } else { 260.0 - 40.0 }
+    let widths = panel_sizes(s, v.width())
+    let x = widths.rail + widths.rooms - 40.0
     let layer = v.style(ui.Style { overlay: true, blocks_input: true })
     let panel = v.style(ui.Style {
         overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: 1.0, radius: 10.0
@@ -775,10 +827,11 @@ priv fn nav_menu(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
             v.col("panel", ui.Box { style: panel, w: .Fixed(212.0) }) { mut v =>
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, .Nav(.CloseMenu))
+                nav_keys(s, mut v, menu.room, true, view)
                 for k in 0..actions.len() {
                     let (label, hint) = match actions[k] {
-                        .Pin => ("Pin", ""), .Unpin => ("Unpin", ""), .Up => ("Move up", "⌥↑"), .Down => ("Move down", "⌥↓")
-                        .Hide => ("Hide from sidebar", ""), .Show => ("Show in sidebar", "")
+                        .Pin => ("Pin", "⌘⇧P"), .Unpin => ("Unpin", "⌘⇧P"), .Up => ("Move up", "⌥↑"), .Down => ("Move down", "⌥↓")
+                        .Hide => ("Hide from sidebar", "⌘⇧H"), .Show => ("Show in sidebar", "⌘⇧H")
                     }
                     let id = menu.room.clone()
                     let msg: NavMsg = match actions[k] {

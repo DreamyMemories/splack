@@ -1,0 +1,296 @@
+namespace splack
+
+/// Common block prefixes used by the editor and the message renderer.
+@derive(Copy, Eq)
+priv enum BlockKind { Text, Heading, Bullet, Number, Quote }
+
+@derive(Copy)
+priv struct BlockPrefix {
+    kind: BlockKind = .Text
+    indent: u64 = 0
+    end: u64 = 0
+    number: u64 = 0
+}
+
+priv fn md_indent(line: str) -> u64 {
+    let at: u64 = 0
+    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+    at
+}
+
+priv fn md_prefix(line: str) -> BlockPrefix {
+    let indent = md_indent(line)
+    let none = BlockPrefix { indent, end: indent }
+    if indent == line.len() { return none }
+    let mark = line.byte(indent)
+    let at = indent
+    let kind = BlockKind.Text
+    let number: u64 = 0
+    if mark == '#' {
+        while at < line.len() && line.byte(at) == '#' { at += 1 }
+        number = at - indent
+        if number > 6 { return none }
+        kind = .Heading
+    } else if std.text.is_ascii_digit(mark) {
+        while at < line.len() && std.text.is_ascii_digit(line.byte(at)) {
+            if at - indent >= 9 { return none }
+            number = number * 10 + (line.byte(at) - '0').to_u64()
+            at += 1
+        }
+        if at == line.len() || (line.byte(at) != '.' && line.byte(at) != ')') { return none }
+        at += 1
+        kind = .Number
+    } else if mark == '-' || mark == '*' || mark == '+' { at += 1; kind = .Bullet }
+    else if mark == '>' { at += 1; kind = .Quote }
+    else { return none }
+    if at == line.len() || (line.byte(at) != ' ' && line.byte(at) != '\t') { return none }
+    BlockPrefix { kind, indent, end: at + 1, number }
+}
+
+/// A closing fence has the same character, at least as many marks, and
+/// nothing but whitespace after it. Backticks inside a tilde block are data.
+@derive(Copy, Eq)
+priv struct MdFence { mark: u8 = 0, count: u64 = 0 }
+
+priv fn md_fence(line: str, open: MdFence) -> MdFence {
+    let start = md_indent(line)
+    if start + 3 > line.len() { return open }
+    let mark = line.byte(start)
+    if mark != '`' && mark != '~' { return open }
+    let end = start + 1
+    while end < line.len() && line.byte(end) == mark { end += 1 }
+    let n = end - start
+    if n < 3 { return open }
+    if open.count > 0 {
+        if open.mark == mark && n >= open.count && line[end..line.len()].trim().is_empty() { return MdFence {} }
+        return open
+    }
+    if mark == '`' && line[end..line.len()].contains("`") { return open }
+    MdFence { mark, count: n }
+}
+
+/// Only inspect code when a token or a line break needs it. At a caret, an
+/// unfinished span counts as code while its matching delimiter is being typed.
+priv fn md_literal(text: str, at: u64) -> bool {
+    if at > text.len() || (!text.contains("`") && !text.contains("~~~")) { return false }
+    let start: u64 = 0
+    let fence = MdFence {}
+    while start < at {
+        let end = std.num.min(at, text.find_from("\n", start) ?? text.len())
+        let next = md_fence(text[start..end], fence)
+        if end == at {
+            if next.count != 0 { return true }
+            if fence.count != 0 { return false }
+            let n: u64 = 0
+            let i = start
+            while i < end {
+                if n == 0 && text.byte(i) == '\\' { i += 2; continue }
+                if text.byte(i) != '`' { i += 1; continue }
+                let from = i
+                while i < end && text.byte(i) == '`' { i += 1 }
+                if n == 0 { n = i - from } else if n == i - from { n = 0 }
+            }
+            return n != 0
+        }
+        fence = next
+        start = end + 1
+    }
+    fence.count != 0
+}
+
+priv fn md_ticks(text: str, minimum: u64) -> str {
+    let n = minimum
+    let run: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '`' { run += 1; n = std.num.max(n, run + 1) } else { run = 0 }
+    }
+    "`".repeat(n)
+}
+
+@derive(Copy, Eq)
+priv struct MdStyle {
+    bold: bool = false
+    italic: bool = false
+    strike: bool = false
+    heading: u64 = 0
+    block: bool = false
+    quote: bool = false
+    rule: bool = false
+}
+
+/// Leave everyday chat on the existing fast path. In particular, underscore
+/// IDs, email addresses, and a hyphen in a word don't enter the block parser.
+priv fn md_possible(text: str) -> bool {
+    if text.contains("`") || text.contains("**") || text.contains("~~") || text.contains("](") ||
+        text.contains("___") || text.contains("---") || text.contains("<http") { return true }
+    if text.contains("\\") {
+        let i: u64 = 0
+        while i + 1 < text.len() {
+            if text.byte(i) == '\\' && md_escapable(text.byte(i + 1)) { return true }
+            i += 1
+        }
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        if md_prefix(text[at..end]).kind != .Text { return true }
+        at = end + 1
+    }
+    for symbol in ["*", "_", "~"] {
+        let i = text.find(symbol) ?? text.len()
+        if i < text.len() && (text.find_from(symbol, i + 1) ?? text.len()) < text.len() { return true }
+    }
+    false
+}
+
+priv fn md_escapable(c: u8) -> bool {
+    c == '`' || c == '*' || c == '_' || c == '~' || c == '\\' || c == '[' || c == ']' || c == '|' ||
+        c == '(' || c == ')' || c == '!' || c == '-' || c == '#' || c == '>' || c == '+' || c == '.'
+}
+
+priv fn md_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c >= 128 }
+
+/// A failed match must leave every byte visible. Bound lookahead shared by
+/// the line's runs so unmatched punctuation never triggers quadratic scans.
+priv fn md_close(text: str, from: u64, mark: u8, n: u64, mut budget: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() && budget > 0 {
+        budget -= 1
+        let c = text.byte(i)
+        if mark != '`' && c == '\\' { i += 2; continue }
+        if c != mark { i += 1; continue }
+        let start = i
+        while i < text.len() && text.byte(i) == mark && budget > 0 { i += 1; budget -= 1 }
+        if start == from || i - start != n { continue }
+        if mark == '`' { return .Some(start) }
+        if std.text.is_ascii_space(text.byte(start - 1)) || (i < text.len() && md_word(text.byte(i))) { continue }
+        return .Some(start)
+    }
+    .None
+}
+
+priv struct MdLink { label: str, target: str, end: u64 }
+
+/// Every wrapped fragment carries its link action. Long pasted tokens
+/// still wrap as text without copying a document-sized URL onto each line.
+priv const MD_LINK_BYTES: u64 = 8192
+
+/// Only web URLs become actions. A link to an image is never fetched by
+/// the renderer. Keep link targets separate from their visible labels.
+priv fn md_link(text: str, at: u64, mut budget: u64) -> Option<MdLink> {
+    let named = text.byte(at) == '['
+    let url = at + 1
+    let label = ""
+    if named {
+        let end = url
+        while end + 1 < text.len() && budget > 0 {
+            budget -= 1
+            if text.byte(end) == ']' && text.byte(end + 1) == '(' { break }
+            if text.byte(end) == '[' { return .None }
+            end += 1
+        }
+        if end == url || end + 1 >= text.len() || budget == 0 { return .None }
+        label = text[url..end].clone()
+        url = end + 2
+    }
+    let tail = text[url..text.len()]
+    if !tail.starts_with("https://") && !tail.starts_with("http://") { return .None }
+    let begin = url + (if tail.starts_with("https://") { 8 } else { 7 })
+    let i = begin
+    let depth: u64 = 0
+    while i < text.len() && budget > 0 {
+        budget -= 1
+        let b = text.byte(i)
+        if named && b == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        } else if named && b == '(' { depth += 1 }
+        else if !named && (b == '>' || b == '|') { break }
+        else if b <= ' ' || b == '<' || b == '>' || b == '\\' || b == '"' { return .None }
+        i += 1
+    }
+    if i == begin || i == text.len() || budget == 0 || i - url > MD_LINK_BYTES { return .None }
+    let target = text[url..i].clone()
+    if !named && text.byte(i) == '|' {
+        let from = i + 1
+        i = from
+        while i < text.len() && text.byte(i) != '>' && budget > 0 { i += 1; budget -= 1 }
+        if i >= text.len() || i == from || budget == 0 { return .None }
+        label = text[from..i].clone()
+    }
+    if label.is_empty() { label = target.clone() }
+    .Some(MdLink { label, target, end: i + 1 })
+}
+
+/// Escapes in generated Markdown can be dense. Keep a single text run
+/// between changes of style, even when every character was escaped.
+priv fn md_plain(mut out: Vec<RichRun>, mut escaped: str, text: str, from: u64, to: u64, style: MdStyle) {
+    if escaped.is_empty() {
+        if from < to { out.push(RichRun { text: text[from..to].clone(), style }) }
+    } else {
+        escaped.push(text[from..to])
+        out.push(RichRun { text: std.mem.take(mut escaped), style })
+    }
+}
+
+priv fn md_inline(mut out: Vec<RichRun>, text: str, style: MdStyle, depth: u64, mut budget: u64) {
+    let from: u64 = 0
+    let i: u64 = 0
+    let escaped = ""
+    while i < text.len() && budget > 0 && depth < 4 {
+        let mark = text.byte(i)
+        // rich_word handles bare web links. Don't interpret asterisks,
+        // underscores or escapes in their paths as adjacent formatting.
+        if mark == 'h' && (text[i..text.len()].starts_with("https://") || text[i..text.len()].starts_with("http://")) {
+            while i < text.len() && !std.text.is_ascii_space(text.byte(i)) { i += 1 }
+            continue
+        }
+        if mark == '\\' && i + 1 < text.len() && md_escapable(text.byte(i + 1)) {
+            escaped.push(text[from..i])
+            from = i + 1
+            i += 2
+            continue
+        }
+        if mark == '[' || mark == '<' {
+            if md_link(text, i, mut budget) is .Some(link) {
+                md_plain(mut out, mut escaped, text, from, i, style)
+                i = link.end
+                out.push(RichRun { text: move link.label, kind: .Link, target: move link.target, style })
+                from = i
+                continue
+            }
+        }
+        if mark != '`' && mark != '*' && mark != '_' && mark != '~' { i += 1; continue }
+        let open = i
+        while i < text.len() && text.byte(i) == mark { i += 1 }
+        let n = i - open
+        if i == text.len() { break }
+        if mark != '`' && (n > 3 || (mark == '~' && n > 2) || std.text.is_ascii_space(text.byte(i)) ||
+            (open > 0 && md_word(text.byte(open - 1)))) { continue }
+        let .Some(end) = md_close(text, i, mark, n, mut budget) else { continue }
+        md_plain(mut out, mut escaped, text, from, open, style)
+        if mark == '`' {
+            let content = text[i..end]
+            let strip = content.starts_with(" ") && content.ends_with(" ") && !content.trim().is_empty()
+            out.push(RichRun { text: if strip { content[1..content.len() - 1].clone() } else { content.clone() }, kind: .Code, style })
+        } else {
+            let inner = style
+            if mark == '~' { inner.strike = true }
+            else {
+                if n >= 2 { inner.bold = true }
+                if n != 2 { inner.italic = true }
+            }
+            md_inline(mut out, text[i..end].clone(), inner, depth + 1, mut budget)
+        }
+        i = end + n
+        from = i
+    }
+    md_plain(mut out, mut escaped, text, from, text.len(), style)
+}
+
+priv fn md_runs(text: str, style: MdStyle = MdStyle {}) -> Vec<RichRun> {
+    let out: Vec<RichRun> = []
+    let budget = text.len() * 8 + 64
+    md_inline(mut out, text, style, 0, mut budget)
+    move out
+}

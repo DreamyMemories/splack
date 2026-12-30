@@ -1,0 +1,106 @@
+namespace splack
+
+priv fn command_open(mut b: NavBench, query: str) {
+    editor_input(mut b, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    assert b.s.switching && b.scene.focused() == switch_focus()
+    if !query.is_empty() { editor_input(mut b, .Commit { text: query.clone() }) }
+}
+
+test "the palette opens settings, threads and shortcuts with Return and keeps unsent work" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    editor_action(mut b, .Edit("room draft"))
+    editor_action(mut b, .Thread(.Open(0)))
+    let key = compose_key(b.s, true)
+    editor_action(mut b, .Thread(.Edit("reply draft")))
+    command_open(mut b, "open settings")
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.settings && !b.s.switching && b.s.filter.is_empty() && b.s.quick.rows.is_empty()
+    editor_input(mut b, .Key { key: .Escape })
+    command_open(mut b, "shortcuts")
+    editor_input(mut b, .Key { key: .Enter })
+    editor_input(mut b, .Commit { text: "vim" })
+    assert b.s.settings && b.s.shortcuts && b.s.filter == "vim"
+    editor_input(mut b, .Key { key: .Escape })
+    command_open(mut b, "open thread")
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.threads.inbox && !b.s.switching
+    command_open(mut b, ">mentions")
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.threads.inbox && b.s.threads.filter == .Mentions
+    assert b.s.drafts.lookup("G") == .Some("room draft") && b.s.threads.drafts.lookup(key) == .Some("reply draft")
+    assert b.s.work.is_empty() && b.s.pending.is_empty()
+}
+
+test "palette tabs accept clicks, keep the query and return keyboard focus to the input" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    command_open(mut b, "maya")
+    let panel = popover_id("switcher")
+    nav_click(mut b, panel.child("tabs").child("Conversations"))
+    assert b.scene.focused() == switch_focus() && b.s.quick.tab == .Conversations
+    assert b.s.filter == "maya" && b.s.quick.rows.len() == 1 && b.s.quick.rows[0].item == .Room(4)
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.quick.tab == .Messages && b.s.filter == "maya" && b.s.quick.rows.len() >= 3
+    assert b.s.quick.rows[0].item == .Message(0)
+    editor_input(mut b, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+    assert b.s.quick.tab == .Conversations
+    nav_click(mut b, panel.child("tabs").child("Actions"))
+    assert b.s.quick.rows.is_empty()
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.switching && current(b.s) == "G"
+    editor_input(mut b, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    editor_input(mut b, .Commit { text: "accounts" })
+    nav_click(mut b, panel.child("results").child("rows").index(0).child("item"))
+    assert b.s.settings && b.s.setup.page == .Welcome && !b.s.switching
+}
+
+test "command actions use the open room and never prefetch or send text" {
+    let b = prefetch_bench()
+    for query in ["> pin", "unpin", "hide conversation", "restore", "focus mode", ">focus"] {
+        command_open(mut b, query)
+        assert b.s.quick.rows[0].item is .Command(_) && prefetch_intent(b.s, b.scene).is_empty()
+        editor_input(mut b, .Key { key: .Enter })
+        assert !b.s.switching && current(b.s) == "C1" && b.s.work.is_empty() && b.s.pending.is_empty()
+        assert b.s.nav.prefs.pins.contains("C1") == (query == "> pin")
+        assert b.s.nav.prefs.hidden.contains("C1") == (query == "hide conversation")
+        assert b.s.layout.focus == (query == "focus mode")
+    }
+}
+
+test "palette scrolling skips headings and a stale selection does nothing" {
+    let b = nav_bench(nav_many(997), 820.0, 520.0)
+    command_open(mut b, "")
+    let old = b.s.quick.revision
+    for _ in 0..3u64 { editor_input(mut b, .Key { key: .Down }) }
+    assert b.s.quick.rows[b.s.cursor].item is .Command(_)
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.quick.rows.len() == 1000
+    editor_input(mut b, .Key { key: .Up })
+    assert b.s.cursor == 999 && b.s.switch_scroll == switch_most(b.s.quick)
+    editor_input(mut b, .Key { key: .Down })
+    assert b.s.cursor == 0 && b.s.switch_scroll == 0.0
+    editor_action(mut b, .SwitchPick { index: 2, revision: old })
+    assert b.s.switching && current(b.s) == "C0"
+    editor_action(mut b, .SwitchScroll { dy: 120.0, y: 20.0 })
+    assert b.s.cursor == 3
+    b.s.generation += 1
+    editor_input(mut b, .Key { key: .Enter })
+    assert current(b.s) == "C0" && b.s.work.is_empty()
+}
+
+test "messages tab shows several hits per room and a thread reply jumps to its parent" {
+    let s = search_live()
+    queue_do(mut s, .Switch)
+    queue_do(mut s, .SwitchTab(.Messages))
+    queue_do(mut s, .Filter("invoice"))
+    assert s.quick.rows.len() == 3 && s.quick.messages[2].post.ts == "1.1" && s.work.is_empty()
+    queue_do(mut s, .Step(false))
+    queue_do(mut s, .Choose)
+    assert !s.switching && current(s) == "C1" && s.timeline.held && s.timeline.ts == "2.1"
+    let d = demo()
+    queue_do(mut d, .Switch)
+    queue_do(mut d, .SwitchTab(.Messages))
+    queue_do(mut d, .Filter("spare lens"))
+    assert d.quick.messages[0].reply
+    queue_do(mut d, .Choose)
+    assert d.threads.selected.is_some() && !d.switching
+}

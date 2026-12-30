@@ -222,7 +222,7 @@ test "a refresh reflects remote parent edits and reply removals without losing a
 test "Escape and opening a new panel dismiss a profile that is still loading" {
     for msg in [Msg.Close, Msg.Settings, Msg.Switch, Msg.Search(.Open)] {
         let s = queue_live()
-        queue_do(mut s, .Profile("U1"))
+        queue_do(mut s, .Profile("U1", ui.Id.none()))
         let read = queue_serial(s, "profile", "U1")
         assert read != 0
         queue_do(mut s, msg.clone())
@@ -297,6 +297,138 @@ test "switching accounts waits for writes, drops reads and brings drafts back" {
     assert s.drafts.lookup("C1") == .Some("room draft") && s.threads.drafts.lookup("C1/1") == .Some("reply draft")
     queue_do(mut s, .Provider("google"))
     assert s.drafts.lookup("C1") == .Some("Google draft") && s.threads.drafts.len() == 0
+}
+
+test "thread attachments keep their destination and a cancellation never consumes either draft" {
+    for google in [false, true] {
+        let s = queue_live()
+        if google { s.host = "google"; s.rooms[0].id = "spaces/ONE" }
+        let room = current(s)
+        let root = queue_post(if google { "spaces/ONE/messages/first" } else { "1.1" }, "root")
+        if google { root.thread = "spaces/ONE/threads/first" }
+        s.history.insert(room.clone(), [root.clone(), queue_post("2.2", "other")])
+        queue_do(mut s, .Edit("room draft"))
+        queue_do(mut s, .Thread(.Open(0)))
+        queue_do(mut s, .Thread(.Edit("reply draft")))
+        queue_answer(mut s, "replies", room, Reply { messages: [root.clone()] })
+        queue_do(mut s, .Thread(.Upload))
+        assert s.work.len() == 1 && s.work[0].verb == "upload" && s.work[0].id == room
+        assert s.work[0].argument == root.thread && s.work[0].thread == root.thread && s.work[0].account == s.account
+        queue_do(mut s, .Upload)
+        assert s.work.len() == 1
+        queue_answer(mut s, "upload", room, Reply { error: "upload cancelled" })
+        assert s.work.is_empty() && s.error.is_empty() && s.drafts.lookup(room) == .Some("room draft")
+        assert s.threads.drafts.lookup("$room/${root.thread}") == .Some("reply draft")
+        queue_do(mut s, .Upload)
+        assert s.work[0].argument.is_empty() && s.work[0].thread.is_empty()
+        queue_answer(mut s, "upload", room, Reply { error: "upload cancelled" })
+        queue_do(mut s, .Thread(.Upload))
+        queue_answer(mut s, "upload", room, Reply {})
+        assert s.work.len() == 1 && s.work[0].verb == "replies" && s.work[0].thread == root.thread && !writes_pending(s)
+        assert if s.threads.reveal is .Some(goal) { goal.wait && goal.key == "$room/${root.thread}" } else { false }
+        queue_answer(mut s, "replies", room, Reply { messages: [root.clone()] })
+        if !google {
+            // The file is still processing. The parent is older than the room page.
+            queue_do(mut s, .Sync(s.generation))
+            queue_answer(mut s, "history", room, Reply { messages: [queue_post("2.2", "other")] })
+            let file = queue_post("3.3", "")
+            file.files = [FileInfo { id: "F1", name: "note.txt" }]
+            queue_answer(mut s, "replies", room, Reply { messages: [root.clone(), move file] })
+            assert s.threads.items[0].replies[0].files[0].id == "F1"
+            assert s.threads.drafts.lookup("$room/${root.thread}") == .Some("reply draft")
+        }
+        queue_do(mut s, .Thread(.Upload))
+        queue_do(mut s, .Open(1))
+        queue_answer(mut s, "upload", room, Reply {})
+        assert current(s) == "C2" && !waiting(s, "replies", "C2") && !writes_pending(s)
+    }
+}
+
+test "an upload warning stays with its destination without marking the text draft as sent" {
+    let s = storage_live()
+    s.history.insert("C1", [queue_post("1", "parent")])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", "C1", Reply { messages: [queue_post("1", "parent")] })
+    queue_do(mut s, .Thread(.Edit("later")))
+    queue_do(mut s, .Thread(.Upload))
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "upload", "C1", Reply { error: "file may have been shared" })
+    assert send_failure(s, "C2").is_none() && s.error.contains("one")
+    queue_answer(mut s, "history", "C2", Reply {})
+    queue_do(mut s, .Open(0))
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "parent")] })
+    assert send_failure(s, "C1") == .Some("file:C1/1") && !local_drafts(s).items[0].uncertain
+    queue_do(mut s, .DismissFailure("file:C1/1"))
+    assert s.failures.is_empty() && s.threads.drafts.lookup("C1/1") == .Some("later")
+}
+
+test "foreground work takes a worker before prefetch and a third room cancels the guess" {
+    let s = queue_live()
+    s.work.push(Request { verb: "history", helper: s.helper.clone(), account: s.account.clone(), serial: 20,
+        id: "C3", body: "", background: true, prefetch: true })
+    assert next_work(s, 2) == .Some(0) && next_work(s, 3).is_none()
+    queue_do(mut s, .Refresh)
+    assert next_work(s, 3) == .Some(1)
+    queue_do(mut s, .Open(1))
+    assert !waiting(s, "history", "C3") && waiting(s, "history", "C1") && waiting(s, "history", "C2")
+    receive(mut s, 20, Reply { messages: [queue_post("1", "cancelled")] })
+    assert !s.history.contains("C3") && s.prefetch.pages.is_empty()
+}
+
+test "a thread jump resumes the new room and loads its page alongside the replies" {
+    let s = queue_live()
+    let i = thread_add(mut s, Thread { room: "C2", id: "1", root: queue_post("1", "root"), following: true })
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { error: "channel_not_found" })
+    assert s.paused
+    queue_do(mut s, .Thread(.Jump(i)))
+    assert !s.paused && current(s) == "C2" && waiting(s, "history", "C2") && waiting(s, "replies", "C2")
+}
+
+test "a quiet thread checks for edits, backs off on quota errors and never refreshes after closing" {
+    let s = queue_live()
+    let root = queue_post("1", "root")
+    root.replies = 1
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), queue_post("2", "old")] })
+    queue_do(mut s, .Thread(.Edit("reply draft")))
+    for j in 0..3u64 {
+        queue_do(mut s, .Sync(3))
+        queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+        assert waiting(s, "replies", "C1") == (j == 2)
+    }
+    let edit = queue_post("2", "edited elsewhere")
+    edit.edited = true
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), move edit] })
+    assert s.threads.items[0].replies[0].edited && s.threads.drafts.lookup("C1/1") == .Some("reply draft")
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+    queue_answer(mut s, "replies", "C1", Reply { error: "rate limited by Slack (conversations.replies); retry after 65s" })
+    queue_do(mut s, .Thread(.Load))
+    assert s.work.is_empty()
+    for _ in 0..4u64 {
+        queue_do(mut s, .Sync(3))
+        queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+        assert !waiting(s, "replies", "C1")
+    }
+    queue_do(mut s, .Sync(3))
+    queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+    assert waiting(s, "replies", "C1")
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), queue_post("2", "updated")] })
+    queue_do(mut s, .Thread(.Close))
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: [move root] })
+    assert !waiting(s, "replies", "C1")
+}
+
+test "typing while a profile loads keeps the composer in front" {
+    let s = queue_live()
+    queue_do(mut s, .Profile("U1", ui.Id.none()))
+    let serial = s.serial
+    queue_do(mut s, .Compose(.Change { key: "C1", reply: false, edit: ui.FieldChange { operation: .Commit, text: "Hi", selection: ui.doc.Selection {} } }))
+    receive(mut s, serial, Reply { profile: .Some(Profile { id: "U1", name: "Ana", title: "", pronouns: "", status: "", emoji: "", glyph: "", presence: "", photo: "" }) })
+    assert s.profile.is_none() && s.drafts.lookup("C1") == .Some("Hi")
 }
 
 test "sidebar preferences need a confirmed account" {

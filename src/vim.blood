@@ -26,11 +26,14 @@ priv struct Vim {
 
 /// The first and last items in view in the last frame, and the selected one if it is not in view.
 priv struct VimSeen { place: str = "", first: str = "", last: str = "", away: str = "" }
-priv struct VimView { main: VimSeen = VimSeen {}, side: VimSeen = VimSeen {} }
+priv struct VimView {
+    main: VimSeen = VimSeen {}, side: VimSeen = VimSeen {}
+    /// The keyboard is on a control, which takes Return instead of the selected message.
+    control: bool = false
+}
 
 priv fn vim_enabled(s: State) -> bool {
-    s.layout.vim && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !s.account_menu &&
-        !emoji_open(s) && s.profile.is_none() && !actions_visible(s) && s.nav.menu.is_none() && s.nav.drag.is_none()
+    s.layout.vim && nav_ready(s) && s.nav.menu.is_none()
 }
 
 /// Temporary menus, searches and settings leave the navigation cursor in
@@ -38,7 +41,7 @@ priv fn vim_enabled(s: State) -> bool {
 priv fn vim_leaves_row(s: State, msg: Msg) -> bool {
     match msg {
         .Compose(.Change { .. }) | .Edit(_) | .Send | .Thread(.Edit(_)) | .Thread(.Send) => true
-        .Thread(.Open(_)) | .Thread(.Jump(_)) | .Thread(.Inbox) | .Thread(.Back) | .Thread(.Close) | .Thread(.Filter(_)) => true
+        .Thread(.Open(_)) | .Thread(.Jump(_)) | .Thread(.Inbox) | .Thread(.Browse(_)) | .Thread(.Back) | .Thread(.Close) | .Thread(.Filter(_)) => true
         .Nav(.Step { .. }) | .Nav(.Press { .. }) | .ShowSidebar | .Channels => true
         .Picker(.Choose) | .Picker(.Pick(_)) => s.picker.target.is_empty()
         .Close => vim_enabled(s)
@@ -47,7 +50,7 @@ priv fn vim_leaves_row(s: State, msg: Msg) -> bool {
 }
 
 priv fn main_focus(s: State) -> ui.Id {
-    ui.key("window").child("root").child("main").child("compose").child("input${current(s)}")
+    draft_focus(s, current(s), false)
 }
 
 priv fn vim_keys(s: State, mut v: ui.View<Msg>) {
@@ -62,7 +65,7 @@ priv fn vim_keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'r' }, ui.Mods {}, .Vim(.Reply))
     v.key(.Char { ch: 't' }, ui.Mods {}, .Vim(.Inbox))
     v.key(.Char { ch: '/' }, ui.Mods {}, .Search(.Open))
-    if !s.vim.key.is_empty() { v.key(.Enter, ui.Mods {}, .Vim(.Right)) }
+    if !s.vim.key.is_empty() && !s.vim_view.control { v.key(.Enter, ui.Mods {}, .Vim(.Right)) }
 }
 
 priv fn vim_room_keys(mut v: ui.View<Msg>, id: str, view: f32) {
@@ -290,17 +293,42 @@ priv fn vim_key_at(s: State, pane: VimPane, i: u64) -> str {
 
 /// Carry out pending scrolling after a frame is laid out. Returns whether another frame is needed.
 priv fn view_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    // The host can release capture silently when the handle disappears.
+    if s.panel_drag is .Some(drag) && (scene.eph.input_grip.is_none() || drag.window != scene.slab.v.vw) {
+        s.panel_drag = .None
+        scene.invalidate()
+        return true
+    }
     let editor = editor_settle(mut s, mut scene)
+    let attached = if emoji_open(s) {
+        popover_settle(mut s.picker.popover, mut scene, "emoji", emoji_button(s), ui.Id.none())
+    } else if format_open(s) {
+        format_attach(mut s, mut scene)
+    } else if s.profile.is_some() {
+        popover_settle(mut s.profile_panel, mut scene, "profile", s.profile_button, ui.Id.none())
+    } else { actions_attach(mut s, mut scene) }
     let replies = thread_reveal(mut s, mut scene)
     let cursor = vim_reveal(mut s, mut scene)
     if !cursor && vim_enabled(s) {
         s.vim_view = VimView {
             main: vim_see(s, scene, .Messages)
             side: if thread_open(s) { vim_see(s, scene, if s.threads.inbox { .Inbox } else { .Replies }) } else { VimSeen {} }
+            control: s.vim_view.control
         }
     }
+    // Only a focus ring counts: after a click on a message's button, Return still opens the selection.
+    let control = vim_enabled(s) && !scene.focused().is_none() && scene.focus_visible()
+    let switched = control != s.vim_view.control
+    if switched { s.vim_view.control = control; scene.invalidate() }
     let window = if replies || cursor { false } else { thread_window(mut s, mut scene) }
-    editor || replies || cursor || window
+    if s.live && s.threads.selected.is_some() && !s.settings && !setup_visible(s) {
+        let y = scene.eph.scroll_at(vim_list(s, .Replies), scene.now_ns).x
+        if s.storage.thread_scroll != .Some(y) {
+            s.storage.thread_scroll = .Some(y)
+            s.storage.history.changed = true
+        }
+    }
+    editor || attached || replies || cursor || window || switched
 }
 
 /// Move the viewport only when the cursor reaches an edge, and show the top of a message that is

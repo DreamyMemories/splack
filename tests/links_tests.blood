@@ -1,0 +1,117 @@
+namespace splack
+
+priv const LINKS_TEXT: str = "See site (https://a.example) in #news,\nthen https://b.example"
+
+priv fn links_live() -> State {
+    let s = actions_live()
+    let posts = actions_posts(s)
+    posts[1].text = LINKS_TEXT.clone()
+    posts[1].links = [
+        PostLink { at: 4, text: "site (https://a.example)", raw: "<https://a.example|site>" }
+        PostLink { at: 32, text: "#news", raw: "<#C9|news>" }
+        PostLink { at: 44, text: "https://b.example", raw: "<https://b.example>" }
+    ]
+    s.history.insert("C1", move posts)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    move s
+}
+
+/// What would be sent, with kept links in their original form.
+priv fn links_sent(s: State) -> str {
+    let r = request_for(s)
+    if r.wire.is_empty() { assert r.extra.is_empty(); return r.body.clone() }
+    assert r.extra == "--parts"
+    let parts = std.json.decode<Vec<EditPart>>(r.wire) catch { std.json.Bad { .. } => { assert false; return "" } }
+    let all = ""
+    for part in parts { all.push(part.text); all.push(part.raw) }
+    move all
+}
+
+priv fn links_typed(line: u64, text: str) -> str {
+    let s = links_live()
+    actions_update(mut s, .Type { line, text: text.clone() })
+    actions_update(mut s, .Save)
+    links_sent(s)
+}
+
+test "changing a word keeps every link and channel" {
+    assert links_typed(0, "Read site (https://a.example) in #news,") == "Read <https://a.example|site> in <#C9|news>,\nthen <https://b.example>"
+    assert links_typed(1, "and https://b.example") == "See <https://a.example|site> in <#C9|news>,\nand <https://b.example>"
+    // Words on both sides of a link, a new line, and removing it again.
+    let s = links_live()
+    actions_update(mut s, .Type { line: 0, text: "Réad site (https://a.example) in #news," })
+    actions_update(mut s, .Type { line: 0, text: "Réad site (https://a.example) or #news," })
+    actions_update(mut s, .Break(0))
+    actions_update(mut s, .Join(1))
+    actions_update(mut s, .Type { line: 0, text: "Réad site (https://a.example) or #news!" })
+    actions_update(mut s, .Save)
+    assert links_sent(s) == "Réad <https://a.example|site> or <#C9|news>!\nthen <https://b.example>"
+    // The markup survives an answer, so the next edit starts from the right places.
+    actions_answer(mut s, "")
+    let post = actions_posts(s)[1].clone()
+    assert post.links.len() == 3
+    for link in post.links { assert post.text[link.at..link.at + link.text.len()] == link.text }
+}
+
+test "a changed link is text, and typed text never becomes one" {
+    assert links_typed(0, "See site (https://a.example/x) in #news,").starts_with("See site (https://a.example/x) in <#C9|news>,")
+    assert links_typed(0, "See site (https://a.example) in #newsroom,").contains("<https://a.example|site> in #newsroom,")
+    assert links_typed(0, "See site (https://a.example) in #news-uk").contains(" in #news-uk\n")
+    assert links_typed(1, "then https://b.example/more").ends_with("then https://b.example/more")
+    assert links_typed(1, "then https://b.example.").ends_with("then <https://b.example>.")
+    assert links_typed(0, "#news <#C9|news> <@U1> <!here> See site (https://a.example) in #news,").starts_with("#news <#C9|news> <@U1> <!here> See <https://a.example|site> in <#C9|news>,")
+    // Deleting and retyping the same words does not bring a link back.
+    let s = links_live()
+    actions_update(mut s, .Type { line: 0, text: "" })
+    actions_update(mut s, .Type { line: 0, text: "See site (https://a.example) in #news!" })
+    actions_update(mut s, .Type { line: 1, text: "" })
+    actions_update(mut s, .Save)
+    assert request_for(s).wire.is_empty() && request_for(s).extra.is_empty()
+    // Pasted markup goes out as literal text beside a kept link, instead of being dropped.
+    let t = links_live()
+    actions_update(mut t, .Type { line: 0, text: "<@U1> <!here>" })
+    actions_update(mut t, .Save)
+    capture_request(mut t)
+    let .Some(at) = t.work.find_index(|r| r.verb == "edit") else { assert false; return }
+    let parts = std.json.decode<Vec<EditPart>>(t.work[at].wire) catch { std.json.Bad { .. } => { assert false; return } }
+    assert parts.len() == 2 && parts[0].text == "<@U1> <!here>\nthen " && parts[0].raw.is_empty() && parts[1].raw == "<https://b.example>"
+}
+
+test "links survive a failed save and a closed dialog" {
+    let s = links_live()
+    actions_update(mut s, .Type { line: 0, text: "Read site (https://a.example) in #news," })
+    actions_update(mut s, .Close)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Save)
+    let sent = links_sent(s)
+    assert sent.starts_with("Read <https://a.example|site> in <#C9|news>,")
+    actions_answer(mut s, "offline")
+    actions_update(mut s, .Close)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    actions_update(mut s, .Save)
+    assert links_sent(s) == sent
+}
+
+test "messages that cannot survive an edit say so" {
+    let s = links_live()
+    actions_update(mut s, .Cancel)
+    let posts = actions_posts(s)
+    posts[1].editing = "blocked"
+    s.history.insert("C1", move posts)
+    actions_open(mut s, 1)
+    actions_update(mut s, .Edit)
+    assert s.actions.stage == .Menu && s.actions.error == ACTIONS_BLOCKED
+    actions_update(mut s, .Delete)
+    assert s.actions.stage == .Delete
+    // It can also become so while the editor is open.
+    let t = links_live()
+    let now = actions_posts(t)
+    now[1].editing = "blocked"
+    t.history.insert("C1", move now)
+    actions_update(mut t, .Type { line: 0, text: "x" })
+    actions_update(mut t, .Save)
+    assert t.pending.is_empty() && t.actions.stage == .Edit && t.actions.error == ACTIONS_BLOCKED
+}

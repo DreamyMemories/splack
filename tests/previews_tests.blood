@@ -1,0 +1,226 @@
+namespace splack
+
+priv const LOOK: u64 = 1_000_000_000_000
+priv const LOOK_LATER: u64 = LOOK + 3_600_000_000_000
+
+priv fn look_need(id: str, visible: bool) -> PreviewNeed { PreviewNeed { file: id.clone(), tiny: "", visible } }
+
+priv fn look_put(mut s: State, id: str, sharp: bool) {
+    s.art.previews.images.insert(id.clone(), Preview { id: ui.ImageId.none(), w: 4.0, h: 4.0, sharp })
+}
+
+priv fn look_picture() -> image.Image { image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] } }
+
+/// The thumbnail requests, such as `display:F1;`.
+priv fn look_asked(s: State) -> str {
+    let out = ""
+    for r in s.work { if r.verb == "thumbnail" { out.push("${r.argument}:${r.id};") } }
+    move out
+}
+
+priv fn look_answer(mut s: State, id: str, error: str, now: u64) {
+    receive(mut s, queue_serial(s, "thumbnail", id), Reply { error: error.clone() }, now)
+}
+
+test "only the most important visible pictures load in full, two at a time" {
+    let s = queue_live()
+    let files: Vec<PreviewNeed> = [look_need("near", false)]
+    for i in 0..12u64 { look_put(mut s, "F$i", i < 9); files.push(look_need("F$i", true)) }
+    look_put(mut s, "near", false)
+    preview_scan(mut s, files, LOOK)
+    assert look_asked(s) == "display:F9;"
+    // Eviction takes the first entry, so visible pictures come after the others, the first one last.
+    assert s.art.previews.images.keys_view()[0] == "near" && s.art.previews.images.keys_view()[12] == "F0"
+    s.work = []
+    preview_scan(mut s, [look_need("A", false), look_need("B", true), look_need("C", true)], LOOK)
+    assert look_asked(s) == "tiny:B;tiny:C;"
+}
+
+test "a failing picture waits longer each time and a rate limit holds back all of them" {
+    let s = queue_live()
+    let files: Vec<PreviewNeed> = [look_need("F1", true)]
+    look_put(mut s, "F1", false)
+    let now = LOOK
+    for wait in [1u64, 2u64, 4u64, 8u64, 8u64] {
+        preview_scan(mut s, files, now)
+        assert look_asked(s) == "display:F1;"
+        look_answer(mut s, "F1", "the preview of this file cannot be shown", now)
+        preview_scan(mut s, files, now + wait * PREVIEW_RETRY - 1)
+        assert s.work.is_empty()
+        now += wait * PREVIEW_RETRY
+    }
+    let t = queue_live()
+    look_put(mut t, "F1", false)
+    look_put(mut t, "F2", false)
+    preview_scan(mut t, files, LOOK)
+    look_answer(mut t, "F1", "rate limited by Slack (files.info); retry after 30s", LOOK)
+    preview_scan(mut t, [look_need("F1", true), look_need("F2", true)], LOOK + 30_000_000_000)
+    assert t.work.is_empty()
+    preview_scan(mut t, files, LOOK + 2 * SYNC_INTERVAL)
+    assert look_asked(t) == "display:F1;"
+}
+
+test "a texture the window refuses is not downloaded again at once" {
+    provide { ui.WindowHost } {
+        let window = ui.Window.open(64.0, 64.0, "previews", .Dark, .Headless {})
+        defer window.close()
+        let s = queue_live()
+        look_put(mut s, "F1", false)
+        let files: Vec<PreviewNeed> = [look_need("F1", true)]
+        preview_scan(mut s, files, LOOK)
+        receive(mut s, queue_serial(s, "thumbnail", "F1"), Reply {}, LOOK, .Some(image.Image { w: 0, h: 0, pixels: [] }))
+        preview_sync(mut s.art.previews, window.host_handle())
+        assert s.art.previews.queue.is_empty() && s.art.previews.images.contains("F1")
+        preview_scan(mut s, files, LOOK)
+        assert s.work.is_empty()
+        preview_scan(mut s, files, LOOK + PREVIEW_RETRY)
+        assert look_asked(s) == "display:F1;"
+    }
+}
+
+test "the preview cache stays bounded and keeps what is on screen" {
+    provide { ui.WindowHost } {
+        let window = ui.Window.open(64.0, 64.0, "previews", .Dark, .Headless {})
+        defer window.close()
+        let probe = window.upload_image([0, 0, 0, 255], 1, 1)
+        if probe.is_none() { return }
+        window.release_image(probe)
+        let s = queue_live()
+        for i in 0..40u64 {
+            s.art.previews.queue.push(PreviewUpload { file: "F$i", sharp: i % 2 == 0, image: look_picture() })
+            preview_sync(mut s.art.previews, window.host_handle())
+        }
+        let sharp: u64 = 0
+        for id in s.art.previews.images.keys_view() { if s.art.previews.images.get_view(id) is .Some(item) && item.sharp { sharp += 1 } }
+        assert s.art.previews.images.len() <= PREVIEW_TINY_MAX && sharp == PREVIEW_MAX
+        // Scrolled past, but near: F38. On screen: F20, the oldest full picture.
+        preview_scan(mut s, [look_need("F20", true), look_need("F38", false)], LOOK)
+        for i in 50..59u64 { s.art.previews.queue.push(PreviewUpload { file: "F$i", sharp: true, image: look_picture() }) }
+        preview_sync(mut s.art.previews, window.host_handle())
+        assert s.art.previews.images.contains("F20") && !s.art.previews.images.contains("F38")
+    }
+}
+
+test "leaving a room frees its slots, but not in bursts" {
+    let s = queue_live()
+    preview_scan(mut s, [look_need("A", true), look_need("B", true)], LOOK)
+    let old = queue_serial(s, "thumbnail", "A")
+    let next: Vec<PreviewNeed> = [look_need("C", true), look_need("D", true)]
+    preview_scan(mut s, next, LOOK)
+    assert look_asked(s) == "tiny:B;tiny:C;" && s.art.wake == LOOK + PREVIEW_DROP
+    preview_scan(mut s, next, LOOK + PREVIEW_DROP)
+    assert look_asked(s) == "tiny:C;tiny:D;"
+    receive(mut s, old, Reply {}, LOOK, .Some(look_picture()))
+    assert s.art.previews.queue.is_empty()
+    // Pictures that are only near never push others out.
+    preview_scan(mut s, [look_need("E", false)], LOOK_LATER)
+    assert look_asked(s) == "tiny:C;tiny:D;"
+}
+
+test "switching accounts drops previews and their late answers" {
+    let s = queue_live()
+    look_put(mut s, "F1", false)
+    preview_scan(mut s, [look_need("F1", true), look_need("F2", true)], LOOK)
+    let late = queue_serial(s, "thumbnail", "F1")
+    s.art.previews.queue.push(PreviewUpload { file: "F2", sharp: false, image: look_picture() })
+    s.art.previews.failed.push("tiny:F3")
+    switch_provider(mut s, "google")
+    receive(mut s, late, Reply {}, LOOK, .Some(look_picture()))
+    assert s.art.previews.images.len() == 0 && s.art.previews.queue.is_empty()
+    assert s.art.previews.failed.is_empty() && s.art.stale.len() == 1
+}
+
+test "a picture is wanted near the view, visible in it, and only visible in the background" {
+    let s = queue_live()
+    let posts: Vec<Post> = []
+    for i in 0..30u64 {
+        let post = queue_post("$i", "message $i")
+        post.files = [FileInfo { id: "F$i", name: "$i.png", width: 360, height: 240 }]
+        posts.push(move post)
+    }
+    s.history.insert("C1", move posts)
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let needs = art_visible(s, scene, LOOK)
+    let shown: u64 = 0
+    for n in needs.files {
+        if n.visible { shown += 1 }
+        assert !n.visible || n.file != "F0"
+    }
+    assert shown > 0 && shown < 6 && needs.files.len() > shown
+    assert needs.files.find_index(|n| n.file == "F29" && n.visible).is_some()
+    assert needs.files.find_index(|n| n.file == "F0").is_none()
+    for id in needs.files { look_put(mut s, id.file, true) }
+    for id in needs.files { if !id.visible { let _ = s.art.previews.images.remove(id.file) } }
+    s.art.scan = true
+    art_scan(mut s, scene, LOOK, false)
+    assert s.work.is_empty()
+    s.art.scan = true
+    art_scan(mut s, scene, LOOK_LATER, true)
+    assert look_asked(s).starts_with("tiny:")
+    // Nothing is due, so nothing asks for another wakeup.
+    assert !s.art.scan && s.art.wake == 0
+    for _ in 0..3u64 { s.work.push(Request { helper: "", verb: "download", id: "", body: "" }) }
+    let busy = s.work.len()
+    s.art.scan = true
+    art_scan(mut s, scene, LOOK_LATER * 2, true)
+    assert s.work.len() == busy && s.art.scan
+}
+
+test "every person on a full screen gets a turn before anyone is checked again" {
+    let s = queue_live()
+    let people: Vec<str> = []
+    for i in 0..64u64 { people.push("U$i") }
+    let now = LOOK
+    for _ in 0..13u64 {
+        presence_scan(mut s, people, now)
+        let .Some(at) = s.work.find_index(|r| r.verb == "presence") else { assert false; return }
+        let serial = s.work[at].serial
+        let reply = Reply {}
+        for id in s.work[at].id.split(",") { reply.presence.push(Presence { id: id.clone(), state: "active" }) }
+        receive(mut s, serial, move reply, now)
+        now += PRESENCE_INTERVAL
+        let _ = presence_expire(mut s.art.presence, now)
+    }
+    for id in people { assert presence_label(s.art, id) == "Active" }
+}
+
+test "a full picture cache keeps what is on screen and stops asking when it cannot fit" {
+    let c = ArtCache {}
+    for i in 0..ART_MAX { c.images.insert("user:U$i", ArtImage { id: ui.ImageId.none(), path: "/$i", w: 1.0, h: 1.0 }) }
+    let needs = ArtNeeds {}
+    art_need(c, mut needs, true, "U0", LOOK)
+    art_need(c, mut needs, true, "NEW", LOOK)
+    art_need(c, mut needs, true, "NEW", LOOK)
+    assert needs.batch.users == ["NEW"]
+    art_touch(mut c, needs)
+    assert c.images.keys_view()[0] == "user:U1" && c.images.keys_view()[ART_MAX - 1] == "user:U0"
+    let full = ArtNeeds {}
+    for i in 0..ART_MAX + 5 { art_need(c, mut full, true, "U$i", LOOK) }
+    assert full.batch.users.is_empty()
+    // A large workspace never forgets the pictures it asked for a moment ago.
+    for i in 0..500u64 { art_asked(mut c, ArtBatch { users: ["Q$i"] }, LOOK) }
+    assert c.requested.len() <= 449 && c.requested.contains("user:Q499") && c.requested.contains("user:Q100")
+}
+
+test "the thread list asks for the faces it shows and not for hidden reactions" {
+    let s = queue_live()
+    let root = queue_post("1", "hello :party_cat:")
+    root.user = "U1"
+    root.mine = true
+    root.reactions = [Reaction { name: "hidden_cat", count: 1 }]
+    let t = Thread { id: "1", room: "C1", count: 5, root: move root, following: true, joined: true }
+    for i in 2..7u64 {
+        let post = queue_post("$i", "reply :party_cat:")
+        post.user = "U$i"
+        post.reactions = [Reaction { name: "hidden_cat", count: 1 }]
+        t.replies.push(move post)
+    }
+    let _ = thread_add(mut s, move t)
+    s.threads.inbox = true
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    let needs = art_visible(s, scene, LOOK)
+    assert needs.batch.users == ["U1", "U2", "U3", "U4"]
+    assert needs.batch.emoji == ["party_cat"]
+}

@@ -1,0 +1,86 @@
+namespace splack
+
+/// Snapshot the commands alongside conversation matches. Each command uses the
+/// same message as its button or shortcut. None can send, change or delete a post.
+priv struct SwitchCommand { entry: Shortcut, symbol: str, action: Msg }
+
+priv fn switch_command(name: str, symbol: str, move action: Msg, keys: str = "", aliases: str = "") -> SwitchCommand {
+    SwitchCommand {
+        entry: Shortcut { name: name.clone(), keys: keys.clone(), aliases: aliases.clone() }
+        symbol: symbol.clone(), action: move action
+    }
+}
+
+priv fn switch_commands(s: State) -> Vec<SwitchCommand> {
+    let list: Vec<SwitchCommand> = []
+    let id = current(s)
+    if !id.is_empty() {
+        list.push(switch_command("Open My threads", "bubble.left.and.bubble.right", .Thread(.Inbox), if s.layout.vim { "t" } else { "" }, "inbox replies browse thread"))
+    }
+    list.push(switch_command("Open Settings", "gearshape", .Settings, "⌘,", "preferences options configure"))
+    list.push(switch_command("Find messages", "text.magnifyingglass", .Search(.Open), "⌘F", "search history workspace"))
+    list.push(switch_command("Keyboard shortcuts", "keyboard", .Shortcuts(true), "", "open keys keybindings hotkeys bindings help"))
+    list.push(switch_command("Manage accounts", "person.crop.circle", .Setup(.Show), "", "open settings connect sign in out slack google reconnect login logout"))
+    list.push(switch_command("Appearance", "paintpalette", .Shortcuts(false), "", "open settings theme font type size colour color styles"))
+    for host in ["slack", "google"] {
+        if host != s.host && setup_available(s, host) {
+            list.push(switch_command("Switch to ${provider_name(host)}", "arrow.left.arrow.right", .Provider(host.clone()), "", "change account workspace"))
+        }
+    }
+    if !id.is_empty() {
+        let hidden = s.nav.prefs.hidden.contains(id)
+        let pinned = s.nav.prefs.pins.contains(id)
+        if !hidden {
+            list.push(switch_command(if pinned { "Unpin conversation" } else { "Pin conversation" }, if pinned { "pin.slash" } else { "pin" },
+                .Nav(.Shortcut { room: id.clone(), hide: false, follow: false, view: s.nav.view }), "⌘⇧P", "sidebar channel chat favorite star"))
+        }
+        list.push(switch_command(if hidden { "Show conversation in sidebar" } else { "Hide conversation" }, if hidden { "eye" } else { "eye.slash" },
+            .Nav(.Shortcut { room: id.clone(), hide: true, follow: false, view: s.nav.view }), "⌘⇧H",
+            if hidden { "unhide restore channel chat" } else { "sidebar channel chat" }))
+        if s.threads.selected is .Some(i) {
+            let on = s.threads.items[i].following
+            list.push(switch_command(if on { "Unfollow thread" } else { "Follow thread" }, if on { "bookmark.slash" } else { "bookmark" }, .Thread(.Follow), "", "bookmark"))
+        }
+        if thread_open(s) { list.push(switch_command("Close threads", "xmark", .Thread(.Close), "", "dismiss")) }
+        list.push(switch_command("Show followed threads", "bookmark", .Thread(.Browse(.Following)), "", "following saved bookmarks"))
+        list.push(switch_command("Show unread threads", "bubble.left", .Thread(.Browse(.Unread)), "", "new replies"))
+        list.push(switch_command("Show thread mentions", "at", .Thread(.Browse(.Mentions)), "", "mentions notifications"))
+        if s.live && !s.expired && !s.locked { list.push(switch_command("Refresh messages", "arrow.clockwise", .Refresh, "⌘R", "sync reload latest")) }
+        let reply = s.editor == .Reply && s.threads.selected.is_some()
+        list.push(switch_command("Insert emoji", "face.smiling", if reply { .Thread(.Picker(.Compose)) } else { .Emoji }, "", "picker smiley"))
+        let key = compose_key(s, reply)
+        list.push(switch_command("Format message", "textformat", draft_msg(key, reply, .Menu), "", "bold italic strikethrough markdown code block heading numbered bullet list quote"))
+        list.push(switch_command("Preview message", "eye", draft_msg(key, reply, .Preview), "⇧⌘E", "draft markdown table"))
+    }
+    list.push(switch_command(if s.layout.focus { "Exit focus mode" } else { "Enter focus mode" }, "rectangle.center.inset.filled", .Focus, "⌘.", "toggle sidebar distraction free"))
+    if !s.layout.focus {
+        list.push(switch_command(if s.layout.expanded { "Hide workspaces" } else { "Show workspaces" }, "sidebar.left", .ToggleSidebar, "⌘/", "toggle workspace rail sidebar"))
+    }
+    if s.layout.rooms != 0 || s.layout.thread != 0 {
+        list.push(switch_command("Reset panel widths", "rectangle.split.3x1", .Panel(.ResetBoth), "", "resize sidebar threads layout default"))
+    }
+    list.push(switch_command(if s.layout.vim { "Disable Vim navigation" } else { "Enable Vim navigation" }, "command", .Vim(.Toggle), "", "toggle keyboard bindings mode"))
+    move list
+}
+
+/// Use the shortcut directory's aliases, key names, prefix matching and typo tolerance.
+priv fn switch_matches(commands: Vec<SwitchCommand>, query: str) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    if query.is_empty() {
+        for i in 0..commands.len() { indices.push(i) }
+        return move indices
+    }
+    let terms = shortcut_terms(query)
+    if terms.is_empty() { return [] }
+    for typos in [false, true] {
+        let scores: Vec<u64> = []
+        for i in 0..commands.len() {
+            let score = shortcut_score(commands[i].entry, terms, typos)
+            scores.push(score)
+            if score > 0 { indices.push(i) }
+        }
+        indices.sort_by { a, b => if scores[a] == scores[b] { a.cmp(b) } else { scores[b].cmp(scores[a]) } }
+        if !indices.is_empty() || query.len() < 5 { break }
+    }
+    move indices
+}

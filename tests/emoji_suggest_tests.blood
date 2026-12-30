@@ -1,0 +1,238 @@
+namespace splack
+
+/// Type through the real field, as the keyboard does.
+priv fn suggest_bench(reply: bool, w: f32 = 1100.0, h: f32 = 760.0) -> NavBench {
+    let b = nav_bench(demo(), w, h)
+    if reply { editor_action(mut b, .Thread(.Open(0))) }
+    editor_input(mut b, .Focus { id: if reply { thread_focus(b.s) } else { main_focus(b.s) } })
+    move b
+}
+
+priv fn suggest_names(s: State) -> Vec<str> { [row.name.clone() for row in s.composer.rows] }
+
+priv fn suggest_panel() -> ui.Id { ui.key("window").child("mentions").child("people") }
+
+priv fn suggest_type(mut s: State, text: str) {
+    let key = current(s)
+    let at = (s.drafts.lookup(key) ?? "").len()
+    compose_change(mut s, key, false, ui.FieldChange { operation: .Type, text: text.clone(), selection: ui.doc.Selection { anchor: at, caret: at } })
+}
+
+/// A signed-in Slack account with no request running.
+priv fn suggest_live() -> State {
+    let s = mention_fixture()
+    assert s.work.is_empty() && s.live && !s.account.is_empty()
+    move s
+}
+
+test "typing a name in either composer offers emoji, and Return or Tab inserts without sending" {
+    for reply in [false, true] {
+        for key in [ui.KeyIn.Enter, ui.KeyIn.Tab] {
+            let b = suggest_bench(reply)
+            let posts = (b.s.history.lookup("G") ?? []).len()
+            let id = b.scene.focused()
+            editor_input(mut b, .Commit { text: "so :l" })
+            assert b.s.composer.rows.is_empty()
+            editor_input(mut b, .Commit { text: "a" })
+            // The best match, then the popular ones, then the rest.
+            let names = suggest_names(b.s)
+            assert names[0] == "laughing" && names[1] == "clap" && names.contains("lantern")
+            let panel = nav_rect(b, suggest_panel())
+            let field = nav_rect(b, id)
+            assert panel.h > 200.0 && panel.y > 0.0 && panel.y + panel.h <= field.y && panel.x + panel.w <= 1100.0
+            editor_input(mut b, .Key { key: .Down })
+            editor_input(mut b, .Key { key: .Down })
+            editor_input(mut b, .Key { key: .Up })
+            assert b.s.composer.cursor == 1
+            editor_input(mut b, .Key { key })
+            assert b.s.composer.field.value == "so 👏" && b.s.composer.rows.is_empty() && b.s.composer.reply == reply
+            assert b.scene.focused() == id && (b.s.history.lookup("G") ?? []).len() == posts
+            assert b.s.picker.recent == ["clap"]
+            // One step of Undo brings the typed name back, and nothing pops up over it.
+            editor_input(mut b, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+            assert b.s.composer.field.value == "so :la" && b.s.composer.rows.is_empty()
+        }
+    }
+}
+
+test "suggestions follow the caret and keep the text and mentions around it" {
+    let b = suggest_bench(false)
+    editor_input(mut b, .Commit { text: "@ma" })
+    editor_input(mut b, .Key { key: .Enter })
+    editor_input(mut b, .Commit { text: "and @jo" })
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.composer.field.value == "@Maya Chen and @Jon Bell "
+    for _ in 0.."@Jon Bell ".len() { editor_input(mut b, .Key { key: .Left }) }
+    editor_input(mut b, .Commit { text: " " })
+    editor_input(mut b, .Key { key: .Left })
+    editor_input(mut b, .Commit { text: ":rocke" })
+    assert suggest_names(b.s)[0] == "rocket"
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.composer.field.value == "@Maya Chen and 🚀 @Jon Bell "
+    assert b.s.composer.field.selection.caret == "@Maya Chen and 🚀".len()
+    assert mention_payload(b.s, "G", b.s.composer.field.value).0 == "<@U1> and 🚀 <@U2> "
+    // Moving the caret away closes the list.
+    editor_input(mut b, .Commit { text: ":fir" })
+    assert !b.s.composer.rows.is_empty()
+    editor_input(mut b, .Key { key: .Left })
+    assert b.s.composer.rows.is_empty()
+    editor_input(mut b, .Key { key: .Right })
+    editor_input(mut b, .Key { key: .Backspace })
+    assert b.s.composer.field.value == "@Maya Chen and 🚀:fi @Jon Bell " && suggest_names(b.s).contains("fire")
+}
+
+test "addresses, times, faces, code and text from an input method never open the list" {
+    for text in ["http://la", "https://x.com/(:la", "https://x.com/a,:la", "localhost:lap", "10:30", "at :30", "std::la", "a:lab", "/:la", ":D", ":p", ":-D", ":-pp",
+                 "`:la", "```:la", "山:la", ":la!", ": la", ":la:", ":tada:", ":zzzzqqqq", "word"] {
+        let s = demo()
+        suggest_type(mut s, text)
+        assert s.composer.rows.is_empty()
+    }
+    for (text, name) in [("(:roc", "rocket"), ("👍:roc", "rocket"), ("`a` :roc", "rocket"), ("https://x.com :roc", "rocket"), (":ROC", "rocket"), (":-1", "-1"), (":+1", "+1"), (":100", "100"), (":8b", "8ball"), (":man-row", "man-rowing-boat")] {
+        let s = demo()
+        suggest_type(mut s, text)
+        assert !s.composer.rows.is_empty() && s.composer.rows[0].name == name
+    }
+    let b = suggest_bench(false)
+    editor_input(mut b, .Commit { text: ":la", composed: true })
+    assert b.s.composer.rows.is_empty()
+    editor_input(mut b, .Commit { text: "u" })
+    assert !b.s.composer.rows.is_empty()
+    editor_input(mut b, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 })
+    assert b.s.composer.rows.is_empty() && b.s.composer.field.value == ":lau"
+    // Not in the middle of a word.
+    let mid = demo()
+    suggest_type(mut mid, "ugh")
+    compose_change(mut mid, "G", false, ui.FieldChange { operation: .Type, text: ":la", selection: ui.doc.Selection {} })
+    assert mid.drafts.lookup("G") == .Some(":laugh") && mid.composer.rows.is_empty()
+    // Pasted text is left alone.
+    let s = demo()
+    compose_change(mut s, "G", false, ui.FieldChange { operation: .Paste, text: ":la", selection: ui.doc.Selection {} })
+    assert s.composer.rows.is_empty()
+}
+
+test "a typed name finds aliases and marks where the letters are" {
+    let s = demo()
+    suggest_type(mut s, ":thumbsu")
+    assert s.composer.rows[0].name == "thumbsup" && s.composer.rows[0].glyph == "👍" && s.composer.rows[0].match_at == 0
+    compose_pick(mut s, "thumbsup")
+    // Recents share the picker's first name.
+    assert s.drafts.lookup("G") == .Some("👍") && s.picker.recent == ["+1"]
+    s = demo()
+    suggest_type(mut s, ":lap")
+    let .Some(i) = s.composer.rows.find_index(|row| row.name == "clap") else { assert false; return }
+    assert s.composer.rows[i].match_at == 1
+    // A recent emoji moves up to follow the best match.
+    s = demo()
+    s.picker.recent = ["koala"]
+    suggest_type(mut s, ":la")
+    assert s.composer.rows[0].name == "laughing" && s.composer.rows[1].name == "koala"
+    assert s.composer.rows.len() == SUGGEST_MAX
+}
+
+test "suggestions use the picker's skin tone" {
+    let s = demo()
+    s.picker.tone = 3
+    suggest_type(mut s, ":wave")
+    assert s.composer.rows[0].glyph == "👋🏽"
+    compose_pick(mut s, "wave")
+    assert s.drafts.lookup("G") == .Some("👋🏽") && s.picker.recent == ["wave"]
+}
+
+test "Escape closes the list until another name starts, and Return then sends" {
+    let b = suggest_bench(true)
+    let key = compose_key(b.s, true)
+    editor_input(mut b, .Commit { text: "ok :la" })
+    editor_input(mut b, .Key { key: .Escape })
+    assert b.s.composer.rows.is_empty() && thread_open(b.s) && b.s.threads.drafts.lookup(key) == .Some("ok :la")
+    editor_input(mut b, .Commit { text: "u" })
+    assert b.s.composer.rows.is_empty()
+    editor_input(mut b, .Commit { text: " :la" })
+    assert !b.s.composer.rows.is_empty()
+    editor_input(mut b, .Key { key: .Escape })
+    editor_input(mut b, .Key { key: .Enter })
+    assert !b.s.threads.drafts.contains(key)
+}
+
+test "the wheel, arrows and pointer reach every suggestion in both composers" {
+    for reply in [false, true] {
+        let b = suggest_bench(reply, 820.0, 520.0)
+        let id = b.scene.focused()
+        editor_input(mut b, .Commit { text: ":la" })
+        let rows = suggest_panel().child("emoji").child("rows")
+        let view = nav_rect(b, rows)
+        let panel = nav_rect(b, suggest_panel())
+        assert view.h == 216.0 && panel.x + panel.w <= 820.0 && panel.y > 0.0
+        // Going up from the first row shows the last one.
+        editor_input(mut b, .Key { key: .Up })
+        let last = nav_rect(b, rows.index(SUGGEST_MAX - 1))
+        assert b.s.composer.cursor == SUGGEST_MAX - 1 && last.h > 0.0 && last.y + last.h <= view.y + view.h + 0.5
+        editor_input(mut b, .Key { key: .Down })
+        assert b.s.composer.cursor == 0 && b.s.composer.scroll == 0.0
+        let (x, y) = (view.x + 30.0, view.y + 50.0)
+        editor_input(mut b, .Move { x, y })
+        assert b.s.composer.cursor == 1
+        editor_input(mut b, .Wheel { x, y, dy: 72.0 })
+        assert b.s.composer.scroll == 72.0 && b.s.composer.cursor == 3
+        editor_input(mut b, .Wheel { x, y, dy: 99999.0 })
+        assert b.s.composer.cursor < SUGGEST_MAX && b.s.composer.scroll == (SUGGEST_MAX - SUGGEST_SHOWN).to_f32() * SUGGEST_ROW
+        let glyph = b.s.composer.rows[b.s.composer.cursor].glyph.clone()
+        editor_input(mut b, .Down { x, y })
+        editor_input(mut b, .Up { x, y })
+        assert b.s.composer.field.value == glyph && b.scene.focused() == id && b.s.composer.reply == reply
+    }
+}
+
+test "workspace emoji are requested once, quietly, for the account that typed a name" {
+    let s = suggest_live()
+    suggest_type(mut s, "see 10:30 there ")
+    assert s.work.is_empty()
+    suggest_type(mut s, ":ship")
+    assert s.work.len() == 1
+    let r = s.work[0]
+    assert r.verb == "emoji" && r.background && r.account == s.account && s.pending.is_empty()
+    suggest_type(mut s, "i")
+    assert s.work.len() == 1 && s.composer.naming
+    receive(mut s, s.serial, Reply { emoji: [
+        Emoji { name: "shipit", glyph: "", url: "https://example.com/shipit.png" }
+        Emoji { name: "shipyes", glyph: "", url: "alias:thumbsup" }
+    ] })
+    // The list opens as soon as the names arrive.
+    assert s.emoji_loaded && suggest_names(s) == ["shipit"] && s.composer.rows[0].glyph.is_empty()
+    compose_pick(mut s, "shipit")
+    assert s.drafts.lookup("D1") == .Some("see 10:30 there :shipit:") && s.picker.recent == ["shipit"]
+    suggest_type(mut s, " :shipy")
+    compose_pick(mut s, "shipyes")
+    assert s.drafts.lookup("D1") == .Some("see 10:30 there :shipit: 👍") && s.work.is_empty()
+    setup_replace(mut s)
+    assert s.picker.custom.is_empty() && !s.emoji_loaded && !s.picker.asked
+}
+
+test "late workspace emoji keep the highlighted row, and a failure stays silent" {
+    let s = suggest_live()
+    suggest_type(mut s, ":la")
+    compose_update(mut s, .Step(true))
+    let chosen = s.composer.rows[1].id.clone()
+    receive(mut s, s.serial, Reply { emoji: [Emoji { name: "la", glyph: "", url: "https://example.com/la.png" }] })
+    assert s.composer.rows[0].id == "la" && s.composer.rows[s.composer.cursor].id == chosen
+    s = suggest_live()
+    suggest_type(mut s, ":la")
+    let job = s.serial
+    compose_update(mut s, .Dismiss)
+    receive(mut s, job, Reply { error: "offline", emoji: [Emoji { name: "la", glyph: "", url: "https://example.com/la.png" }] })
+    assert s.error.is_empty() && s.composer.rows.is_empty() && !s.emoji_loaded && s.picker.custom.len() == 1
+    suggest_type(mut s, " :la")
+    assert s.composer.rows[0].id == "la" && s.work.is_empty()
+}
+
+test "no emoji request for the demo, Google, a locked or an expired account" {
+    let s = demo()
+    suggest_type(mut s, ":la")
+    assert s.work.is_empty() && !s.picker.asked
+    for i in 0..3u64 {
+        let live = suggest_live()
+        if i == 0 { live.host = "google" } else if i == 1 { live.locked = true } else { live.expired = true }
+        suggest_type(mut live, ":la")
+        assert live.work.is_empty() && !live.picker.asked && !live.composer.rows.is_empty()
+    }
+}

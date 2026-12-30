@@ -20,6 +20,7 @@ enum Limit {
     static let refreshMemberLookups = 10  // the same for `list --refresh`, which runs often
     static let refreshUnreadLookups = 30
     static let reactionLookups = 10  // per run; Google allows 15 reads a second in one space
+    static let earlyReactionLookups = 15 - messagePages  // beside the pages, so both together stay within that
     static let concurrentLookups = 16
     static let memberPages = 3
     static let rosterLifetime: TimeInterval = 24 * 3600
@@ -61,6 +62,7 @@ struct Reaction: Encodable, Sendable {
 struct Message: Encodable, Sendable {
     var ts: String
     var created: String  // The resource name in ts has no chronological order.
+    var createTime: String?  // Keep every fractional digit for history boundaries.
     var thread: String
     var user: String
     var author: String
@@ -73,6 +75,9 @@ struct Message: Encodable, Sendable {
     var mine: Bool
     var mentioned: Bool
     var participating: Bool
+    var edited: Bool?
+    var formatted: String?
+    var editing: String?
 }
 
 struct FileInfo: Encodable, Sendable {
@@ -85,10 +90,17 @@ struct Output: Encodable, Sendable {
     var error = ""
     var rooms: [Room] = []
     var messages: [Message] = []
+    var sent: Receipt?
     var account: String?
     var needsApproval: Bool?
     var accountChanged: Bool?
     var active: String?  // only from `history`: when the newest message was posted, as in Room
+    var hasMore: Bool?
+    var savedDrafts: String?  // from `state-load` or a conflicting draft save
+    var savedHistory: String?
+    var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
+    var historyRevision: String?
+    var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
 }
 
 // MARK: - Errors
@@ -154,7 +166,7 @@ enum GoogleError: Error {
 }
 
 func describe(_ error: any Error) -> String {
-    (error as? GoogleError)?.text ?? "internal error"
+    (error as? GoogleError)?.text ?? (error as? SavedState.Failure)?.text ?? "internal error"
 }
 
 // MARK: - Google payloads
@@ -264,7 +276,7 @@ struct RawMessage: Decodable {
     struct Snapshot: Decodable { var text: String? }
     struct Quote: Decodable { var quotedMessageSnapshot: Snapshot? }
 
-    static let fields = "name,sender(name,displayName,type),createTime,text,fallbackText,thread/name,threadReply,"
+    static let fields = "name,sender(name,displayName,type),createTime,lastUpdateTime,text,formattedText,fallbackText,thread/name,threadReply,"
         + "annotations/userMention/user/name,\(Attachment.fields),attachedGifs/uri,"
         + "emojiReactionSummaries(reactionCount,emoji(unicode,customEmoji/emojiName)),"
         + "quotedMessageMetadata/quotedMessageSnapshot/text"
@@ -272,7 +284,9 @@ struct RawMessage: Decodable {
     var name: String?
     var sender: User?
     var createTime: String?
+    var lastUpdateTime: String?
     var text: String?
+    var formattedText: String?
     var fallbackText: String?
     var thread: Thread?
     var threadReply: Bool?
@@ -315,6 +329,18 @@ struct Uploaded: Codable { var attachmentDataRef: RawMessage.Attachment.Media }
 
 /// The syntax in which <users/123> is a mention. Unless a request names one, the Cloud project's setting applies.
 let chatMarkup = "MARKUP_SYNTAX_CHAT"
+let markdownMarkup = "MARKUP_SYNTAX_MARKDOWN"
+
+/// Chosen people use Chat's <users/...> syntax, which differs from
+/// Markdown. Keep raw Chat tags on that same checked path.
+func googlePost(_ text: String, mentions: [String]?) -> (text: String, markup: String?) {
+    guard let mentions else { return (text, nil) }
+    guard ChatFormatting.usesMarkdown(text) else { return (text, chatMarkup) }
+    if mentions.isEmpty && !text.utf8.contains(60) && !text.contains("&#") && !text.localizedCaseInsensitiveContains("&lt;") {
+        return (text, markdownMarkup)
+    }
+    return (ChatFormatting.chat(text), chatMarkup)
+}
 
 struct PostBody: Encodable {
     var text: String?
@@ -326,6 +352,17 @@ struct PostBody: Encodable {
 struct Posted: Decodable {
     var name: String
     var thread: RawMessage.Thread?
+    var createTime: String?
+
+    private enum Key: CodingKey { case name, thread, createTime }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: Key.self)
+        name = try values.decode(String.self, forKey: .name)
+        thread = try values.decodeIfPresent(RawMessage.Thread.self, forKey: .thread)
+        // An optional display field must never trigger a retry of a successful send.
+        createTime = try? values.decode(String.self, forKey: .createTime)
+    }
 }
 
 struct EditBody: Encodable { var text: String; var markupSyntax: String? }
@@ -409,7 +446,18 @@ func withoutVariation(_ text: String) -> String { text.replacingOccurrences(of: 
 
 func expandShortcodes(_ text: String) -> String {
     guard text.contains(":") else { return text }
-    return shortcodes.reduce(text) { $0.replacingOccurrences(of: ":\($1.key):", with: $1.value) }
+    return ChatFormatting.mapProse(text) { prose in
+        var after = prose.startIndex
+        return prose.replacing(#/(?i:https?):\/\/\S+|:([a-z_]+):/#) { match in
+            guard let name = match.1, let glyph = shortcodes.first(where: { $0.key == name }) else { return String(match.0) }
+            if match.range.lowerBound > after {
+                let previous = prose[prose.index(before: match.range.lowerBound)]
+                if previous.isLetter || previous.isNumber || previous == ":" { return String(match.0) }
+            }
+            after = match.range.upperBound
+            return glyph.value
+        }
+    }
 }
 
 /// Finds each "@" that could start a mention: not inside a word or address, and not in `code`.
@@ -473,7 +521,6 @@ func resolveMentions(in text: String, members: [User]) -> (text: String, unresol
 /// Matches Unicode scalars, because a neighbouring mark can hide a bracket from ordinary string searches.
 func checkMentions(in text: String, chosen: [String]) throws {
     let markup = #/<\s*(?:users\/|chat-user)[^<>]*>?/#.ignoresCase().matchingSemantics(.unicodeScalar)
-    let code = #/```[\s\S]*?```|`[^`\n]+`/#.matchingSemantics(.unicodeScalar)
     let tokens = Set(chosen.map { "<\($0)>" })
     let found = text.matches(of: markup).map(\.range)
     guard found.allSatisfy({ tokens.contains(String(text[$0])) }) else {
@@ -485,9 +532,15 @@ func checkMentions(in text: String, chosen: [String]) throws {
     if let missing = chosen.first(where: { !present.contains("<\($0)>") }) {
         throw GoogleError.usage("the message does not contain <\(missing)>, so nothing was sent; add it or drop it from --mentions")
     }
-    let blocks = found.isEmpty ? [] : text.matches(of: code).map(\.range)
-    guard !found.contains(where: { token in blocks.contains { $0.overlaps(token) } }) else {
-        throw GoogleError.usage("a chosen mention is inside backquotes, so nothing was sent; move it out of the code")
+    if !found.isEmpty {
+        var outside = 0
+        _ = ChatFormatting.mapProse(text) { part in
+            outside += part.matches(of: markup).count
+            return ""
+        }
+        guard outside == found.count else {
+            throw GoogleError.usage("a chosen mention is inside backquotes or a code block, so nothing was sent; move it out of the code")
+        }
     }
 }
 
@@ -498,19 +551,7 @@ func sortable(_ timestamp: String) -> String {
     return (parts.first ?? "") + "." + fraction.padding(toLength: 3, withPad: "0", startingAt: 0)
 }
 
-struct Clock {
-    private let parser = ISO8601DateFormatter()
-    private let printer = DateFormatter()
-    private let dayPrinter = DateFormatter()
-
-    init(zone: TimeZone = .current) {
-        for (formatter, format) in [(printer, "HH:mm"), (dayPrinter, "yyyy-MM-dd")] {
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = format
-            formatter.timeZone = zone
-        }
-    }
-
+extension Clock {
     /// Google sends zero to nine fractional digits, which the parser does not accept uniformly.
     func read(_ timestamp: String?) -> (date: String, time: String) {
         guard let timestamp else { return ("", "") }
@@ -519,7 +560,7 @@ struct Clock {
             let end = whole[whole.index(after: dot)...].firstIndex { !("0"..."9").contains($0) } ?? whole.endIndex
             whole.removeSubrange(dot..<end)
         }
-        return parser.date(from: whole).map { (dayPrinter.string(from: $0), printer.string(from: $0)) } ?? ("", "")
+        return (try? Date(whole, strategy: .iso8601)).map { read($0) } ?? ("", "")
     }
 }
 
@@ -569,7 +610,11 @@ struct Client: Sendable {
         configuration.timeoutIntervalForResource = total
         configuration.httpMaximumConnectionsPerHost = Limit.concurrentLookups
         configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+        #if GOOGLE_TESTS
+        configuration.protocolClasses = protocols ?? TestHooks.protocols
+        #else
         if let protocols { configuration.protocolClasses = protocols }
+        #endif
         return URLSession(configuration: configuration)
     }
 
@@ -703,6 +748,9 @@ struct Client: Sendable {
         if let failure = try? JSONDecoder().decode(Failure.self, from: data), let code = identifier(failure.code) {
             return .api(method: method, code: code, reason: identifier(failure.reason))
         }
+        if http.statusCode == 401, method != "token", method != "revoke" {
+            return .api(method: method, code: "UNAUTHENTICATED", reason: nil)
+        }
         return .http(method: method, status: http.statusCode)
     }
 
@@ -763,7 +811,11 @@ struct Cache: Codable, Equatable {
 
     init(account: String) { self.account = account }
 
+    #if GOOGLE_TESTS
+    static let file = TestHooks.support.appending(path: "google-cache.json")
+    #else
     static let file = URL.cachesDirectory.appending(path: "Splack/google-cache.json")
+    #endif
 
     /// Another account's names are never used.
     static func load(account: String, from file: URL = file) -> Cache {
@@ -800,6 +852,12 @@ struct Cache: Codable, Equatable {
         guard let id = user?.name, let name = firstNonEmpty(user?.displayName) else { return }
         guard users[id] != nil || users.count < Limit.cachedUsers else { return }
         users[id] = clean(name, limit: Limit.nameCharacters)
+    }
+
+    mutating func learn(_ found: [(ChangedReactions, [RawReaction])]) {
+        for (message, mine) in found {
+            reactions[message.id] = Reactions(summary: message.summary, mine: mine.compactMap { $0.emoji?.key }, at: Date())
+        }
     }
 
     func label(_ user: User?) -> String {
@@ -848,8 +906,9 @@ func accountKey(_ me: String) -> String? {
     return SHA256.hash(data: Data(me.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
 }
 
-/// `refresh` is for an app that already shows the list: fewer lookups, those with new activity first.
-func list(me: String, unread: Bool = true, refresh: Bool = false, client: Client, cache: inout Cache) async -> Output {
+/// A refresh makes fewer lookups, those with new activity first. To resume, only unknown names are looked
+/// up: unread states and old names are the remembered ones until the app asks for a full list.
+func list(me: String, unread: Bool = true, _ mode: ListMode = .full, client: Client, cache: inout Cache) async -> Output {
     var output = Output(account: accountKey(me))
     var spaces: [Space] = []
     var token = ""
@@ -871,9 +930,11 @@ func list(me: String, unread: Bool = true, refresh: Bool = false, client: Client
     spaces = Array(spaces.filter { isSpace($0.name) }.prefix(Limit.rooms))
 
     // Independent lookups, so run them side by side.
-    let nameless = roomsToName(spaces, cache: cache, limit: refresh ? Limit.refreshMemberLookups : Limit.memberLookups)
-    let active = unread
-        ? roomsToCheck(spaces, cache: cache, limit: refresh ? Limit.refreshUnreadLookups : Limit.unreadLookups) : []
+    let nameless = roomsToName(
+        spaces, cache: cache, limit: mode == .refresh ? Limit.refreshMemberLookups : Limit.memberLookups,
+        stale: mode == .resume ? 0 : Limit.staleLookups)
+    let active = unread && mode != .resume
+        ? roomsToCheck(spaces, cache: cache, limit: mode == .refresh ? Limit.refreshUnreadLookups : Limit.unreadLookups) : []
     let known = cache.unread
     async let named = fanOut(nameless) { try await members(of: $0, pages: 1, client: client) }
     async let checked = fanOut(active) { try await checkUnread($0, known: known[$0.name], me: me, client: client) }
@@ -906,14 +967,14 @@ func list(me: String, unread: Bool = true, refresh: Bool = false, client: Client
 }
 
 /// Google does not name direct messages, so name them after their members and remember the result.
-func roomsToName(_ spaces: [Space], cache: Cache, limit: Int) -> [String] {
+func roomsToName(_ spaces: [Space], cache: Cache, limit: Int, stale most: Int) -> [String] {
     let unnamed = spaces
         .filter { $0.spaceType == "DIRECT_MESSAGE" || $0.spaceType != "SPACE" && firstNonEmpty($0.displayName) == nil }
         .sorted { ($0.lastActiveTime ?? "") > ($1.lastActiveTime ?? "") }
     let missing = unnamed.filter { cache.rooms[$0.name] == nil }.prefix(limit)
     let stale = unnamed.filter { space in
         cache.rooms[space.name].map { abs($0.at.timeIntervalSinceNow) > Limit.nameLifetime } ?? false
-    }.prefix(Limit.staleLookups)
+    }.prefix(most)
     return (missing + stale).map(\.name)
 }
 
@@ -999,37 +1060,80 @@ func messagePage(
     var query = [
         ("pageSize", String(Limit.messagePageSize)), ("orderBy", "createTime DESC"), ("fields", fields),
     ]
+    // Ask explicitly: the project's default can be either Chat or Markdown.
+    if fields == MessagePage.fields { query.append(("markupSyntax", markdownMarkup)) }
     if let filter { query.append(("filter", filter)) }
     if !token.isEmpty { query.append(("pageToken", token)) }
     return try await client.get("messages.list", room + "/messages", query)
 }
 
+/// Verify full message pages before using any returned resource names for further requests.
+func conversationPage(_ room: String, thread: String? = nil, token: String, client: Client) async throws -> MessagePage {
+    let filter = thread.map { "thread.name = \($0)" }
+    var page = try await messagePage(room, filter: filter, token: token, client: client)
+    guard var messages = page.messages else { return page }
+    for index in messages.indices {
+        let root = messages[index].thread?.name
+        guard let id = messages[index].name, isChild(id, "messages", of: room),
+              root.map({ isChild($0, "threads", of: room) }) ?? true,
+              thread == nil || root == thread else { throw GoogleError.badResponse(method: "messages.list") }
+        messages[index].attachment?.removeAll { file in
+            guard let name = file.name, let parent = messageID(ofFile: name) else { return false }
+            return parent != id
+        }
+    }
+    page.messages = messages
+    return page
+}
+
 /// Google lists thread replies among the top-level messages. Reading backwards from now, every reply
 /// to a message arrives before the message itself, so the reply counts are complete.
-func history(room: String, me: String, client: Client, cache: inout Cache) async -> Output {
+func history(room: String, before: String? = nil, me: String, client: Client, cache: inout Cache) async -> Output {
     var output = Output()
     var newestFirst: [RawMessage] = []
     var threads: [String: ThreadSummary] = [:]
+    // A createTime filter would omit newer replies to older roots. Scan the same
+    // bounded prefix and locate the exact root, even when timestamps tie.
+    var boundary = before
+    var seen = Set<String>()
     var token = ""
-    do {
-        for _ in 0..<Limit.messagePages {
-            let page = try await messagePage(room, filter: nil, token: token, client: client)
-            for message in page.messages ?? [] {
-                if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
-                if message.threadReply != true { newestFirst.append(message) }
+    var needsMore: Bool { !token.isEmpty && newestFirst.count < Limit.messages }
+    func addPage() async throws {
+        let page = try await conversationPage(room, token: token, client: client)
+        for message in page.messages ?? [] {
+            guard let id = message.name, seen.insert(id).inserted else { continue }
+            if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
+            guard message.threadReply != true else { continue }
+            if let cursor = boundary {
+                if let time = message.createTime, cursor == "\(time),\(id)" { boundary = nil }
+                continue
             }
-            if output.active == nil { output.active = firstNonEmpty(page.messages?.first?.createTime).map(sortable) }
-            token = page.nextPageToken ?? ""
-            if token.isEmpty || newestFirst.count >= Limit.messages { break }
+            newestFirst.append(message)
         }
-        if newestFirst.isEmpty && !token.isEmpty {
-            output.error = "only thread replies in the latest messages"
+        if output.active == nil { output.active = firstNonEmpty(page.messages?.first?.createTime).map(sortable) }
+        token = page.nextPageToken ?? ""
+    }
+    do { try await addPage() } catch { output.error = describe(error) }
+
+    // When there are more pages to wait for, everything on the first is sure to be shown, and first in line for a lookup.
+    let early = needsMore ? changedReactions(newestFirst, cache: cache, limit: Limit.earlyReactionLookups) : []
+    async let found = fanOut(early) { try await myReactions(on: $0.id, me: me, client: client) }
+    do {
+        for _ in 1..<Limit.messagePages where needsMore { try await addPage() }
+        if output.error.isEmpty && (boundary != nil || (newestFirst.isEmpty && !token.isEmpty)) {
+            output.error = before == nil ? "only thread replies in the latest messages"
+                : "Couldn’t reach earlier messages in recent Google Chat history. Refresh and try again."
         }
     } catch {
         output.error = describe(error)
     }
     let shown = Array(newestFirst.prefix(Limit.messages))
-    await findMyReactions(shown, me: me, client: client, cache: &cache)
+    if newestFirst.count > shown.count || !token.isEmpty { output.hasMore = true }
+    let (reactions, failure) = await found
+    cache.learn(reactions)
+    if failure == nil {
+        await findMyReactions(shown, me: me, limit: Limit.reactionLookups - early.count, client: client, cache: &cache)
+    }
     output.messages = render(shown.reversed(), threads: threads, me: me, cache: &cache)
     return output
 }
@@ -1041,7 +1145,7 @@ func replies(room: String, thread: String, me: String, client: Client, cache: in
     var token = ""
     do {
         for _ in 0..<Limit.messagePages {
-            let page = try await messagePage(room, filter: "thread.name = \(thread)", token: token, client: client)
+            let page = try await conversationPage(room, thread: thread, token: token, client: client)
             newestFirst += page.messages ?? []
             token = page.nextPageToken ?? ""
             if token.isEmpty || newestFirst.count >= Limit.threadMessages { break }
@@ -1062,17 +1166,25 @@ func replies(room: String, thread: String, me: String, client: Client, cache: in
 
 /// Summaries do not say whose the reactions are, so ask once per change, newest messages first.
 /// Best effort: the rest are looked up on later runs.
-func findMyReactions(_ newestFirst: [RawMessage], me: String, client: Client, cache: inout Cache) async {
-    let changed = newestFirst.compactMap { message -> (id: String, summary: String)? in
+func findMyReactions(
+    _ newestFirst: [RawMessage], me: String, limit: Int = Limit.reactionLookups, client: Client, cache: inout Cache
+) async {
+    let changed = changedReactions(newestFirst, cache: cache, limit: limit)
+    cache.learn(await fanOut(changed) { try await myReactions(on: $0.id, me: me, client: client) }.values)
+}
+
+/// A message whose reactions are not the ones last looked up.
+struct ChangedReactions: Sendable {
+    var id: String
+    var summary: String
+}
+
+func changedReactions(_ newestFirst: [RawMessage], cache: Cache, limit: Int) -> [ChangedReactions] {
+    Array(newestFirst.lazy.compactMap { message -> ChangedReactions? in
         guard let id = message.name, let summary = message.reactionSummary,
               cache.reactions[id]?.summary != summary else { return nil }
-        return (id, summary)
-    }.prefix(Limit.reactionLookups)
-    let found = await fanOut(Array(changed)) { try await myReactions(on: $0.id, me: me, client: client) }
-    for (message, reactions) in found.values {
-        cache.reactions[message.id] = Cache.Reactions(
-            summary: message.summary, mine: reactions.compactMap { $0.emoji?.key }, at: Date())
-    }
+        return ChangedReactions(id: id, summary: summary)
+    }.prefix(limit))
 }
 
 func myReactions(on message: String, me: String, client: Client) async throws -> [RawReaction] {
@@ -1092,12 +1204,31 @@ func render(
         let summary = message.threadReply == true ? ThreadSummary() : threads[thread] ?? ThreadSummary()
         let mine = message.sender?.name == me
         let sent = clock.read(message.createTime)
-        let known = message.name.flatMap { cache.reactions[$0] }
-        let myReactions = known.map { $0.summary == message.reactionSummary ? $0.mine : [] } ?? []
+        // Counts can return to their previous values with different people reacting.
+        if let id = message.name, let known = cache.reactions[id], known.summary != message.reactionSummary {
+            cache.reactions[id] = nil
+        }
+        let myReactions = message.name.flatMap { cache.reactions[$0]?.mine } ?? []
+        let plain = body(of: message)
+        // Keep plain text for editing, indexing and copies. Provider markup
+        // can include internal user IDs, which must not replace readable names.
+        var formatted: String?
+        // The Markdown serializer terminates even a single paragraph with
+        // a newline. Keep the user's own breaks and avoid a false edit warning.
+        var markup = firstNonEmpty(message.formattedText)
+        if let value = markup, value.hasSuffix("\n"), message.text?.hasSuffix("\n") == false {
+            markup = firstNonEmpty(String(value.dropLast()))
+        }
+        if let rich = markup, let raw = message.text,
+           !rich.contains("<users/"), !rich.contains("<chat-user"), !rich.contains("<chat-emoji"),
+           !raw.isEmpty, plain.hasPrefix(raw) {
+            let styled = rich + String(plain.dropFirst(raw.count))
+            if styled != plain { formatted = clean(styled, limit: Limit.textCharacters, keepLines: true) }
+        }
         return Message(
-            ts: message.name ?? "", created: message.createTime.map(sortable) ?? "",
+            ts: message.name ?? "", created: message.createTime.map(sortable) ?? "", createTime: message.createTime,
             thread: thread, user: message.sender?.name ?? "",
-            author: cache.label(message.sender), date: sent.date, time: sent.time, text: body(of: message),
+            author: cache.label(message.sender), date: sent.date, time: sent.time, text: plain,
             files: (message.attachment ?? []).compactMap(fileInfo),
             reactions: (message.emojiReactionSummaries ?? []).compactMap { reaction in
                 guard let emoji = reaction.emoji, let key = emoji.key, let name = emoji.name else { return nil }
@@ -1107,7 +1238,8 @@ func render(
             },
             replies: summary.replies, mine: mine,
             mentioned: !mine && message.mentions.contains { $0 == me || $0 == "users/all" },
-            participating: summary.involvesMe)
+            participating: summary.involvesMe, edited: message.lastUpdateTime?.isEmpty == false ? true : nil,
+            formatted: formatted, editing: mine && markup != nil && markup != message.text ? "flattens" : nil)
     }
 }
 
@@ -1203,10 +1335,10 @@ func unreact(message: String, emoji: Emoji, me: String, client: Client) async th
 
 /// Posts to `thread`, or at the top level when it is nil.
 func send(
-    room: String, thread: String? = nil, text: String?, markup: String? = nil, file: Uploaded? = nil, client: Client
+    room: String, thread: String? = nil, text: String?, markup: String? = nil, file: Uploaded? = nil, me: String = "", client: Client
 ) async -> Output {
     // Google ignores a repeated request ID, so one retry cannot post the message twice.
-    var query = [("requestId", UUID().uuidString.lowercased()), ("fields", "name,thread/name")]
+    var query = [("requestId", UUID().uuidString.lowercased()), ("fields", "name,thread/name,createTime")]
     if thread != nil { query.append(("messageReplyOption", "REPLY_MESSAGE_OR_FAIL")) }
     let body = PostBody(
         text: text, markupSyntax: markup, thread: thread.map { RawMessage.Thread(name: $0) },
@@ -1223,7 +1355,16 @@ func send(
         if let thread, posted.thread?.name != thread {
             return Output(error: "message sent, but Google did not put it in the thread; do not resend")
         }
-        return Output()
+        var output = Output()
+        if file == nil, let time = posted.createTime, isChild(posted.name, "messages", of: room),
+           let root = posted.thread?.name, isChild(root, "threads", of: room) {
+            let local = Clock().read(time)
+            if !local.time.isEmpty {
+                output.sent = Receipt(room: room, ts: posted.name, thread: root, user: me,
+                                      date: local.date, time: local.time, created: sortable(time))
+            }
+        }
+        return output
     } catch {
         // Once an attempt is ambiguous it may have worked, whatever the retry says.
         return Output(error: describe(error) + (ambiguous ? "; message may have been sent, check before retrying" : ""))
@@ -1452,8 +1593,16 @@ struct Session: Codable, Sendable {
     var refreshToken: String
     var expiresAt: Date
     var readState: Bool  // whether the optional permission was granted
+    var state: SavedState.Key?  // survives token refreshes and signing in to the same account again
 
     var needsRefresh: Bool { expiresAt.timeIntervalSinceNow < 300 }
+}
+
+extension SavedState { static let provider = "google" }
+
+extension Session {
+    /// From the ID token at sign-in.
+    var account: String? { accountKey(me) }
 }
 
 /// One generic password in the login keychain holds the whole session.
@@ -1464,6 +1613,19 @@ enum Keychain {
     }
 
     static func load() throws -> Session? {
+        guard let data = try read() else { return nil }
+        guard let session = try? JSONDecoder().decode(Session.self, from: data) else {
+            throw GoogleError.usage("saved Google session is unreadable; run `google logout`, then `google login`")
+        }
+        return session
+    }
+
+    #if GOOGLE_TESTS
+    static func read() throws -> Data? { TestHooks.keychain }
+    static func save(_ session: Session) throws { TestHooks.keychain = try JSONEncoder().encode(session) }
+    static func delete() throws { TestHooks.keychain = nil }
+    #else
+    static func read() throws -> Data? {
         var query = item
         query[kSecReturnData] = true
         query.merge(KeychainPolicy.readOptions(Array(CommandLine.arguments.dropFirst()))) { _, option in option }
@@ -1471,10 +1633,8 @@ enum Keychain {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         try check(status)
-        guard let data = result as? Data, let session = try? JSONDecoder().decode(Session.self, from: data) else {
-            throw GoogleError.usage("saved Google session is unreadable; run `google logout`, then `google login`")
-        }
-        return session
+        guard let data = result as? Data else { throw GoogleError.usage("cannot read the Google session from Keychain") }
+        return data
     }
 
     static func save(_ session: Session) throws {
@@ -1498,11 +1658,16 @@ enum Keychain {
         let reason = SecCopyErrorMessageString(status, nil) as String? ?? "code \(status)"
         throw GoogleError.usage("Keychain error: \(reason)")
     }
+    #endif
 }
 
 /// Serializes session changes between processes. Close the descriptor to unlock.
 func lockSession() throws -> Int32 {
+    #if GOOGLE_TESTS
+    let path = TestHooks.support.path + ".lock"
+    #else
     let path = NSTemporaryDirectory() + "splack.google-cli.lock"
+    #endif
     let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
     guard descriptor >= 0 else { throw GoogleError.usage("cannot lock the Google session") }
     while flock(descriptor, LOCK_EX) != 0 {
@@ -1657,7 +1822,7 @@ func login(from config: URL = Installed.file) async throws {
     let session = try reply.session(client: installed)
     let lock = try lockSession()
     defer { close(lock) }
-    try Keychain.save(session)
+    try SavedState.saveSignIn(session)
 }
 
 /// Always forgets the local session, even when Google cannot be reached.
@@ -1667,6 +1832,7 @@ func logout() async throws {
     let session = try? Keychain.load()
     Cache.delete()
     try Keychain.delete()
+    SavedState.forget()
     guard let session else { return }
     do {
         let _: Ignored = try await Client(token: nil).postOAuth("revoke", [("token", session.refreshToken)])
@@ -1882,8 +2048,8 @@ func parseEmoji(_ text: String) -> Emoji? {
 enum Command {
     case login
     case logout
-    case list(refresh: Bool)
-    case history(String)
+    case list(ListMode)
+    case history(String, before: String?)
     case replies(String, thread: String)
     // `mentions` is nil without the option, which leaves "@Full Name" to be resolved.
     case send(String, mentions: [String]?)
@@ -1896,7 +2062,7 @@ enum Command {
     case download(String)
 
     private static let usage = """
-        usage: google login | logout | list [--refresh] | history ROOM | replies ROOM THREAD | \
+        usage: google login | logout | list [--refresh or --resume] | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
         upload ROOM [THREAD] | download FILE_ID
         """
@@ -1949,9 +2115,21 @@ enum Command {
         switch (arguments.first, arguments.count) {
         case ("login", 1): self = .login
         case ("logout", 1): self = .logout
-        case ("list", 1): self = .list(refresh: false)
-        case ("list", 2) where arguments[1] == "--refresh": self = .list(refresh: true)
-        case ("history", 2): self = .history(try room())
+        case ("list", 1): self = .list(.full)
+        case ("list", 2):
+            guard let mode = ListMode(rawValue: arguments[1]), mode != .full else { throw GoogleError.usage(Self.usage) }
+            self = .list(mode)
+        case ("history", 2): self = .history(try room(), before: nil)
+        case ("history", 3):
+            let space = try room()
+            let option = "--before="
+            let cursor = String(arguments[2].dropFirst(option.count))
+            let parts = cursor.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+            guard arguments[2].hasPrefix(option), parts.count == 2,
+                  parts[0].wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z/#) != nil,
+                  !Clock().read(String(parts[0])).date.isEmpty,
+                  isChild(String(parts[1]), "messages", of: space) else { throw GoogleError.usage(Self.usage) }
+            self = .history(space, before: cursor)
         case ("send", 2), ("send", 3): self = .send(try room(), mentions: try mentions(at: 2))
         case ("replies", 3): self = .replies(try room(), thread: try thread())
         case ("reply", 3), ("reply", 4):
@@ -1987,6 +2165,16 @@ extension AccountCommand {
     func signedIn() async throws -> Client { Client(token: try await session().accessToken) }
 }
 
+#if GOOGLE_TESTS
+/// Stands in for everything outside the process.
+enum TestHooks {
+    nonisolated(unsafe) static var protocols: [AnyClass] = []
+    nonisolated(unsafe) static var keychain: Data?
+    static let support = FileManager.default.temporaryDirectory
+        .appendingPathComponent("google-tests-\(UUID().uuidString)", isDirectory: true)
+}
+#endif
+
 func run(_ input: [String]) async -> Output {
     do {
         let request = try AccountCommand(input)
@@ -1997,6 +2185,7 @@ func run(_ input: [String]) async -> Output {
             guard try Keychain.load() != nil else { throw GoogleError.usage("not signed in; run `google login`") }
             return Output()
         }
+        if let command = try SavedState.Command(request) { return try SavedState.run(command, request) }
         if arguments == ["login", "--config-stdin"] {
             guard let data = try FileHandle.standardInput.read(upToCount: 8193), data.count <= 8192,
                   let path = String(data: data, encoding: .utf8), path.hasPrefix("/"),
@@ -2059,22 +2248,25 @@ func perform(
     switch command {
     case .login, .logout, .upload, .download:
         break  // handled by run
-    case .list(let refresh):
-        return await list(me: me, unread: unread, refresh: refresh, client: client, cache: &cache)
-    case .history(let room):
-        return await history(room: room, me: me, client: client, cache: &cache)
+    case .list(let mode):
+        return await list(me: me, unread: unread, mode, client: client, cache: &cache)
+    case .history(let room, let before):
+        return await history(room: room, before: before, me: me, client: client, cache: &cache)
     case .replies(let room, let thread):
         return await replies(room: room, thread: thread, me: me, client: client, cache: &cache)
     case .send(let room, let mentions):
         let text = try await compose(text, mentions: mentions, room: room, client: client, cache: &cache)
-        return await send(room: room, text: text, markup: mentions.map { _ in chatMarkup }, client: client)
+        let post = googlePost(text, mentions: mentions)
+        return await send(room: room, text: post.text, markup: post.markup, me: me, client: client)
     case .reply(let room, let thread, let mentions):
         let text = try await compose(text, mentions: mentions, room: room, client: client, cache: &cache)
+        let post = googlePost(text, mentions: mentions)
         return await send(
-            room: room, thread: thread, text: text, markup: mentions.map { _ in chatMarkup }, client: client)
+            room: room, thread: thread, text: post.text, markup: post.markup, me: me, client: client)
     case .edit(let room, let message, let mentions):
         let text = try await compose(text, mentions: mentions, room: room, client: client, cache: &cache)
-        try await edit(message: message, text: text, markup: mentions.map { _ in chatMarkup }, client: client)
+        let post = googlePost(text, mentions: mentions)
+        try await edit(message: message, text: post.text, markup: post.markup, client: client)
     case .delete(let message):
         try await delete(message: message, client: client)
     case .react(let message, let emoji):

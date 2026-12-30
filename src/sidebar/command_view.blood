@@ -1,0 +1,194 @@
+namespace splack
+
+priv const SWITCH_WIDTH: f32 = 570.0
+
+priv fn switch_cycle(tab: SwitchTab, back: bool) -> SwitchTab {
+    match tab {
+        .All => if back { .Actions } else { .Conversations }
+        .Conversations => if back { .All } else { .Messages }
+        .Messages => if back { .Conversations } else { .Actions }
+        .Actions => if back { .Messages } else { .All }
+    }
+}
+
+priv fn switch_prompt(tab: SwitchTab) -> str {
+    match tab {
+        .All => "Search conversations, messages or actions"
+        .Conversations => "Find a conversation, #channel or @person"
+        .Messages => "Search messages by word, person or file"
+        .Actions => "Find an action"
+    }
+}
+
+priv fn switch_tabs(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.row("tabs", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+        for tab in [SwitchTab.All, SwitchTab.Conversations, SwitchTab.Messages, SwitchTab.Actions] {
+            let name = switch_title(tab)
+            let active = tab == s.quick.tab
+            let surface = v.style(ui.Style {
+                bg: .Some(if active { ink(p.panel) } else { ui.Color.clear() }), hover_bg: .Some(ink(p.panel))
+                radius: 8.0, pad: ui.Insets.xy(10.0, 0.0)
+            })
+            v.row(name, ui.Box { w: .Hug, h: .Fixed(28.0), style: surface, align: .Center }) { mut v =>
+                v.on_click(.SwitchTab(tab))
+                v.describe_label(name)
+                v.describe_radio(active)
+                v.text_box("name", name, .Hug, .Hug, type_style(mut v, 13.0, if active { p.label } else { p.soft }, active))
+            }
+        }
+    }
+}
+
+priv fn switch_row(s: State, mut v: ui.View<Msg>, p: Palette, item: SwitchItem, selected: bool) {
+    let quiet = if selected { p.label } else { p.soft }
+    let small = type_style(mut v, 12.0, quiet, false)
+    let name = type_style(mut v, 14.0, p.label, false)
+    let tone = ui.IconSpec { tint: .Color(ink(if selected { p.label } else { p.muted })) }
+    match item {
+        .Room(i) => {
+            let room = s.rooms[i]
+            let kind = room_kind(room, s.host)
+            v.describe_label("$kind: ${room.name}")
+            v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
+                if room.group { v.icon("group", "person.2", ui.Size { w: 20.0, h: 18.0 }, tone) }
+                else if room.dm { art_avatar(s, mut v, "avatar", room.user, room.name, 20.0, if selected { p.selected } else { p.bg }) }
+                else { v.text_box("mark", "#", .Hug, .Hug, type_style(mut v, 18.0, quiet, false)) }
+            }
+            let width = SWITCH_WIDTH - 100.0 - v.measure_text(kind, ui.Font.sized(12.0, ui.FACE_REGULAR))
+            v.text("name", fit_line(mut v, room.name, 14.0, false, width), name)
+            v.space()
+            v.text_box("kind", kind, .Hug, .Hug, small)
+        }
+        .Command(i) => {
+            let command = s.quick.commands[i]
+            let entry = command.entry
+            v.describe_label(entry.name)
+            v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
+                v.icon("command", command.symbol, ui.Size { w: 18.0, h: 18.0 }, tone)
+            }
+            v.text("name", entry.name, name)
+            v.space()
+            if !entry.keys.is_empty() { v.text_box("keys", entry.keys, .Hug, .Hug, type_style(mut v, 13.0, quiet, false)) }
+        }
+        .Message(i) => {
+            let hit = s.quick.messages[i]
+            let where = search_where(s, hit.post)
+            let excerpt = "${hit.before}${hit.found}${hit.after}"
+            v.describe_label("${hit.post.author}, $where. $excerpt")
+            v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
+                v.icon("message", if hit.reply { "bubble.left.and.bubble.right" } else { "text.bubble" }, ui.Size { w: 18.0, h: 18.0 }, tone)
+            }
+            v.col("message", ui.Box { justify: .Center, gap: 2.0 }) { mut v =>
+                v.row("meta", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("author", fit_line(mut v, hit.post.author, 13.0, true, 160.0), .Hug, .Hug, type_style(mut v, 13.0, p.label, true))
+                    v.text_box("room", fit_line(mut v, where, 12.0, false, 158.0), .Hug, .Hug, small)
+                    v.space()
+                    v.text_box("when", fit_line(mut v, search_when(hit.post), 12.0, false, 126.0), .Hug, .Hug, small)
+                }
+                v.text_box("excerpt", fit_line(mut v, excerpt, 13.0, false, SWITCH_WIDTH - 80.0), .Hug, .Hug, type_style(mut v, 13.0, quiet, false))
+            }
+        }
+    }
+}
+
+priv fn switch_list(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let n = s.quick.rows.len()
+    if n == 0 {
+        let label = match s.quick.tab {
+            .Conversations => "No matching conversations"
+            .Messages => if s.filter.trim().is_empty() { "Type a word, name or file to find messages" } else { "No matches in loaded messages" }
+            .Actions => "No matching actions"
+            .All => "No results"
+        }
+        v.col("empty", ui.Box { h: .Fixed(SWITCH_VIEW), align: .Center, justify: .Center }) { mut v =>
+            v.text_box("label", label, .Hug, .Hug, type_style(mut v, 14.0, p.soft, false))
+        }
+        return
+    }
+    let first = switch_at(s.quick, s.switch_scroll)
+    let end = switch_at(s.quick, s.switch_scroll + SWITCH_VIEW - 0.01) + 1
+    let at = ui.ListAt { first, end, anchor: first, top: s.quick.rows[first].top - s.switch_scroll, sticky: .None, count: n }
+    let inset = ui.Insets.xy(10.0, 0.0)
+    let plain = v.style(ui.Style { radius: 9.0, pad: inset })
+    let chosen = v.style(ui.Style { radius: 9.0, pad: inset, bg: .Some(ink(p.selected)) })
+    v.col("results", ui.Box { h: .Fixed(SWITCH_VIEW) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+            for i in first..end {
+                let row = s.quick.rows[i]
+                v.col_ix(i, ui.Box { h: .Fixed(switch_height(row)) }) { mut v =>
+                    if row.heading {
+                        v.row("group", ui.Box { h: .Fixed(SWITCH_HEADING), align: .Center, pad: inset }) { mut v =>
+                            v.text("title", switch_title(switch_section(row.item)), type_style(mut v, 12.0, p.soft, true))
+                            v.describe_heading()
+                        }
+                    }
+                    v.row("item", ui.Box { h: .Fill, style: if i == s.cursor { chosen } else { plain }, gap: 10.0, align: .Center }) { mut v =>
+                        v.on_click(.SwitchPick { index: i, revision: s.quick.revision })
+                        switch_row(s, mut v, p, row.item, i == s.cursor)
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Move)) { move _event => if i == s.cursor { .Pass } else { .Send(.SwitchHover(i)) } }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.SwitchScroll { dy, y: e.y }) }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let tab = s.quick.tab
+    let n = s.quick.rows.len()
+    let muted = type_style(mut v, 12.0, p.soft, false)
+    let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(0x090912).with_alpha(0.52)) })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), radius: 16.0
+        border: .Some(ink(p.border)), border_w: 1.0, shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.32
+        pad: ui.Insets.all(10.0)
+    })
+    let field = v.style(ui.Style { bg: .Some(ink(p.bg)), color: .Some(ink(if s.filter.is_empty() { p.soft } else { p.label })), caret_ink: .Some(ink(p.accent)), font: ui.Font.sized(17.0, ui.FACE_REGULAR) })
+    let line = v.style(ui.Style { bg: .Some(ink(p.border)) })
+    v.stack("switcher", ui.Box { style: dim, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.Switch)
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(SWITCH_WIDTH), gap: 6.0 }) { mut v =>
+                v.describe_dialog()
+                v.describe_label("Command palette")
+                v.key(.Escape, ui.Mods {}, .Switch)
+                v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Switch)
+                v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(.Open))
+                v.row("search", ui.Box { align: .Center, gap: 10.0, h: .Fixed(40.0), pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
+                    v.icon("glass", "magnifyingglass", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.soft)) })
+                    v.field("filter", switch_prompt(tab), s.filter, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move text| .Filter(move text))
+                    v.on_key(.Down, ui.Mods {}, .Step(true))
+                    v.on_key(.Up, ui.Mods {}, .Step(false))
+                    v.on_key(.Enter, ui.Mods {}, .Choose)
+                    v.on_key(.Tab, ui.Mods {}, .SwitchTab(switch_cycle(tab, false)))
+                    v.on_key(.Tab, ui.Mods { shift: true }, .SwitchTab(switch_cycle(tab, true)))
+                    icon_button(mut v, p, "xmark", "Close command palette", .Switch, 24.0)
+                }
+                switch_tabs(s, mut v, p)
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+                switch_list(s, mut v, p)
+                v.rect("bottom", ui.Box { h: .Fixed(1.0), style: line })
+                v.row("help", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets.xy(10.0, 0.0), gap: 12.0 }) { mut v =>
+                    v.text("count", if n == 0 { "0 results" } else { "${s.cursor + 1} of $n" }, muted)
+                    v.describe_live_polite()
+                    v.space()
+                    if tab == .Actions { v.text("prefix", "Start with > to search actions", muted) }
+                    else {
+                        v.row("messages", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.panel)), pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v =>
+                            v.on_click(.Search(.Open))
+                            v.describe_label("Open message search")
+                            v.text_box("key", "Search messages  ⌘F", .Hug, .Hug, muted)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

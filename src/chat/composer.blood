@@ -1,0 +1,216 @@
+namespace splack
+
+@derive(Copy)
+priv enum DraftAction {
+    Break
+    Move { direction: DraftMove, extend: bool }
+    Scroll(f32)
+    Copy, Cut
+    Menu, Preview, Close, Choose(u64), Apply(Format)
+}
+
+priv fn draft_action(mut s: State, key: str, reply: bool, action: DraftAction) {
+    if key.is_empty() || key != compose_key(s, reply) { return }
+    compose_bind(mut s, key, reply)
+    compose_remember(mut s.composer)
+    s.composer.rows = []
+    s.composer.naming = false
+    match action {
+        .Break => format_break(mut s)
+        .Menu | .Preview => {
+            s.composer.panel = if action is .Menu { .Menu } else { .Preview }
+            s.composer.option = 0
+            s.composer.popover = Popover {}
+        }
+        .Choose(i) => if s.composer.panel == .Menu && i < FORMAT_COUNT { s.composer.option = i }
+        .Close => s.composer.panel = .Closed
+        .Apply(style) => {
+            s.composer.panel = .Closed
+            format_apply(mut s, style)
+        }
+        .Move { direction, extend } => draft_move(mut s.composer.field, direction, extend)
+        .Scroll(dy) => draft_scroll(mut s.composer.field, dy, draft_leading(s))
+        // A cut is admitted only after the native clipboard write succeeded.
+        .Cut => compose_change(mut s, key, reply, ui.FieldChange { operation: .Cut, selection: s.composer.field.selection })
+        .Copy => {}
+    }
+}
+
+priv fn draft_msg(key: str, reply: bool, move action: DraftAction) -> Msg {
+    .Compose(.Draft { key: key.clone(), reply, action: move action })
+}
+
+priv fn draft_root(reply: bool) -> ui.Id {
+    let r = ui.key("window").child("root")
+    if reply { r.child("thread").child("composeInset").child("compose") } else { r.child("main").child("compose") }
+}
+
+priv fn draft_tools(s: State, reply: bool) -> ui.Id {
+    let root = draft_root(reply)
+    let key = compose_key(s, reply)
+    let multi = if reply { s.threads.drafts.get_view(key) is .Some(text) && text.contains("\n") }
+        else { s.drafts.get_view(key) is .Some(text) && text.contains("\n") }
+    if multi { root.child("tools") } else { root }
+}
+
+/// The last line keeps its ID when an inactive draft regains focus.
+priv fn draft_name(key: str, i: u64, last: u64) -> str {
+    if i == last { "input$key" } else { "line$i:$key" }
+}
+
+priv fn draft_focus(s: State, key: str, reply: bool) -> ui.Id {
+    let lines = draft_root(reply).child("lines")
+    if s.composer.key == key && s.composer.reply == reply {
+        let f = s.composer.field
+        return lines.child(draft_name(key, draft_line(f.starts, f.selection.caret), f.starts.len()))
+    }
+    lines.child("input$key")
+}
+
+priv fn draft_leading(s: State) -> f32 { std.num.max(22.0f32, message_size(s) + 8.0) }
+
+priv fn draft_height(s: State, f: DraftField) -> f32 {
+    if f.starts.is_empty() { 50.0 } else { 52.0 + draft_leading(s) * std.num.min(f.starts.len() + 1, DRAFT_LINES).to_f32() }
+}
+
+priv fn draft_change(f: DraftField, i: u64, key: str, reply: bool, move edit: ui.FieldChange) -> Msg {
+    edit.selection = if edit.operation is .Select { ui.doc.Selection { anchor: 0, caret: f.value.len() } }
+        else { draft_global(f, i, edit.selection) }
+    .Compose(.Change { key: key.clone(), reply, edit: move edit })
+}
+
+priv fn draft_keys(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, reply: bool, selected: bool) {
+    let suggest = selected && !s.composer.rows.is_empty() && s.composer.key == key
+    if suggest {
+        let id = s.composer.rows[s.composer.cursor].id.clone()
+        v.on_key(.Enter, ui.Mods {}, .Compose(.Pick(id.clone())))
+        v.on_key(.Tab, ui.Mods {}, .Compose(.Pick(id)))
+        v.on_key(.Up, ui.Mods {}, .Compose(.Step(false)))
+        v.on_key(.Down, ui.Mods {}, .Compose(.Step(true)))
+        v.on_key(.Escape, ui.Mods {}, .Compose(.Dismiss))
+    } else {
+        v.on_key(.Enter, ui.Mods {}, if reply { .Thread(.Send) } else { .Send })
+        if s.layout.vim { v.on_key(.Escape, ui.Mods {}, .Vim(.Normal(reply))) }
+    }
+    v.on_key(.Enter, ui.Mods { shift: true }, draft_msg(key, reply, .Break))
+    v.on_key(.Char { ch: 'b' }, ui.Mods { cmd: true }, draft_msg(key, reply, .Apply(.Bold)))
+    v.on_key(.Char { ch: 'i' }, ui.Mods { cmd: true }, draft_msg(key, reply, .Apply(.Italic)))
+    v.on_key(.Char { ch: 'x' }, ui.Mods { cmd: true, shift: true }, draft_msg(key, reply, .Apply(.Strike)))
+    v.on_key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, draft_msg(key, reply, .Apply(.Code)))
+    v.on_key(.Char { ch: '7' }, ui.Mods { cmd: true, shift: true }, draft_msg(key, reply, .Apply(.Number)))
+    v.on_key(.Char { ch: '8' }, ui.Mods { cmd: true, shift: true }, draft_msg(key, reply, .Apply(.Bullet)))
+    v.on_key(.Char { ch: 'e' }, ui.Mods { cmd: true, shift: true }, draft_msg(key, reply, .Preview))
+    if f.starts.is_empty() { return }
+    for shift in [false, true] {
+        let mods = ui.Mods { shift }
+        for (button, direction) in [(ui.KeyIn.Up, DraftMove.Up), (ui.KeyIn.Down, DraftMove.Down), (ui.KeyIn.Left, DraftMove.Left), (ui.KeyIn.Right, DraftMove.Right)] {
+            if suggest && !shift && (direction == .Up || direction == .Down) { continue }
+            v.on_key(button, mods, draft_msg(key, reply, .Move { direction, extend: shift }))
+        }
+        v.on_key(.Up, ui.Mods { cmd: true, shift }, draft_msg(key, reply, .Move { direction: .First, extend: shift }))
+        v.on_key(.Down, ui.Mods { cmd: true, shift }, draft_msg(key, reply, .Move { direction: .Last, extend: shift }))
+    }
+    if selected && draft_line(f.starts, f.selection.anchor) != draft_line(f.starts, f.selection.caret) {
+        v.on_key(.Char { ch: 'c' }, ui.Mods { cmd: true }, draft_msg(key, reply, .Copy))
+        v.on_key(.Char { ch: 'x' }, ui.Mods { cmd: true }, draft_msg(key, reply, .Cut))
+    }
+}
+
+priv fn draft_row(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, label: str, reply: bool, style: ui.StyleId, i: u64) {
+    let value = f.value[draft_begin(f, i)..draft_end(f, i)].clone()
+    let selected = draft_line(f.starts, f.selection.caret) == i
+    let line = ui.TextField { value, selection: draft_local(f, i), rev: f.rev }
+    let height = if f.starts.is_empty() { 36.0 } else { draft_leading(s) }
+    let spec = ui.FieldSpec { h: .Fixed(height), style }
+    v.text_field(draft_name(key, i, f.starts.len()), if f.starts.is_empty() { label } else { " " }, line, spec,
+        |move edit| draft_change(f, i, key, reply, move edit))
+    if !f.starts.is_empty() { v.describe_label("$label, line ${i + 1} of ${f.starts.len() + 1}") }
+    draft_keys(s, mut v, f, key, reply, selected)
+}
+
+/// Keep just the visible fields and, while scrolling, the focused one. The
+/// keyboard must still edit the original line when the pointer scrolls away.
+priv fn draft_lines(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, label: str, reply: bool, p: Palette) {
+    let multi = !f.starts.is_empty()
+    let style = v.style(ui.Style {
+        bg: .Some(ink(p.panel)), color: .Some(ink(if f.value.is_empty() { p.soft } else { p.text })), caret_ink: .Some(ink(p.accent))
+        pad: ui.Insets.xy(if reply { 4.0 } else { 6.0 }, if multi { 1.0 } else { 4.0 })
+        font: message_font(s, message_size(s), false)
+    })
+    let n = f.starts.len() + 1
+    let first = f.top
+    let end = std.num.min(n, first + DRAFT_LINES)
+    let focus = draft_line(f.starts, f.selection.caret)
+    let lead = if multi { draft_leading(s) } else { 36.0 }
+    let rows = ui.ListAt {
+        first: if focus < first { first - 1 } else { first }, end: if focus >= end { end + 1 } else { end }
+        anchor: first, top: if focus < first { 0.0 - lead } else { 0.0 }, sticky: .None, count: n
+    }
+    v.list("lines", ui.Box { h: .Fixed(lead * (end - first).to_f32()) }, rows) { mut v =>
+        if focus < first { draft_row(s, mut v, f, key, label, reply, style, focus) }
+        for i in first..end { draft_row(s, mut v, f, key, label, reply, style, i) }
+        if focus >= end { draft_row(s, mut v, f, key, label, reply, style, focus) }
+    }
+    if n > DRAFT_LINES {
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(draft_msg(key, reply, .Scroll(dy)))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn draft_buttons(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bool, multi: bool) {
+    if s.live && !s.locked && !s.expired {
+        if reply { icon_button(mut v, p, "paperclip", "Attach file to thread", .Thread(.Upload)) }
+        else { icon_button(mut v, p, "paperclip", "Attach file", .Upload) }
+    }
+    if reply { icon_action(mut v, p, IconAction { key: "emoji", label: "Insert emoji", symbol: "face.smiling", tint: p.muted, pressed: p.border }, .Thread(.Picker(.Compose))) }
+    else { icon_button(mut v, p, "face.smiling", "Insert emoji", .Emoji) }
+    icon_action(mut v, p, IconAction { key: "format", label: "Formatting", symbol: "textformat", icon: 17.0, tint: p.muted, pressed: p.border }, draft_msg(key, reply, .Menu))
+    if multi { icon_action(mut v, p, IconAction { key: "preview", label: "Preview message", symbol: "eye", icon: 16.0, tint: p.muted, pressed: p.border }, draft_msg(key, reply, .Preview)) }
+}
+
+priv fn draft_send(mut v: ui.View<Msg>, p: Palette, reply: bool) {
+    let side = if reply { 32.0f32 } else { 34.0f32 }
+    let size = if reply { 15.0f32 } else { 17.0f32 }
+    let send = v.style(ui.Style { bg: .Some(ink(p.accent)), hover_bg: .Some(ink(p.accent_hover)), radius: 10.0 })
+    v.col("send", ui.Box { style: send, w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(if reply { .Thread(.Send) } else { .Send })
+        v.describe_label(if reply { "Send reply" } else { "Send message" })
+        v.icon(HINT_MARK, "paperplane", ui.Size { w: size, h: size }, ui.IconSpec { tint: .Color(ink(p.on_accent)) })
+    }
+}
+
+priv fn draft_box(s: State, mut v: ui.View<Msg>, p: Palette, key: str, label: str, reply: bool, f: DraftField) {
+    let style = v.style(ui.Style { bg: .Some(ink(p.panel)), border_w: 1.0, border: .Some(ink(p.border)), radius: 12.0, pad: ui.Insets.all(7.0) })
+    if f.starts.is_empty() {
+        v.row("compose", ui.Box { style, h: .Fixed(50.0), gap: 6.0, align: .Center }) { mut v =>
+            draft_buttons(s, mut v, p, key, reply, false)
+            draft_lines(s, mut v, f, key, label, reply, p)
+            mention_badge(s, mut v, key)
+            if !s.locked && !s.expired { draft_send(mut v, p, reply) }
+        }
+    } else {
+        v.col("compose", ui.Box { style, gap: 4.0, h: .Fixed(draft_height(s, f)) }) { mut v =>
+            draft_lines(s, mut v, f, key, label, reply, p)
+            v.row("tools", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+                draft_buttons(s, mut v, p, key, reply, true)
+                v.space()
+                mention_badge(s, mut v, key)
+                if !s.locked && !s.expired { draft_send(mut v, p, reply) }
+            }
+        }
+    }
+}
+
+priv fn compose_field(s: State, mut v: ui.View<Msg>, p: Palette, key: str, label: str, reply: bool) {
+    if s.composer.key == key && s.composer.reply == reply {
+        draft_box(s, mut v, p, key, label, reply, s.composer.field)
+    } else {
+        let fallback = DraftField {}
+        draft_set(mut fallback, if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" })
+        draft_box(s, mut v, p, key, label, reply, fallback)
+    }
+}

@@ -11,6 +11,7 @@ enum FeatureLimit {
     static let fileNameCharacters = 120
     static let fileNameBytes = 240  // the file system allows 255
     static let artKeys = 64
+    static let presenceUsers = 5
     static let artRequestBytes = 64 * 1024
     static let artPixels = 72
     static let photoPixels = 96
@@ -28,6 +29,9 @@ struct FileInfo: Encodable, Sendable {
     var id: String
     var name: String
     var size: UInt
+    var width: UInt?  // pixels; only for images that `thumbnail` can show
+    var height: UInt?
+    var tiny: String?  // a very small PNG in base64, when Slack sent one with the message
 }
 
 struct Profile: Encodable, Sendable {
@@ -45,6 +49,12 @@ struct Profile: Encodable, Sendable {
 struct Art: Encodable, Sendable {
     var key: String  // "emoji:NAME" or "user:USERID"
     var path: String  // a local square PNG; empty when there is no image to show
+    var glyph: String?  // a workspace alias for a Unicode emoji
+}
+
+struct Presence: Encodable, Sendable {
+    var id: String
+    var state: String
 }
 
 // MARK: - Slack payloads
@@ -61,6 +71,7 @@ struct SlackFile: Decodable, Sendable {
     var is_external: Bool?
     var url_private: String?
     var url_private_download: String?
+    var images = SlackImages()
 
     private enum Key: CodingKey {
         case id, name, title, size, mode, filetype, mimetype, is_external, url_private, url_private_download
@@ -79,14 +90,16 @@ struct SlackFile: Decodable, Sendable {
         is_external = try? values.decode(Bool.self, forKey: .is_external)
         url_private = text(.url_private)
         url_private_download = text(.url_private_download)
+        images = SlackImages(from: decoder)
     }
 
     /// Remote files live wherever another app says, so Slack credentials must never follow them.
     var isRemote: Bool { is_external == true || mode == "external" || filetype == "remote" }
     var isGone: Bool { mode == "tombstone" || mode == "hidden_by_limit" }
+    var isDownloadable: Bool { id.map { isSlackID($0, kinds: "F") } == true && !isRemote && !isGone }
 }
 
-private struct FileReply: Decodable { var file: SlackFile }
+struct FileReply: Decodable { var file: SlackFile }
 
 private struct UploadTicket: Decodable {
     var upload_url: String
@@ -154,24 +167,36 @@ func slackFeature(_ command: AccountCommand) async throws -> Output? {
         if let thread, !isTimestamp(thread) {
             throw SlackError.usage("THREAD must be a `thread` value from `slack history`")
         }
-        return try await upload(room: arguments[1], thread: thread, access: try await command.access())
+        return try await upload(room: arguments[1], thread: thread, command: command) { try await chooseUpload() }
     case ("download", 2):
         guard isSlackID(arguments[1], kinds: "F") else {
             throw SlackError.usage("FILE_ID must be a file ID from `slack history`")
         }
         return try await download(arguments[1], access: try await command.access())
+    case ("thumbnail", 3):
+        guard isSlackID(arguments[1], kinds: "F"), let size = ThumbnailSize(rawValue: arguments[2]) else {
+            throw SlackError.usage("usage: slack thumbnail FILE_ID tiny|display")
+        }
+        return try await thumbnail(arguments[1], size, token: try await command.access().token)
     case ("art", 1):
         let request = try readArtRequest()
         let access = try await command.access()
         return await art(request, access: access)
-    case ("profile", 2):
+    case ("presence", 2):
+        let users = arguments[1].components(separatedBy: ",")
+        guard users.count <= FeatureLimit.presenceUsers, users.allSatisfy({ isSlackID($0, kinds: "UW") }) else {
+            throw SlackError.usage("presence takes up to \(FeatureLimit.presenceUsers) comma-separated user IDs")
+        }
+        return await availability(Set(users), client: Client(token: try await command.access().token))
+    case ("profile", 2),
+         ("profile", 3) where arguments[2] == "--no-presence":
         guard isSlackID(arguments[1], kinds: "UW") else {
             throw SlackError.usage("USER_ID must be a user ID from `slack history`")
         }
-        return try await profile(arguments[1], client: Client(token: try await command.access().token))
-    case ("search", _), ("upload", _), ("download", _), ("art", _), ("profile", _):
+        return try await profile(arguments[1], client: Client(token: try await command.access().token), includePresence: arguments.count == 2)
+    case ("search", _), ("upload", _), ("download", _), ("thumbnail", _), ("art", _), ("profile", _), ("presence", _):
         throw SlackError.usage(
-            "usage: slack search | upload ROOM [THREAD] | download FILE_ID | art | profile USER_ID")
+            "usage: slack search | upload ROOM [THREAD] | download FILE_ID | thumbnail FILE_ID tiny|display | art | profile USER_ID [--no-presence] | presence USER_IDS")
     default:
         return nil
     }
@@ -186,6 +211,16 @@ enum SlackHost {
     static let photos: Set<String> = ["avatars.slack-edge.com", "a.slack-edge.com"]
     static let emoji: Set<String> = ["emoji.slack-edge.com", "a.slack-edge.com"]
 
+    /// Some directory photos wrap a Slack default in Gravatar's `d` query
+    /// parameter. Only the separately validated Slack URL may be requested.
+    static func photo(_ link: String) -> URL? {
+        if let url = trusted(link, in: photos) { return url }
+        guard let wrapper = trusted(link, in: ["secure.gravatar.com"]),
+              let query = URLComponents(url: wrapper, resolvingAgainstBaseURL: false)?.queryItems,
+              let fallback = query.first(where: { $0.name == "d" })?.value else { return nil }
+        return trusted(fallback, in: photos)
+    }
+
     static func trusted(_ text: String?, in hosts: Set<String>) -> URL? {
         guard let text, let url = URL(string: text), url.scheme?.lowercased() == scheme,
               let host = url.host?.lowercased(), hosts.contains(host),
@@ -195,7 +230,7 @@ enum SlackHost {
 }
 
 /// For file contents. Every request also refuses redirects, so nothing leaves the host we checked.
-private func transferSession(
+func transferSession(
     idle: TimeInterval = 60, total: TimeInterval = FeatureLimit.transferSeconds
 ) -> URLSession {
     let configuration = URLSessionConfiguration.ephemeral
@@ -206,11 +241,14 @@ private func transferSession(
     configuration.timeoutIntervalForRequest = idle
     configuration.timeoutIntervalForResource = total
     configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+    #if SLACK_TESTS
+    configuration.protocolClasses = TestHooks.protocols
+    #endif
     return URLSession(configuration: configuration)
 }
 
 /// The URL is a credential of its own for uploads, so errors never include it.
-private func transfer<Value>(
+func transfer<Value>(
     _ method: String, _ request: () async throws -> (Value, URLResponse)
 ) async throws -> (Value, HTTPURLResponse) {
     let value: Value, response: URLResponse
@@ -254,8 +292,12 @@ func safeFileName(_ candidates: String?...) -> String {
 /// Files that `download` can fetch. Deleted and remote files are left out.
 func slackFileInfo(_ files: [SlackFile]?) -> [FileInfo] {
     (files ?? []).compactMap { file in
-        guard let id = file.id, isSlackID(id, kinds: "F"), !file.isRemote, !file.isGone else { return nil }
-        return FileInfo(id: id, name: safeFileName(file.name, file.title), size: UInt(max(0, file.size ?? 0)))
+        guard let id = file.id, file.isDownloadable else { return nil }
+        let shape = file.previewShape
+        return FileInfo(
+            id: id, name: safeFileName(file.name, file.title), size: UInt(max(0, file.size ?? 0)),
+            width: shape.map { UInt($0.width) }, height: shape.map { UInt($0.height) },
+            tiny: shape == nil ? nil : file.images.inlinePNG)
     }
 }
 
@@ -334,17 +376,48 @@ private func threadInLink(_ link: String?) -> String? {
 
 // MARK: - Files
 
-private func upload(room: String, thread: String?, access: Access) async throws -> Output {
-    let file = try await chooseUpload()
+/// The sign-in an upload began with. Choosing and sending a file can outlast a token, and someone may
+/// sign in to another account meanwhile, so each step gets a current token for the same account.
+private struct UploadAccount {
+    private let command: AccountCommand  // names the account, except with SLACK_TOKEN from a terminal
+    private let cacheKey: String
+
+    init(_ command: AccountCommand) async throws {
+        let access = try await command.access()
+        cacheKey = access.cacheKey
+        guard command.account == nil else {
+            self.command = command
+            return
+        }
+        // Without --account, the account signed in now is the one to keep.
+        let account = access.needsAccount
+            ? accountKey(try await confirmAccount(access, client: Client(token: access.token))) : access.account
+        self.command = try account.map { try AccountCommand(["--account=" + $0] + command.arguments) } ?? command
+    }
+
+    func client() async throws -> Client {
+        let access = try await currentAccess()
+        // The key survives token refreshes and changes on every sign-in, so this one is already checked.
+        if access.cacheKey == cacheKey { return Client(token: access.token) }
+        guard command.account != nil else { throw AccountCommand.Changed() }
+        return Client(token: try await command.access().token)
+    }
+}
+
+/// `choose` stands in for the panel in tests. It is not called unless somebody is signed in.
+func upload(
+    room: String, thread: String?, command: AccountCommand, choose: () async throws -> URL
+) async throws -> Output {
+    let account = try await UploadAccount(command)
+    let file = try await choose()
     let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
     guard values?.isRegularFile == true, let size = values?.fileSize else {
         throw SlackError.usage("only ordinary files can be uploaded, not folders or apps")
     }
     guard size > 0 else { throw SlackError.usage("Slack does not accept empty files") }
 
-    let client = Client(token: access.token)
     let name = safeFileName(file.lastPathComponent.precomposedStringWithCanonicalMapping)
-    let ticket: UploadTicket = try await client.postForm(
+    let ticket: UploadTicket = try await account.client().postForm(
         "files.getUploadURLExternal", ["filename": name, "length": String(size)])
     guard isSlackID(ticket.file_id, kinds: "F"),
           let target = SlackHost.trusted(ticket.upload_url, in: SlackHost.files) else {
@@ -361,6 +434,7 @@ private func upload(room: String, thread: String?, access: Access) async throws 
 
     // Nothing is shared until this call, so earlier failures are safe to retry.
     let files = String(decoding: try JSONEncoder().encode([["id": ticket.file_id, "title": name]]), as: UTF8.self)
+    let client = try await account.client()
     return await change("file may have been shared") {
         if let thread {
             let _: Ignored = try await client.postForm(
@@ -460,8 +534,8 @@ func chooseDestination(name: String) throws -> URL {
 
 // MARK: - Profiles
 
-private func profile(_ user: String, client: Client) async throws -> Output {
-    async let presence = presence(of: user, client: client)
+private func profile(_ user: String, client: Client, includePresence: Bool) async throws -> Output {
+    async let presence: Result<String, SlackError> = includePresence ? presence(of: user, client: client) : .success("")
     let details: ProfileReply.Details
     do {
         let reply: ProfileReply = try await client.get("users.profile.get", ["user": user])
@@ -507,12 +581,38 @@ private func presence(of user: String, client: Client) async -> Result<String, S
     }
 }
 
+/// Slack returns presence for one person per request. The app paces batches;
+/// keep successful responses even if another person could not be looked up.
+private func availability(_ users: Set<String>, client: Client) async -> Output {
+    await withTaskGroup(of: (String, Result<String, SlackError>).self) { group in
+        for user in users { group.addTask { (user, await presence(of: user, client: client)) } }
+        var people: [Presence] = []
+        var problem: String?
+        for await (id, result) in group {
+            switch result {
+            case .success(let state):
+                if !state.isEmpty { people.append(Presence(id: id, state: state)) }
+            case .failure(let error):
+                if case .rateLimited = error { problem = error.text }
+                else if problem == nil { problem = error.text }
+            }
+        }
+        return Output(error: problem ?? "", presence: people)
+    }
+}
+
 // MARK: - Small images
 
 struct Picture: Hashable, Sendable {
     var link: String
     var pixels: Int
     var isPhoto: Bool  // photos fill the square; emoji keep their shape on a transparent one
+
+    init(link: String, pixels: Int, isPhoto: Bool) {
+        self.link = isPhoto ? SlackHost.photo(link)?.absoluteString ?? "" : link
+        self.pixels = pixels
+        self.isPhoto = isPhoto
+    }
 }
 
 enum PictureResult: Equatable, Sendable {
@@ -533,9 +633,13 @@ struct ArtStore: Sendable {
     var maxBytes = 24 * 1024 * 1024
 
     init(directory: URL? = nil, session: URLSession? = nil) {
+        #if SLACK_TESTS
+        self.directory = directory ?? TestHooks.cache.appendingPathComponent("art", isDirectory: true)
+        #else
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.directory = directory ?? caches.appendingPathComponent("splack.slack-cli/art", isDirectory: true)
+        #endif
         self.session = session ?? transferSession(idle: 10, total: 20)
     }
 
@@ -605,14 +709,15 @@ struct ArtStore: Sendable {
 
     // MARK: Images
 
-    /// No token is ever sent: these are public addresses on Slack's image servers.
-    func image(_ picture: Picture) async -> PictureResult {
-        guard let url = SlackHost.trusted(picture.link, in: picture.isPhoto ? SlackHost.photos : SlackHost.emoji) else {
-            return .missing
-        }
-        let key = "\(picture.pixels) \(picture.isPhoto) \(url.absoluteString)"
+    private func cached(_ key: String) -> PictureResult? {
         let file = file(key, "png")
-        if let date = modified(file) {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+           let date = attrs[.modificationDate] as? Date,
+           attrs[.type] as? FileAttributeType == .typeRegular, let size = attrs[.size] as? Int,
+           (1...65_536).contains(size), let data = try? Data(contentsOf: file),
+           let source = CGImageSourceCreateWithData(data as CFData, nil),
+           CGImageSourceGetType(source) as String? == UTType.png.identifier,
+           CGImageSourceGetStatus(source) == .statusComplete {
             // Mark as recently used, at most daily.
             if abs(date.timeIntervalSinceNow) > Self.day {
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
@@ -620,10 +725,15 @@ struct ArtStore: Sendable {
             return .found(file.path)
         }
         if let left = wait(key) { return left > Self.pause ? .missing : .later }
+        return nil
+    }
 
+    /// No token is ever sent: these are public addresses on Slack's image servers.
+    private func load(_ picture: Picture, url: URL, key: String) async -> PictureResult {
         switch await fetch(url) {
         case .success(let data):
             guard let png = squarePNG(data, picture) else { break }
+            let file = file(key, "png")
             return write(png, to: file) ? .found(file.path) : .later
         case .failure(let problem) where problem == .temporary:
             block(key, for: Self.pause)
@@ -659,15 +769,29 @@ struct ArtStore: Sendable {
         }
     }
 
-    /// A few downloads at a time. Gives up on the rest once the network looks unavailable.
+    func image(_ picture: Picture) async -> PictureResult {
+        await images([picture])[picture] ?? .later
+    }
+
+    /// Cached failures are not evidence of a new outage. Satisfy all cache
+    /// hits before applying the error budget to the remaining network work.
     func images(_ pictures: Set<Picture>) async -> [Picture: PictureResult] {
         var results: [Picture: PictureResult] = [:]
-        var queue = Array(pictures)[...]
+        var queue: [(Picture, URL, String)] = []
+        for picture in pictures {
+            guard let url = SlackHost.trusted(picture.link, in: picture.isPhoto ? SlackHost.photos : SlackHost.emoji) else {
+                results[picture] = .missing
+                continue
+            }
+            let key = "\(picture.pixels) \(picture.isPhoto) \(url.absoluteString)"
+            if let result = cached(key) { results[picture] = result }
+            else { queue.append((picture, url, key)) }
+        }
         var failures = 0
         await withTaskGroup(of: (Picture, PictureResult).self) { group in
             func startNext() {
-                guard failures < 3, let picture = queue.popFirst() else { return }
-                group.addTask { (picture, await image(picture)) }
+                guard failures < 3, let (picture, url, key) = queue.popLast() else { return }
+                group.addTask { (picture, await load(picture, url: url, key: key)) }
             }
             for _ in 0..<FeatureLimit.imageDownloads { startNext() }
             while let (picture, result) = await group.next() {
@@ -741,6 +865,7 @@ private func readArtRequest() throws -> ArtRequest {
 /// A link that is empty means there is no image. A name without a link is not known yet.
 private struct Links {
     var byName: [String: String] = [:]
+    var glyphs: [String: String] = [:]
     var message: String?
 }
 
@@ -771,7 +896,7 @@ private func art(_ request: ArtRequest, access: Access) async -> Output {
     output.art = wanted.compactMap { key, picture in
         switch results[picture] {
         case .found(let path): return Art(key: key, path: path)
-        case .missing: return Art(key: key, path: "")
+        case .missing: return Art(key: key, path: "", glyph: byEmoji.glyphs[key])
         case .later, nil: return nil
         }
     }
@@ -783,7 +908,7 @@ private func links(emoji names: [String], client: Client, cache: Cache, store: A
     var links = Links()
     guard !names.isEmpty else { return links }
     let saved = cache.emoji()?.emoji
-    var known = Dictionary((saved ?? []).map { ($0.name, $0.url) }, uniquingKeysWith: { first, _ in first })
+    var known = Dictionary((saved ?? []).map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
 
     // Standard emoji have no image, and an unknown name is only worth a request if the list may be old.
     let pause = "emoji.list " + key
@@ -794,7 +919,7 @@ private func links(emoji names: [String], client: Client, cache: Cache, store: A
             let output = await listEmoji(client: client, cache: cache)  // reuses a list from the last hour
             if output.error.isEmpty {
                 complete = true
-                known = Dictionary((output.emoji ?? []).map { ($0.name, $0.url) }, uniquingKeysWith: { first, _ in first })
+                known = Dictionary((output.emoji ?? []).map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
             } else {
                 links.message = output.error
                 store.block(pause, for: ArtStore.pause)
@@ -802,8 +927,10 @@ private func links(emoji names: [String], client: Client, cache: Cache, store: A
         }
     }
     for name in names {
-        if let link = known[name] { links.byName[name] = link }
-        else if complete || StandardEmoji.glyph(name) != nil { links.byName[name] = "" }
+        if let item = known[name] {
+            links.byName[name] = item.url
+            if !item.glyph.isEmpty { links.glyphs["emoji:" + name] = item.glyph }
+        } else if complete || StandardEmoji.glyph(name) != nil { links.byName[name] = "" }
     }
     return links
 }

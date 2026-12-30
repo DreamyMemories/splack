@@ -346,6 +346,55 @@ test "signing in again keeps drafts for the same account only" {
     }
 }
 
+test "reconnecting reuses only confirmed rooms and defers the others' drafts until they return" {
+    let s = storage_live()
+    history_page(mut s, "C1", [queue_post("1", "private")], true)
+    history_page(mut s, "C2", [queue_post("2", "retained")], true)
+    queue_do(mut s, .Edit("hello @Ana"))
+    s.mentions.marks.insert("C1", [Mention { start: 6, end: 10, person: Person { id: "U1", name: "Ana" } }])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_do(mut s, .Thread(.Edit("unsent reply")))
+    let old = queue_serial(s, "replies", "C1")
+    s.storage.deferred.push(SavedDraft { room: "C3", text: "not listed previously" })
+    s.failures.insert("C1/1", SendFailure { room: "C1", reply: true, reason: "uncertain" })
+    s.expired = true
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Connect("slack")))
+    queue_answer(mut s, "list", "", roster_reply(["C2", "C3"]))
+    receive(mut s, old, Reply { messages: [queue_post("3", "private")] })
+    assert current(s) == "C2" && queue_text(s, "C2") == "retained;" && timeline_has_older(s, "C2")
+    assert waiting(s, "history", "C2") && s.work[0].background && s.work.len() == 1
+    assert s.threads.selected.is_none() && s.threads.items.is_empty() && s.threads.drafts.is_empty()
+    assert !s.drafts.contains("C1") && s.drafts.lookup("C3") == .Some("not listed previously")
+    assert s.mentions.marks.is_empty() && s.failures.is_empty() && s.storage.deferred.len() == 2
+    assert !storage_read(mut s).savedHistory.contains("private") && local_drafts(s).items.len() == 3
+    queue_do(mut s, .Setup(.Continue))
+    queue_answer(mut s, "history", "C2", Reply { error: "offline" })
+    assert queue_text(s, "C2") == "retained;"
+    roster_receive(mut s, roster_reply(["C1", "C2", "C3"]))
+    assert s.storage.deferred.is_empty() && s.threads.drafts.lookup("C1/1") == .Some("unsent reply")
+    assert send_failure(s, "C1") == .Some("C1/1") && s.threads.items[0].root.ts == "1"
+    assert mention_payload(s, "C1", s.drafts.lookup("C1") ?? "") == ("hello <@U1>", "--mentions=U1")
+}
+
+test "the same account keeps its reading position and rechecks the visible thread after reconnecting" {
+    let s = storage_live()
+    let root = queue_post("1", "parent")
+    root.replies = 1
+    history_page(mut s, "C1", [root.clone()], false)
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), queue_post("2", "cached reply")] })
+    queue_do(mut s, .Timeline(.Scroll { at: 0, lift: 7.0, head: .None, view: 400.0, hover: .None }))
+    s.expired = true
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Connect("slack")))
+    queue_answer(mut s, "list", "", roster_reply(["C2", "C1"]))
+    assert current(s) == "C1" && s.timeline.held && s.timeline.lift == 7.0
+    assert s.threads.selected == .Some(0) && s.threads.items[0].replies[0].text == "cached reply"
+    queue_answer(mut s, "history", "C1", Reply { messages: [move root] })
+    assert waiting(s, "replies", "C1")
+}
+
 test "denied Keychain access still offers a new sign-in, and a late read cannot hide it" {
     let s = setup_live("slack")
     s.slack_client = "1.2"
