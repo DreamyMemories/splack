@@ -2,7 +2,9 @@
 
 Splack updates itself from [GitHub Releases](https://github.com/DreamyMemories/splack/releases). Each update has a small file, `splack-update.json`, signed with a key that only the maintainer has. The public half of that key is compiled into Splack.
 
-**Updates are off until a key is pinned.** A build without one says so in **Settings → Updates** and never contacts GitHub.
+**Coming from 0.1.0?** Install the first version with the public key by hand. After that, Splack can verify later updates. You don’t need a signing key or a GitHub account.
+
+The 0.2.0 development build includes the public key. Until the latest GitHub release includes `splack-update.json`, **Settings → Updates** will say “The latest release doesn’t include a signed update.” A build without a public key skips update checks entirely.
 
 ## Using it
 
@@ -34,7 +36,9 @@ Splack does not remove quarantine, change Gatekeeper settings or ask for more pe
 
 ## Set up signing once
 
-Do this on a Mac you trust. The private key is stored in that Mac’s login Keychain. It never goes into the repository, CI or a log.
+Splack already has a public key pinned. Maintainers only need these steps for the initial setup. For a regular release, go to [Sign each release](#sign-each-release). To replace the key, see [Changing the key](#changing-the-key).
+
+Use a Mac you trust. The private key is stored in that Mac’s login Keychain. It never goes into the repository, CI or a log.
 
 1. Create the key:
 

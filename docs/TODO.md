@@ -10,7 +10,8 @@
 - [x] **Notifications.** Check permission, sound output and delivery to Notification Center on a Mac.
 - [ ] **Banner replies.** Confirm the visible banner and reply to a local test notification.
 - [ ] **Private links.** Check authenticated GitHub and Linear previews with test credentials.
-- [ ] **Updates.** Create the release key, pin it and [publish the first signed update](UPDATES.md#set-up-signing-once).
+- [x] **Update verification.** Create the release signing key and pin its public key in Splack.
+- [ ] **First signed release.** [Sign the final ZIP and publish it with the update manifest](UPDATES.md#sign-each-release).
 - [ ] **Distribution.** Sign with Developer ID and notarize the app.
 - [ ] **Agent access.** Check the [optional MCP prototype](../src/agent/AGENT.md) in each target client. The review window and account checks have offline coverage.
 - [ ] **Event watches.** Check delivery after a restart and replies in older threads. Keep ordinary tools available without event support.
