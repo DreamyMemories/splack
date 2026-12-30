@@ -513,7 +513,11 @@ struct Clock {
     /// Google sends zero to nine fractional digits, which the parser does not accept uniformly.
     func read(_ timestamp: String?) -> (date: String, time: String) {
         guard let timestamp else { return ("", "") }
-        let whole = timestamp.replacingOccurrences(of: #"\.[0-9]+"#, with: "", options: .regularExpression)
+        var whole = timestamp
+        if let dot = whole.firstIndex(of: ".") {
+            let end = whole[whole.index(after: dot)...].firstIndex { !("0"..."9").contains($0) } ?? whole.endIndex
+            whole.removeSubrange(dot..<end)
+        }
         return parser.date(from: whole).map { (dayPrinter.string(from: $0), printer.string(from: $0)) } ?? ("", "")
     }
 }
@@ -606,7 +610,7 @@ struct Client: Sendable {
         var request = original
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
 
-        var data = Data()
+        var data: [UInt8] = []  // much cheaper than Data to grow one byte at a time
         let http: HTTPURLResponse
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
@@ -625,7 +629,7 @@ struct Client: Sendable {
             throw GoogleError.network(method: method, reason: Self.reason(error))
         }
 
-        return try Self.decode(method, http, data)
+        return try Self.decode(method, http, Data(data))
     }
 
     /// Sends a file from disk, so its contents are never held in memory.
@@ -891,11 +895,12 @@ func list(me: String, unread: Bool = true, refresh: Bool = false, client: Client
             unread: unread && cache.unread[space.name]?.unread ?? false,
             active: firstNonEmpty(space.lastActiveTime).map(sortable))
     }
-    output.rooms.sort { left, right in
-        if left.dm != right.dm { return !left.dm }
-        let order = left.name.localizedStandardCompare(right.name)
-        return order == .orderedSame ? left.id < right.id : order == .orderedAscending
-    }
+    // Finder order. Copying each name into Foundation's own storage once makes it compare faster.
+    output.rooms = output.rooms.map { (room: $0, name: NSMutableString(string: $0.name)) }.sorted { left, right in
+        if left.room.dm != right.room.dm { return !left.room.dm }
+        let order = left.name.localizedStandardCompare(right.name as String)
+        return order == .orderedSame ? left.room.id < right.room.id : order == .orderedAscending
+    }.map(\.room)
     return output
 }
 
@@ -1822,8 +1827,17 @@ final class CallbackServer {
 // MARK: - Entry point
 
 /// These patterns also keep IDs safe inside URLs and filters.
+/// `list` checks every conversation, and a regex literal would be compiled again each time.
 func isSpace(_ id: String) -> Bool {
-    id.wholeMatch(of: #/spaces\/[A-Za-z0-9_\-]{1,128}/#) != nil
+    let prefix = "spaces/".utf8
+    let name = id.utf8.dropFirst(prefix.count)
+    return id.utf8.starts(with: prefix) && (1...128).contains(name.count) && name.allSatisfy { byte in
+        switch byte {
+        case UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"),
+             UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "_"), UInt8(ascii: "-"): return true
+        default: return false
+        }
+    }
 }
 
 /// One person by number. Google also accepts "users/all" and email addresses, which are not one exact identity.

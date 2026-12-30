@@ -404,6 +404,33 @@ Stub.answer { call in
 }
 output = await slack("--account=" + expectedKey, "list", "--refresh")
 check(output.account == expectedKey && output.rooms.first?.name.hasSuffix(" (you)") == true, "identify the signed-in person's direct message")
+
+// The identity that confirmed the account is reused by the command, then saved with the cache.
+for (token, arguments) in [("xoxp-bound-history", ["history", "C1"]), ("xoxp-bound-list", ["list", "--refresh"])] {
+    setenv("SLACK_TOKEN", token, 1)
+    Stub.answer(workspace)
+    output = await run(["--account=" + expectedKey] + arguments)
+    check(output.error.isEmpty && Stub.methods.filter { $0 == "auth.test" }.count == 1, "one auth.test for \(arguments[0])")
+    Stub.answer(workspace)
+    output = await run(["--account=" + expectedKey] + arguments)
+    check(output.error.isEmpty && !Stub.methods.contains("auth.test"), "the confirmed identity is saved by \(arguments[0])")
+}
+setenv("SLACK_TOKEN", "xoxp-bound-wrong", 1)
+for _ in 0..<2 {
+    Stub.answer(workspace)
+    output = await slack("--account=" + otherKey, "history", "C1")
+    check(output.accountChanged == true && Stub.methods == ["auth.test"], "a mismatched identity is neither used nor saved")
+}
+setenv("SLACK_TOKEN", "xoxp-test", 1)
+for answer in [ok(), ok(#"{"ok":true,"messages":{}}"#), ok(#"{"messages":[]}"#)] {
+    Stub.answer { $0.method == "conversations.history" ? answer : workspace($0) }
+    output = await slack("history", "C1")
+    check(output.error.contains("unexpected response") && output.messages.isEmpty, "a reply of the wrong shape: \(output.error)")
+}
+Stub.answer { $0.method == "conversations.history" ? (500, #"{"ok":true,"messages":[]}"#, [:]) : workspace($0) }
+output = await slack("history", "C1")
+check(output.error.contains("HTTP 500"), "the status still matters when the reply is readable: \(output.error)")
+
 Stub.answer { _ in ok() }
 for bad in ["", "a", String(repeating: "g", count: 32), expectedKey + "x"] {
     output = await slack("--account=" + bad, "send", "C1", text: "malformed")

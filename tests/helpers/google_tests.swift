@@ -92,6 +92,15 @@ check(parseEmoji("❤")?.key == parseEmoji("heart")?.key, "variation selectors d
 for emoji in ["👩‍👩‍👧", "🇬🇧", "1️⃣", "🥳"] { check(parseEmoji(emoji)?.unicode == emoji, "emoji \(emoji)") }
 check(parseEmoji("cat")?.customEmoji?.emojiName == "cat" && parseEmoji("é") == nil && parseEmoji("7") == nil, "names")
 
+for good in ["spaces/A", "spaces/az_AZ-09", "spaces/" + String(repeating: "a", count: 128)] {
+    check(isSpace(good), "space ID \(good)")
+}
+for bad in ["", "spaces", "spaces/", "Spaces/A", "xspaces/A", "spaces/A/", "spaces/A/B", "spaces/..", "spaces/A?x", "spaces/A\n",
+            "spaces/é", "spaces/A\u{301}", "spaces/\u{212A}", "spaces/A@", "spaces/[", "spaces/`", "spaces/{", "spaces/:",
+            "spaces/" + String(repeating: "a", count: 129)] {
+    check(!isSpace(bad), "not a space ID \(bad)")
+}
+
 // List: names, ordering, group chats, pagination, cache
 var cache = Cache(account: me)
 Stub.answer { call in

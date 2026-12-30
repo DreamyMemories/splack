@@ -248,6 +248,17 @@ struct ReactionBody: Encodable {
 
 struct Ignored: Decodable {}
 
+/// Reads the status and the reply in one pass, so a large response is only parsed once.
+struct Envelope<Reply: Decodable>: Decodable {
+    var status: Status
+    var reply: Reply?  // nil when it does not have the expected shape
+
+    init(from decoder: any Decoder) throws {
+        status = try Status(from: decoder)
+        reply = status.ok ? try? Reply(from: decoder) : nil
+    }
+}
+
 // MARK: - Text
 
 func firstNonEmpty(_ candidates: String?...) -> String? {
@@ -447,7 +458,7 @@ struct Client: Sendable {
         var request = original
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
 
-        var data = Data()
+        var data: [UInt8] = []  // much cheaper than Data to grow one byte at a time
         let http: HTTPURLResponse
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
@@ -469,9 +480,8 @@ struct Client: Sendable {
         let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
         if http.statusCode == 429 { throw SlackError.rateLimited(method: method, retryAfter: retryAfter) }
 
-        let decoder = JSONDecoder()
-        let status = try? decoder.decode(Status.self, from: data)
-        if let status, !status.ok {
+        let envelope = try? JSONDecoder().decode(Envelope<Reply>.self, from: Data(data))
+        if let status = envelope?.status, !status.ok {
             let code = Self.identifier(status.error) ?? "unknown_error"
             if code == "ratelimited" || code == "rate_limited" {
                 throw SlackError.rateLimited(method: method, retryAfter: retryAfter)
@@ -479,9 +489,7 @@ struct Client: Sendable {
             throw SlackError.api(method: method, code: code, needed: Self.identifier(status.needed))
         }
         guard http.statusCode == 200 else { throw SlackError.http(method: method, status: http.statusCode) }
-        guard status != nil, let reply = try? decoder.decode(Reply.self, from: data) else {
-            throw SlackError.badResponse(method: method)
-        }
+        guard let reply = envelope?.reply else { throw SlackError.badResponse(method: method) }
         return reply
     }
 
@@ -752,30 +760,32 @@ func list(refresh: Bool = false, client: Client, cache: Cache) async -> Output {
     }
     let known = mentionable(cache.people.names, first: people)
     if !known.isEmpty { output.people = known }
-    output.rooms.sort { left, right in
-        if left.dm != right.dm { return !left.dm }
-        let order = left.name.localizedStandardCompare(right.name)
-        return order == .orderedSame ? left.id < right.id : order == .orderedAscending
-    }
+    let (channels, direct) = (output.rooms.filter { !$0.dm }, output.rooms.filter(\.dm))
+    output.rooms = sortedByName(channels, name: \.name, id: \.id) + sortedByName(direct, name: \.name, id: \.id)
     return output
+}
+
+/// Finder order, then by ID. Copies each name into Foundation's own storage once, which compares faster.
+func sortedByName<Item>(_ items: [Item], name: (Item) -> String, id: (Item) -> String) -> [Item] {
+    items.map { (item: $0, name: NSMutableString(string: name($0)), id: id($0)) }
+        .sorted { left, right in
+            let order = left.name.localizedStandardCompare(right.name as String)
+            return order == .orderedSame ? left.id < right.id : order == .orderedAscending
+        }
+        .map(\.item)
 }
 
 /// People whose names are already known, so offering them costs no requests. Direct message
 /// partners always make the cut, then whoever was seen most recently.
 func mentionable(_ names: [String: Cache.Name], first: Set<String>) -> [Person] {
-    names.filter { !$0.value.text.isEmpty && $0.key != "USLACKBOT" && isSlackID($0.key, kinds: "UW") }
-        .sorted { left, right in
-            let isFirst = (first.contains(left.key), first.contains(right.key))
-            if isFirst.0 != isFirst.1 { return isFirst.0 }
-            return left.value.fetched == right.value.fetched
-                ? left.key < right.key : left.value.fetched > right.value.fetched
-        }
-        .prefix(Limit.people)
-        .map { Person(id: $0.key, name: $0.value.text) }
-        .sorted { left, right in
-            let order = left.name.localizedStandardCompare(right.name)
-            return order == .orderedSame ? left.id < right.id : order == .orderedAscending
-        }
+    let known = names.filter { !$0.value.text.isEmpty && $0.key != "USLACKBOT" && isSlackID($0.key, kinds: "UW") }
+        .map { (person: Person(id: $0.key, name: $0.value.text), fetched: $0.value.fetched, isFirst: first.contains($0.key)) }
+    // Everyone fits in most workspaces, so there is nobody to choose between.
+    let chosen = known.count <= Limit.people ? known[...] : known.sorted { left, right in
+        if left.isFirst != right.isFirst { return left.isFirst }
+        return left.fetched == right.fetched ? left.person.id < right.person.id : left.fetched > right.fetched
+    }.prefix(Limit.people)
+    return sortedByName(chosen.map(\.person), name: \.name, id: \.id)
 }
 
 /// "mpdm-ann--bob--cy-1" becomes "ann, bob, cy".
@@ -1501,6 +1511,10 @@ struct Session: Codable, Sendable {
 struct Access: Sendable {
     var token: String
     var cacheKey: String
+    private var loaded: Cache?
+
+    /// The cache that confirmed the account, if one did, rather than reading the same file again.
+    var cache: Cache { loaded ?? Cache(key: cacheKey) }
 
     init(token: String, cacheID: String? = nil) {
         self.token = token
@@ -1509,6 +1523,12 @@ struct Access: Sendable {
     }
 
     init(_ session: Session) { self.init(token: session.accessToken, cacheID: session.cacheID) }
+
+    func keeping(_ cache: Cache) -> Access {
+        var access = self
+        access.loaded = cache
+        return access
+    }
 }
 
 /// One generic password in the login keychain holds the whole session.
@@ -2146,13 +2166,15 @@ enum Command {
 extension AccountCommand {
     func access() async throws -> Access {
         let access = try await currentAccess()
-        if account != nil {
-            let cached = Cache(key: access.cacheKey).people.identity
-            let identity = await identify(client: Client(token: access.token), cached: cached)
-            guard case .success(let me) = identity else { throw Changed() }
-            try check(accountKey(me))
-        }
-        return access
+        guard account != nil else { return access }
+        var cache = access.cache
+        let known = cache.people.identity
+        let identity = await identify(client: Client(token: access.token), cached: known)
+        guard case .success(let me) = identity else { throw Changed() }
+        try check(accountKey(me))
+        // Confirmed above, so the command need not ask Slack again. Whatever saves the cache keeps it.
+        if known?.team_id != me.team_id || known?.user_id != me.user_id { cache.remember(me) }
+        return access.keeping(cache)
     }
 }
 
@@ -2200,19 +2222,18 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
     }
     let access = try await request.access()
     let client = Client(token: access.token)
-    var cache: Cache { Cache(key: access.cacheKey) }
 
     switch command {
     case .setup, .login, .logout:
         return Output()  // handled by run
     case .list(let refresh):
-        return await list(refresh: refresh, client: client, cache: cache)
+        return await list(refresh: refresh, client: client, cache: access.cache)
     case .emoji:
-        return await listEmoji(client: client, cache: cache)
+        return await listEmoji(client: client, cache: access.cache)
     case .history(let channel, let range):
-        return await history(channel: channel, range: range, client: client, cache: cache)
+        return await history(channel: channel, range: range, client: client, cache: access.cache)
     case .replies(let channel, let thread):
-        return await replies(channel: channel, thread: thread, client: client, cache: cache)
+        return await replies(channel: channel, thread: thread, client: client, cache: access.cache)
     case .send(let channel, _):
         return await send(channel: channel, text: text, client: client)
     case .reply(let channel, let thread, _):
@@ -2224,7 +2245,7 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
     case .react(let channel, let ts, let name, let add):
         return await react(channel: channel, ts: ts, name: name, add: add, client: client)
     case .huddle(let channel, let browserOnly):
-        try await openHuddle(channel: channel, client: client, cache: cache, browserOnly: browserOnly)
+        try await openHuddle(channel: channel, client: client, cache: access.cache, browserOnly: browserOnly)
         return Output()
     }
 }

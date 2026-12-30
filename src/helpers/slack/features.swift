@@ -145,7 +145,7 @@ func slackFeature(_ command: AccountCommand) async throws -> Output? {
     case ("search", 1):
         let query = try readQuery()
         let access = try await command.access()
-        return try await search(query, client: Client(token: access.token), cache: Cache(key: access.cacheKey))
+        return try await search(query, client: Client(token: access.token), cache: access.cache)
     case ("upload", 2), ("upload", 3):
         guard isSlackID(arguments[1], kinds: "CDG") else {
             throw SlackError.usage("ROOM must be a conversation ID from `slack list`")
@@ -751,7 +751,7 @@ private func art(_ request: ArtRequest, access: Access) async -> Output {
     seen = []
     let users = (request.users ?? []).filter { seen.insert($0).inserted }
     let client = Client(token: access.token)
-    let cache = Cache(key: access.cacheKey)
+    let cache = access.cache
     let store = ArtStore()
 
     async let emojiLinks = links(emoji: emoji, client: client, cache: cache, store: store, key: access.cacheKey)
