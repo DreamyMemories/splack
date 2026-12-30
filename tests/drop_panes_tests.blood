@@ -1,0 +1,244 @@
+namespace splack
+
+/// The token under a point given as shares of `rect`, or zero.
+priv fn drop_at(mut b: NavBench, rect: ui.Rect, x: f32, y: f32) -> u64 {
+    drop_token(shot_zones(mut b.s, b.scene), rect.x + rect.w * x, rect.y + rect.h * y)
+}
+
+priv fn drop_token(zones: Vec<ShotZone>, x: f32, y: f32) -> u64 {
+    let found: u64 = 0
+    for z in zones {
+        if x < z.rect.x || y < z.rect.y || x >= z.rect.x + z.rect.w || y >= z.rect.y + z.rect.h { continue }
+        assert found == 0
+        found = z.token
+    }
+    found
+}
+
+/// What the window does with a drop: open its pane, and later take the files.
+priv fn drop_land(mut b: NavBench, token: u64) { if shot_landed(b.s, token) is .Some(msg) { editor_action(mut b, msg) } }
+priv fn drop_files(mut s: State, token: u64) { shot_deliver(mut s, token, .Some(.Files(["/a.png"]))) }
+
+/// Every tray that has been asked to attach something, in order.
+priv fn drop_scopes(s: State) -> Vec<str> { [r.thread.clone() for r in s.work if r.verb == "shots" && r.id.starts_with("add-")] }
+
+priv fn drop_live() -> NavBench {
+    let s = pane_live()
+    let b = nav_bench(move s, 1440.0, 900.0)
+    editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+    pane_open(mut b.s, false, "C")
+    nav_frame(mut b)
+    move b
+}
+
+test "stacked panes at the same x are told apart, and a gap belongs to neither" {
+    let b = pane_three()
+    let top = pane_rect(b, 2)
+    let below = pane_rect(b, 3)
+    assert top.x == below.x && top.y + top.h < below.y
+    for share in [0.02f32, 0.5, 0.98] {
+        let a = drop_at(mut b, top, 0.5, share)
+        let c = drop_at(mut b, below, 0.5, share)
+        assert a != 0 && c != 0 && a != c
+        drop_files(mut b.s, a)
+        drop_files(mut b.s, c)
+        assert drop_scopes(b.s) == ["demo||D", "demo||M"]
+        b.s.work = []
+    }
+    let zones = shot_zones(mut b.s, b.scene)
+    assert zones.len() == 3 && b.s.shots.goals.len() == 3
+    assert drop_token(zones, top.x + 50.0, (top.y + top.h + below.y) / 2.0) == 0 && drop_token(zones, 5.0, 400.0) == 0
+}
+
+test "a drop in an inactive pane opens that pane and no other" {
+    let b = pane_three()
+    let rect = pane_rect(b, 1)
+    let token = drop_at(mut b, rect, 0.5, 0.9)
+    assert shot_follow(mut b.s, token) && !shot_follow(mut b.s, token)
+    assert shot_over(b.s, 1, false) && !shot_over(b.s, 1, true) && !shot_over(b.s, 2, false) && b.s.shots.hover.is_none() && b.s.panes.active == 3
+    let _ = shot_follow(mut b.s, 0)
+    drop_land(mut b, token)
+    assert b.s.panes.active == 1 && current(b.s) == "G" && b.scene.focused() == main_focus(b.s)
+    drop_files(mut b.s, token)
+    assert drop_scopes(b.s) == ["demo||G"] && b.s.panes.items.len() == 3
+    // The active pane is already open.
+    let here = drop_at(mut b, rect, 0.5, 0.9)
+    let _ = shot_follow(mut b.s, here)
+    assert here != 0 && shot_landed(b.s, here).is_none() && b.s.shots.hover == .Some(false)
+}
+
+test "a thread and its conversation take their own drops, in the active pane and beside it" {
+    for active in [true, false] {
+        let b = pane_three()
+        editor_action(mut b, .Pane(.Focus { id: 1, editor: .Default }))
+        editor_action(mut b, .Pane(.Even))
+        editor_action(mut b, .Thread(.Open(0)))
+        let key = compose_key(b.s, true)
+        if !active { editor_action(mut b, .Pane(.Focus { id: 3, editor: .Default })) }
+        let body = pane_body(1)
+        let side = nav_rect(b, body.child("thread"))
+        let thread = drop_at(mut b, side, 0.5, 0.2)
+        assert side.w > 0.0 && thread != 0
+        let _ = shot_follow(mut b.s, thread)
+        assert shot_over(b.s, 1, true) && b.s.shots.hover == (if active { .Some(true) } else { Option<bool>.None })
+        drop_land(mut b, thread)
+        assert b.s.panes.active == 1 && compose_key(b.s, true) == key && (active || b.scene.focused() == thread_focus(b.s))
+        drop_files(mut b.s, thread)
+        assert drop_scopes(b.s) == ["demo||$key"]
+    }
+    let b = suggest_bench(true)
+    let root = ui.key("window").child("root")
+    let main = nav_rect(b, root.child("main"))
+    let side = nav_rect(b, root.child("thread"))
+    let left = drop_at(mut b, main, 0.5, 0.5)
+    let right = drop_at(mut b, side, 0.5, 0.5)
+    drop_files(mut b.s, left)
+    drop_files(mut b.s, right)
+    assert drop_scopes(b.s) == ["demo||G", "demo||${compose_key(b.s, true)}"]
+    // My threads lists conversations and has no composer.
+    editor_action(mut b, .Thread(.Inbox))
+    assert b.s.threads.inbox && b.s.threads.selected.is_none()
+    let list = nav_rect(b, root.child("thread"))
+    assert list.w > 0.0 && drop_at(mut b, list, 0.5, 0.5) == 0
+}
+
+test "nothing is offered while something covers the conversations" {
+    for step in 0..9u64 {
+        let b = pane_three()
+        assert shot_zones(mut b.s, b.scene).len() == 3
+        match step {
+            0 => editor_action(mut b, .Settings)
+            1 => editor_action(mut b, .Switch)
+            2 => editor_action(mut b, .Search(.Open))
+            3 => { b.s.inbox.open = true; nav_frame(mut b) }
+            4 => { emoji_show(mut b.s, ""); nav_frame(mut b) }
+            5 => { b.s.setup.page = .Welcome; nav_frame(mut b) }
+            6 => editor_action(mut b, .AccountMenu)
+            7 => { b.s.shots.editor = .Some(ShotEditor { shot: "a", name: "a", reply: false, edits: ShotEdits {} }); nav_frame(mut b) }
+            _ => { b.s.panes.lift = .Some(PaneLift { id: 1, from_x: 0.0, from_y: 0.0, x: 9.0, y: 9.0, live: true }); nav_frame(mut b) }
+        }
+        assert shot_covered(b.s) && shot_zones(mut b.s, b.scene).is_empty()
+    }
+    let b = pane_three()
+    editor_action(mut b, .Pane(.Zoom))
+    let zones = shot_zones(mut b.s, b.scene)
+    assert zones.len() == 1 && b.s.shots.goals[shot_goal(b.s, zones[0].token) ?? 9].room == "M"
+}
+
+test "files that arrive late go where they were dropped, whatever is on screen by then" {
+    for step in 0..9u64 {
+        let b = pane_three()
+        let rect = pane_rect(b, 3)
+        let token = drop_at(mut b, rect, 0.5, 0.5)
+        match step {
+            0 => editor_action(mut b, .Open(1))
+            1 => editor_action(mut b, .Pane(.Focus { id: 1, editor: .Default }))
+            2 => editor_action(mut b, .Pane(.Close(.Some(3))))
+            3 => editor_action(mut b, .Pane(.Swap(.Up)))
+            4 => editor_input(mut b, .Resize { width: 700.0, height: 500.0 })
+            5 => editor_action(mut b, .Settings)
+            6 => { b.s.inbox.open = true; nav_frame(mut b) }
+            7 => editor_action(mut b, .Pane(.Zoom))
+            _ => editor_action(mut b, .Search(.Open))
+        }
+        let active = b.s.panes.active
+        // Another drag may be offered zones meanwhile. Its tokens are new ones.
+        let zones = shot_zones(mut b.s, b.scene)
+        if step == 0 { assert zones.find_index(|z| z.token == token).is_none() }
+        if step == 3 { assert zones.find_index(|z| z.token == token).is_some() }
+        drop_files(mut b.s, token)
+        assert drop_scopes(b.s) == ["demo||M"] && b.s.panes.active == active && b.s.error.is_empty()
+    }
+}
+
+test "a drop does not move the focus when its pane has changed or something opened in front" {
+    for step in 0..3u64 {
+        let b = pane_three()
+        let rect = pane_rect(b, 1)
+        let token = drop_at(mut b, rect, 0.5, 0.5)
+        match step {
+            0 => b.s.panes.items[0].room = "B"
+            1 => b.s.settings = true
+            _ => editor_action(mut b, .Pane(.Close(.Some(1))))
+        }
+        assert shot_landed(b.s, token).is_none()
+    }
+    let s = demo()
+    assert shot_landed(s, 0).is_none() && shot_landed(s, 77).is_none()
+    drop_files(mut s, 77)
+    assert s.work.is_empty() && s.error.is_empty() && s.shots.trays.is_empty()
+}
+
+test "a late file follows its workspace, and is refused once that is no longer allowed" {
+    for step in 0..7u64 {
+        let b = drop_live()
+        let rect = pane_rect(b, 2)
+        let token = drop_at(mut b, rect, 0.5, 0.5)
+        assert token != 0
+        b.s.pending = ""
+        match step {
+            0 => switch_provider(mut b.s, "google")
+            1 => { switch_provider(mut b.s, "google"); switch_provider(mut b.s, "slack") }
+            // Somebody else, a session that ended, a lost Keychain, a room that is gone, and signing out.
+            2 => b.s.account = "other-key"
+            3 => b.s.expired = true
+            4 => b.s.locked = true
+            5 => { b.s.rooms = [Room { id: "A", name: "general" }]; b.s.active = 0 }
+            _ => shot_forget(mut b.s)
+        }
+        b.s.work = []
+        drop_files(mut b.s, token)
+        if step < 2 { assert drop_scopes(b.s) == ["slack|slack-key|C"] && b.s.error.is_empty() }
+        else { assert drop_scopes(b.s).is_empty() && b.s.shots.trays.is_empty() && b.s.error.is_empty() == (step == 6) }
+    }
+}
+
+test "the pane of another workspace is offered only if a click could open it" {
+    let b = drop_live()
+    b.s.panes.items[0] = Pane { id: 1, slot: "google", account: "google-key", room: "B" }
+    b.s.pending = ""
+    b.s.work = []
+    nav_frame(mut b)
+    let rect = pane_rect(b, 1)
+    let token = drop_at(mut b, rect, 0.5, 0.5)
+    assert token != 0 && b.s.shots.goals[shot_goal(b.s, token) ?? 9].slot == "google"
+    drop_files(mut b.s, token)
+    assert drop_scopes(b.s) == ["google|google-key|B"]
+    b.s.work = [Request { helper: "", verb: "send", id: "C", body: "x" }]
+    assert drop_at(mut b, rect, 0.5, 0.5) == 0 && shot_zones(mut b.s, b.scene).len() == 1
+    b.s.work = []
+    b.s.pending = "history"
+    assert drop_at(mut b, rect, 0.5, 0.5) == 0
+    b.s.pending = ""
+    b.s.panes.items[0].account = "somebody-else"
+    nav_frame(mut b)
+    assert drop_at(mut b, rect, 0.5, 0.5) == 0
+}
+
+test "tokens are kept while a composer stays, and never used twice" {
+    let b = pane_three()
+    let first = [z.token for z in shot_zones(mut b.s, b.scene)]
+    assert [z.token for z in shot_zones(mut b.s, b.scene)] == first && b.s.shots.goals.len() == 3
+    let rect = pane_rect(b, 3)
+    let maya = drop_at(mut b, rect, 0.5, 0.5)
+    editor_action(mut b, .Open(1))
+    let builds = drop_at(mut b, rect, 0.5, 0.5)
+    b.s.shots.goals = []
+    editor_action(mut b, .Open(4))
+    let again = drop_at(mut b, rect, 0.5, 0.5)
+    assert maya != builds && again != maya && again != builds
+    drop_files(mut b.s, maya)
+    assert b.s.work.is_empty()
+}
+
+test "a drop that fails says so beside its own draft, and limits still apply" {
+    let b = pane_three()
+    let rect = pane_rect(b, 2)
+    let token = drop_at(mut b, rect, 0.5, 0.5)
+    shot_deliver(mut b.s, token, .None)
+    assert b.s.shots.trays.get_view("demo||D") is .Some(tray) && tray.error.contains("Couldn’t get the files")
+    assert b.s.shots.trays.len() == 1 && b.s.work.is_empty() && b.s.error.is_empty()
+    shot_deliver(mut b.s, token, .Some(.Files(["/f$i" for i in 0..11u64])))
+    assert b.s.shots.trays.get_view("demo||D") is .Some(full) && full.error.contains("up to 10") && b.s.work.is_empty()
+    assert shot_paths([1u8, 2u8]).is_none() && shot_paths([91u8, 93u8]).is_none()
+}
