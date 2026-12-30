@@ -236,14 +236,27 @@ priv fn notify_kind(s: State, slot: str, room: Room, root: str, post: Post) -> O
     .None
 }
 
+priv fn notify_can_post(n: Notify) -> bool {
+    n.prefs.enabled && (n.access == .Allowed || n.access == .Unknown)
+}
+
+/// Keep the latest messages in a burst. Give priority to delivery reports and the one test
+/// whose result Settings is waiting for. Only a message has a chat target.
+priv fn notify_enqueue(mut n: Notify, move note: NotifyNote) {
+    n.queue.push(move note)
+    if n.queue.len() <= NOTIFY_QUEUE { return }
+    let first = n.queue.find_index(|item| item.id != 0 && item.reply)
+    if first.is_none() { first = n.queue.find_index(|item| item.id != 0) }
+    if first is .Some(i) && n.queue.try_remove(i) is .Some(old) { n.targets.retain { t => t.id != old.id } }
+}
+
 /// Announce a new message. Call it once for each message that arrived, for any connected account:
 /// this ignores your own, muted, repeated and visible ones, and channel messages that don't concern
 /// you. `slot` is the account's key in `State.accounts`, or `active_slot`. `root` is the thread's ID,
 /// or empty for a top-level message. For a thread this Mac hasn't loaded, set `post.participating`
 /// if the user takes part in it.
 priv fn notification_arrived(mut s: State, slot: str, account: str, room: Room, root: str, post: Post) {
-    let access = s.notify.access
-    if update_closing(s) || !s.notify.prefs.enabled || !(access == .Allowed || access == .Unknown) { return }
+    if update_closing(s) || !notify_can_post(s.notify) { return }
     if post.mine || post.ts.is_empty() || notify_muted(s, account, room.id) { return }
     let key = "$account/${room.id}/${post.ts}"
     let target = NoticeAddress { slot: slot.clone(), account: account.clone(), room: room.id.clone(), root: root.clone(), post: post.ts.clone() }
@@ -260,10 +273,8 @@ priv fn notification_arrived(mut s: State, slot: str, account: str, room: Room, 
     let note = notify_note(s.notify.prefs, kind, room, slot_host(slot) == "google", root, post)
     note.id = id
     note.group = group
-    s.notify.queue.push(move note)
     s.notify.targets.push(NotifyTarget { id, at: move target })
-    // A burst shows its newest messages. The rest are still in the conversation.
-    if s.notify.queue.len() > NOTIFY_QUEUE && s.notify.queue.try_remove(0) is .Some(old) { s.notify.targets.retain { t => t.id != old.id } }
+    notify_enqueue(mut s.notify, move note)
     if s.notify.targets.len() > NOTIFY_TARGETS {
         let old = s.notify.targets[0].id
         notify_retire(mut s.notify, [old])
@@ -317,7 +328,12 @@ priv fn notification_event(mut s: State, kind: u32, id: u64, value: u32, text: s
         }
         return
     }
-    if kind == NOTIFY_FAILED { s.notify.refresh = true; s.notify.error = "macOS didn’t accept the last notification."; return }
+    if kind == NOTIFY_FAILED {
+        notify_retire(mut s.notify, [id])
+        s.notify.refresh = true
+        s.notify.error = "macOS didn’t accept the last notification."
+        return
+    }
     if kind == NOTIFY_STALE_REPLY { notification_unsent(mut s, "That notification was from before Splack last opened."); return }
     let target: Option<NotifyTarget> = .None
     if s.notify.targets.find_index(|t| t.id == id) is .Some(at) { target = s.notify.targets.try_remove(at) }
@@ -403,6 +419,8 @@ priv fn notify_toggle_mute(mut s: State, room: str) {
     else if s.notify.prefs.muted.len() < NOTIFY_MUTED { s.notify.prefs.muted.push(move key) }
     else { s.error = "Unmute a conversation before muting another one."; return }
     notify_change(mut s.notify)
+    // A pending callback can run before the next check of visible notifications.
+    notification_retire(mut s)
 }
 
 priv fn notification_update(mut s: State, move msg: NotifyMsg) {
@@ -439,9 +457,10 @@ priv fn notification_update(mut s: State, move msg: NotifyMsg) {
             s.notify.error = ""
             s.notify.trial = .Sending
             // Zero is reserved for this one local test. It never has a chat target.
-            s.notify.queue.push(NotifyNote {
+            let sound = s.notify.prefs.direct_sound.clone()
+            notify_enqueue(mut s.notify, NotifyNote {
                 id: 0, group: 0, title: "Test notification", body: "Try replying. Your reply stays on this Mac."
-                sound: s.notify.prefs.direct_sound.clone(), reply: true
+                sound, reply: true
             })
         }
         .Kind(kind) => {

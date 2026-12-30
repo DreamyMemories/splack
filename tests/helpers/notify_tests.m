@@ -177,6 +177,10 @@ int main(int argc, char **argv) {
         request = center.added.lastObject;
         CHECK(request.content.categoryIdentifier.length == 0);
         CHECK([request.content.sound isEqual:UNNotificationSound.defaultSound]);
+        // Clicking a delivery report brings the app forward without opening a chat or replacing
+        // the message that says where to find the unsent reply.
+        respond(center, request.identifier, UNNotificationDefaultActionIdentifier, nil);
+        CHECK(next_event() == nil);
 
         // Clicks, replies and dismissals.
         respond(center, name, UNNotificationDefaultActionIdentifier, nil);
@@ -215,7 +219,9 @@ int main(int argc, char **argv) {
         CHECK([center.removed isEqualToArray:@[ name ]]);
         center.error = [NSError errorWithDomain:UNErrorDomain code:UNErrorCodeNotificationsNotAllowed userInfo:nil];
         splack_notify_post(8, 8, TEXT("a"), TEXT(""), TEXT("b"), TEXT(""), 0);
+        splack_notify_post(9, 9, TEXT("c"), TEXT(""), TEXT("d"), TEXT(""), 1);
         CHECK(next_event() != nil && kind == EVENT_FAILED && ident == 8);
+        CHECK(next_event() != nil && kind == EVENT_FAILED && ident == 9);
 
         // The local test can exercise Reply, but can never forward text or refer to an account.
         CHECK(splack_notify_post(0, 0, TEXT("Test notification"), TEXT(""), TEXT("Test"), TEXT(""), 1) == 1);

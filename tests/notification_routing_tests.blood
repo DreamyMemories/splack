@@ -108,6 +108,45 @@ test "turning off notifications keeps a late reply to copy without posting anoth
     assert review_kept(mut s, "just typed")
 }
 
+test "a late reply after muting, opting out or a failed banner never sends" {
+    for how in 0..3u64 {
+        let s = route_state(true)
+        let id = route_announce(mut s, "", route_post("T.T"))
+        s.notify.queue = []
+        if how == 0 { update(mut s, .Notify(.Enable)); update(mut s, .Notify(.Enable)) }
+        else if how == 1 { update(mut s, .Notify(.Mute(ROUTE_ROOM.clone()))) }
+        else { route_event(mut s, NOTIFY_FAILED, id) }
+        // A callback can be waiting before the next turn checks the list of banners.
+        route_event(mut s, NOTIFY_REPLY, id, "kept")
+        assert s.work.is_empty() && review_kept(mut s, "kept")
+    }
+}
+
+test "a reply to a banner from before launch is reported before permission is known" {
+    let s = route_state(true)
+    s.notify.access = .Unknown
+    route_event(mut s, NOTIFY_STALE_REPLY, 0)
+    assert !s.error.is_empty() && s.work.is_empty() && !s.notify.ask
+    notification_event(mut s, NOTIFY_STATUS, 0, 3, "")
+    assert s.notify.queue.len() == 1 && s.notify.queue[0].title == "Reply not sent"
+    assert !s.notify.queue[0].reply && s.notify.targets.is_empty()
+}
+
+test "a burst of messages keeps the notification test and the outcome of a reply" {
+    let s = route_state(true)
+    s.prefs = "/local/settings"
+    update(mut s, .Notify(.Show))
+    update(mut s, .Notify(.Test))
+    notification_unsent(mut s, "Not connected.")
+    for i in 0..NOTIFY_QUEUE { let _ = route_announce(mut s, "", route_post("B$i.B$i")) }
+    assert s.notify.queue.len() == NOTIFY_QUEUE && s.notify.targets.len() == NOTIFY_QUEUE - 2
+    assert s.notify.queue[0].id == 0 && s.notify.trial == .Sending
+    assert s.notify.queue[1].title == "Reply not sent"
+    for i in 0..NOTIFY_QUEUE { notification_unsent(mut s, "Reason $i") }
+    assert s.notify.queue.len() == NOTIFY_QUEUE && s.notify.targets.is_empty()
+    assert s.notify.queue[0].id == 0 && s.notify.queue[NOTIFY_QUEUE - 1].body == "Reason ${NOTIFY_QUEUE - 1}"
+}
+
 test "stopped accounts retract queued and visible banners and keep a late reply with its owner" {
     for active in [true, false] {
         let s = route_state(active)
@@ -266,6 +305,23 @@ test "a reply that fails while its account has no conversations can still be cop
         apply_reply(mut s, Reply { account: INBOX_GOOGLE, rooms: route_rooms() })
         notice_problem(mut s, s.arrivals.failures[0].serial, true)
         assert s.live && s.clipboard == "my only copy"
+    }
+}
+
+test "a reply typed while the account lists no conversations is kept only for its owner" {
+    for same in [true, false] {
+        let s = route_state(true)
+        let id = route_announce(mut s, "", route_post("T.T"))
+        s.pending = "list"
+        apply_reply(mut s, Reply { account: if same { INBOX_GOOGLE } else { ARRIVAL_ACCOUNT } })
+        s.pending = ""
+        assert !s.live
+        route_event(mut s, NOTIFY_REPLY, id, "my only copy")
+        assert s.work.is_empty() && s.arrivals.failures.len() == (if same { 1u64 } else { 0u64 })
+        if !same { continue }
+        s.pending = "list"
+        apply_reply(mut s, Reply { account: INBOX_GOOGLE, rooms: route_rooms() })
+        assert s.live && review_kept(mut s, "my only copy")
     }
 }
 
