@@ -158,7 +158,8 @@ priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: u
                     pane_shut(mut v, p, pane.id)
                 }
                 let draft = if known.is_some() { pane_draft(s, pane, pane.room, false) } else { "" }
-                let field = pane_draft_height(s, draft)
+                let limit = draft_limit(s, rect.h, false)
+                let field = pane_draft_height(s, draft, limit)
                 let view = std.num.max(40.0f32, rect.h - HEADER - 36.0 - field)
                 if known.is_some() && pane_posts(s, pane) is .Some(posts) && !posts.is_empty() {
                     pane_feed(s, mut v, p, pane, posts, main - 32.0, view, reader)
@@ -169,12 +170,12 @@ priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: u
                         v.text_box("note", fit_line(mut v, note, 12.0, false, main - 40.0), .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))
                     }
                 }
-                if known.is_some() { pane_field(s, mut v, p, pane.id, draft, "Message $title", false, main - 32.0) }
+                if known.is_some() { pane_field(s, mut v, p, pane.id, draft, "Message $title", false, main - 32.0, limit) }
             }
         }
         if thread is .Some(i) {
             if main > 0.0 { v.rect("threadEdge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.border)) }) }) }
-            pane_replies(s, mut v, p, pane, pane_threads(s, pane)[i], side, reader, if main > 0.0 { "" } else { title })
+            pane_replies(s, mut v, p, pane, pane_threads(s, pane)[i], side, reader, if main > 0.0 { "" } else { title }, rect.h)
         }
     }
 }
@@ -241,7 +242,7 @@ priv fn pane_feed(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, posts: 
 }
 
 /// The scroll view has the ID it has while the pane is active, so it keeps its own offset.
-priv fn pane_replies(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, t: Thread, width: f32, reader: Reader, cover: str) {
+priv fn pane_replies(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, t: Thread, width: f32, reader: Reader, cover: str, height: f32) {
     let key = thread_draft_key(t)
     v.col("thread", ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
         v.on_click(.Pane(.Focus { id: pane.id, editor: .Reply }))
@@ -267,36 +268,37 @@ priv fn pane_replies(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, t: T
         }
         v.spacer("above", .Fill, .Fixed(8.0))
         v.row("composeInset", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
-            pane_field(s, mut v, p, pane.id, pane_draft(s, pane, key, true), "Reply in thread", true, width - 32.0)
+            pane_field(s, mut v, p, pane.id, pane_draft(s, pane, key, true), "Reply in thread", true, width - 32.0, draft_limit(s, height, false))
         }
     }
 }
 
-priv fn pane_draft_lines(text: str) -> u64 {
-    let n: u64 = 1
-    for i in 0..text.len() { if text.byte(i) == '\n' { n += 1 } }
-    std.num.min(n, DRAFT_LINES)
-}
-
 /// As high as the editor that takes its place, so choosing a pane moves nothing in it.
-priv fn pane_draft_height(s: State, text: str) -> f32 {
-    let n = pane_draft_lines(text)
-    if n == 1 { 50.0 } else { 52.0 + draft_leading(s) * n.to_f32() }
+priv fn pane_draft_height(s: State, text: str, limit: u64) -> f32 {
+    let n: u64 = 1
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { n += 1; if n >= limit { break } }
+    }
+    if n == 1 { 50.0 } else { 52.0 + draft_leading(s) * std.num.min(n, limit).to_f32() }
 }
 
 /// An unsent draft, or the prompt. It is a picture of the editor and takes no text.
-priv fn pane_field(s: State, mut v: ui.View<Msg>, p: Palette, id: u64, text: str, prompt: str, reply: bool, width: f32) {
+priv fn pane_field(s: State, mut v: ui.View<Msg>, p: Palette, id: u64, text: str, prompt: str, reply: bool, width: f32, limit: u64) {
     let style = v.style(ui.Style { bg: .Some(ink(p.panel)), border_w: 1.0, border: .Some(ink(if shot_over(s, id, reply) { p.accent } else { p.border })), radius: 12.0, pad: ui.Insets.xy(14.0, 7.0) })
     let empty = text.is_empty()
-    v.col("compose", ui.Box { style, h: .Fixed(pane_draft_height(s, text)), justify: if text.contains("\n") { .Start } else { .Center } }) { mut v =>
+    v.col("compose", ui.Box { style, h: .Fixed(pane_draft_height(s, text, limit)), justify: if text.contains("\n") { .Start } else { .Center } }) { mut v =>
         v.on_click(.Pane(.Focus { id, editor: if reply { .Reply } else { .Message } }))
         v.describe_label(if empty { prompt.clone() } else { "Draft: ${thread_cut(text, 120)}" })
         let ink_style = message_style(s, mut v, message_size(s), if empty { p.muted } else { p.text }, false)
-        let lines = (if empty { prompt.clone() } else { text.clone() }).split("\n")
-        for i in 0..std.num.min(lines.len(), DRAFT_LINES) {
+        let source = if empty { prompt } else { text }
+        let start: u64 = 0
+        for i in 0..limit {
+            let end = source.find_from("\n", start) ?? source.len()
             v.row_ix(i, ui.Box { h: .Fixed(draft_leading(s)), align: .Center }) { mut v =>
-                v.text_box("line", fit_line(mut v, thread_cut(lines[i], 200), message_size(s), false, width - 32.0), .Hug, .Hug, ink_style)
+                v.text_box("line", fit_line(mut v, thread_cut(source[start..end].clone(), 200), message_size(s), false, width - 32.0), .Hug, .Hug, ink_style)
             }
+            if end == source.len() { break }
+            start = end + 1
         }
     }
 }

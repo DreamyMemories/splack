@@ -355,12 +355,12 @@ priv fn shot_bytes(n: u64) -> str {
 }
 
 /// Which tiles go on each row. Pictures are square; other files show their name.
-priv fn shot_rows(tray: ShotTray, width: f32) -> Vec<(u64, u64)> {
+priv fn shot_rows(tray: ShotTray, width: f32, side: f32) -> Vec<(u64, u64)> {
     let rows: Vec<(u64, u64)> = []
     let from: u64 = 0
     let used: f32 = 0.0
     for i in 0..tray.items.len() {
-        let w = if tray.items[i].shot.width > 0 { SHOT_TILE } else { SHOT_CHIP }
+        let w = if tray.items[i].shot.width > 0 { side } else { SHOT_CHIP }
         if i > from && used + w > width { rows.push((from, i)); from = i; used = 0.0 }
         used += w + 8.0
     }
@@ -368,19 +368,19 @@ priv fn shot_rows(tray: ShotTray, width: f32) -> Vec<(u64, u64)> {
     move rows
 }
 
-priv fn shot_tile(s: State, mut v: ui.View<Msg>, p: Palette, item: ShotItem, busy: bool) {
+priv fn shot_tile(s: State, mut v: ui.View<Msg>, p: Palette, item: ShotItem, busy: bool, side: f32) {
     let shot = item.shot
     let picture = shot.width > 0
-    let w = if picture { SHOT_TILE } else { SHOT_CHIP }
-    v.stack(shot.id, ui.Box { w: .Fixed(w), h: .Fixed(SHOT_TILE) }) { mut v =>
+    let w = if picture { side } else { SHOT_CHIP }
+    v.stack(shot.id, ui.Box { w: .Fixed(w), h: .Fixed(side) }) { mut v =>
         let tile = v.style(ui.Style { bg: .Some(ink(p.panel)), border: .Some(ink(p.border)), border_w: 1.0, radius: 9.0, clip_children: true, opacity: if busy { 0.5 } else { 1.0 } })
-        v.row("open", ui.Box { style: tile, w: .Fixed(w), h: .Fixed(SHOT_TILE), align: .Center, justify: if picture { .Center } else { .Start }
+        v.row("open", ui.Box { style: tile, w: .Fixed(w), h: .Fixed(side), align: .Center, justify: if picture { .Center } else { .Start }
             gap: 8.0, pad: if picture { ui.Insets.all(0.0) } else { ui.Insets { left: 10.0, right: 26.0, top: 0.0, bottom: 0.0 } } }) { mut v =>
             if shot.editable && !busy { v.on_click(.Shot(.Edit(shot.id.clone()))); v.describe_label("Edit ${shot.name}") }
             if picture {
                 if s.shots.images.get_view(shot.id) is .Some(image) {
                     // Keep the shape. A tall page and a wide one should not look alike.
-                    let scale = std.num.min((SHOT_TILE - 6.0) / image.w, (SHOT_TILE - 6.0) / image.h)
+                    let scale = std.num.min((side - 6.0) / image.w, (side - 6.0) / image.h)
                     v.image("picture", ui.Size { w: std.num.max(2.0f32, image.w * scale), h: std.num.max(2.0f32, image.h * scale) }, image.id)
                     v.describe_image(shot.name)
                 } else { v.icon("waiting", "photo", ui.Size { w: 22.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) }) }
@@ -405,25 +405,40 @@ priv fn shot_tile(s: State, mut v: ui.View<Msg>, p: Palette, item: ShotItem, bus
     }
 }
 
-/// Above the composer whose message these belong to.
+priv fn shot_tiles(s: State, mut v: ui.View<Msg>, p: Palette, tray: ShotTray, rows: Vec<(u64, u64)>, side: f32) {
+    for n in 0..rows.len() {
+        let (from, to) = rows[n]
+        v.row("line$n", ui.Box { gap: 8.0 }) { mut v =>
+            for i in from..to {
+                let id = tray.items[i].shot.id
+                shot_tile(s, mut v, p, tray.items[i], shot_sending(s, id) || shot_working(s, "edit", id), side)
+            }
+        }
+    }
+}
+
+/// Keep the caption and Send within reach, even in a short pane with ten documents.
 priv fn shot_tray(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bool, width: f32) {
     let scope = shot_scope(s, key)
     let adding = shot_adding(s, scope)
     let empty = ShotTray {}
     let tray = s.shots.trays.get_view(scope) ?? empty
     if tray.items.is_empty() && tray.error.is_empty() && adding == 0 { return }
+    let height = pane_height(s, v.width(), v.height()) - FRAME * 2.0
+    let side = if height < 300.0 { 38.0f32 } else { SHOT_TILE }
+    let rows = shot_rows(tray, width, side)
+    let caption = if s.composer.key == key && s.composer.reply == reply { draft_height(s, s.composer.field) }
+        else { pane_draft_height(s, (if reply { s.threads.drafts.lookup(key) } else { s.drafts.lookup(key) }) ?? "", draft_limit(s, height, true)) }
+    let room = std.num.clamp(height - 144.0 - caption, side, 206.0f32)
+    let scroll = rows.len().to_f32() * (side + 8.0) - 8.0 > room
     // The thread's column has no gaps of its own.
     v.col("shots", ui.Box { gap: 8.0, pad: ui.Insets { bottom: if reply { 10.0 } else { 0.0 } } }) { mut v =>
-        let rows = shot_rows(tray, width)
-        for n in 0..rows.len() {
-            let (from, to) = rows[n]
-            v.row("line$n", ui.Box { gap: 8.0 }) { mut v =>
-                for i in from..to {
-                    let id = tray.items[i].shot.id
-                    shot_tile(s, mut v, p, tray.items[i], shot_sending(s, id) || shot_working(s, "edit", id))
-                }
+        if scroll {
+            v.scroll("review${tray.items[0].shot.id}", ui.Box { gap: 8.0, h: .Fixed(room) }) { mut v =>
+                v.describe_label("${tray.items.len()} attachments. Scroll to review.")
+                shot_tiles(s, mut v, p, tray, rows, side)
             }
-        }
+        } else { shot_tiles(s, mut v, p, tray, rows, side) }
         if adding > 0 { v.text("adding", if adding == 1 { "Attaching…" } else { "Attaching $adding files…" }, type_style(mut v, 12.0, p.muted, false)) }
         if !tray.error.is_empty() {
             v.row("problem", ui.Box { gap: 8.0, align: .Center }) { mut v =>
