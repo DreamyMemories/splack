@@ -29,7 +29,16 @@ priv struct Task {
 priv struct Worker {
     serial: u64
     stop: std.sync.Sink<bool>
+    done: std.sync.Channel<bool>
     job: std.sys.Thread<Reply>
+}
+
+priv struct WindowTask { task: Task, host: u64, done: std.sync.Sink<bool> }
+
+/// Blood's native window inbox is thread-safe. Keep the rest of WindowHost
+/// on the main thread and join all workers before closing the window.
+shareable extern service WindowInbox {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
 }
 
 priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
@@ -235,24 +244,39 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     capture_request(mut s)
 }
 
-priv fn start_worker(r: Request) -> Option<Worker> needs { std.sys.Threads, std.sys.Process } {
+priv fn fetch_and_wake(move work: WindowTask) -> Reply needs { std.sys.Process, WindowInbox } {
+    let WindowTask { task, host, done } = move work
+    let reply = fetch(move task)
+    // Signal completion before posting. The main thread may handle the event
+    // before this thread finishes returning.
+    std.sync.Sink.release(move done)
+    let _ = WindowInbox.post_event(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+    move reply
+}
+
+priv fn start_worker(r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
     let cancelled = std.sync.Channel.new<bool>(1)
     let stop = cancelled.sink()
     let task = Task { req: r.clone(), cancelled: move cancelled }
-    match std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, fetch) {
-        .Ok(job) => .Some(Worker { serial: r.serial, stop: move stop, job: move job })
+    let done = std.sync.Channel.new<bool>(1)
+    let work = WindowTask { task: move task, host, done: done.sink() }
+    match std.sys.Thread.spawn(move work, std.sys.Thread.Options {}, fetch_and_wake) {
+        .Ok(job) => .Some(Worker { serial: r.serial, stop: move stop, done: move done, job: move job })
         .Err(err) => {
             std.sync.Sink.release(move stop)
-            std.sync.Channel.release(move err.arg.cancelled)
+            std.sync.Channel.release(move err.arg.task.cancelled)
+            std.sync.Sink.release(move err.arg.done)
+            std.sync.Channel.release(move done)
             .None
         }
     }
 }
 
 priv fn stop_worker(move item: Worker) {
-    let Worker { serial: _, stop, job } = move item
+    let Worker { serial: _, stop, done, job } = move item
     stop.close()
     std.sync.Sink.release(move stop)
+    std.sync.Channel.release(move done)
     let _ = std.sys.Thread.join(move job)
 }
 
@@ -265,13 +289,14 @@ priv fn enqueue(jobs: std.sync.Channel<Worker>, move worker: Worker) {
     }
 }
 
-priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>) -> bool needs { std.sys.Threads, std.sys.Process } {
+priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64) -> bool needs { std.sys.Threads, std.sys.Process, WindowInbox } {
     let dirty = false
     for _ in 0..jobs.len() {
         if jobs.try_recv() is .Ok(item) {
-            if item.job.is_finished() {
-                let Worker { serial, stop, job } = move item
+            if item.job.is_finished() || item.done.is_closed() {
+                let Worker { serial, stop, done, job } = move item
                 std.sync.Sink.release(move stop)
+                std.sync.Channel.release(move done)
                 receive(mut s, serial, std.sys.Thread.join(move job))
                 dirty = true
             } else {
@@ -284,7 +309,7 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>) -> bool needs
     while jobs.len() < MAX_WORKERS {
         let .Some(i) = s.work.find_index(|r| !r.started) else { break }
         s.work[i].started = true
-        if start_worker(s.work[i]) is .Some(job) { enqueue(jobs, move job) }
+        if start_worker(s.work[i], host) is .Some(job) { enqueue(jobs, move job) }
         else {
             receive(mut s, s.work[i].serial, Reply { error: "Couldn’t start the account worker." })
             dirty = true
@@ -336,7 +361,7 @@ priv fn save_prefs(mut s: State, theme: u64, layout: Layout, connected: bool, ro
 
 /// Let macOS block until input arrives. Network deadlines never keep the display
 /// link running; only motion requests another frame.
-priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, WindowInbox, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let scene = ui.Scene.open<Msg>(256, 1100.0, 760.0)
     font_restore(mut window, mut s)
     let resources = std.path.join(std.path.parent(std.path.parent(s.helper) ?? "") ?? "", "Resources/Mark.png")
@@ -368,7 +393,7 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, u
         let moves = s.actions.moves
         if s.fonts.pending.is_some() { font_apply(mut window, mut s); scene.invalidate() }
         let restoring = s.setup.page == .Restoring || s.setup.page == .Unlocking
-        if advance_work(mut s, jobs) { scene.invalidate() }
+        if advance_work(mut s, jobs, window.host_handle()) { scene.invalidate() }
         if restoring && !setup_visible(s) && s.live { first = true }
         if moves != s.actions.moves { ui.dispatch_with(mut scene, mut s, .Actions(.Focus), draw, on) }
         if s.setup.choosing {
@@ -422,12 +447,16 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, u
         animating = active
         if !(kind is ui.engine.FrameKind.Idle) { s.art.scan = true }
         art_scan(mut s, scene, now)
-        let wait: u64 = if animating || !s.art.queue.is_empty() { 16 }
-            else if jobs.len() < MAX_WORKERS && s.work.len() > jobs.len() { 0 }
-            else if waiting(s, "login", "") || waiting(s, "unlock", "") { 180 }
-            else if jobs.len() > 0 { 24 }
-            else if s.art.scan { 125 }
-            else { 1500 }
+        let time = std.sys.Clock.now()
+        let wait = if next > time { (next - time + 999_999) / 1_000_000 } else { 0u64 }
+        if animating || !s.art.queue.is_empty() { wait = std.num.min(wait, 16u64) }
+        else if jobs.len() < MAX_WORKERS && s.work.len() > jobs.len() { wait = 0 }
+        else if s.art.scan && s.art.next_scan > now {
+            wait = if s.art.next_scan > time { std.num.min(wait, (s.art.next_scan - time + 999_999) / 1_000_000) } else { 0 }
+        }
+        // Workers wake the window themselves; this also bounds the delay if
+        // the native event inbox happened to be full at completion.
+        if jobs.len() > 0 { wait = std.num.min(wait, 1500u64) }
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
         if !window.poll_inputs_with(wait, mut into, mut scene, mut s, ui.OutlineText {}, draw, on) { break }
     }
