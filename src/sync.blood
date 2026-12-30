@@ -73,6 +73,7 @@ priv struct SyncSlot {
     /// The pass being merged changed when a conversation was last active, or its unread state.
     heard: bool = false
     bold: bool = false
+    named: bool = false
 }
 
 priv struct SyncState {
@@ -509,6 +510,7 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
     let active = sync_active(s, slot)
     rec.heard = false
     rec.bold = false
+    rec.named = false
     if r.verb == "sync-list" {
         if !active && reply.account == r.account {
             let reads = if s.accounts.get_view(slot) is .Some(a) { inbox_reads(a.rooms) } else { Map.new() }
@@ -554,19 +556,25 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
     if r.verb == "sync" && slot_host(slot) == "google" && reply.account == r.account {
         if active { if sync_unread_dates(mut s.rooms, reply.googleUnread) { rec.heard = true } }
         else { let _ = s.accounts.modify(slot, { mut a => if sync_unread_dates(mut a.rooms, reply.googleUnread) { rec.heard = true } }) }
+        // A request can be older than the first pass, so no page brings it.
+        if active { if sender_unread(mut s.rooms, reply.googleUnread) { rec.named = true } }
+        else { let _ = s.accounts.modify(slot, { mut a => if sender_unread(mut a.rooms, reply.googleUnread) { rec.named = true } }) }
     }
     if active {
         if rec.heard { s.moves.recent += 1; s.storage.history.changed = true }
         if rec.bold { s.moves.unread += 1 }
+        if rec.named { sender_moved(mut s) }
     } else if rec.heard { let _ = s.accounts.modify(slot, { mut a => a.storage.history.changed = true }) }
     if reply.hintsFailed { rec.hints = now + SYNC_NO_HINTS }
     let marked = r.verb == "sync" && google_unread(mut s, slot, r.account, reply)
     // Sync can deliver a reply that an earlier unread search found, even on a pass without search.
     if active && (posts || marked) && reply.account == r.account { google_look(mut s) }
+    let named = rec.named
     sync_schedule(mut s, slot, mut rec, reply, !news.is_empty(), now)
     s.sync.slots.insert(slot.clone(), move rec)
+    if named { inbox_index(mut s) }
     sync_announce(mut s, slot, r.account, move news)
-    posts || marked || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
+    posts || marked || named || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
 }
 
 /// A thread's read that is already running can be older than this pass. Note the replies that are new
@@ -782,6 +790,7 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
     let _ = room_heard(mut rooms[at], std.num.max(recent_post(page.messages), inbox_moment(page.active)))
     // Compared with the date before `active` moved as well.
     if room_recent(rooms[at]) > before { rec.heard = true }
+    if view.host == "google" && sender_apply(mut rooms[at], page.messages) { rec.named = true }
     for item in fresh {
         if !on && !rooms[at].unread && (item.root.is_empty() || item.post.mentioned) { rooms[at].unread = true; rec.bold = true }
         if sync_wanted(threads, item.room, item.root, item.post) { news.push(SyncNews { room: rooms[at].clone(), root: item.root.clone(), post: item.post.clone() }) }
