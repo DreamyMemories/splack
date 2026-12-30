@@ -68,11 +68,57 @@ priv fn google_quiet(mut threads: Threads, room: str, root: str) {
     threads.items[i].ping = false
 }
 
+/// The newest message of the conversation itself that is known to be unread.
+priv fn google_last(book: InboxBook, room: str) -> u64 {
+    let last: u64 = 0
+    for item in book.items {
+        if item.room == room && item.root.is_empty() && item.at > last && inbox_fresh(book, "google", room, "", item.post, item.at) { last = item.at }
+    }
+    for key in book.flags.keys_view() {
+        if book.flags.get_view(key) is .Some(flag) && flag.unread && flag.remote == room && flag.root.is_empty() { last = std.num.max(last, flag.at) }
+    }
+    last
+}
+
+/// Whether what is loaded of a conversation goes up to the newest message known in it. Selecting one
+/// that hasn't loaded, or only has an older page, shows nothing new, so it stays unread. Slack and the
+/// demo are read by opening them.
+priv fn google_reached(s: State, book: InboxBook, i: u64) -> bool {
+    if s.host != "google" || !s.live { return true }
+    let room = s.rooms[i]
+    let .Some(posts) = s.history.get_view(room.id) else { return false }
+    let last = inbox_moment(room.seen)
+    if s.inbox.visit.room == room.id && s.inbox.visit.slot == active_slot(s) { last = std.num.max(last, s.inbox.visit.loaded) }
+    for post in posts { last = std.num.max(last, inbox_at(post)) }
+    last = inbox_millisecond(last)
+    last >= inbox_moment(room.active) && last >= google_last(book, room.id)
+}
+
+/// The same with the account's own book.
+priv fn google_shown(s: State, i: u64) -> bool {
+    if s.inbox.books.get_view(active_slot(s)) is .Some(book) { google_reached(s, book, i) } else { google_reached(s, InboxBook {}, i) }
+}
+
+/// Whether opening the conversation reads it now. Otherwise `inbox_watch` does once it shows.
+priv fn google_opens(s: State, book: InboxBook, i: u64) -> bool {
+    s.host != "google" || !s.live || (inbox_thread_shown(s) && google_reached(s, book, i))
+}
+
+/// The open conversation's own page arrived, which covers all that is known of it so far.
+priv fn google_loaded(mut s: State, active: str) {
+    if s.host != "google" || s.inbox.visit.room != current(s) || s.inbox.visit.slot != active_slot(s) { return }
+    let last = std.num.max(inbox_moment(active), inbox_moment(s.rooms[s.active].active))
+    if s.inbox.books.get_view(active_slot(s)) is .Some(book) { last = std.num.max(last, google_last(book, s.inbox.visit.room)) }
+    s.inbox.visit.loaded = last
+    // An unread thread alone leaves nothing to read here.
+    if s.rooms[s.active].unread != google_waiting(s, s.inbox.visit.room) { s.inbox.visit.due = true }
+}
+
 /// A thread of the open account was read. Its conversation may have nothing else unread. Behind a
-/// full-width thread it was not seen, so then only its read times can say so.
+/// full-width thread, or before it loaded, it was not seen, so then only its read times can say so.
 priv fn google_settle(mut s: State, i: u64) {
     let r = s.rooms[i]
-    if s.panes.solo && r.active > r.seen && r.active > r.read { return }
+    if (s.panes.solo || !google_shown(s, i)) && r.active > r.seen && r.active > r.read { return }
     let id = r.id.clone()
     let slot = active_slot(s)
     let unread = inbox_room_unread(s, slot, id)
@@ -258,7 +304,7 @@ priv fn google_unread(mut s: State, slot: str, account: str, reply: Reply) -> bo
             let _ = shown.insert(search_key_in(t.room, post))
         }
     }
-    let watched = if active && inbox_watching(s) { current(s) } else { "" }
+    let watched = if active && inbox_watching(s) && !s.rooms.is_empty() && google_reached(s, book, s.active) { current(s) } else { "" }
     // Conversations and threads in which something was read elsewhere. They make room for the rest.
     let cleared: Vec<(str, str)> = []
     let changed = complete && google_clear(mut book, reply.googleUnread, mut cleared)
