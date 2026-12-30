@@ -251,8 +251,38 @@ priv fn thread_title(t: Thread) -> str {
         let who = if t.root.author.is_empty() && !t.replies.is_empty() { t.replies[0].author.clone() } else { t.root.author.clone() }
         return if who.is_empty() { "Reply in a thread" } else { "Reply from ${thread_cut(who, 40)}" }
     }
-    let end = t.root.text.find("\n") ?? t.root.text.len()
-    thread_cut(t.root.text[0..end].clone(), 55)
+    thread_excerpt(t.root, true)
+}
+
+/// A name before a code fence hides the fence from the block parser. Use the contents for
+/// thread titles and summaries, keeping the grid and the literal code in the message itself.
+priv fn thread_excerpt(post: Post, title: bool = false) -> str {
+    let most: u64 = if title { 55 } else { 200 }
+    let text = post.text.trim()
+    if text.is_empty() && !post.files.is_empty() { return thread_cut(post.files[0].name, most) }
+    let end = text.find("\n") ?? text.len()
+    let first = text[0..end]
+    let block = first.starts_with("```") || first.starts_with("~~~")
+    if !block && !first.contains("|") {
+        return if title { thread_cut(first.clone(), most) } else { thread_cut(inbox_excerpt(post), most) }
+    }
+    let from: u64 = 0
+    let to = text.len()
+    if block {
+        // Slack can put the first and last cell directly against the backticks.
+        let tight = first.starts_with("```|") || end == text.len()
+        from = if tight { 3 } else { end + 1 }
+        if text.ends_with("```") || text.ends_with("~~~") { to -= 3 }
+        if from >= to { return "Code block" }
+    }
+    let body = thread_cut(text[from..to].trim(), 512)
+    if body.contains("|") && table_read(body, 0, body.len()) is .Some(t) && !t.rows.is_empty() {
+        let label = std.text.join(t.rows[0], " · ")
+        if title || t.rows.len() == 1 { return thread_cut(label, most) }
+        return thread_cut("$label: ${std.text.join(t.rows[1], " · ")}${if t.rows.len() > 2 { "…" } else { "" }}", most)
+    }
+    if block || title { return thread_cut(body[0..body.find("\n") ?? body.len()].clone(), most) }
+    thread_cut(inbox_excerpt(post), most)
 }
 
 /// At most `most` characters, ending in an ellipsis when shortened.
@@ -1003,7 +1033,18 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         let same = for j in 1..reply.messages.len() {
             if reply.messages[j] != s.threads.items[i].replies[j - 1] { break false }
         } else { true }
-        if same { return }
+        if same {
+            // An interrupted read can have returned every message. An identical, complete
+            // refresh can now confirm the read position without rebuilding the thread.
+            if selected && s.host == "google" && reply.error.is_empty() && reply.messages.len() > 1 &&
+               reply.messages[0].replies == reply.messages.len() - 1 &&
+               s.inbox.books.get_view(active_slot(s)) is .Some(book) && google_visible_thread(s, book) == .Some(i) &&
+               (book.marks.get_cloned(inbox_thread_key(room, id)) ?? 0) < inbox_at(thread_last(s.threads.items[i])) {
+                if google_deliver(mut s, i, true) { inbox_index(mut s) }
+                s.storage.history.changed = true
+            }
+            return
+        }
     }
     // Both helpers return the parent first when they include it.
     let start = if parent { 1u64 } else { 0u64 }
@@ -1421,7 +1462,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
             let unread = t.ping || t.fresh
             let meta = if unread { type_style(mut v, 12.0, p.text, true) } else { small }
             let missing = s.host == "google" && t.replies.is_empty() && last.ts == t.root.ts && (t.count > 0 || thread_unknown(t))
-            let said = if missing { "Open the thread to read it." } else if s.host == "google" { thread_cut(inbox_excerpt(last), 200) } else { thread_cut(last.text, 200) }
+            let said = if missing { "Open the thread to read it." } else { thread_excerpt(last) }
             v.col_ix(i, ui.Box { style: row, gap: 7.0 }) { mut v =>
                 v.on_click(.Thread(.Jump(i)))
                 v.describe_label(heading)
