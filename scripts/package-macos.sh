@@ -7,14 +7,39 @@ case "$suffix" in
     *[!0-9a-f]*) echo "Expected a Git commit in hexadecimal" >&2; exit 2 ;;
 esac
 
-sh scripts/test-helpers.sh
-sh build.sh
+mkdir -p .build
+logs=$(mktemp -d .build/package-logs.XXXXXXXX)
+stage=
+cleanup() {
+    if [ -n "$stage" ]; then rm -rf "$stage"; fi
+    rm -rf "$logs"
+}
+trap cleanup EXIT
+
+# Tests only touch .build/fixtures.* and .build/updater-tests.*; build.sh only
+# touches Blood, .build/helpers, .build/bundle.* and Splack.app. Run them together.
+sh scripts/test-helpers.sh > "$logs/test-helpers.log" 2>&1 &
+tests_pid=$!
+sh build.sh > "$logs/build.log" 2>&1 &
+build_pid=$!
+status=0
+if ! wait "$tests_pid"; then
+    echo "Helper tests failed:" >&2
+    cat "$logs/test-helpers.log" >&2
+    status=1
+fi
+if ! wait "$build_pid"; then
+    echo "Build failed:" >&2
+    cat "$logs/build.log" >&2
+    status=1
+fi
+if [ "$status" -ne 0 ]; then exit 1; fi
+
 version=$(plutil -extract CFBundleShortVersionString raw resources/Info.plist)
 base="Splack-$version${suffix:+-$suffix}-macos-arm64"
 name=$base.zip
 mkdir -p dist
 stage=$(mktemp -d .build/archive.XXXXXXXX)
-trap 'rm -rf "$stage"' EXIT
 ditto -c -k --norsrc --noextattr --noacl --keepParent Splack.app "$stage/$name"
 ditto -x -k "$stage/$name" "$stage/unpacked"
 app="$stage/unpacked/Splack.app"
