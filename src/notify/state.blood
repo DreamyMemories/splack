@@ -185,12 +185,43 @@ priv fn notify_involved(s: State, slot: str, room: str, root: str) -> bool {
     false
 }
 
-/// Whether the user is looking at that conversation or thread right now.
+/// Whether the user is looking at that message right now. The window can report that it lost focus
+/// before `front` is asked for again, so either one is enough to say no.
 priv fn notify_visible(s: State, t: NoticeAddress) -> bool {
-    if !s.notify.front || t.slot != active_slot(s) || s.account != t.account || current(s) != t.room { return false }
+    s.notify.front && s.arrivals.window != .Inactive && notify_shown(s, t)
+}
+
+/// Whether nothing covers the message, and it has arrived where it would show.
+priv fn notify_shown(s: State, t: NoticeAddress) -> bool {
+    if t.slot != active_slot(s) || s.account != t.account || current(s) != t.room { return false }
     if s.settings || setup_visible(s) || s.inbox.open || s.switching || s.search.open || image_modal(s) || s.locked || s.expired { return false }
-    if t.root.is_empty() { return !s.panes.solo && s.context.is_empty() && !s.timeline.held }
-    if s.threads.selected is .Some(i) { !s.threads.inbox && s.threads.items[i].room == t.room && s.threads.items[i].id == t.root } else { false }
+    let room = !s.panes.solo && s.context.is_empty() && !s.timeline.held
+    if t.root.is_empty() { return room && notify_room_has(s, t) }
+    if s.threads.selected is .Some(i) && !s.threads.inbox && s.threads.items[i].room == t.room && s.threads.items[i].id == t.root && notify_thread_has(s, i, t) { return true }
+    // Slack can show a reply in the channel as well.
+    room && s.history.get_view(t.room) is .Some(posts) && posts.find_index(|p| p.broadcast && p.ts == t.post).is_some()
+}
+
+/// Whether the open conversation shows the message. Once it is read, one that is missing was deleted
+/// or is older than the page, and waiting for it would keep its notification forever.
+priv fn notify_room_has(s: State, t: NoticeAddress) -> bool {
+    if s.history.get_view(t.room) is .Some(posts) && posts.find_index(|p| p.ts == t.post).is_some() { return true }
+    if s.pending == "history" || waiting(s, "history", t.room) { return false }
+    // Google can have only replies to show, which another try doesn't change.
+    s.history_error == HISTORY_REPLIES || (s.history_error.is_empty() && !s.paused)
+}
+
+/// The same for the open thread. A page can be older than the reply, so a missing one also has to be
+/// read as far as the inbox knows.
+priv fn notify_thread_has(s: State, i: u64, t: NoticeAddress) -> bool {
+    if google_delivered(s.threads, i, t.post) { return true }
+    let thread = s.threads.items[i]
+    if !thread.loaded || thread_peeked(s.threads, thread) || thread_waiting(s, thread, "replies") { return false }
+    let .Some(book) = s.inbox.books.get_view(t.slot) else { return true }
+    let key = "${t.room}/${t.post}"
+    if book.flags.get_view(key) is .Some(flag) { return !flag.unread }
+    let .Some(at) = book.items.find_index(|item| inbox_named(item, key)) else { return true }
+    !inbox_fresh(book, slot_host(t.slot), t.room, t.root, book.items[at].post, book.items[at].at)
 }
 
 /// Why to announce a message: the first reason that applies and is turned on.

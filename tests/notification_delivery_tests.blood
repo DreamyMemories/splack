@@ -1,0 +1,258 @@
+namespace splack
+
+// From a finished read to the notification queue, for fictional accounts. Nothing reaches macOS.
+
+priv const ND_ROOM: str = "spaces/D"
+priv const ND_THREAD: str = "spaces/D/threads/T"
+
+/// A Google direct message open in front of someone, past the first pass, with Slack behind it.
+priv fn nd_state() -> State {
+    let s = sync_two()
+    update(mut s, .Open(nav_find(s, ND_ROOM) ?? 99))
+    capture_request(mut s)
+    queue_answer(mut s, "history", ND_ROOM, Reply {})
+    s.work = []
+    s.pending = ""
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    s.notify.front = true
+    s.arrivals.window = .Active
+    move s
+}
+
+priv fn nd_post(name: str, clock: str, reply: bool = true) -> Post {
+    Post { author: "Bea", user: "users/2", time: clock[0..5].clone(), date: "2026-12-30", text: "text $name", ts: "$ND_ROOM/messages/$name", thread: ND_THREAD
+        created: "2026-12-30T$clock.000", createTime: "2026-12-30T${clock}Z", reply }
+}
+
+priv fn nd_mine(name: str, clock: str) -> Post { Post { mine: true, ..nd_post(name, clock) } }
+
+/// A pass over the direct message, with what Google lists as unread.
+priv fn nd_pass(mut s: State, posts: Vec<Post>, unread: Vec<Post> = [], complete: bool = false) {
+    let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_OTHER, slot: "google", background: true }
+    let reply = Reply { account: SYNC_OTHER, googleUnreadComplete: complete }
+    if !posts.is_empty() { reply.pages.push(SyncPage { room: ND_ROOM, messages: posts.clone() }) }
+    for post in unread { reply.googleUnread.push(GoogleUnread { room: ND_ROOM, post: post.clone() }) }
+    let _ = sync_receive(mut s, r, move reply, T0 + 90 * SYNC_SECOND)
+}
+
+/// Their message, which is read on screen, and an answer to it in its thread.
+priv fn nd_talk(mut s: State) {
+    let root = nd_post("root", "10:00:00", false)
+    nd_pass(mut s, [root.clone()])
+    nd_pass(mut s, [nd_mine("mine", "10:01:00")])
+    assert nd_told(s).is_empty()
+}
+
+/// The thread's own read, with its first message.
+priv fn nd_page(replies: Vec<Post>) -> Reply {
+    let root = nd_post("root", "10:00:00", false)
+    root.replies = replies.len()
+    let page = Reply { messages: [move root] }
+    for post in replies { page.messages.push(post.clone()) }
+    move page
+}
+
+priv fn nd_open(mut s: State) {
+    let .Some(i) = thread_find(s, ND_ROOM, ND_THREAD) else { assert false; return }
+    queue_do(mut s, .Thread(.Jump(i)))
+}
+
+/// Read the open thread again.
+priv fn nd_again(mut s: State, move reply: Reply) {
+    s.pending = ""
+    s.work = []
+    queue_do(mut s, .Thread(.Load))
+    queue_answer(mut s, "replies", ND_ROOM, move reply)
+}
+
+/// The messages with a notification, by the end of their ID.
+priv fn nd_told(s: State) -> str {
+    let out: Vec<str> = []
+    for t in s.notify.targets { let parts = t.at.post.split("/"); out.push(parts[parts.len() - 1].clone()) }
+    std.text.join(out, ",")
+}
+
+test "a reply in a closed thread of the open Google chat is announced once, whichever read repeats it" {
+    let s = nd_state()
+    nd_talk(mut s)
+    let answer = nd_post("answer", "10:02:00")
+    // The list of unread messages comes first and is not news.
+    nd_pass(mut s, [], [answer.clone()], true)
+    assert nd_told(s).is_empty() && google_waiting(s, ND_ROOM, ND_THREAD)
+    nd_pass(mut s, [answer.clone()], [answer.clone()], true)
+    assert nd_told(s) == "answer" && s.notify.queue.len() == 1 && s.notify.targets[0].at.root == ND_THREAD
+    nd_pass(mut s, [answer.clone()], [answer.clone()], true)
+    queue_do(mut s, .Refresh)
+    let root = nd_post("root", "10:00:00", false)
+    root.replies = 2
+    queue_answer(mut s, "history", ND_ROOM, Reply { messages: [move root], googleReplies: [nd_mine("mine", "10:01:00"), answer.clone()] })
+    notification_retire(mut s)
+    // The room around it shows, but the reply doesn't.
+    assert nd_told(s) == "answer" && s.notify.queue.len() == 1 && google_waiting(s, ND_ROOM, ND_THREAD)
+}
+
+test "opening a Google thread takes its notification back once the reply is there" {
+    for failed in [false, true] {
+        let s = nd_state()
+        nd_talk(mut s)
+        let answer = nd_post("answer", "10:02:00")
+        nd_pass(mut s, [answer.clone()])
+        // An account that was away can have let the reply go.
+        let .Some(i) = thread_find(s, ND_ROOM, ND_THREAD) else { assert false; return }
+        s.threads.items[i].replies = []
+        s.threads.tails = Map.new()
+        nd_open(mut s)
+        assert waiting(s, "replies", ND_ROOM) && s.threads.items[i].replies.is_empty()
+        notification_retire(mut s)
+        assert nd_told(s) == "answer" && s.notify.queue.len() == 1
+        if failed {
+            queue_answer(mut s, "replies", ND_ROOM, Reply { error: "offline" })
+            notification_retire(mut s)
+            assert nd_told(s) == "answer"
+        }
+        nd_again(mut s, nd_page([nd_mine("mine", "10:01:00"), answer.clone()]))
+        assert !google_waiting(s, ND_ROOM, ND_THREAD)
+        notification_retire(mut s)
+        assert nd_told(s).is_empty() && s.notify.queue.is_empty() && s.notify.remove.len() == 1
+        // Reading it again is not news.
+        nd_pass(mut s, [answer.clone()])
+        queue_do(mut s, .Thread(.Close))
+        nd_pass(mut s, [answer.clone()])
+        assert nd_told(s).is_empty()
+    }
+}
+
+test "a reply that was deleted before its thread loaded doesn't keep its notification" {
+    let s = nd_state()
+    nd_talk(mut s)
+    nd_pass(mut s, [nd_post("answer", "10:02:00")])
+    let .Some(i) = thread_find(s, ND_ROOM, ND_THREAD) else { assert false; return }
+    s.threads.items[i].replies = []
+    nd_open(mut s)
+    queue_answer(mut s, "replies", ND_ROOM, nd_page([nd_mine("mine", "10:01:00")]))
+    notification_retire(mut s)
+    // The page can be older than the reply. Google's complete list then says that nothing is left.
+    assert nd_told(s) == "answer"
+    s.work = []
+    s.pending = ""
+    nd_pass(mut s, [], [], true)
+    notification_retire(mut s)
+    assert nd_told(s).is_empty()
+}
+
+test "a reply on screen stays quiet, and one behind a cover waits until its thread shows" {
+    let s = nd_state()
+    nd_talk(mut s)
+    nd_open(mut s)
+    queue_answer(mut s, "replies", ND_ROOM, nd_page([nd_mine("mine", "10:01:00")]))
+    nd_pass(mut s, [nd_post("seen", "10:02:00")])
+    assert nd_told(s).is_empty()
+    for by in GV_COVERS {
+        gv_cover(mut s, by)
+        if by == "away" { s.arrivals.window = .Inactive }
+        nd_pass(mut s, [nd_post(by, "10:0${s.notify.serial + 3}:00")])
+        notification_retire(mut s)
+        assert nd_told(s) == by
+        gv_uncover(mut s, by)
+        s.arrivals.window = .Active
+        notification_retire(mut s)
+        assert nd_told(s).is_empty()
+    }
+}
+
+test "losing focus counts at once, even before macOS says that another app is in front" {
+    let s = nd_state()
+    // The window reports first. The app is asked only after the finished reads were applied.
+    s.arrivals.window = .Inactive
+    assert s.notify.front
+    nd_pass(mut s, [nd_post("root", "10:00:00", false)])
+    notification_retire(mut s)
+    assert nd_told(s) == "root" && s.notify.queue.len() == 1
+    s.arrivals.window = .Active
+    notification_retire(mut s)
+    assert nd_told(s).is_empty()
+}
+
+test "a thread behind My threads is not on screen" {
+    let s = nd_state()
+    nd_talk(mut s)
+    nd_open(mut s)
+    queue_answer(mut s, "replies", ND_ROOM, nd_page([nd_mine("mine", "10:01:00")]))
+    s.threads.inbox = true
+    nd_pass(mut s, [nd_post("answer", "10:02:00")])
+    assert nd_told(s) == "answer"
+}
+
+test "a conversation that can't load keeps its notification until the message is there" {
+    let s = sync_ready()
+    s.rooms[1].dm = true
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    s.notify.front = true
+    s.arrivals.window = .Active
+    let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_ME, slot: "slack", background: true }
+    let post = sync_post("101.0", "hello")
+    let _ = sync_receive(mut s, r, Reply { account: SYNC_ME, pages: [SyncPage { room: "C2", messages: [post.clone()] }] }, T0 + 90 * SYNC_SECOND)
+    assert nd_told(s) == "101.0"
+    queue_do(mut s, .Open(1))
+    assert waiting(s, "history", "C2")
+    notification_retire(mut s)
+    assert nd_told(s) == "101.0"
+    queue_answer(mut s, "history", "C2", Reply { error: "offline" })
+    notification_retire(mut s)
+    assert nd_told(s) == "101.0"
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C2", Reply { messages: [post.clone()] })
+    notification_retire(mut s)
+    assert nd_told(s).is_empty() && s.notify.remove.len() == 1
+}
+
+test "a Slack reply that is also sent to the channel is seen there" {
+    let s = sync_ready()
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    s.notify.front = true
+    s.arrivals.window = .Active
+    let post = Post { mentioned: true, broadcast: true, ..sync_post("101.0", "for everyone", "90.0") }
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: [post.clone()] })
+    assert nd_told(s).is_empty()
+    // One that only the thread has is not.
+    let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_ME, slot: "slack", background: true }
+    let reply = Post { mentioned: true, ..sync_post("102.0", "for the thread", "90.0") }
+    let _ = sync_receive(mut s, r, Reply { account: SYNC_ME, pages: [SyncPage { room: "C1", thread: "90.0", messages: [reply] }] }, T0 + 90 * SYNC_SECOND)
+    assert nd_told(s) == "102.0"
+}
+
+test "nothing from before the first pass, an old list, a muted chat or a kind that is off is announced" {
+    let old = nd_state()
+    let s = nd_state()
+    s.arrivals.window = .Inactive
+    s.notify.front = false
+    let before = Post { created: "2026-01-02T08:00:00.000", createTime: "2026-01-02T08:00:00Z", ..nd_post("before", "08:00:00", false) }
+    nd_pass(mut s, [before], [nd_post("listed", "09:00:00")], true)
+    assert nd_told(s).is_empty()
+    s.notify.prefs.muted = ["$SYNC_ME/$ND_ROOM"]
+    nd_pass(mut s, [nd_post("root", "10:00:00", false)])
+    // Muting belongs to the account, not to the ID of the conversation.
+    assert nd_told(s) == "root" && s.notify.targets[0].at.account == SYNC_OTHER && s.notify.targets[0].at.slot == "google"
+    assert !s.notify.queue[0].body.contains("text root")
+    s.notify.prefs.direct = false
+    s.notify.prefs.thread = false
+    nd_pass(mut s, [nd_mine("mine", "10:01:00"), nd_post("off", "10:02:00")])
+    assert nd_told(s) == "root"
+    // A direct message falls back to the next reason that applies.
+    s.notify.prefs.thread = true
+    nd_pass(mut s, [nd_post("on", "10:03:00")])
+    assert nd_told(s) == "root,on"
+    s.notify.prefs.muted = ["$SYNC_OTHER/$ND_ROOM"]
+    nd_pass(mut s, [nd_post("muted", "10:04:00")])
+    assert nd_told(s) == "root,on"
+    // Off is where everyone starts.
+    old.notify.prefs = NotifyPrefs {}
+    old.arrivals.window = .Inactive
+    old.notify.front = false
+    nd_pass(mut old, [nd_post("root", "10:00:00", false)])
+    assert nd_told(old).is_empty() && old.notify.queue.is_empty() && !old.notify.ask
+}
