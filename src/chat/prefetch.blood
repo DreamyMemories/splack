@@ -82,21 +82,29 @@ priv fn prefetch_pages(host: str) -> u64 { if host == "google" { PREFETCH_GOOGLE
 /// How long a page may be painted. Past `PREFETCH_FRESH` it is always read again in place.
 priv fn prefetch_keep(host: str) -> u64 { if host == "google" { PREFETCH_GOOGLE_KEEP } else { PREFETCH_MINUTE * 2 } }
 
+/// Not open, and neither visited nor warmed.
+priv fn prefetch_absent(s: State, id: str) -> bool {
+    !id.is_empty() && !s.rooms.is_empty() && id != s.rooms[s.active].id && !s.history.contains(id) && !s.prefetch.pages.contains(id)
+}
+
 priv fn prefetch_missing(s: State, id: str) -> bool {
-    !id.is_empty() && !s.rooms.is_empty() && id != s.rooms[s.active].id && !s.history.contains(id) &&
-        !s.prefetch.pages.contains(id) && !s.nav.prefs.hidden.contains(id) &&
-        !(nav_find(s, id) is .Some(i) && s.rooms[i].gone)
+    prefetch_absent(s, id) && !s.nav.prefs.hidden.contains(id) && !(nav_find(s, id) is .Some(i) && s.rooms[i].gone)
+}
+
+/// Whether room `a` was active after room `b`. Equal times go by place in the list.
+priv fn prefetch_newer(rooms: Vec<Room>, a: u64, b: u64) -> bool {
+    rooms[a].active > rooms[b].active || (a < b && rooms[a].active == rooms[b].active)
 }
 
 /// Keep the places of the `most` recently active rooms, newest first.
 priv fn prefetch_rank(rooms: Vec<Room>, mut top: Vec<u64>, i: u64, most: u64) {
     if top.len() >= most {
-        if rooms[top[top.len() - 1]].active >= rooms[i].active { return }
+        if !prefetch_newer(rooms, i, top[top.len() - 1]) { return }
         top.truncate(most - 1)
     }
     top.push(i)
     let at = top.len() - 1
-    while at > 0 && rooms[top[at - 1]].active < rooms[i].active { top[at] = top[at - 1]; at -= 1 }
+    while at > 0 && prefetch_newer(rooms, i, top[at - 1]) { top[at] = top[at - 1]; at -= 1 }
     top[at] = i
 }
 
@@ -104,27 +112,38 @@ priv fn prefetch_rank(rooms: Vec<Room>, mut top: Vec<u64>, i: u64, most: u64) {
 /// drafts, pins, then the most recently active, unread ones first. People and spaces are equals, and
 /// group chats come after both. Only as many recent rooms count as history can hold, so a long list
 /// of old spaces is never read through. Group chats have their own few places and take none of those.
+///
+/// This runs on every wake. The sidebar has already sorted the rooms into sections, so the saved
+/// lists of pinned and hidden rooms are not searched again for each room.
 priv fn prefetch_recent(s: State) -> str {
+    if s.nav.built is .Some(built) && built.generation == s.generation && built.rooms == s.rooms.len() && !s.nav.sections.is_empty() {
+        return prefetch_choose(s, s.nav.sections)
+    }
+    prefetch_choose(s, nav_arrange(s, s.nav.prefs))
+}
+
+priv fn prefetch_choose(s: State, sections: Vec<Vec<u64>>) -> str {
     let recent: Vec<u64> = []
     let groups: Vec<u64> = []
     let best = NAV_NONE
     let drafted = false
-    for i in 0..s.rooms.len() {
-        let room = s.rooms[i]
-        if room.gone || s.nav.prefs.hidden.contains(room.id) { continue }
-        let draft = s.drafts.contains(room.id)
-        if (draft || (!drafted && s.nav.prefs.pins.contains(room.id))) && !s.prefetch.refused.contains(room.id) && prefetch_missing(s, room.id) {
-            if best == NAV_NONE || (draft && !drafted) || room.active > s.rooms[best].active { best = i; drafted = draft }
+    for section in [RoomSection.Pinned, RoomSection.Channels, RoomSection.Groups, RoomSection.Direct] {
+        for i in sections[nav_index(section)] {
+            let room = s.rooms[i]
+            if room.gone { continue }
+            let draft = s.drafts.contains(room.id)
+            if (draft || (!drafted && section == .Pinned)) && (best == NAV_NONE || (draft && !drafted) || prefetch_newer(s.rooms, i, best)) &&
+               !s.prefetch.refused.contains(room.id) && prefetch_absent(s, room.id) { best = i; drafted = draft }
+            // The helper pads these times, so they compare as text.
+            if room.active.is_empty() { continue }
+            if room.group { prefetch_rank(s.rooms, mut groups, i, SAVED_ROOMS / 4) } else { prefetch_rank(s.rooms, mut recent, i, SAVED_ROOMS) }
         }
-        // The helper pads these times, so they compare as text.
-        if room.active.is_empty() { continue }
-        if room.group { prefetch_rank(s.rooms, mut groups, i, SAVED_ROOMS / 4) } else { prefetch_rank(s.rooms, mut recent, i, SAVED_ROOMS) }
     }
     if best != NAV_NONE { return s.rooms[best].id.clone() }
     for i in groups { recent.push(i) }
     for i in recent {
         let room = s.rooms[i]
-        if s.prefetch.refused.contains(room.id) || !prefetch_missing(s, room.id) { continue }
+        if s.prefetch.refused.contains(room.id) || !prefetch_absent(s, room.id) { continue }
         if room.unread { return room.id.clone() }
         if best == NAV_NONE { best = i }
     }
