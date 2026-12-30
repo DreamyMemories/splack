@@ -1,0 +1,143 @@
+/// Headless inbox benchmark on synthetic data: 1,000 conversations with 200 inbox items spread
+/// over them, some marked by hand, alone and beside a second workspace that is just as full.
+///   blood build splack.bench.inbox.main -o .build/splack-inbox && .build/splack-inbox [--iters N]
+/// The first rows include the frame. The others time only the call that a reply or an action makes.
+namespace splack
+
+@derive(Copy)
+priv struct BenchMeter { nanos: u64, allocs: u64, bytes: u64 }
+
+priv fn bench_start() -> BenchMeter { BenchMeter { allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes(), nanos: std.perf.now_ns() } }
+
+priv fn bench_stop(mut row: BenchRow, from: BenchMeter) {
+    let end = std.perf.now_ns()
+    row.allocs += std.perf.heap_allocs() - from.allocs
+    row.bytes += std.perf.heap_bytes() - from.bytes
+    row.nanos.push(end - from.nanos)
+}
+
+priv fn bench_mail(i: u64) -> Post {
+    let post = bench_post("mail$i", i % 3, "${5000 + i}.000100")
+    post.mentioned = true
+    move post
+}
+
+/// Fill the inbox of the open workspace, one message in every fifth conversation.
+priv fn bench_fill(mut rig: BenchRig) fails { BenchFault } {
+    for i in 0..INBOX_KEPT { inbox_arrived(mut rig.state, "slack", "", rig.state.rooms[i * 5 % 1000].clone(), "", bench_mail(i)) }
+    for i in 0..10u64 { inbox_from(mut rig.state, rig.state.rooms[(100 + i) * 5].id.clone(), "", bench_mail(100 + i)) }
+    bench_check(rig.state.inbox.rows.len() == INBOX_KEPT && inbox_badge(rig.state) >= INBOX_KEPT - 1, "the inbox is not full")?
+}
+
+priv fn bench_inbox(iters: u64, second: bool) -> Vec<BenchRow> fails { BenchFault } {
+    let rig = bench_open(1000)?
+    bench_fill(mut rig)?
+    let total = INBOX_KEPT
+    if second {
+        let other = bench_open(1000)?
+        bench_fill(mut other)?
+        let State { rooms, history, threads, inbox, .. } = move other.state
+        rig.state.accounts.insert("google", Account {
+            account: "", locked: false, expired: false, active: 0, drafts: Map.new(), mentions: Mentions {}, failures: Map.new(), more: Map.new()
+            rooms: move rooms, history: move history, threads: move threads
+        })
+        let .Some(book) = inbox.books.remove("slack") else { fail BenchFault { why: "no second inbox" } }
+        rig.state.inbox.books.insert("google", move book)
+        inbox_index(mut rig.state)
+        total *= 2
+        bench_check(rig.state.inbox.rows.len() == total, "the second inbox is missing")?
+    }
+    let out: Vec<BenchRow> = []
+    for rounds in [BENCH_WARMUP, iters] {
+        out = []
+        for name in ["room switch", "thread open", "inbox open", "inbox filter", "inbox mark", "page again", "arrival", "all rooms", "clear inbox"] { out.push(BenchRow { name: name.clone(), rooms: 1000 }) }
+        rig.scene.invalidate()
+        let _ = bench_step(mut rig)
+        for k in 0..rounds { bench_switch(mut rig, k, mut out[0])? }
+        update(mut rig.state, .Open(0))
+        rig.state.pending = ""
+        rig.scene.invalidate()
+        let _ = bench_step(mut rig)
+        for k in 0..rounds { bench_thread(mut rig, k, mut out[1])? }
+        for _ in 0..rounds {
+            bench_frame(mut rig, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true, shift: true } }, mut out[2])?
+            bench_check(rig.state.inbox.open && bench_shows(rig.scene, bench_pane("main"), "mail"), "the inbox did not open")?
+            bench_frame(mut rig, .Key { key: .Char { ch: '2' } }, mut out[3])?
+            bench_check(rig.state.inbox.filter == .Unread, "the filter did not change")?
+            bench_send(mut rig, .Key { key: .Char { ch: '1' } })
+            let before = inbox_badge(rig.state)
+            bench_frame(mut rig, .Key { key: .Char { ch: 'u' } }, mut out[4])?
+            bench_check(inbox_badge(rig.state) != before, "marking did nothing")?
+            bench_send(mut rig, .Key { key: .Char { ch: 'u' } })
+            bench_check(inbox_badge(rig.state) == before, "marking twice did not go back")?
+            bench_send(mut rig, .Key { key: .Escape })
+        }
+        for k in 0..rounds {
+            let badge = inbox_badge(rig.state)
+            let page = bench_start()
+            inbox_scan(mut rig.state, "C1")
+            bench_stop(mut out[5], page)
+            let room = rig.state.rooms[995].clone()
+            let post = bench_mail(INBOX_KEPT - 1)
+            post.text = "mail again $k"
+            let news = bench_start()
+            inbox_arrived(mut rig.state, "slack", "", room, "", post)
+            bench_stop(mut out[6], news)
+            bench_check(inbox_badge(rig.state) == badge && rig.state.inbox.rows.find_index(|r| r.excerpt == post.text).is_some(), "the arrival is not in the list")?
+            let reads: Map<str, str> = Map.new()
+            for r in rig.state.rooms { reads.insert(r.id.clone(), r.read.clone()) }
+            for i in 0..rig.state.rooms.len() { rig.state.rooms[i].unread = false }
+            let list = bench_start()
+            inbox_listed(mut rig.state, reads)
+            bench_stop(mut out[7], list)
+            bench_check(rig.state.rooms[995].unread && !rig.state.rooms[996].unread, "the refresh lost an unread dot")?
+        }
+        let books = rig.state.inbox.books.clone()
+        for _ in 0..std.num.max(1u64, rounds / 10) {
+            let clear = bench_start()
+            inbox_update(mut rig.state, .Clear { all: true })
+            bench_stop(mut out[8], clear)
+            bench_check(inbox_badge(rig.state) == 0, "the inbox is not read")?
+            rig.state.inbox.books = books.clone()
+            // Copied books say they were indexed already, so make the rows from scratch.
+            rig.state.inbox.sources = []
+            inbox_index(mut rig.state)
+            bench_check(inbox_badge(rig.state) > 0 && rig.state.inbox.rows.len() == total, "the inbox did not come back")?
+        }
+        update(mut rig.state, .Open(0))
+        bench_settle(mut rig)
+        rig.state.pending = ""
+    }
+    move out
+}
+
+priv fn bench_inboxes(iters: u64) -> (bool, str) {
+    let out = ""
+    out.push_pad_end("workload", 15, std.text.Char(32u32))
+    for title in ["rooms", "samples", "min us", "median us", "p95 us", "allocs/op", "KiB/op", "nodes"] { bench_cell(mut out, title, 11) }
+    for second in [false, true] {
+        out.push(if second { "\ntwo workspaces, 400 items\n" } else { "\none workspace, 200 items\n" })
+        let rows = bench_inbox(iters, second) catch { BenchFault { why } => return (false, why) }
+        for row in rows { out.push(bench_line(row.clone())) }
+    }
+    (true, move out)
+}
+
+namespace splack.bench.inbox
+
+/// Exits 1 when a check fails and 2 for bad arguments.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let iters: u64 = 300
+        if !args.is_empty() {
+            let given: Option<u64> = if args.len() == 2 && args[0] == "--iters" { try std.num.parse_u64(args[1]) } else { .None }
+            if given is .Some(n) && n >= 20 && n <= 100_000 { iters = n }
+            else { std.sys.Stdio.eprintln("usage: splack-inbox [--iters 20..100000]"); return 2 }
+        }
+        let (ok, report) = splack.bench_inboxes(iters)
+        if !ok { std.sys.Stdio.eprintln("benchmark invalid: $report"); return 1 }
+        std.sys.Stdio.write_out(report) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

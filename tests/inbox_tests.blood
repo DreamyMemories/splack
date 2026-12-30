@@ -275,3 +275,144 @@ test "the shortcuts of the inbox can be changed and give way to a key someone ch
     s.keys.bound = key_resolve([KeyPref { action: "palette.open", keys: "cmd+j" }])
     assert key_label(s, .Palette) == "⌘J" && key_label(s, .Unread).is_empty()
 }
+
+/// Every row again, and what they are after making them from scratch. Both must be the same.
+priv fn inbox_both(mut s: State) -> (str, str) {
+    let kept = "${inbox_badge(s)} ${inbox_dump(s)}"
+    s.inbox.sources = []
+    inbox_index(mut s)
+    (move kept, "${inbox_badge(s)} ${inbox_dump(s)}")
+}
+
+priv fn inbox_dump(s: State) -> str {
+    let out = "${s.inbox.cursor}:${s.inbox.shown.len()} "
+    for r in s.inbox.rows { out.push("${r.slot} ${r.key} ${r.place} ${r.excerpt} ${r.unread}\n") }
+    move out
+}
+
+priv fn inbox_sound(mut s: State) {
+    let (kept, made) = inbox_both(mut s)
+    assert kept == made
+}
+
+test "closing a thread before its replies load does not make old replies unread" {
+    let s = inbox_pair()
+    let root = queue_post("100.000001", "root")
+    root.replies = 1
+    root.participating = true
+    history_page(mut s, "C1", [root.clone()], false)
+    thread_sync(mut s)
+    thread_select(mut s, 0)
+    thread_update(mut s, .Close)
+    let reply = inbox_post_at("200.000001", "old answer")
+    reply.thread = "100.000001"
+    s.threads.items[0].replies = [reply]
+    inbox_scan_thread(mut s, 0)
+    assert s.inbox.rows.len() == 1 && inbox_badge(s) == 0
+    // One that arrives later is still news.
+    let next = inbox_post_at("300.000001", "new answer")
+    next.thread = "100.000001"
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[0].clone(), "100.000001", next)
+    assert inbox_badge(s) == 1
+}
+
+test "a message without a usable time is listed once however often its page loads" {
+    let s = inbox_pair()
+    let odd = inbox_post_at("odd", "timeless")
+    odd.time = "Now"
+    for _ in 0..3u64 { history_page(mut s, "D1", [odd.clone(), inbox_post_at("100.000001", "a")], false) }
+    assert inbox_texts(s) == "a;timeless;"
+}
+
+test "rows kept from before are the ones that would be made again" {
+    let s = inbox_pair()
+    let page: Vec<Post> = [inbox_post_at("100.000001", "a"), inbox_post_at("200.000001", "b"), inbox_post_at("300.000001", "c")]
+    history_page(mut s, "D1", page.clone(), false)
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, Room { id: "spaces/A", name: "Bo", dm: true }, "", inbox_google("hi", "x", "2026-12-30T00:00:05"))
+    inbox_update(mut s, .Show(.Unread))
+    inbox_from(mut s, "D1", "", page[1])
+    inbox_sound(mut s)
+    assert inbox_badge(s) == 3 && inbox_texts(s) == "hi*;c*;b*;"
+    // The highlight stays on its message while rows around it are read.
+    inbox_update(mut s, .Step { down: true, view: 400.0 })
+    inbox_update(mut s, .Mark { slot: "google", key: s.inbox.rows[0].key.clone(), unread: false })
+    assert inbox_texts(s) == "c*;b*;" && s.inbox.cursor == 0
+    inbox_sound(mut s)
+    // The same page again changes nothing, and an edit or a deletion does.
+    history_page(mut s, "D1", page.clone(), false)
+    inbox_sound(mut s)
+    page[1].text = "edited"
+    history_page(mut s, "D1", page.clone(), false)
+    assert inbox_texts(s) == "c*;edited*;"
+    history_page(mut s, "D1", [page[0].clone(), page[2].clone()], false)
+    assert inbox_texts(s) == "c*;"
+    inbox_sound(mut s)
+    update(mut s, .Open(3))
+    assert inbox_badge(s) == 0 && inbox_texts(s).is_empty()
+    inbox_sound(mut s)
+}
+
+test "kept rows follow the conversation list and never outlive access" {
+    let s = inbox_pair()
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[3].clone(), "", inbox_post_at("100.000001", "a"))
+    let mention = inbox_post_at("90.000001", "m")
+    mention.mentioned = true
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[1].clone(), "", mention)
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, Room { id: "spaces/A", name: "Bo", dm: true }, "", inbox_google("hi", "x", "2026-12-30T00:00:05"))
+    s.rooms[1].name = "renamed"
+    s.rooms.insert(0, Room { id: "NEW", name: "new" })?
+    inbox_index(mut s)
+    assert s.inbox.rows.len() == 3 && s.inbox.rows[2].place.ends_with("#renamed")
+    inbox_sound(mut s)
+    // Not listed for a while, and back again.
+    let direct = s.rooms.pop() ?? Room { id: "", name: "" }
+    inbox_index(mut s)
+    assert inbox_badge(s) == 2 && !inbox_texts(s).contains("a*")
+    s.rooms.push(direct)
+    inbox_index(mut s)
+    assert inbox_badge(s) == 3
+    // Locked, expired or replaced: its rows go at the next update, whatever caused that.
+    s.accounts.with_value_mut(0) { mut a => a.locked = true }
+    update(mut s, .Open(1))
+    assert inbox_badge(s) == 2 && !inbox_texts(s).contains("hi")
+    s.accounts.with_value_mut(0) { mut a => a.locked = false }
+    inbox_index(mut s)
+    assert inbox_badge(s) == 3
+    s.expired = true
+    inbox_index(mut s)
+    assert inbox_badge(s) == 1 && inbox_texts(s) == "hi*;"
+}
+
+/// Whether the inbox is full and its rows are still the ones made last.
+priv fn inbox_kept(s: State) -> bool {
+    if s.inbox.books.get_view("slack") is .Some(book) { book.items.len() == INBOX_KEPT && !book.changed } else { false }
+}
+
+test "a page that reaches further back than a full inbox changes nothing" {
+    let s = inbox_pair()
+    let page: Vec<Post> = []
+    for i in 0..INBOX_KEPT + 40 { page.push(inbox_post_at("${1000 + i}.000001", "m$i")) }
+    history_page(mut s, "D1", page.clone(), false)
+    assert inbox_kept(s) && s.inbox.rows[INBOX_KEPT - 1].excerpt == "m40"
+    inbox_scan(mut s, "D1")
+    assert inbox_kept(s)
+    inbox_sound(mut s)
+}
+
+test "a refreshed list keeps every unread dot and takes reading elsewhere into account" {
+    let s = inbox_pair()
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "a")], false)
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "a"), inbox_post_at("200.000001", "b")], false)
+    history_page(mut s, "C2", [inbox_post_at("100.000001", "x")], false)
+    // Channel talk is not in the inbox, so only its page knows.
+    history_page(mut s, "C2", [inbox_post_at("100.000001", "x"), inbox_post_at("200.000001", "y")], false)
+    inbox_update(mut s, .Room { room: "C3", unread: true })
+    let before: Map<str, str> = Map.new()
+    for i in 0..s.rooms.len() { before.insert(s.rooms[i].id.clone(), ""); s.rooms[i].unread = false }
+    inbox_listed(mut s, before)
+    assert !s.rooms[0].unread && s.rooms[1].unread && s.rooms[2].unread && s.rooms[3].unread && inbox_badge(s) == 1
+    for i in 0..s.rooms.len() { s.rooms[i].unread = false }
+    s.rooms[3].read = "1970-01-01T00:05:00"
+    inbox_listed(mut s, before)
+    assert s.rooms[1].unread && s.rooms[2].unread && !s.rooms[3].unread && inbox_badge(s) == 0
+}
