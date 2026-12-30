@@ -39,13 +39,15 @@ These are the defaults in the 0.2.0 development build. Change them in **Settings
 | **⇧⌘P** · **⇧⌘H** | Pin or unpin · Hide or restore a conversation |
 | **⌥↑** · **⌥↓** | Move a conversation within its section |
 | **⌘/** · **⌘.** | Toggle the workspace rail · Toggle focus mode |
-| **⌘D** · **⇧⌘D** | Split right · Split down |
-| **⌘[** · **⌘]** · **⌃⌘ arrows** | Previous pane · Next pane · Focus a pane by direction |
-| **⇧⌘.** · **⇧⌘W** | Maximize or restore a pane · Close the pane |
+| **⌘T** · **⌥⌘T** | Open a new tab. Type a conversation name or press Tab for threads · Open the current thread in a tab |
+| **⌘1–6** · **⌃Tab** | Go to a tab by number · Next tab |
+| **⌘D** · **⌘\\** | Split right · Split down |
+| **⌘[** · **⌘]** · **⌥⌘ arrows** | Previous pane · Next pane · Focus a pane by direction |
+| **⌘E** · **⌘W** | Maximize or restore a pane · Close the focused pane and keep Splack open |
 | **⌘+** · **⌘−** · **⌘0** | Zoom the whole app in, out or back to 100%. **⌘=** also zooms in. |
 | **⌘R** · **⌘,** | Refresh · Open Settings |
 
-Drag a pane by its title to move it, or drag a divider to resize it. Right-click a conversation to open it in a new pane. Drag conversations to reorder them or click a section heading to collapse it.
+Drag a pane by its title to move it, or drag a divider to resize it. Right-click a conversation to open it in a new tab or split. Drag conversations to reorder them or click a section heading to collapse it.
 
 With **Edit with arrow keys** on, press `↑` in an empty draft to edit your last message. Use `↑` and `↓` to browse your messages, `Return` to save or `Esc` to go back.
 

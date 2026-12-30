@@ -6,6 +6,7 @@ priv const PANES_BYTES: u64 = 16384
 
 @derive(std.Json)
 priv struct SavedPane { slot: str, account: str, room: str, thread: str = "", inbox: bool = false
+    solo: bool = false, from_inbox: bool = false
     /// Which drafts are the pane's own. An older file has none, and older versions ignore them.
     lane: u64 = 0, copy: bool = false, aside: bool = false
 }
@@ -18,61 +19,100 @@ priv struct SavedNode { pane: Option<SavedPane> = .None, down: bool = false, sha
 @derive(std.Json)
 priv struct SavedPanes { version: u64, active: u64, zoom: bool = false, nodes: Vec<SavedNode> = [] }
 
+/// A single split layout still uses version 1. Version 2 wraps each tab's
+/// layout, in tab order, and remembers which one to restore in front.
+@derive(std.Json)
+priv struct SavedTabs { version: u64, tab: u64, tabs: Vec<SavedPanes> }
+
 priv fn pane_encode(s: State) -> str {
     if !pane_split(s) { return "" }
-    let book = SavedPanes { version: 1, active: 0, zoom: s.panes.zoom }
+    if !tabbed(s) { return std.json.encode(pane_book(s, 0)) }
+    let saved = SavedTabs { version: 2, tab: s.panes.tab, tabs: [] }
+    for at in 0..s.panes.tabs.len() { saved.tabs.push(pane_book(s, at)) }
+    std.json.encode(saved)
+}
+
+priv fn pane_book(s: State, at: u64) -> SavedPanes {
+    let active = tab_active(s.panes, at)
+    let book = SavedPanes { version: 1, active: 0, zoom: if at == s.panes.tab { s.panes.zoom } else { s.panes.tabs[at].zoom } }
     let n: u64 = 0
-    for node in s.panes.nodes {
+    for node in tab_nodes(s.panes, at) {
         match node {
             .Split { down, share } => book.nodes.push(SavedNode { down, share })
             .Leaf(id) => {
-                let .Some(i) = pane_index(s, id) else { return "" }
+                let .Some(i) = pane_index(s, id) else { continue }
                 let pane = s.panes.items[i]
+                if id == active { book.active = n }
                 let saved = if id == s.panes.active {
-                    book.active = n
-                    let thread = if s.threads.selected is .Some(at) { s.threads.items[at].id.clone() } else { "" }
+                    let thread = if s.threads.selected is .Some(index) { s.threads.items[index].id.clone() } else { "" }
                     SavedPane { slot: active_slot(s), account: s.account.clone(), room: current(s), thread: move thread, inbox: s.threads.inbox
+                        solo: s.panes.solo, from_inbox: s.threads.from_inbox
                         lane: pane.lane, copy: lane_of(compose_key(s, false)) > 0, aside: lane_of(compose_key(s, true)) > 0 }
                 } else { SavedPane { slot: pane.slot.clone(), account: pane.account.clone(), room: pane.room.clone(), thread: pane.thread.clone(), inbox: pane.inbox
+                    solo: pane.solo, from_inbox: pane.from_inbox
                     lane: pane.lane, copy: lane_of(pane_key_of(s, pane, false)) > 0, aside: !pane.thread.is_empty() && lane_of(pane_key_of(s, pane, true)) > 0 } }
                 book.nodes.push(SavedNode { pane: .Some(move saved) })
                 n += 1
             }
         }
     }
-    std.json.encode(book)
+    move book
 }
 
 priv fn pane_known(p: SavedPane) -> bool {
     slot_connects(p.slot) && local_account(p.account) && !p.room.is_empty() && p.room.len() <= 512 && p.thread.len() <= 512
 }
 
-/// Take over a saved layout around the conversation that is being restored as the active pane.
-/// Anything damaged leaves the window with one pane.
-priv fn pane_decode(mut s: State, json: str) -> bool {
-    let .Ok(book) = (try std.json.decode<SavedPanes>(json)) else { return false }
-    if book.version != 1 || book.nodes.len() < 3 || book.nodes.len() > PANES_MAX * 2 - 1 { return false }
+priv fn pane_read_tab(book: SavedPanes, mut items: Vec<Pane>) -> Option<PaneTab> {
+    if book.version != 1 || book.nodes.is_empty() || book.nodes.len() > PANES_MAX * 2 - 1 { return .None }
     let nodes: Vec<PaneNode> = []
-    let items: Vec<Pane> = []
+    let start = items.len()
     for node in book.nodes {
         if node.pane is .Some(p) {
-            if !pane_known(p) { return false }
+            if !pane_known(p) || items.len() >= PANES_MAX || (p.solo && !p.inbox && p.thread.is_empty()) { return .None }
             let id = items.len() + 1
             nodes.push(.Leaf(id))
             items.push(Pane { id, slot: p.slot.clone(), account: p.account.clone(), room: p.room.clone(), thread: p.thread.clone(), inbox: p.inbox, lane: p.lane
+                solo: p.solo, from_inbox: p.from_inbox, editor: if p.solo && !p.thread.is_empty() { .Reply } else { .Default }
                 main: PaneHold { at: shot_place(p.slot, p.account, p.room), copy: p.copy }
                 side: if p.thread.is_empty() { PaneHold {} } else { PaneHold { at: shot_place(p.slot, p.account, "${p.room}/${p.thread}"), copy: p.aside } } })
         } else { nodes.push(.Split { down: node.down, share: node.share }) }
     }
-    if !tree_valid(nodes) || items.len() < 2 || book.active >= items.len() { return false }
+    if !tree_valid(nodes) || book.active >= items.len() - start { return .None }
+    .Some(PaneTab { active: start + book.active + 1, zoom: book.zoom && nodes.len() > 1, nodes: move nodes })
+}
+
+/// Validate the whole layout before replacing anything. IDs are assigned in
+/// reading order across tabs, so no two trees can refer to the same pane.
+priv fn pane_decode(mut s: State, json: str) -> bool {
+    let items: Vec<Pane> = []
+    let tabs: Vec<PaneTab> = []
+    let at: u64 = 0
+    if (try std.json.decode<SavedPanes>(json)) is .Ok(book) {
+        let .Some(page) = pane_read_tab(book, mut items) else { return false }
+        if items.len() < 2 { return false }
+        tabs.push(move page)
+    } else {
+        let .Ok(saved) = (try std.json.decode<SavedTabs>(json)) else { return false }
+        if saved.version != 2 || saved.tabs.len() < 2 || saved.tabs.len() > PANES_MAX || saved.tab >= saved.tabs.len() { return false }
+        at = saved.tab
+        for book in saved.tabs {
+            let .Some(page) = pane_read_tab(book, mut items) else { return false }
+            tabs.push(move page)
+        }
+    }
+    let tab = std.mem.replace(mut tabs[at], PaneTab {})
     lane_restore(mut items)
     s.panes.next = items.len() + 1
-    s.panes.active = book.active + 1
-    s.panes.zoom = book.zoom
-    s.panes.nodes = move nodes
+    s.panes.active = tab.active
+    s.panes.zoom = tab.zoom
+    s.panes.nodes = move tab.nodes
+    s.panes.tab = at
+    s.panes.tabs = if tabs.len() > 1 { move tabs } else { [] }
     s.panes.items = move items
     // Its thread opens once the account has listed the room.
-    s.panes.items[book.active].waiting = true
+    s.panes.items[tab.active - 1].waiting = true
+    s.panes.solo = s.panes.items[tab.active - 1].solo
     true
 }
 

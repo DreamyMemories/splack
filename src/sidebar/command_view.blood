@@ -8,6 +8,7 @@ priv fn switch_cycle(tab: SwitchTab, back: bool) -> SwitchTab {
     match tab {
         .All => if back { .Actions } else { .Conversations }
         .Conversations => if back { .All } else { .Messages }
+        .Threads => .Conversations
         .Messages => if back { .Conversations } else { .Actions }
         .Actions => if back { .Messages } else { .All }
     }
@@ -17,6 +18,7 @@ priv fn switch_prompt(tab: SwitchTab) -> str {
     match tab {
         .All => "Search conversations, messages or actions"
         .Conversations => "Find a conversation, #channel or @person"
+        .Threads => "Find a thread by message, person or conversation"
         .Messages => "Search messages, or try from: in: has:"
         .Actions => "Find an action"
     }
@@ -24,7 +26,9 @@ priv fn switch_prompt(tab: SwitchTab) -> str {
 
 priv fn switch_tabs(s: State, mut v: ui.View<Msg>, p: Palette) {
     v.row("tabs", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
-        for tab in [SwitchTab.All, SwitchTab.Conversations, SwitchTab.Messages, SwitchTab.Actions] {
+        let tabs: Vec<SwitchTab> = if s.quick.new_tab { [.Conversations, .Threads] }
+            else { [.All, .Conversations, .Messages, .Actions] }
+        for tab in tabs {
             let name = switch_title(tab)
             let active = tab == s.quick.tab
             let surface = v.style(ui.Style {
@@ -145,6 +149,7 @@ priv fn switch_list(s: State, mut v: ui.View<Msg>, p: Palette) {
     if n == 0 {
         let label = match s.quick.tab {
             .Conversations => "No matching conversations"
+            .Threads => "No matching threads in loaded messages"
             .Messages => "No matches in loaded messages"
             .Actions => "No matching actions"
             .All => if s.quick.commands.is_empty() || !s.filter.contains(":") { "No results" } else { "No matches in loaded messages" }
@@ -193,6 +198,8 @@ priv fn switch_list(s: State, mut v: ui.View<Msg>, p: Palette) {
 
 priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
     let tab = s.quick.tab
+    let opening = s.quick.new_tab
+    let next = if opening && tab == .Conversations { SwitchTab.Threads } else { switch_cycle(tab, false) }
     let n = s.quick.rows.len()
     let target = switch_target(s)
     let kept = saved_find(s, s.filter).is_some()
@@ -212,35 +219,42 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
         v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.col("panel", ui.Box { style: panel, w: .Fixed(switch_width(v.width())), gap: 6.0 }) { mut v =>
                 v.describe_dialog()
-                v.describe_label("Command palette")
+                v.describe_label(if opening { "New tab" } else { "Command palette" })
                 zoom_keys(s, mut v)
                 v.key(.Escape, ui.Mods {}, .Switch)
                 key_bind(s, mut v, .Palette, .Switch)
-                key_bind(s, mut v, .Find, .Search(.Open))
+                key_bind(s, mut v, .ClosePane, if s.quick.split { .Pane(.Close(.None)) } else { .Switch })
+                if opening { key_bind(s, mut v, .NewTab, .SwitchTab(next)) }
+                else { key_bind(s, mut v, .Find, .Search(.Open)) }
                 v.row("search", ui.Box { align: .Center, gap: 10.0, h: .Fixed(40.0), pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
-                    v.icon("glass", "magnifyingglass", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.soft)) })
+                    v.icon("glass", if opening { "plus.square.on.square" } else { "magnifyingglass" }, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.soft)) })
                     v.text_field("filter", switch_prompt(tab), s.switch_field, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move change| .SwitchEdit(move change))
                     v.on_key(.Down, ui.Mods {}, .Step(true))
                     v.on_key(.Up, ui.Mods {}, .Step(false))
                     v.on_key(.Enter, ui.Mods {}, .Choose)
-                    v.on_key(.Tab, ui.Mods {}, if target is .Some(i) { .SwitchAccept { index: i, revision: s.quick.revision } } else { .SwitchTab(switch_cycle(tab, false)) })
-                    key_on(s, mut v, .SaveSearch, if saved { .SwitchForget { index: s.cursor, revision: s.quick.revision } } else { .SwitchSave })
-                    v.on_key(.Tab, ui.Mods { shift: true }, .SwitchTab(switch_cycle(tab, true)))
+                    v.on_key(.Tab, ui.Mods {}, if target is .Some(i) { .SwitchAccept { index: i, revision: s.quick.revision } } else { .SwitchTab(next) })
+                    if !opening { key_on(s, mut v, .SaveSearch, if saved { .SwitchForget { index: s.cursor, revision: s.quick.revision } } else { .SwitchSave }) }
+                    v.on_key(.Tab, ui.Mods { shift: true }, .SwitchTab(if opening { next } else { switch_cycle(tab, true) }))
                     if switch_savable(s) { icon_button(mut v, p, if kept { "star.fill" } else { "star" }, if kept { "Remove saved search" } else { "Save search" }, .SwitchSave, 24.0) }
-                    icon_button(mut v, p, "xmark", "Close command palette", .Switch, 24.0)
+                    icon_button(mut v, p, "xmark", if opening { "Cancel new tab" } else { "Close command palette" }, .Switch, 24.0)
                 }
                 switch_tabs(s, mut v, p)
                 v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
                 switch_list(s, mut v, p)
                 v.rect("bottom", ui.Box { h: .Fixed(1.0), style: line })
                 v.row("help", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets.xy(10.0, 0.0), gap: 12.0 }) { mut v =>
+                    if !s.quick.problem.is_empty() {
+                        v.text("problem", fit_line(mut v, s.quick.problem, 12.0, false, switch_width(v.width()) - 44.0), muted)
+                        v.describe_live_polite()
+                        return
+                    }
                     v.text("count", if n == 0 { "0 results" } else { "${s.cursor + 1} of $n" }, muted)
                     v.describe_live_polite()
                     v.space()
-                    if n > 0 || target.is_some() {
+                    if opening || n > 0 || target.is_some() {
                         v.row("tab", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                             switch_cap(mut v, p, "Tab")
-                            v.text_box("does", if target.is_some() { "Complete" } else { switch_title(switch_cycle(tab, false)) }, .Hug, .Hug, muted)
+                            v.text_box("does", if target.is_some() { "Complete" } else { switch_title(next) }, .Hug, .Hug, muted)
                         }
                     }
                     let save_key = key_label(s, .SaveSearch)
@@ -250,7 +264,12 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
                             v.text_box("does", if saved || kept { "Remove" } else { "Save" }, .Hug, .Hug, muted)
                         }
                     }
-                    if tab == .Actions { v.text("prefix", "Start with > to search actions", muted) }
+                    if opening {
+                        v.row("open", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                            switch_cap(mut v, p, "Return")
+                            v.text_box("does", "Open in new tab", .Hug, .Hug, muted)
+                        }
+                    } else if tab == .Actions { v.text("prefix", "Start with > to search actions", muted) }
                     else {
                         v.row("messages", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.panel)), pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v =>
                             v.on_click(.Search(.Open))

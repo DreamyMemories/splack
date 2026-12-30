@@ -4,6 +4,11 @@ namespace splack
 /// searches history again, or reorders a result under the pointer.
 priv struct SwitchResults {
     tab: SwitchTab = .All
+    /// The new tab picker shares search and keyboard handling with the palette.
+    new_tab: bool = false
+    /// Close Pane can undo a split immediately, before choosing a conversation.
+    split: bool = false
+    problem: str = ""
     generation: u64 = 0
     revision: u64 = 0
     rooms: Vec<u64> = []
@@ -27,7 +32,7 @@ priv struct SwitchResults {
 priv enum SwitchScope { All, People, Channels }
 
 @derive(Copy, Eq)
-priv enum SwitchTab { All, Conversations, Messages, Actions }
+priv enum SwitchTab { All, Conversations, Threads, Messages, Actions }
 
 @derive(Copy, Eq)
 priv enum SwitchItem { Room(u64), Message(u64), Command(u64), Away(u64), Complete(u64), Saved(u64) }
@@ -46,7 +51,7 @@ priv const SWITCH_HEADING: f32 = 36.0
 priv const SWITCH_VIEW: f32 = 324.0
 
 priv fn switch_title(tab: SwitchTab) -> str {
-    match tab { .All => "All", .Conversations => "Conversations", .Messages => "Messages", .Actions => "Actions" }
+    match tab { .All => "All", .Conversations => "Conversations", .Threads => "Threads", .Messages => "Messages", .Actions => "Actions" }
 }
 
 priv fn switch_section(item: SwitchItem) -> SwitchSection {
@@ -116,7 +121,7 @@ priv fn switch_resize(mut s: State, changed: bool) {
         let chosen: Option<SwitchItem> = if s.cursor < s.quick.rows.len() { .Some(s.quick.rows[s.cursor].item) } else { .None }
         let key = if chosen is .Some(item) { switch_identity(s.quick, item) } else { "" }
         let scroll = s.switch_scroll
-        s.quick.commands = switch_commands(s)
+        if !s.quick.new_tab { s.quick.commands = switch_commands(s) }
         switch_filter(mut s, std.mem.take(mut s.filter))
         for i in 0..s.quick.rows.len() {
             let item = s.quick.rows[i].item
@@ -325,19 +330,30 @@ priv fn switch_complete(s: State, mut out: SwitchResults, tokens: Vec<QueryToken
 
 priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     if out.revision == 0 || out.generation != s.generation {
-        out = SwitchResults { tab: out.tab, generation: s.generation, commands: switch_commands(s) }
+        out = SwitchResults { tab: out.tab, new_tab: out.new_tab, generation: s.generation, commands: if out.new_tab { [] } else { switch_commands(s) } }
     }
     out.revision += 1
     out.rooms.clear()
     out.messages.clear()
     out.rows.clear()
     out.completions.clear()
+    out.problem = ""
     out.offered = false
     out.height = 0.0
     let typed = s.filter.trim()
     let commands = (out.tab == .All || out.tab == .Actions) && typed.starts_with(">")
     let scope = if typed.starts_with("@") { SwitchScope.People } else if typed.starts_with("#") { SwitchScope.Channels } else { SwitchScope.All }
     let query = if commands || (scope != .All && out.tab != .Messages) { typed[1..typed.len()].trim() } else { typed.clone() }
+    if out.new_tab {
+        if out.tab == .Threads { tab_threads(s, mut out, query); return move out }
+        if !s.locked && !s.expired { switch_rooms(s, mut out, scope, query) }
+        for i in 0..out.rooms.len() { let room = out.rooms[i]; switch_push(mut out, .Room(room)) }
+        if !s.accounts.is_empty() {
+            if !out.known.ready { out.known = query_names(s, true) }
+            for i in switch_away(mut out, scope, query) { switch_push(mut out, .Away(i)) }
+        }
+        return move out
+    }
     let plain = commands || out.tab == .Actions || (scope != .All && out.tab != .Messages)
     let tokens = if plain { [] } else { query_tokens(s.filter) }
     let operators = tokens.find_index(|token| token.op.is_some()).is_some()
@@ -442,6 +458,7 @@ priv fn switch_scoped(typed: str, name: str) -> Option<str> {
 
 /// The row Tab completes: the highlighted one if it can be, else the first filter.
 priv fn switch_target(s: State) -> Option<u64> {
+    if s.quick.new_tab { return .None }
     if s.quick.generation != s.generation { return .None }
     if s.filter.trim().is_empty() { return .None }
     if switch_tab_text(s, s.cursor).is_some() { return .Some(s.cursor) }
@@ -477,7 +494,7 @@ priv fn switch_edit(mut s: State, change: ui.FieldChange) {
 /// Whether the query is worth keeping: a search rather than an action or the name of one.
 priv fn switch_savable(s: State) -> bool {
     let typed = s.filter.trim()
-    !typed.is_empty() && typed.len() <= SAVED_BYTES && s.quick.tab != .Actions && !typed.starts_with(">")
+    !s.quick.new_tab && !typed.is_empty() && typed.len() <= SAVED_BYTES && s.quick.tab != .Actions && !typed.starts_with(">")
 }
 
 priv fn switch_save(mut s: State) {
@@ -514,6 +531,8 @@ priv fn switch_visit(mut s: State, slot: str, account: str, room: str, hit: Opti
 
 priv fn switch_tab(mut s: State, tab: SwitchTab) {
     if !s.switching { return }
+    if s.quick.new_tab && tab != .Conversations && tab != .Threads { return }
+    if !s.quick.new_tab && tab == .Threads { return }
     s.quick.tab = tab
     switch_filter(mut s, std.mem.take(mut s.filter))
 }
@@ -536,6 +555,24 @@ priv fn switch_filter(mut s: State, move text: str) {
 
 priv fn switch_choose(mut s: State, i: u64) {
     if !s.switching || s.quick.generation != s.generation || i >= s.quick.rows.len() { return }
+    if s.quick.new_tab {
+        match s.quick.rows[i].item {
+            .Room(index) => if index < s.rooms.len() { tab_here(mut s, s.rooms[index].id.clone()) }
+            .Away(index) => {
+                let place = s.quick.known.places[index].clone()
+                tab_open(mut s, TabTarget { slot: move place.slot, account: move place.account, room: move place.room })
+            }
+            .Message(index) => {
+                let hit = s.quick.messages[index].clone()
+                let slot = if hit.slot.is_empty() { active_slot(s) } else { hit.slot.clone() }
+                tab_open(mut s, TabTarget { slot, account: move hit.account, room: move hit.post.room, thread: move hit.post.thread })
+            }
+            .Command(_) => pane_update(mut s, .ThreadList)
+            _ => {}
+        }
+        if s.switching { s.quick.problem = s.error.clone() }
+        return
+    }
     match s.quick.rows[i].item {
         .Room(index) => open_room(mut s, index)
         .Away(index) => {

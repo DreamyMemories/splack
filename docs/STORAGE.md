@@ -35,7 +35,7 @@ Each account has 2 MiB for drafts and 8 MiB for history, including encoded metad
 | Location | Contents |
 | --- | --- |
 | `~/Library/Preferences/local.splack.theme` and companion files | Theme, message font, app zoom, panel widths, arrow editing, Vim navigation, changed keyboard shortcuts, last provider and conversation IDs, sidebar order, pins, hidden conversations, collapsed sections and the public Slack Client ID |
-| `~/Library/Preferences/local.splack.theme.panes` | Split layout, active pane, opaque account keys, conversation and thread IDs and which pane uses each draft. Draft text stays encrypted. Splack confirms membership before showing a conversation. |
+| `~/Library/Preferences/local.splack.theme.panes` | Tab order, split layouts, focused panes, opaque account keys, conversation and thread IDs and which pane uses each draft. Draft text stays encrypted. Splack confirms membership before showing a conversation. |
 | `~/Library/Preferences/local.splack.theme.updates` | Whether to check for and download updates automatically |
 | `~/Library/Application Support/Splack/updates/` | The time and signed details of the last update check, any downloaded update with its signature, and the result of the last installation. During installation it also holds the previous version. [How updates work](UPDATES.md) |
 | `~/Library/Preferences/local.splack.theme.links` | Link preview mode and whether GitHub and Linear are connected. [Keys are in the Keychain and previews stay in memory](LINKS.md#privacy). |

@@ -7,7 +7,7 @@ priv fn pane_stage(s: State, mut v: ui.View<Msg>, p: Palette) {
     let layout = pane_layout(s, v.width(), v.height())
     let alone = layout.frames.len() == 1
     v.stack("panes", ui.Box { w: .Fixed(area.w), h: .Fill }) { mut v =>
-        if s.layout.focus { pane_strip(s, mut v, p) }
+        if s.layout.focus || tabbed(s) { pane_strip(s, mut v, p, area.w) }
         for f in layout.frames {
             let active = f.id == s.panes.active
             let lifted = if s.panes.lift is .Some(lift) { lift.live && lift.id == f.id } else { false }
@@ -30,12 +30,64 @@ priv fn pane_stage(s: State, mut v: ui.View<Msg>, p: Palette) {
 }
 
 /// Focus mode hides the sidebar, so its controls and those of the window go above the panes.
-priv fn pane_strip(s: State, mut v: ui.View<Msg>, p: Palette) {
+priv fn pane_strip(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
     v.row("strip", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
-        v.spacer("controls", .Fixed(71.0 + zoom_inset(s)), .Fixed(1.0))
-        sidebar_toggle(s, mut v, p)
+        if s.layout.focus {
+            v.spacer("controls", .Fixed(71.0 + zoom_inset(s)), .Fixed(1.0))
+            sidebar_toggle(s, mut v, p)
+        }
+        if tabbed(s) {
+            let available = width - (if s.layout.focus { 135.0 + zoom_inset(s) } else { 0.0 }) - TOOLBAR_BUTTON - 8.0
+            let size = std.num.min(202.0f32, (available / s.panes.tabs.len().to_f32()).floor() - 4.0)
+            for at in 0..s.panes.tabs.len() { pane_tab(s, mut v, p, at, size) }
+            icon_button(mut v, p, "plus", "New tab", .Pane(.NewTab), TOOLBAR_BUTTON)
+        }
         v.space()
-        search_button(mut v, p)
+        if s.layout.focus { search_button(mut v, p) }
+    }
+}
+
+priv fn pane_tab(s: State, mut v: ui.View<Msg>, p: Palette, at: u64, width: f32) {
+    let selected = at == s.panes.tab
+    let id = tab_active(s.panes, at)
+    let .Some(i) = pane_index(s, id) else { return }
+    let pane = s.panes.items[i]
+    let slot = if selected { active_slot(s) } else { pane.slot.clone() }
+    let room: Option<Room> = if selected { if s.active < s.rooms.len() && !s.locked && !s.expired { .Some(s.rooms[s.active].clone()) } else { .None } }
+        else { pane_room(s, pane) }
+    let title = if room is .Some(r) { room_label(r, slot_host(slot)) } else { slot_label(s, slot) }
+    let threads = if selected { pane_solo(s) } else { pane.solo && room.is_some() }
+    let multiple = tab_nodes(s.panes, at).len() > 1
+    let name = title.clone()
+    if threads {
+        let index = if selected { s.threads.selected } else { pane_threads(s, pane).find_index(|t| t.room == pane.room && t.id == pane.thread) }
+        if index is .Some(k) && room.is_some() {
+            let text = if selected { thread_title(s.threads.items[k]) } else { thread_title(pane_threads(s, pane)[k]) }
+            name = if text.is_empty() { "Thread in $title" } else { move text }
+        } else { name = "My threads" }
+    }
+    let close = !multiple && (width >= 104.0 || (selected && width >= 70.0))
+    let icon = (multiple || threads) && width >= 84.0
+    let style = v.style(ui.Style { bg: if selected { .Some(ink(p.selected)) } else { .None }, radius: 8.0,
+        hover_bg: .Some(ink(if selected { p.selected } else { p.panel })), clip_children: true })
+    v.row_ix(at, ui.Box { style, w: .Fixed(width), h: .Fixed(30.0), align: .Center, pad: ui.Insets { right: 3.0 } }) { mut v =>
+        v.row("select", ui.Box { align: .Center, h: .Fill, gap: 6.0, pad: ui.Insets { left: 9.0, right: 3.0 } }) { mut v =>
+            v.on_click(.Pane(.Tab(at)))
+            let context = if threads { "Thread in $title: $name" } else { name.clone() }
+            v.describe_label("Tab ${at + 1}: $context, ${slot_label(s, slot)}")
+            v.describe_radio(selected)
+            let tone = if selected { p.text } else { p.soft }
+            if icon {
+                v.icon("kind", if multiple { "rectangle.split.2x1" } else { "bubble.left.and.bubble.right" },
+                    ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(tone)) })
+            }
+            let room = width - 16.0 - (if close { 21.0 } else { 0.0 }) - (if icon { 20.0 } else { 0.0 })
+            v.text("name", if room < 32.0 { "${at + 1}" } else { fit_line(mut v, name, 12.0, selected, room) }, type_style(mut v, 12.0, tone, selected))
+        }
+        if close {
+            icon_action(mut v, p, IconAction { key: "close", label: "Close tab ${at + 1}", symbol: "xmark", size: 21.0, icon: 9.0, tint: p.muted, pressed: p.border },
+                .Pane(.Close(.Some(id))))
+        }
     }
 }
 
@@ -52,12 +104,14 @@ priv fn pane_pad(mut v: ui.View<Msg>) -> ui.StyleId {
 }
 
 @derive(Copy, Eq)
-priv enum PaneButton { Find, Huddle, Browser, Refresh, Threads, Right, Down, Zoom, Close }
+priv enum PaneButton { Find, Huddle, Browser, Refresh, Threads, NewTab, Right, Down, Zoom, Close }
 
 /// The controls that fit beside the title, in the order they are drawn.
 priv fn pane_buttons(s: State, room: f32) -> Vec<PaneButton> {
     // What a pane needs most comes first. The rest stays in the palette and on the keyboard.
-    let ranked: Vec<PaneButton> = [.Close, .Zoom, .Right, .Down, .Threads, .Find]
+    let ranked: Vec<PaneButton> = if pane_divided(s) { [.Close, .Zoom] } else { [] }
+    if !tabbed(s) { ranked.push(.NewTab) }
+    for button in [PaneButton.Right, .Down, .Threads, .Find] { ranked.push(button) }
     if s.live {
         ranked.push(.Refresh)
         if s.host == "slack" { ranked.push(.Huddle); ranked.push(.Browser) }
@@ -65,7 +119,7 @@ priv fn pane_buttons(s: State, room: f32) -> Vec<PaneButton> {
     let most = std.num.max(1.0f32, room / (TOOLBAR_BUTTON + 4.0)).to_u64()
     let keep = ranked.slice(0, std.num.min(ranked.len(), most))
     let list: Vec<PaneButton> = []
-    for b in [PaneButton.Find, PaneButton.Huddle, PaneButton.Browser, PaneButton.Refresh, PaneButton.Threads, PaneButton.Right, PaneButton.Down, PaneButton.Zoom, PaneButton.Close] {
+    for b in [PaneButton.Find, PaneButton.Huddle, PaneButton.Browser, PaneButton.Refresh, PaneButton.Threads, PaneButton.NewTab, PaneButton.Right, PaneButton.Down, PaneButton.Zoom, PaneButton.Close] {
         if keep.contains(b) { list.push(b) }
     }
     move list
@@ -75,8 +129,8 @@ priv fn pane_buttons(s: State, room: f32) -> Vec<PaneButton> {
 priv fn pane_header(s: State, mut v: ui.View<Msg>, p: Palette, title: str) {
     let inner = panel_sizes(s, v.width()).main - 32.0
     let buttons = pane_buttons(s, inner - 96.0)
-    let alone = pane_alone(s, pane_area(s, v.width(), v.height()))
-    let place = if alone { "${(tree_leaves(s.panes.nodes).find_index(|id| id == s.panes.active) ?? 0) + 1} of ${s.panes.items.len()}" } else { "" }
+    let alone = pane_divided(s) && pane_alone(s, pane_area(s, v.width(), v.height()))
+    let place = if alone { "${(tree_leaves(s.panes.nodes).find_index(|id| id == s.panes.active) ?? 0) + 1} of ${(s.panes.nodes.len() + 1) / 2}" } else { "" }
     let room = inner - buttons.len().to_f32() * (TOOLBAR_BUTTON + 4.0) - (if alone { 48.0 } else { 0.0 })
     v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
         pane_grip(s, mut v, p, s.panes.active, title, "", room)
@@ -95,6 +149,7 @@ priv fn pane_header(s: State, mut v: ui.View<Msg>, p: Palette, title: str) {
                 .Browser => ("safari", "Open Huddle in browser", .Huddle(true))
                 .Refresh => ("arrow.clockwise", "Refresh messages", .Refresh)
                 .Threads => ("bubble.left.and.bubble.right", "Browse threads", .Thread(.Inbox))
+                .NewTab => ("plus.square.on.square", "New tab", .Pane(.NewTab))
                 .Right => ("rectangle.split.2x1", "Split right", .Pane(.Split { down: false }))
                 .Down => ("rectangle.split.1x2", "Split down", .Pane(.Split { down: true }))
                 .Zoom => (if s.panes.zoom { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, if s.panes.zoom { "Show all panes" } else { "Zoom pane" }, .Pane(.Zoom))
@@ -166,7 +221,8 @@ priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: u
         v.describe_label("Go to $title")
         let thread: Option<u64> = if known.is_none() || pane.thread.is_empty() { .None }
             else { pane_threads(s, pane).find_index(|t| t.room == pane.room && t.id == pane.thread) }
-        let (main, side) = pane_columns(rect.w, thread.is_some(), if s.layout.thread > 0 { s.layout.thread.to_f32() } else { 335.0 })
+        let (main, side) = if pane.solo && thread.is_some() { (0.0f32, rect.w) }
+            else { pane_columns(rect.w, thread.is_some(), if s.layout.thread > 0 { s.layout.thread.to_f32() } else { 335.0 }) }
         if main > 0.0 {
             v.col("main", ui.Box { style: pane_pad(mut v), h: .Fill, gap: 10.0 }) { mut v =>
                 v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
@@ -509,11 +565,20 @@ priv fn pane_art(s: State, scene: ui.Scene<Msg>, mut needs: ArtNeeds, now: u64) 
 // ---- keyboard and palette
 
 priv fn pane_keys(s: State, mut v: ui.View<Msg>) {
-    if !nav_ready(s) || s.nav.menu.is_some() || current(s).is_empty() { return }
+    if !nav_ready(s) || s.nav.menu.is_some() || current(s).is_empty() || pane_dragging(s) { return }
+    key_bind(s, mut v, .NewTab, .Pane(.NewTab))
+    key_bind(s, mut v, .ThreadTab, .Pane(.ThreadTab))
+    if tabbed(s) {
+        key_bind(s, mut v, .NextTab, .Pane(.CycleTab(true)))
+        key_bind(s, mut v, .PreviousTab, .Pane(.CycleTab(false)))
+        let keys: [KeyAct; 6] = [.Tab1, .Tab2, .Tab3, .Tab4, .Tab5, .Tab6]
+        for at in 0..s.panes.tabs.len() { key_bind(s, mut v, keys[at], .Pane(.Tab(at))) }
+    }
+    if s.inbox.open { key_bind(s, mut v, .ClosePane, .Inbox(.Close)); return }
     key_bind(s, mut v, .SplitRight, .Pane(.Split { down: false }))
     key_bind(s, mut v, .SplitDown, .Pane(.Split { down: true }))
-    if !pane_split(s) { return }
-    key_bind(s, mut v, .ClosePane, .Pane(.Close(.None)))
+    if pane_split(s) || thread_open(s) { key_bind(s, mut v, .ClosePane, .Pane(.Close(.None))) }
+    if !pane_divided(s) { return }
     key_bind(s, mut v, .ZoomPane, .Pane(.Zoom))
     key_bind(s, mut v, .NextPane, .Pane(.Next(true)))
     key_bind(s, mut v, .PreviousPane, .Pane(.Next(false)))
@@ -530,11 +595,18 @@ priv fn pane_keys(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn pane_commands(s: State, mut list: Vec<SwitchCommand>) {
-    if s.inbox.open || current(s).is_empty() { return }
+    if current(s).is_empty() { return }
+    list.push(switch_command("New tab", "plus.square.on.square", .Pane(.NewTab), key_label(s, .NewTab), "open conversation thread channel person dm"))
+    list.push(switch_command("Thread in new tab", "bubble.left.and.bubble.right", .Pane(.ThreadTab), key_label(s, .ThreadTab), "open replies browse full width"))
+    if tabbed(s) {
+        list.push(switch_command("Next tab", "arrow.right", .Pane(.CycleTab(true)), key_label(s, .NextTab), "switch cycle forward"))
+        list.push(switch_command("Previous tab", "arrow.left", .Pane(.CycleTab(false)), key_label(s, .PreviousTab), "switch cycle back"))
+    }
+    if s.inbox.open { return }
     list.push(switch_command("Split right", "rectangle.split.2x1", .Pane(.Split { down: false }), key_label(s, .SplitRight), "pane divide side by side column vertical"))
     list.push(switch_command("Split down", "rectangle.split.1x2", .Pane(.Split { down: true }), key_label(s, .SplitDown), "pane divide below row horizontal"))
-    if !pane_split(s) { return }
-    list.push(switch_command("Close pane", "xmark", .Pane(.Close(.None)), key_label(s, .ClosePane), "split unsplit remove"))
+    if pane_split(s) { list.push(switch_command("Close pane", "xmark", .Pane(.Close(.None)), key_label(s, .ClosePane), "split unsplit remove close tab")) }
+    if !pane_divided(s) { return }
     list.push(switch_command(if s.panes.zoom { "Show all panes" } else { "Zoom pane" }, "arrow.up.left.and.arrow.down.right", .Pane(.Zoom), key_label(s, .ZoomPane), "split maximize unzoom restore"))
     list.push(switch_command("Next pane", "arrow.right", .Pane(.Next(true)), key_label(s, .NextPane), "split focus cycle"))
     list.push(switch_command("Previous pane", "arrow.left", .Pane(.Next(false)), key_label(s, .PreviousPane), "split focus cycle back"))
