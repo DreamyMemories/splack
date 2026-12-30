@@ -201,10 +201,15 @@ struct Updater: Sendable {
         let ready = staged(store, bundle)
         // A manual check may be newer than the download. Apply the same ordering
         // offline after verifying the signature. Only a staged archive can be installed.
-        if let envelope = saved(store).envelope,
+        let state = saved(store)
+        if let envelope = state.envelope,
            let known = try? SignedManifest.open(envelope, keys: keys),
-           known.isNewer(than: bundle.version, build: bundle.build),
-           let available = try? report(known, bundle, store, ready: ready) {
+           var available = try? report(known, bundle, store, ready: ready) {
+            // Older signed notes are still useful. Only a recent, successful
+            // check can show the green checkmark after a relaunch.
+            if available.latest {
+                available.latest = state.checked.map { (0..<Self.checkInterval).contains(now().timeIntervalSince($0)) } ?? false
+            }
             return available
         }
         return output(bundle, store, ready: ready)
@@ -225,6 +230,7 @@ struct Updater: Sendable {
         if let bundle = try? AppBundle(app) { result.current = bundle.version }
         if (try? SignedManifest.publicKeys(keys)) == nil { result.configured = false }
         else if let (bundle, store) = try? open() { result = output(bundle, store) }
+        result.latest = false
         result.error = (error as? UpdateFailure)?.text ?? "The update couldn’t be completed. Try again later."
         return result
     }

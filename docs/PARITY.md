@@ -28,7 +28,7 @@ The blue preview shows how **↑** in an empty draft opens your last message for
 
 The red preview shows how **Esc** leaves the composer, **k** and **j** select messages and **i** returns to typing. It follows your Vim bindings. Click either preview to play or pause, or focus it and press **←** or **→** to step through it. Both use fictional messages. With macOS Reduce Motion on, playback starts only when you ask and the keys stay in place.
 
-Revisit the previews under **Settings → Keyboard shortcuts → Preview keys**. Choose **Version** in the sidebar for the installed build and release highlights. [Updates](UPDATES.md) explains how newer releases are checked.
+Revisit the previews under **Settings → Keyboard shortcuts → Preview keys**. Choose **Updates** in the sidebar for the installed build, release highlights and newer versions. [Updates](UPDATES.md) explains how newer releases are checked.
 
 ## Writing messages
 

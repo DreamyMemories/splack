@@ -31,7 +31,7 @@ struct Version: Comparable, Sendable {
     }
 }
 
-/// Plain text for Settings → Version. It travels inside the signed manifest.
+/// Plain text for Settings → Updates. It travels inside the signed manifest.
 struct ReleaseChange: Codable, Equatable, Sendable {
     let title: String
     let detail: String

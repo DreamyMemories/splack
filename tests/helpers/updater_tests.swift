@@ -455,6 +455,15 @@ let older = Mac(Recipe(version: "0.3.0", build: "5"))
 publish(good, details)
 output = try older.updater.download()
 check(output.latest && !output.ready && output.version.isEmpty && older.names.isEmpty, "the same release is up to date")
+let beforeReopen = Stub.requests.count
+check(try older.updater.status().latest && older.updater.automatic().latest && Stub.requests.count == beforeReopen,
+      "a verified current release stays current across relaunch without another request")
+check(!older.updater.failed(UpdateFailure("offline")).latest, "a failed check never reports up to date")
+var expired = older.updater
+expired.now = { .now.addingTimeInterval(25 * 3_600) }
+check(try !expired.status().latest, "an expired check cannot confirm the current version")
+expired.now = { .now.addingTimeInterval(-3_600) }
+check(try !expired.status().latest, "a future check cannot confirm the current version")
 let newest = Mac(Recipe(version: "1.0.0", build: "1"))
 check(try newest.updater.download().latest && newest.names.isEmpty, "an older release is never offered")
 
