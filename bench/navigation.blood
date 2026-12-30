@@ -166,14 +166,16 @@ priv fn bench_send(mut rig: BenchRig, input: ui.Input) {
     let _ = bench_step(mut rig)
 }
 
-/// Route one input and build its frame. Only this is timed.
-priv fn bench_frame(mut rig: BenchRig, input: ui.Input, mut row: BenchRow) fails { BenchFault } {
+/// Route one input and build its frame. The long-thread workload also runs
+/// post-layout scrolling and editor selection, as the Mac window does.
+priv fn bench_frame(mut rig: BenchRig, input: ui.Input, mut row: BenchRow, settle: bool = false) fails { BenchFault } {
     let presented = rig.shell.presented
     let allocs = std.perf.heap_allocs()
     let bytes = std.perf.heap_bytes()
     let start = std.perf.now_ns()
     rig.scene.input_with(mut rig.state, input, draw, on)
     let kind = bench_step(mut rig)
+    if settle { bench_finish(mut rig) }
     let end = std.perf.now_ns()
     row.allocs += std.perf.heap_allocs() - allocs
     row.bytes += std.perf.heap_bytes() - bytes
@@ -182,6 +184,49 @@ priv fn bench_frame(mut rig: BenchRig, input: ui.Input, mut row: BenchRow) fails
     bench_check(kind is ui.engine.FrameKind.Rebuild { cause: _ } && rig.shell.presented == presented + 1, "${row.name}: the input did not rebuild one frame")?
     bench_check(rig.shell.quads > 0 && rig.shell.runs > 0 && end > start, "${row.name}: the frame is empty")?
     bench_check(rig.state.error.is_empty(), "${row.name}: ${rig.state.error}")?
+}
+
+priv fn bench_finish(mut rig: BenchRig) {
+    for _ in 0..3u64 {
+        if !view_settle(mut rig.state, mut rig.scene) { break }
+        let _ = bench_step(mut rig)
+    }
+}
+
+/// A full thread inbox with the maximum number of replies open. Alternate
+/// inserting and deleting one character to keep the size of the draft fixed.
+priv fn bench_reply(iters: u64) -> BenchRow fails { BenchFault } {
+    let rooms = 1000u64
+    let s = State { host: "slack", pending: "list" }
+    apply_reply(mut s, Reply { rooms: bench_rooms(rooms) })
+    let posts: Vec<Post> = []
+    for i in 0..100u64 {
+        let post = bench_post("parent$i", i, "1000.${100 + i}")
+        post.replies = if i == 99 { 200 } else { 3 }
+        post.participating = true
+        posts.push(move post)
+    }
+    let replies: Vec<Post> = [posts[99].clone()]
+    for i in 0..200u64 { replies.push(bench_post("reply$i", i, "2000.${1000 + i}")) }
+    apply_reply(mut s, Reply { messages: move posts })
+    thread_update(mut s, .Open(99))
+    bench_check(s.pending == "replies", "long thread did not request replies")?
+    apply_reply(mut s, Reply { messages: move replies })
+    let rig = BenchRig { state: move s, scene: ui.Scene.open<Msg>(256, BENCH_WIDTH, BENCH_HEIGHT) }
+    let _ = bench_step(mut rig)
+    bench_finish(mut rig)
+    bench_send(mut rig, .Focus { id: thread_focus(rig.state) })
+    let key = compose_key(rig.state, true)
+    let row = BenchRow { name: "reply key", rooms }
+    for k in 0..BENCH_WARMUP + iters {
+        let insert = k % 2 == 0
+        let input = if insert { ui.Input.Commit { text: "a" } } else { ui.Input.Key { key: .Backspace } }
+        if k < BENCH_WARMUP { bench_send(mut rig, input); bench_finish(mut rig) }
+        else { bench_frame(mut rig, input, mut row, true)? }
+        bench_check((rig.state.threads.drafts.lookup(key) ?? "") == (if insert { "a" } else { "" }), "typing missed the reply")?
+        bench_check(bench_shows(rig.scene, bench_pane("thread"), "reply199"), "the latest reply is missing")?
+    }
+    move row
 }
 
 /// Requests are only queued here. Drop them so that every sample starts from the same state.
@@ -287,6 +332,7 @@ priv fn bench_report(iters: u64) -> str fails { BenchFault } {
         let _ = bench_pass(mut rig, BENCH_WARMUP)?
         for row in bench_pass(mut rig, iters)? { out.push(bench_line(row.clone())) }
     }
+    out.push(bench_line(bench_reply(iters)?))
     move out
 }
 

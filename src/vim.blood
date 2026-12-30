@@ -33,6 +33,19 @@ priv fn vim_enabled(s: State) -> bool {
         !emoji_open(s) && s.profile.is_none() && !actions_visible(s) && s.nav.menu.is_none() && s.nav.drag.is_none()
 }
 
+/// Temporary menus, searches and settings leave the navigation cursor in
+/// place. A new pane or a text edit takes over from it.
+priv fn vim_leaves_row(s: State, msg: Msg) -> bool {
+    match msg {
+        .Compose(.Change { .. }) | .Edit(_) | .Send | .Thread(.Edit(_)) | .Thread(.Send) => true
+        .Thread(.Open(_)) | .Thread(.Jump(_)) | .Thread(.Inbox) | .Thread(.Back) | .Thread(.Close) | .Thread(.Filter(_)) => true
+        .Nav(.Step { .. }) | .Nav(.Press { .. }) | .ShowSidebar | .Channels => true
+        .Picker(.Choose) | .Picker(.Pick(_)) => s.picker.target.is_empty()
+        .Close => vim_enabled(s)
+        _ => false
+    }
+}
+
 priv fn main_focus(s: State) -> ui.Id {
     ui.key("window").child("root").child("main").child("compose").child("input${current(s)}")
 }
@@ -249,18 +262,13 @@ priv fn vim_see(s: State, scene: ui.Scene<Msg>, pane: VimPane) -> VimSeen {
     let list = vim_list(s, pane)
     let .Some(view) = scene.rect_of(list) else { return VimSeen {} }
     let rows = if pane == .Messages { list.child("feed").child("rows") } else { list }
-    let order: Vec<u64> = []
-    match pane {
-        .Messages => if s.history.get_view(current(s)) is .Some(posts) { for i in 0..posts.len() { order.push(i) } }
-        .Replies => if s.threads.selected is .Some(i) { for j in 0..s.threads.items[i].replies.len() + 1 { order.push(j) } }
-        .Inbox => order = thread_rows(s)
-    }
     let whole: Option<(u64, u64)> = .None
     let part: Option<(u64, u64)> = .None
     let chosen = vim_index(s, pane)
     let away = chosen.is_some()
-    for i in order {
-        let .Some(r) = scene.rect_of(rows.index(i)) else { continue }
+    for row in pane_rows(s, scene, pane, rows) {
+        let i = row.at
+        let r = row.rect
         if r.y + r.h <= view.y + 0.5 || r.y >= view.y + view.h - 0.5 { continue }
         if chosen == .Some(i) { away = false }
         part = .Some(if part is .Some((first, _)) { (first, i) } else { (i, i) })
@@ -291,7 +299,8 @@ priv fn view_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
             side: if thread_open(s) { vim_see(s, scene, if s.threads.inbox { .Inbox } else { .Replies }) } else { VimSeen {} }
         }
     }
-    editor || replies || cursor
+    let window = if replies || cursor { false } else { thread_window(mut s, mut scene) }
+    editor || replies || cursor || window
 }
 
 /// Move the viewport only when the cursor reaches an edge, and show the top of a message that is

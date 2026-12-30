@@ -1,0 +1,82 @@
+namespace splack
+
+/// The rows in a pane, in display order. `Scene.rect_of` searches the entire
+/// declaration. Walk the list's direct children once when reading many rows.
+@derive(Copy)
+priv struct PaneRow { at: u64, rect: ui.Rect, height: f32 }
+
+priv fn pane_rows(s: State, scene: ui.Scene<Msg>, pane: VimPane, list: ui.Id) -> Vec<PaneRow> {
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let .Some(parent) = decl.find(list) else { return [] }
+    let end = decl.end[parent.to_u64()].to_u64()
+    let node = parent.to_u64() + 1
+    let order = if pane == .Inbox { thread_rows(s) } else { [] }
+    let pos: u64 = 0
+    if decl.kind[parent.to_u64()] is .List { at } { pos = decl.lists[at.to_u64()].first }
+    let rows: Vec<PaneRow> = []
+    while node < end && node < shown.id.len() && node < shown.presented.len() && node < scene.slab.laid.target.len() {
+        if pane == .Inbox && pos >= order.len() { break }
+        let i = if pane == .Inbox { order[pos] } else { pos }
+        if decl.id[node] == list.index(i) {
+            if shown.id[node] == decl.id[node] {
+                rows.push(PaneRow { at: i, rect: shown.presented[node], height: scene.slab.laid.target[node].h })
+            }
+            pos += 1
+        }
+        node = decl.end[node].to_u64()
+    }
+    move rows
+}
+
+/// The first layout measures the real, variable-height rows. Outside the
+/// visible area keep just their exact heights and stable row IDs. Native
+/// scrolling, scroll-to-reply and Vim can still locate every row.
+priv struct ThreadWindow {
+    list: ui.Id = ui.Id.none()
+    width: f32 = 0.0
+    height: f32 = 0.0
+    scroll: f32 = 0.0
+    gaps: Vec<f32> = []
+}
+
+priv fn thread_gap(w: ThreadWindow, list: ui.Id, width: f32, i: u64) -> f32 {
+    if w.list != list || w.width != width || i >= w.gaps.len() { 0.0 } else { w.gaps[i] }
+}
+
+/// Renew the window before displaying a scroll that crosses the overscan.
+priv fn thread_window(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let count = if s.threads.selected is .Some(i) { s.threads.items[i].replies.len() + 1 }
+        else if s.threads.inbox { s.threads.items.len() } else { 0u64 }
+    if count < 32 || s.settings || setup_visible(s) {
+        if !s.viewport.gaps.is_empty() { s.viewport = ThreadWindow {} }
+        return false
+    }
+    let pane = if s.threads.inbox { VimPane.Inbox } else { VimPane.Replies }
+    let list = vim_list(s, pane)
+    let .Some(view) = scene.rect_of(list) else { return false }
+    // Keep every control in the Tab order while traversing this pane.
+    let focus = scene.focused()
+    if !focus.is_none() && scene.focus_visible() && scene.slab.v.decl.find(list) is .Some(parent) &&
+       scene.slab.v.decl.find(focus) is .Some(child) && child > parent && child < scene.slab.v.decl.end[parent.to_u64()] {
+        if s.viewport.gaps.is_empty() { return false }
+        s.viewport = ThreadWindow {}
+        scene.invalidate()
+        return true
+    }
+    let width = thread_width(scene.slab.v.vw)
+    let scroll = scene.eph.scroll_at(list, scene.now_ns).x
+    let current = s.viewport.list == list && s.viewport.width == width && s.viewport.gaps.len() == count
+    if current && s.viewport.height == view.h && std.f32.abs(scroll - s.viewport.scroll) < view.h * 0.4 { return false }
+    let gaps = Vec.filled(count, 0.0f32)
+    let redraw = false
+    for row in pane_rows(s, scene, pane, list) {
+        if row.at >= count { continue }
+        if row.rect.y + row.rect.h < view.y - view.h || row.rect.y > view.y + 2.0 * view.h {
+            gaps[row.at] = row.height
+        } else if current && s.viewport.gaps[row.at] > 0.0 { redraw = true }
+    }
+    s.viewport = ThreadWindow { list, width, height: view.h, scroll, gaps: move gaps }
+    if redraw { scene.invalidate() }
+    redraw
+}
