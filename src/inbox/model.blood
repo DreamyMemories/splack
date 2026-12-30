@@ -84,6 +84,8 @@ priv struct InboxVisit {
     fresh: bool = false
     /// Marked unread by hand, so it stays that way until it is opened again.
     held: bool = false
+    /// The Google thread that was opened since it was last marked unread by hand.
+    opened: str = ""
     /// Something arrived while nobody was looking.
     due: bool = false
     /// Key of the message below the "New" line.
@@ -474,7 +476,11 @@ priv fn inbox_collect(s: State, mut book: InboxBook, host: str, room: Room) -> b
 
 /// Take in the loaded replies of a thread of the active workspace.
 priv fn inbox_scan_thread(mut s: State, i: u64) {
-    if i >= s.threads.items.len() || thread_peeked(s.threads, s.threads.items[i]) { return }
+    if i >= s.threads.items.len() { return }
+    if thread_peeked(s.threads, s.threads.items[i]) {
+        if s.threads.selected == .Some(i) { google_look(mut s) }
+        return
+    }
     let t = s.threads.items[i]
     let slot = active_slot(s)
     let host = slot_host(slot)
@@ -499,23 +505,17 @@ priv fn inbox_scan_thread(mut s: State, i: u64) {
     }
     // An open thread is read even while the conversation beside it is scrolled away.
     if s.threads.selected == .Some(i) && inbox_thread_shown(s) {
-        let listed = google_held(book, t.room, t.id)
-        // Opening a Google thread reads all of it. A page that arrives later reads what it has, unless
-        // the thread was marked unread meanwhile.
-        if host != "google" || !t.loaded { inbox_read(mut book, host, t.room, t.id, last) }
-        else if !(s.inbox.visit.held && google_kept(book, t.room, t.id, true)) { let _ = google_read(mut book, t.room, t.id, t.replies) }
-        let waits = google_held(book, t.room, t.id)
+        // A Google thread can open before its replies are here, so only the ones it has are read,
+        // unless it was marked unread meanwhile.
+        let kept = host == "google" && s.inbox.visit.held && !google_opened(s, t.room, t.id) && google_kept(book, t.room, t.id, true)
+        if host != "google" { inbox_read(mut book, host, t.room, t.id, last) }
         inbox_put(mut s, slot, move book)
-        if listed && !waits {
-            s.threads.items[i].fresh = false
-            s.threads.items[i].ping = false
-            google_settle(mut s, at)
-        }
+        if host == "google" && !kept { let _ = google_deliver(mut s, i) }
         inbox_index(mut s)
         return
     }
     inbox_put(mut s, slot, move book)
-    if host == "google" && s.threads.selected == .Some(i) && s.inbox.visit.room == t.room && inbox_thread_unread(s, slot, t.room, t.id) { s.inbox.visit.due = true }
+    if host == "google" && s.threads.selected == .Some(i) && s.inbox.visit.room == t.room && (t.fresh || inbox_thread_unread(s, slot, t.room, t.id)) { s.inbox.visit.due = true }
     inbox_index(mut s)
 }
 
@@ -548,8 +548,10 @@ priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: s
         let shown = !reply || host == "google"
         let open = reply && s.threads.selected is .Some(i) && s.threads.items[i].room == room.id && s.threads.items[i].id == root
         if open && host == "google" && inbox_watching(s) {
-            inbox_advance(mut book, inbox_thread_key(room.id, root), at)
-            let _ = book.flags.shift_remove(key)
+            if s.threads.selected is .Some(i) && google_delivered(s.threads, i).find_index(|old| old.ts == post.ts).is_some() {
+                inbox_advance(mut book, inbox_thread_key(room.id, root), at)
+                let _ = book.flags.shift_remove(key)
+            }
         }
         else if inbox_watching(s) && (shown || open) { inbox_read(mut book, host, room.id, if open { root } else { "" }, at) }
         else if shown && inbox_fresh(book, host, room.id, root, post, at) { s.inbox.visit.due = true }
@@ -775,7 +777,7 @@ priv fn inbox_set(mut s: State, slot: str, key: str, unread: bool) {
     }
     inbox_put(mut s, slot, move book)
     if room.is_empty() { return }
-    if slot == active_slot(s) && room == s.inbox.visit.room && unread { s.inbox.visit.held = true }
+    if slot == active_slot(s) && room == s.inbox.visit.room && unread { s.inbox.visit.held = true; google_hold(mut s, room, root) }
     let bold = inbox_room_unread(s, slot, room)
     inbox_bold(mut s, slot, room, bold)
     if unread && !root.is_empty() && host == "google" {
@@ -817,7 +819,7 @@ priv fn inbox_mark_room(mut s: State, id: str, unread: bool) {
             google_quiet(mut s.threads, id, root)
         }
     }
-    if id == s.inbox.visit.room { s.inbox.visit.held = unread; s.inbox.visit.due = false; if !unread { s.inbox.visit.line = "" } }
+    if id == s.inbox.visit.room { if unread { google_hold(mut s, id, "") }; s.inbox.visit.held = unread; s.inbox.visit.due = false; if !unread { s.inbox.visit.line = "" } }
     inbox_put(mut s, slot, move book)
     if unread { room_unread(mut s, i, true) }
     else {
@@ -846,7 +848,7 @@ priv fn inbox_from(mut s: State, room: str, root: str, post: Post) {
     inbox_put(mut s, slot, move book)
     if root.is_empty() || host == "google" {
         inbox_bold(mut s, slot, room, true)
-        if room == s.inbox.visit.room { s.inbox.visit.held = true; s.inbox.visit.due = false; s.inbox.visit.line = move key }
+        if room == s.inbox.visit.room { google_hold(mut s, room, root); s.inbox.visit.held = true; s.inbox.visit.due = false; s.inbox.visit.line = move key }
     }
     inbox_index(mut s)
 }

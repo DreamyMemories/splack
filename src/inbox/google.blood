@@ -78,11 +78,26 @@ priv fn google_settle(mut s: State, i: u64) {
     inbox_bold(mut s, slot, id, unread)
 }
 
-/// A visible Google thread. Preview replies wait for confirmation before they count as read.
+/// The open Google thread, unless something covers it.
 priv fn google_visible_thread(s: State) -> Option<u64> {
-    if s.host != "google" || !s.live || s.locked || s.expired || !inbox_thread_shown(s) { return .None }
-    let .Some(i) = s.threads.selected else { return .None }
-    if thread_peeked(s.threads, s.threads.items[i]) { .None } else { .Some(i) }
+    if s.host != "google" || !s.live || s.locked || s.expired || !inbox_thread_shown(s) { .None } else { s.threads.selected }
+}
+
+/// The replies a thread shows that really arrived. A preview's don't count before they are confirmed.
+priv fn google_delivered(threads: Threads, i: u64) -> Vec<Post> {
+    let t = threads.items[i]
+    if threads.peeks.get_view(thread_draft_key(t)) is .Some(peek) { return [post.clone() for post in t.replies if !peek.added.contains(post.ts)] }
+    t.replies.clone()
+}
+
+/// Whether the thread was opened after it was last marked unread, so what arrives in it is read.
+priv fn google_opened(s: State, room: str, root: str) -> bool {
+    s.inbox.visit.slot == active_slot(s) && s.inbox.visit.opened == inbox_thread_key(room, root)
+}
+
+/// Marked unread by hand: what arrives in the open thread no longer reads it.
+priv fn google_hold(mut s: State, room: str, root: str) {
+    if root.is_empty() || google_opened(s, room, root) { s.inbox.visit.opened = "" }
 }
 
 /// Whether the thread, or the open conversation around it, was marked unread since it was opened.
@@ -112,27 +127,34 @@ priv fn google_read(mut book: InboxBook, room: str, root: str, replies: Vec<Post
     news
 }
 
+/// Read what the open thread shows, and clear its dot once nothing in it is missing or unread.
+/// Returns whether anything was unread.
+priv fn google_deliver(mut s: State, i: u64) -> bool {
+    let slot = active_slot(s)
+    let room = s.threads.items[i].room.clone()
+    let root = s.threads.items[i].id.clone()
+    let posts = google_delivered(s.threads, i)
+    let whole = s.threads.items[i].loaded || (!posts.is_empty() && posts.len() >= s.threads.items[i].count)
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    let news = google_read(mut book, room, root, posts)
+    let held = google_held(book, room, root)
+    inbox_put(mut s, slot, move book, !news)
+    if (news || whole) && !held && !inbox_thread_unread(s, slot, room, root) { google_quiet(mut s.threads, room, root) }
+    if news && nav_find(s, room) is .Some(at) { google_settle(mut s, at) }
+    news
+}
+
 /// Read replies that arrived while the thread was covered. Keep manual unread choices.
 priv fn google_look(mut s: State) {
     let .Some(i) = google_visible_thread(s) else { return }
     let slot = active_slot(s)
     let room = s.threads.items[i].room.clone()
     let root = s.threads.items[i].id.clone()
-    let dotted = s.threads.items[i].fresh || s.threads.items[i].ping
-    let account = inbox_account(s)
-    if s.inbox.books.get_view(slot) is .Some(known) {
-        if known.account != account || google_kept(known, room, root, s.inbox.visit.held && s.inbox.visit.room == room) { return }
-        if !dotted && !google_held(known, room, root) && !inbox_thread_unread(s, slot, room, root) { return }
-    } else { return }
-    let book = inbox_take(mut s, slot, account)
-    let news = google_read(mut book, room, root, s.threads.items[i].replies)
-    let quiet = dotted && !google_held(book, room, root)
-    inbox_put(mut s, slot, move book, !news)
-    if quiet { google_quiet(mut s.threads, room, root) }
-    if news {
-        if nav_find(s, room) is .Some(at) { google_settle(mut s, at) }
-        inbox_index(mut s)
-    }
+    let .Some(known) = s.inbox.books.get_view(slot) else { return }
+    if known.account != inbox_account(s) { return }
+    if !google_opened(s, room, root) && google_kept(known, room, root, s.inbox.visit.held && s.inbox.visit.room == room) { return }
+    if !s.threads.items[i].fresh && !s.threads.items[i].ping && !google_held(known, room, root) && !inbox_thread_unread(s, slot, room, root) { return }
+    if google_deliver(mut s, i) { inbox_index(mut s) }
 }
 
 /// A thread's newest Inbox item. The caller checks the account before using it.
@@ -203,7 +225,7 @@ priv fn google_unread(mut s: State, slot: str, account: str, reply: Reply) -> bo
     let shown: Set<str> = Set.new()
     if active && !reply.googleUnread.is_empty() && google_visible_thread(s) is .Some(i) {
         let t = s.threads.items[i]
-        for post in t.replies { let _ = shown.insert(search_key_in(t.room, post)) }
+        for post in google_delivered(s.threads, i) { let _ = shown.insert(search_key_in(t.room, post)) }
     }
     let watched = if active && inbox_watching(s) { current(s) } else { "" }
     let book = inbox_take(mut s, slot, account)

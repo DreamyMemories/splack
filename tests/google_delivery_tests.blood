@@ -1,0 +1,169 @@
+namespace splack
+
+// An unread Google reply is read when its thread shows it, not when the thread is opened. These use the
+// group of thread_tails_tests.blood and the helpers of google_visible_unread_tests.blood.
+
+/// The group with one listed reply to T4, a thread that nothing else is known of.
+priv fn gd_live() -> State {
+    let s = tails_live()
+    inbox_enter(mut s)
+    s.sync.slots.insert("google", SyncSlot { account: s.account.clone(), epoch: "2026-12-29T09:00:00Z" })
+    s.panes.window = ui.Size { w: 1800.0, h: 1000.0 }
+    s.inbox.visit.fresh = false
+    assert gv_pass(mut s, [], [gv_new(33, "T4")]) && gd_waits(s)
+    move s
+}
+
+priv fn gd_place(s: State, thread: str = "T4") -> u64 { thread_find(s, TAILS_ROOM, gv_root(thread)) ?? 99 }
+
+priv fn gd_open(mut s: State, by: str) {
+    if by == "threads" { let i = gd_place(s); queue_do(mut s, .Thread(.Jump(i))) }
+    else if by == "inbox" { queue_do(mut s, .Inbox(.Open { slot: "google", key: search_key_in(TAILS_ROOM, gv_new(33, "T4")) })) }
+    else {
+        let post = gv_new(33, "T4")
+        post.room = TAILS_ROOM
+        jump_to_message(mut s, post, true)
+        capture_request(mut s)
+    }
+    assert s.threads.selected == .Some(gd_place(s))
+}
+
+/// Every sign of the reply is there: Inbox, sidebar, dot and My threads.
+priv fn gd_waits(s: State) -> bool {
+    let i = gd_place(s)
+    gv_unread(s, "T4") && inbox_badge(s) == 1 && s.rooms[0].unread && thread_listed(s, s.threads.items[i]) && thread_rows(s).contains(i)
+}
+priv fn gd_done(s: State) -> bool { !gv_unread(s, "T4") && inbox_badge(s) == 0 && !s.rooms[0].unread }
+
+/// Mark the reply, or the whole room, unread by hand.
+priv fn gd_mark(mut s: State, room: bool) {
+    if room { inbox_update(mut s, .Room { room: TAILS_ROOM, unread: true }) }
+    else { inbox_from(mut s, TAILS_ROOM, gv_root("T4"), gv_new(33, "T4")) }
+}
+
+test "a listed reply stays unread while its thread loads, fails and closes, until a retry brings it" {
+    for by in ["threads", "inbox", "search"] {
+        let s = gd_live()
+        gd_open(mut s, by)
+        assert waiting(s, "replies", TAILS_ROOM) && gd_waits(s)
+        queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+        assert gd_waits(s)
+        queue_do(mut s, .Thread(.Close))
+        let _ = gv_pass(mut s, [], [gv_new(33, "T4")])
+        assert gd_waits(s)
+        gd_open(mut s, by)
+        queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+        queue_do(mut s, .Thread(.Load))
+        assert gd_waits(s)
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T4", [33]))
+        assert gd_done(s) && !gv_pass(mut s, [], [gv_new(33, "T4")]) && gd_done(s)
+    }
+}
+
+test "a page that arrives after its thread closed reads nothing, and the next opening does at once" {
+    let s = gd_live()
+    gd_open(mut s, "threads")
+    queue_do(mut s, .Thread(.Close))
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T4", [33]))
+    assert gd_waits(s)
+    // The reply is here now, so it shows while the thread loads again.
+    gd_open(mut s, "threads")
+    assert waiting(s, "replies", TAILS_ROOM) && gd_done(s)
+}
+
+test "a reply that loads behind a cover is read when the thread shows again" {
+    for by in GV_COVERS {
+        let s = gd_live()
+        gd_open(mut s, "threads")
+        gv_cover(mut s, by)
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T4", [33]))
+        assert gv_unread(s, "T4") && inbox_badge(s) == 1
+        gv_uncover(mut s, by)
+        assert gd_done(s)
+    }
+    // A dot that only stands for a higher count goes the same way.
+    let counted = gv_open()
+    queue_do(mut counted, .Thread(.Close))
+    counted.threads.items[0].fresh = true
+    let _ = counted.history.modify(TAILS_ROOM, { mut posts => posts[0].replies = 9 })
+    queue_do(mut counted, .Thread(.Open(0)))
+    assert counted.threads.items[0].fresh
+    gv_cover(mut counted, "settings")
+    queue_answer(mut counted, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32]))
+    gv_uncover(mut counted, "settings")
+    assert !counted.threads.items[0].fresh
+    // Uncovering a thread that failed shows no reply.
+    let s = gd_live()
+    gd_open(mut s, "threads")
+    queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+    gv_cover(mut s, "settings")
+    gv_uncover(mut s, "settings")
+    assert gd_waits(s)
+}
+
+test "sync reads only the replies it brings to a thread that failed" {
+    let s = gd_live()
+    let _ = gv_pass(mut s, [], [gv_new(33, "T4"), gv_new(34, "T4")])
+    gd_open(mut s, "threads")
+    queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+    let _ = gv_pass(mut s, [gv_new(34, "T4")], [gv_new(33, "T4"), gv_new(34, "T4")])
+    assert inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gv_new(33, "T4")) && gd_waits(s)
+    assert !inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gv_new(34, "T4"))
+    queue_do(mut s, .Thread(.Load))
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T4", [33, 34]))
+    assert gd_done(s)
+}
+
+test "a preview reads nothing, also beside a reply that sync brought" {
+    let s = gd_live()
+    let _ = gv_pass(mut s, [], [gv_new(32), gv_new(35)])
+    queue_do(mut s, .Thread(.Open(0)))
+    assert thread_peeked(s.threads, s.threads.items[gd_place(s, "T1")]) && gv_unread(s) && inbox_badge(s) == 2
+    queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+    let _ = gv_pass(mut s, [gv_new(35)], [gv_new(32), gv_new(35)])
+    assert tails_ids(s) == "21,22,31,32,35" && gv_unread(s) && inbox_badge(s) == 1
+    assert inbox_unread(s, "google", TAILS_ROOM, gv_root("T1"), gv_new(32))
+    queue_do(mut s, .Thread(.Close))
+    assert gv_unread(s) && inbox_badge(s) == 1
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32, 35]))
+    assert !gv_unread(s) && inbox_badge(s) == 0
+}
+
+test "opening the room or another thread leaves the reply unread" {
+    let s = gd_live()
+    queue_do(mut s, .Open(1))
+    queue_do(mut s, .Open(0))
+    assert gd_waits(s)
+    queue_do(mut s, .Thread(.Open(1)))
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T2", [20]))
+    assert gd_waits(s)
+}
+
+test "a mark set by hand is read by opening the thread, but one set while it loads stays" {
+    for late in [false, true] { for room in [false, true] {
+        let s = gd_live()
+        if !late { gd_mark(mut s, room) }
+        gd_open(mut s, "threads")
+        // Nothing arrived, so the choice still holds.
+        assert gv_unread(s, "T4")
+        if late { gd_mark(mut s, room) }
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T4", [33]))
+        assert gv_unread(s, "T4") == late
+        assert !(late || room) || s.rooms[0].unread
+        // Opening it again reads it, now that the reply is here.
+        queue_do(mut s, .Thread(.Close))
+        gd_open(mut s, "threads")
+        assert !gv_unread(s, "T4")
+    } }
+}
+
+test "moving to another pane and back does not read a thread that is still loading" {
+    let s = gd_live()
+    gd_open(mut s, "threads")
+    queue_do(mut s, .Pane(.Split { down: false }))
+    let first = s.panes.items[0].id
+    assert s.panes.active != first
+    assert pane_focus(mut s, first) && s.threads.selected == .Some(gd_place(s))
+    assert gd_waits(s)
+}
