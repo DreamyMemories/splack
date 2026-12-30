@@ -133,6 +133,104 @@ test "a thread reply stays with its thread after switching rooms" {
     assert s.work[at].id == "C1" && s.work[at].argument == "1"
 }
 
+test "a cancelled thread read starts again when the account comes back" {
+    let s = queue_live()
+    let root = queue_post("1", "parent")
+    root.replies = 1
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    let cancelled = queue_serial(s, "replies", "C1")
+    queue_do(mut s, .Thread(.Edit("unfinished")))
+    switch_provider(mut s, "google")
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { rooms: [Room { id: "B", name: "other" }] })
+    queue_do(mut s, .Provider("slack"))
+    queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+    assert cancelled != 0 && queue_serial(s, "replies", "C1") > cancelled
+    receive(mut s, cancelled, Reply { error: "old session" })
+    queue_answer(mut s, "replies", "C1", Reply { messages: [move root, queue_post("2", "reply")] })
+    assert s.threads.items[0].loaded && s.threads.items[0].replies.len() == 1 && s.error.is_empty()
+    assert s.threads.drafts.lookup("C1/1") == .Some("unfinished")
+}
+
+test "a room send does not cancel a thread read and a late read leaves another room alone" {
+    let s = queue_live()
+    let root = queue_post("1", "parent")
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    let read = queue_serial(s, "replies", "C1")
+    queue_do(mut s, .Edit("hello"))
+    queue_do(mut s, .Send)
+    queue_answer(mut s, "send", "C1", Reply {})
+    assert read != 0 && queue_serial(s, "replies", "C1") == read
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", "C2", Reply { error: "offline" })
+    receive(mut s, read, Reply { messages: [move root, queue_post("2", "reply")] })
+    assert s.threads.items[0].replies.len() == 1 && s.error == "offline"
+    assert s.paused && !waiting(s, "history", "C2")
+}
+
+test "another thread's late failure cannot replace the active conversation error" {
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("1", "first"), queue_post("2", "second")])
+    queue_do(mut s, .Thread(.Open(0)))
+    let read = queue_serial(s, "replies", "C1")
+    queue_do(mut s, .Thread(.Open(1)))
+    s.error = "Download failed"
+    receive(mut s, read, Reply { error: "older thread failed" })
+    assert s.error == "Download failed" && s.threads.selected == .Some(1)
+    assert s.work.len() == 1 && s.work[0].thread == "2"
+}
+
+test "a successful older page cannot reactivate an expired session" {
+    let s = queue_live()
+    queue_do(mut s, .Refresh)
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", "C2", Reply { accountChanged: true, error: "account changed" })
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "old")] })
+    queue_do(mut s, .Open(0))
+    queue_do(mut s, .Sync(3))
+    assert s.expired && s.paused && s.work.is_empty()
+}
+
+test "a refresh reflects remote parent edits and reply removals without losing a local draft" {
+    let s = queue_live()
+    let root = queue_post("1", "before")
+    root.replies = 1
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), queue_post("2", "reply")] })
+    queue_do(mut s, .Thread(.Edit("draft")))
+    root.text = "edited"
+    queue_do(mut s, .Sync(3))
+    queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+    assert s.threads.items[0].root.text == "edited" && s.threads.items[0].count == 1
+    root.replies = 0
+    queue_do(mut s, .Sync(3))
+    queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+    assert s.threads.items[0].replies.is_empty() && s.threads.items[0].count == 0
+    root.replies = 1
+    queue_do(mut s, .Sync(3))
+    s.error = "Download failed"
+    queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+    assert waiting(s, "replies", "C1") && s.work[0].background
+    queue_answer(mut s, "replies", "C1", Reply { messages: [move root, queue_post("3", "new reply")] })
+    assert s.threads.items[0].replies[0].ts == "3" && s.threads.drafts.lookup("C1/1") == .Some("draft")
+    assert s.error == "Download failed" && !s.background_sync
+}
+
+test "Escape and opening a new panel dismiss a profile that is still loading" {
+    for msg in [Msg.Close, Msg.Settings, Msg.Switch, Msg.Search(.Open)] {
+        let s = queue_live()
+        queue_do(mut s, .Profile("U1"))
+        let read = queue_serial(s, "profile", "U1")
+        assert read != 0
+        queue_do(mut s, msg.clone())
+        receive(mut s, read, Reply { profile: .Some(Profile { id: "U1", name: "Ana", title: "", pronouns: "", status: "", emoji: "", glyph: "", presence: "", photo: "" }) })
+        assert s.profile.is_none() && s.work.is_empty()
+    }
+}
+
 test "a failed refresh keeps the messages and allows an early manual retry" {
     let s = queue_live()
     s.history.insert("C1", [queue_post("1", "kept")])

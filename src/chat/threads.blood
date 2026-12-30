@@ -102,6 +102,12 @@ priv fn thread_mentions(s: State) -> u64 {
 
 priv fn thread_draft_key(t: Thread) -> str { "${t.room}/${t.id}" }
 
+priv fn thread_waiting(s: State, t: Thread, verb: str) -> bool {
+    if s.pending == verb && s.threads.target_room == t.room && s.threads.target == t.id { return true }
+    for r in s.work { if r.verb == verb && r.id == t.room && r.thread == t.id { return true } }
+    false
+}
+
 /// The reply field, for `cmds.focus` after opening a thread.
 priv fn thread_focus(s: State) -> ui.Id {
     let pane = ui.key("window").child("root").child("thread")
@@ -173,7 +179,8 @@ priv fn thread_add(mut s: State, move t: Thread) -> u64 {
     let at: Option<u64> = .None
     for i in 0..s.threads.items.len() {
         let old = s.threads.items[i]
-        if s.threads.selected == .Some(i) || (old.id == s.threads.target && old.room == s.threads.target_room) { continue }
+        if s.threads.selected == .Some(i) || (old.id == s.threads.target && old.room == s.threads.target_room) ||
+           thread_waiting(s, old, "reply") || thread_waiting(s, old, "replies") { continue }
         if at is .Some(j) { if thread_lesser(old, s.threads.items[j]) { at = .Some(i) } }
         else { at = .Some(i) }
     }
@@ -195,7 +202,7 @@ priv struct ThreadGroup { id: str, posts: Vec<u64> }
 
 /// Pick up threads in the active room. Other rooms cannot have changed: each one is read
 /// here when its history arrives.
-priv fn thread_absorb(mut s: State) {
+priv fn thread_absorb(mut s: State, refresh: bool = false) {
     let room = current(s)
     let groups: Vec<ThreadGroup> = []
     let places: Map<str, u64> = Map.new()
@@ -213,7 +220,20 @@ priv fn thread_absorb(mut s: State) {
             let first = posts[g.posts[0]]
             let last = g.posts.len() - 1
             let total = std.num.max(first.replies, last)
-            if total == 0 { continue }
+            if total == 0 {
+                // A remote edit or the last reply being removed can leave
+                // a remembered parent without any reply count.
+                if refresh && thread_find(s, room, g.id) is .Some(i) && s.threads.items[i].root.ts == first.ts {
+                    s.threads.items[i].root = first.clone()
+                    if s.threads.items[i].count > 0 {
+                        s.threads.items[i].count = 0
+                        s.threads.items[i].replies = []
+                        s.threads.items[i].fresh = false
+                        s.threads.items[i].ping = false
+                    }
+                }
+                continue
+            }
             let t = Thread { id: g.id.clone(), room: room.clone(), root: first.clone(), count: total, loaded: !s.live }
             for j in 1..g.posts.len() { t.replies.push(posts[g.posts[j]].clone()) }
             thread_note(mut t)
@@ -232,19 +252,20 @@ priv fn thread_absorb(mut s: State) {
 /// Update a known thread from what the room history shows of it.
 priv fn thread_merge(mut s: State, i: u64, move t: Thread) {
     let last = t.replies.len()
-    if t.count > s.threads.items[i].count {
+    let previous = s.threads.items[i].count
+    if t.count > previous || (s.live && t.root.ts == s.threads.items[i].root.ts && t.count < previous) {
         s.threads.items[i].count = t.count
         if s.live { s.threads.items[i].loaded = false; s.threads.items[i].asked = false }
         // Slack history has no replies in it, so their author is unknown until the thread loads.
         let mine = last > 0 && t.replies[last - 1].mine
-        if s.threads.selected != .Some(i) && !mine {
+        if t.count > previous && s.threads.selected != .Some(i) && !mine {
             s.threads.items[i].fresh = true
             if last > 0 && t.replies[last - 1].mentioned { s.threads.items[i].ping = true }
         }
     }
     if !s.threads.items[i].loaded && last > s.threads.items[i].replies.len() { s.threads.items[i].replies = move t.replies }
     // The history can start inside a thread, so only the same post replaces the parent.
-    if t.root.ts == s.threads.items[i].root.ts && t.root.text == s.threads.items[i].root.text {
+    if t.root.ts == s.threads.items[i].root.ts {
         s.threads.items[i].root = move t.root
     }
     if t.named { s.threads.items[i].named = true }
@@ -327,10 +348,14 @@ priv fn thread_request(mut s: State, i: u64, verb: str) {
 
 /// Catch up with the room history and load the open thread if it still needs it.
 /// Call it after building demo state and after every applied reply.
-priv fn thread_sync(mut s: State) {
+priv fn thread_sync(mut s: State, refresh: bool = false) {
     s.viewport = ThreadWindow {}
     thread_demo(mut s)
-    thread_absorb(mut s)
+    thread_absorb(mut s, refresh)
+    thread_load(mut s)
+}
+
+priv fn thread_load(mut s: State) {
     if !s.live || !s.pending.is_empty() { return }
     if s.threads.selected is .Some(i) {
         if !s.threads.items[i].loaded && !s.threads.items[i].asked { thread_request(mut s, i, "replies") }
@@ -453,7 +478,7 @@ priv fn thread_send(mut s: State) {
     let .Some(i) = s.threads.selected else { return }
     let key = thread_draft_key(s.threads.items[i])
     let body = s.threads.drafts.lookup(key) ?? ""
-    if body.trim().is_empty() || !s.pending.is_empty() || waiting(s, "reply", s.threads.items[i].room) { return }
+    if body.trim().is_empty() || !s.pending.is_empty() || thread_waiting(s, s.threads.items[i], "reply") { return }
     if s.live {
         s.threads.submitted = move body
         thread_request(mut s, i, "reply")
@@ -606,11 +631,13 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     let id = std.mem.take(mut s.threads.target)
     let room = std.mem.take(mut s.threads.target_room)
     s.threads.submitted = ""
-    s.error = reply.error.clone()
+    let background = std.mem.replace(mut s.background_sync, false)
     let .Some(i) = thread_find(s, room, id) else { return }
+    let selected = s.threads.selected == .Some(i) && current(s) == room
+    if selected && (!background || s.error.is_empty()) { s.error = reply.error.clone() }
     let key = thread_draft_key(s.threads.items[i])
     let aimed = if s.threads.reveal is .Some(goal) { goal.key == key } else { false }
-    if !s.error.is_empty() && reply.messages.is_empty() {
+    if !reply.error.is_empty() && reply.messages.is_empty() {
         // A later refresh must not scroll for a load that failed.
         if verb == "replies" && aimed { s.threads.reveal = .None }
         return
@@ -619,6 +646,7 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         if s.threads.selected == .Some(i) { s.threads.reveal = .Some(ThreadReveal { key: key.clone(), wait: true }) }
         s.threads.items[i].following = true
         thread_request(mut s, i, "replies")
+        s.background_sync = !selected
         return
     }
     let parent = false
@@ -643,8 +671,12 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         if r.mine { s.threads.items[i].joined = true } else if r.mentioned { s.threads.items[i].named = true }
     }
     thread_store(mut s, i)
+    if current(s) != room {
+        if s.threads.inbox { s.viewport = ThreadWindow {} }
+        return
+    }
     thread_sync(mut s)
-    if s.live && s.pending.is_empty() && !s.history.contains(current(s)) { s.pending = "history" }
+    if selected && s.live && s.pending.is_empty() && !s.history.contains(room) { s.pending = "history" }
 }
 
 /// Put thread `i` in its place in the rows, which keep only the first `most`.
@@ -999,7 +1031,7 @@ priv fn thread_detail(s: State, mut v: ui.View<Msg>, p: Palette, i: u64, width: 
     v.scroll("feed$key", ui.Box { h: .Fill, gap: 22.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 18.0, bottom: 16.0 } }) { mut v =>
         thread_post(s, mut v, p, t, 0, width)
         let n = if s.live { std.num.max(t.count, t.replies.len()) } else { t.replies.len() }
-        let loading = s.live && !t.loaded && (s.pending == "replies" || waiting(s, "replies", t.room))
+        let loading = s.live && !t.loaded && thread_waiting(s, t, "replies")
         v.row("replies", ui.Box { gap: 14.0, align: .Center }) { mut v =>
             thread_rule(mut v, "left", p)
             let part = t.loaded && t.replies.len() < n && !t.replies.is_empty()
@@ -1020,7 +1052,7 @@ priv fn thread_detail(s: State, mut v: ui.View<Msg>, p: Palette, i: u64, width: 
             else { thread_post(s, mut v, p, t, at, width) }
         }
     }
-    if s.pending == "reply" || waiting(s, "reply", t.room) {
+    if thread_waiting(s, t, "reply") {
         v.row("sending", ui.Box { pad: ui.Insets.xy(16.0, 4.0) }) { mut v => v.text("text", "Sending…", small) }
     }
     let box = v.style(ui.Style { bg: .Some(ink(p.panel)), border_w: 1.0, border: .Some(ink(p.border)), radius: 14.0, pad: ui.Insets.all(7.0) })

@@ -162,6 +162,9 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     let .Some(r) = s.work.try_remove(index) else { return }
     if !r.account.is_empty() && r.account != s.account { return }
     if reply.needsApproval {
+        if r.verb == "replies" && thread_find(s, r.id, r.thread) is .Some(i) {
+            s.threads.items[i].asked = false
+        }
         s.pending = r.verb.clone()
         apply_reply(mut s, move reply)
         return
@@ -169,7 +172,6 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     if r.verb == "login" && s.host == "slack" && reply.error.is_empty() && slack_client_id(r.id) { s.slack_client = r.id.clone() }
     if s.live && r.verb != "login" && r.verb != "logout" && r.verb != "setup" {
         if reply.accountChanged || signed_out(reply.error) { s.expired = true; s.paused = true }
-        else if r.verb == "history" && reply.error.is_empty() { s.expired = false }
     }
     let here = current(s)
     if r.verb == "send" || r.verb == "reply" {
@@ -198,7 +200,20 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
     }
     if changes_server(r.verb) && !r.id.is_empty() && reply.error.is_empty() {
         // An older read must not undo an acknowledgement that arrived first.
-        s.work.retain { old => old.id != r.id || (old.verb != "history" && old.verb != "replies" && old.verb != "earlier" && old.verb != "around") }
+        // A post to the room leaves independent thread reads valid.
+        let thread = r.thread.clone()
+        if (r.verb == "edit" || r.verb == "delete") && s.actions.sent is .Some(change) {
+            thread = actions_thread_id(change.target)
+        } else if thread.is_empty() && (r.verb == "react" || r.verb == "unreact") {
+            for t in s.threads.items {
+                if t.room == r.id && thread_has(t, r.argument) { thread = t.id.clone(); break }
+            }
+        }
+        s.work.retain { old => old.id != r.id || (old.verb != "history" && old.verb != "earlier" && old.verb != "around" &&
+            (old.verb != "replies" || old.thread != thread)) }
+        if !thread.is_empty() && thread_find(s, r.id, thread) is .Some(i) {
+            s.threads.items[i].asked = false
+        }
         if here == r.id && !s.context.is_empty() { leave_context(mut s); s.found = .None }
         if r.verb != "reply" && here != r.id {
             let _ = s.history.shift_remove(r.id)
@@ -206,7 +221,7 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply) {
             return
         }
     }
-    if r.verb == "profile" && !r.background && !r.argument.is_empty() && r.argument != here { return }
+    if r.verb == "profile" && (s.settings || setup_visible(s) || s.switching || s.search.open || actions_visible(s) || emoji_open(s)) { return }
     s.pending = r.verb.clone()
     s.background_sync = r.background
     if r.verb == "edit" { s.submitted = r.body.clone() }
