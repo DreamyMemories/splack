@@ -80,7 +80,6 @@ priv enum ThreadMsg {
     Edit(str)
     Send
     Picker(ThreadPicker)
-    Insert(str)
     React { post: u64, name: str }
 }
 
@@ -256,8 +255,7 @@ priv fn thread_store(mut s: State, i: u64) {
     let room = s.threads.items[i].room.clone()
     let id = s.threads.items[i].id.clone()
     s.threads.items[i].root.replies = s.threads.items[i].count
-    let posts = s.history.lookup(room) ?? []
-    if posts.is_empty() { return }
+    let .Some(posts) = s.history.shift_remove(room) else { return }
     let parent = false
     for at in 0..posts.len() {
         if thread_id(posts[at]) != id { continue }
@@ -468,40 +466,52 @@ priv fn thread_send(mut s: State) {
     s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]) })
 }
 
+priv fn demo_toggle(mut reactions: Vec<Reaction>, name: str) {
+    if reactions.find_index(|r| r.name == name || (!r.glyph.is_empty() && r.glyph == name)) is .Some(i) {
+        if reactions[i].mine && reactions[i].count <= 1 {
+            let _ = reactions.try_remove(i)
+        } else {
+            reactions[i].count = if reactions[i].mine { reactions[i].count - 1 } else { reactions[i].count + 1 }
+            reactions[i].mine = !reactions[i].mine
+        }
+    } else { reactions.push(Reaction { name: name.clone(), count: 1, mine: true }) }
+}
+
+/// A reaction belongs to its post. Leave the open thread and its draft alone.
+priv fn demo_react(mut s: State, at: u64, name: str) {
+    let room = current(s)
+    let .Some(posts) = s.history.shift_remove(room) else { return }
+    if at < posts.len() {
+        demo_toggle(mut posts[at].reactions, name)
+        if thread_find(s, room, thread_id(posts[at])) is .Some(i) {
+            s.threads.items[i].root.reactions = posts[at].reactions.clone()
+        }
+    }
+    s.history.insert(move room, move posts)
+}
+
 /// Add or take back your reaction: at once in the demo, through the helper when connected.
 /// `name` is a reaction's own name, or for a new one a shortcode (Slack) or the emoji (Google).
 priv fn thread_react(mut s: State, at: u64, name: str) {
     let .Some(i) = s.threads.selected else { return }
     if at > s.threads.items[i].replies.len() { return }
-    let post = if at == 0 { s.threads.items[i].root.clone() } else { s.threads.items[i].replies[at - 1].clone() }
+    if !s.live {
+        if at == 0 {
+            demo_toggle(mut s.threads.items[i].root.reactions, name)
+            thread_store(mut s, i)
+        } else { demo_toggle(mut s.threads.items[i].replies[at - 1].reactions, name) }
+        return
+    }
+    let post = if at == 0 { s.threads.items[i].root } else { s.threads.items[i].replies[at - 1] }
+    if !s.pending.is_empty() || post.ts.is_empty() { return }
     let mine = false
     let known = name.clone()
     for r in post.reactions {
         if r.name == name || (!r.glyph.is_empty() && r.glyph == name) { mine = r.mine; known = r.name.clone() }
     }
-    if s.live {
-        if !s.pending.is_empty() || post.ts.is_empty() { return }
-        s.action_ts = post.ts.clone()
-        s.action_name = move known
-        thread_request(mut s, i, if mine { "unreact" } else { "react" })
-        return
-    }
-    let next: Vec<Reaction> = []
-    let found = false
-    for r in post.reactions {
-        let one = r.clone()
-        if r.name == known {
-            found = true
-            one.mine = !mine
-            one.count = if mine { r.count - std.num.min(r.count, 1u64) } else { r.count + 1 }
-        }
-        if one.count > 0 { next.push(move one) }
-    }
-    if !found { next.push(Reaction { name: name.clone(), count: 1, mine: true }) }
-    if at == 0 {
-        s.threads.items[i].root.reactions = move next
-        thread_store(mut s, i)
-    } else { s.threads.items[i].replies[at - 1].reactions = move next }
+    s.action_ts = post.ts.clone()
+    s.action_name = move known
+    thread_request(mut s, i, if mine { "unreact" } else { "react" })
 }
 
 priv fn thread_has(t: Thread, ts: str) -> bool {
@@ -582,12 +592,6 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
         }
         .Send => thread_send(mut s)
         .Picker(at) => thread_pick_emoji(mut s, at)
-        .Insert(text) => if s.threads.selected is .Some(i) {
-            let key = thread_draft_key(s.threads.items[i])
-            let draft = s.threads.drafts.lookup(key) ?? ""
-            draft.push(text)
-            s.threads.drafts.insert(key, move draft)
-        }
         .React { post, name } => thread_react(mut s, post, name)
     }
 }
@@ -798,7 +802,7 @@ priv fn thread_pick_emoji(mut s: State, at: ThreadPicker) {
 priv fn thread_picked(mut s: State, key: str, target: str, value: str) {
     let .Some(i) = s.threads.selected else { return }
     if key != thread_draft_key(s.threads.items[i]) { return }
-    if target.is_empty() { thread_update(mut s, .Insert(value.clone())); return }
+    if target.is_empty() { compose_insert(mut s, true, value); return }
     let at: Option<u64> = .None
     let t = s.threads.items[i]
     if target == (if s.live { t.root.ts.clone() } else { thread_id(t.root) }) { at = .Some(0) }

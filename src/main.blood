@@ -44,7 +44,7 @@ priv struct Request {
 }
 priv enum Msg {
     Open(u64), Edit(str), Filter(str), Send, Refresh, Compose(ComposeMsg), Vim(VimMsg), DismissFailure(str)
-    Huddle(bool), Settings, Shortcuts(bool), ToggleSidebar, Focus, AccountMenu, Pick(u64), Font(FontMsg)
+    Huddle(bool), Settings, Shortcuts(bool), ToggleSidebar, ShowSidebar, Focus, AccountMenu, AccountStep { from: u64, down: bool }, Pick(u64), Font(FontMsg)
     Emoji, Picker(EmojiMsg), Channels, Switch, Step(bool), SwitchHover(u64), SwitchScroll { dy: f32, y: f32 }, Choose, Close, Thread(ThreadMsg), Search(SearchMsg)
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg)
@@ -115,6 +115,7 @@ priv struct State {
     failures: Map<str, SendFailure> = Map.new()
     mentions: Mentions = Mentions {}
     composer: Composer = Composer {}
+    editor: Editor = .Default
     history: Map<str, Vec<Post>> = Map.new()
     filter: str = ""
     error: str = ""
@@ -364,6 +365,7 @@ priv fn open_room(mut s: State, i: u64) {
     roster_seen(mut s, i, latest)
     s.found = .None
     s.active = i
+    s.editor = .Default
     s.vim = Vim {}
     s.settings = false
     s.switching = false
@@ -382,7 +384,7 @@ priv fn update(mut s: State, move msg: Msg) {
     if !passive && !(msg is .Vim(_)) && !(msg is .Timeline(_)) && !s.vim.key.is_empty() { s.vim = Vim {} }
     // What was sent is the newest message, so Escape should not go back to an older one.
     if msg is .Send || msg is .Thread(.Send) { s.vim.back = "" }
-    if !passive && !(msg is .AccountMenu) { s.account_menu = false }
+    if !passive && !(msg is .AccountMenu) && !(msg is .AccountStep { .. }) { s.account_menu = false }
     if !passive && !(msg is .Compose(_)) && !s.composer.rows.is_empty() { s.composer.rows = [] }
     match move msg {
         .DismissFailure(key) => {
@@ -433,9 +435,7 @@ priv fn update(mut s: State, move msg: Msg) {
                     s.pending = if reaction.mine { "unreact" } else { "react" }
                 } else {
                     let code = reaction.name.clone()
-                    thread_update(mut s, .Open(i))
-                    thread_update(mut s, .React { post: 0, name: code })
-                    thread_update(mut s, .Close)
+                    demo_react(mut s, i, code)
                 }
             }
         }
@@ -503,8 +503,13 @@ priv fn update(mut s: State, move msg: Msg) {
             if s.layout.focus { s.layout.focus = false }
             else { s.layout.expanded = !s.layout.expanded }
         }
+        .ShowSidebar => {
+            s.layout.focus = false
+            if thread_open(s) { thread_update(mut s, .Close) }
+        }
         .Focus => s.layout.focus = !s.layout.focus
         .AccountMenu => s.account_menu = !s.account_menu
+        .AccountStep { .. } => {}
         .Pick(i) => s.theme = i
         .Font(action) => font_update(mut s.fonts, move action)
         .Huddle(web) => if s.live && !id.is_empty() && s.pending.is_empty() { s.pending = if web { "web-huddle" } else { "huddle" } }
@@ -518,20 +523,13 @@ priv fn update(mut s: State, move msg: Msg) {
                 if !key.is_empty() {
                     thread_picked(mut s, key, target, if s.host == "google" || target.is_empty() { picked } else { shortcode })
                 } else if target.is_empty() {
-                    let draft = s.drafts.lookup(id) ?? ""
-                    draft.push(picked)
-                    s.drafts.insert(id, move draft)
+                    compose_insert(mut s, false, picked)
                 } else if s.live && s.pending.is_empty() {
                     s.action_ts = target
                     s.action_name = if s.host == "google" { picked.clone() } else { shortcode.clone() }
                     s.pending = "react"
                 } else if !s.live {
-                    let at = demo_post(s, target)
-                    if at is .Some(i) {
-                        thread_update(mut s, .Open(i))
-                        thread_update(mut s, .React { post: 0, name: shortcode })
-                        thread_update(mut s, .Close)
-                    }
+                    if demo_post(s, target) is .Some(i) { demo_react(mut s, i, shortcode) }
                 }
             }
         }
@@ -574,40 +572,56 @@ priv fn update(mut s: State, move msg: Msg) {
 priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let moves = s.actions.moves
     let was_switching = s.switching
+    let was_settings = s.settings || setup_visible(s)
+    let was_profile = s.profile.is_some()
+    let was_menu = s.account_menu
+    let menu_step = msg is .AccountStep { .. }
+    let menu_item = if s.account_menu && msg is .AccountStep { from, down } {
+        let n = account_options(s).len()
+        if down { (from + 1) % n } else { (from + n - 1) % n }
+    } else { 0u64 }
+    let previous_room = s.active
+    let previous_generation = s.generation
     let previous_thread = s.threads.selected
+    let was_inbox = s.threads.inbox
     let was_picker = emoji_open(s)
-    let in_thread = !s.picker.thread.is_empty()
     let searching = s.search.open
     let search_shortcuts = msg is .Shortcuts(true)
     let font_picker = msg is .Font(.Show)
-    let picked = msg is .Compose(.Pick(_))
+    let editor = editor_target(s, msg)
+    let open = msg is .Open(_) || msg is .Nav(.Open(_))
+    if msg is .Vim(.Toggle) { s.editor = .Default }
+    if msg is .Compose(.Change { reply, .. }) { s.editor = if reply { .Reply } else { .Message } }
+    else if !(msg is .Timeline(_)) && !(msg is .Sync(_)) { compose_remember(mut s.composer) }
     update(mut s, move msg)
     actions_sync(mut s)
+    let changed = previous_generation != s.generation || previous_room != s.active
+    let thread_changed = previous_thread != s.threads.selected || was_inbox != s.threads.inbox
     if std.mem.replace(mut s.vim.focus, .None) is .Some(target) {
+        s.editor = if target.is_none() { .Default } else if s.threads.selected.is_some() && target == thread_focus(s) { .Reply } else { .Message }
         cmds.focus(target)
-    } else if moves != s.actions.moves {
+    } else if moves != s.actions.moves && !s.settings && !setup_visible(s) {
         cmds.focus(actions_focus(s))
-    } else if picked {
-        if s.composer.reply { cmds.focus(thread_focus(s)) }
-        else { cmds.focus(main_focus(s)) }
+    } else if s.account_menu {
+        if !was_menu || menu_step { cmds.focus(account_item_id(menu_item)) }
     } else if !searching && s.search.open {
         cmds.focus(search_focus())
     } else if !was_picker && emoji_open(s) {
         cmds.focus(emoji_focus())
         if s.host == "slack" && s.live && !s.emoji_loaded && s.pending.is_empty() { s.pending = "emoji" }
-    } else if was_picker && !emoji_open(s) {
-        if in_thread && s.threads.selected.is_some() { cmds.focus(thread_focus(s)) }
-        else { cmds.focus(main_focus(s)) }
-    } else if previous_thread != s.threads.selected && s.threads.selected.is_some() {
-        cmds.focus(thread_focus(s))
-    } else if font_picker {
+    } else if font_picker && s.fonts.open {
         cmds.focus(font_focus())
-    } else if search_shortcuts {
+    } else if search_shortcuts && s.shortcuts {
         cmds.focus(ui.key("window").child("root").child("settings").child("shortcut-filter"))
     } else if s.switching && !was_switching {
-        cmds.focus(ui.key("window").child("switcher").child("center").child("panel").child("search").child("filter"))
-    } else if ((!s.switching && was_switching) || (searching && !s.search.open)) && !s.settings {
-        if s.layout.vim { cmds.focus(ui.Id.none()) } else { cmds.focus(main_focus(s)) }
+        cmds.focus(switch_focus())
+    } else if !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !emoji_open(s) && !actions_visible(s) && s.profile.is_none() {
+        if changed || thread_changed || open {
+            s.editor = if s.threads.selected.is_some() && !s.layout.vim { .Reply } else { .Default }
+        } else if editor is .Some(target) { s.editor = target }
+        if changed || thread_changed || open || was_picker || was_switching || searching || was_settings || was_profile || was_menu || editor.is_some() {
+            cmds.focus(editor_focus(s))
+        }
     }
     room_nav_cmds(mut s, mut cmds)
     move cmds
@@ -734,10 +748,7 @@ priv fn sidebar_shown(s: State, window: f32) -> bool {
     !s.layout.focus && !s.settings && !setup_visible(s) && !(window < 1040.0 && thread_open(s))
 }
 
-/// The open account menu, under its button and over the whole window. Call it in the `window`
-/// stack after the workspace.
-priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
-    if !s.account_menu || !sidebar_shown(s, v.width()) { return }
+priv fn account_options(s: State) -> Vec<(str, Msg)> {
     let items: Vec<(str, Msg)> = []
     for host in ["slack", "google"] {
         if host != s.host && setup_connected(s, host) { items.push((provider_name(host), .Provider(host.clone()))) }
@@ -745,6 +756,17 @@ priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     items.push((if s.layout.expanded { "Hide workspaces" } else { "Show workspaces" }, .ToggleSidebar))
     items.push(("Settings", .Settings))
     items.push(("Focus mode", .Focus))
+    move items
+}
+
+priv fn account_item_id(at: u64) -> ui.Id {
+    ui.key("window").child("accountMenu").child("place").child("panel").index(at)
+}
+
+/// The open account menu, under its button and over the whole window.
+priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if !s.account_menu || !sidebar_shown(s, v.width()) { return }
+    let items = account_options(s)
     let layer = v.style(ui.Style { overlay: true, blocks_input: true })
     let panel = v.style(ui.Style {
         overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: 1.0, radius: 10.0
@@ -760,13 +782,16 @@ priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
             v.col("panel", ui.Box { style: panel, w: .Fixed(212.0) }) { mut v =>
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, .AccountMenu)
-                for (label, msg) in items {
+                for i in 0..items.len() {
+                    let (label, msg) = items[i]
                     let item = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(10.0, 0.0) })
-                    v.row(label, ui.Box { style: item, h: .Fixed(30.0), align: .Center }) { mut v =>
+                    v.row_ix(i, ui.Box { style: item, h: .Fixed(30.0), align: .Center }) { mut v =>
                         v.on_click(msg.clone())
                         v.describe_label(label)
                         v.text("label", label, type_style(mut v, 13.0, p.text, false))
                     }
+                    v.on_key(.Down, ui.Mods {}, .AccountStep { from: i, down: true })
+                    v.on_key(.Up, ui.Mods {}, .AccountStep { from: i, down: false })
                 }
             }
         }
@@ -1014,8 +1039,8 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
         vim_keys(s, mut v)
         v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Switch)
         v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(.Open))
-        v.key(.Char { ch: '/' }, ui.Mods { cmd: true }, .ToggleSidebar)
-        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .Focus)
+        v.key(.Char { ch: '/' }, ui.Mods { cmd: true }, if narrow { .ShowSidebar } else { .ToggleSidebar })
+        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, if narrow { .ShowSidebar } else { .Focus })
         v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
     }
     v.key(.Escape, ui.Mods {}, if thread_open(s) && !settings && !(s.account_menu && !focus) { .Thread(.Back) } else { .Close })
@@ -1035,7 +1060,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
             v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
                 if focus {
                     v.spacer("controls", .Fixed(73.0), .Fixed(1.0))
-                    if narrow { icon_button(mut v, p, "sidebar.left", "Show conversations", .Thread(.Close)) }
+                    if narrow { icon_button(mut v, p, "sidebar.left", "Show conversations", .ShowSidebar) }
                     else { sidebar_toggle(s, mut v, p) }
                 }
                 let room = title_width(s, mut v, focus, narrow)

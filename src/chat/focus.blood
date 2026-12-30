@@ -1,0 +1,79 @@
+namespace splack
+
+/// The editor to return to after a temporary panel. In Vim navigation the
+/// default is no editor, so the next key is a command.
+@derive(Copy, Eq)
+priv enum Editor { Default, Message, Reply }
+
+priv fn editor_focus(s: State) -> ui.Id {
+    if s.rooms.is_empty() || (s.editor == .Default && s.layout.vim) { return ui.Id.none() }
+    if s.editor == .Reply && s.threads.selected.is_some() { return thread_focus(s) }
+    main_focus(s)
+}
+
+/// A clicked control can belong to either composer, regardless of where
+/// typing last took place.
+priv fn editor_target(s: State, msg: Msg) -> Option<Editor> {
+    match msg {
+        .Send => .Some(.Message)
+        .Thread(.Send) => .Some(.Reply)
+        .Compose(.Pick(_)) => .Some(if s.composer.reply { .Reply } else { .Message })
+        .Compose(.Clear(key)) => .Some(if key == current(s) { .Message } else { .Reply })
+        .Picker(.Choose) | .Picker(.Pick(_)) => if s.picker.target.is_empty() {
+            .Some(if s.picker.thread.is_empty() { .Message } else { .Reply })
+        } else { .None }
+        _ => .None
+    }
+}
+
+priv fn switch_focus() -> ui.Id {
+    ui.key("window").child("switcher").child("center").child("panel").child("search").child("filter")
+}
+
+/// Also used when the last account finishes restoring asynchronously.
+priv fn initial_focus(s: State) -> ui.Id {
+    if setup_visible(s) { return ui.Id.none() }
+    if s.switching { return switch_focus() }
+    if s.search.open { return search_focus() }
+    if emoji_open(s) { return emoji_focus() }
+    if s.settings || s.layout.vim { return ui.Id.none() }
+    if s.threads.selected.is_some() { thread_focus(s) } else { editor_focus(s) }
+}
+
+priv fn field_selection(scene: ui.Scene<Msg>, id: ui.Id) -> Option<ui.doc.Selection> {
+    if scene.eph.selection is .Some(sel) && sel.field == id {
+        return .Some(ui.doc.Selection { anchor: sel.anchor.to_u64(), caret: sel.head.to_u64() })
+    }
+    if scene.eph.caret is .Some(c) && c.field == id {
+        return .Some(ui.doc.Selection { anchor: c.at.to_u64(), caret: c.at.to_u64() })
+    }
+    .None
+}
+
+/// Blood handles pointer and arrow movement without editing the text. Remember
+/// the live selection before a picker or another panel takes keyboard focus.
+priv fn editor_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let id = scene.focused()
+    if id.is_none() { return false }
+    if actions_visible(s) {
+        if s.actions.stage == .Edit { return actions_settle(mut s.actions, mut scene, id) }
+        return false
+    }
+    if s.settings || setup_visible(s) || s.rooms.is_empty() { return false }
+    let reply = s.threads.selected.is_some() && id == thread_focus(s)
+    if !reply && id != main_focus(s) { return false }
+    s.editor = if reply { .Reply } else { .Message }
+    let .Some(selection) = field_selection(scene, id) else { return false }
+    let key = compose_key(s, reply)
+    if s.composer.key != key && selection.caret == 0 && selection.anchor == 0 &&
+       !(if reply { s.threads.drafts.contains(key) } else { s.drafts.contains(key) }) { return false }
+    compose_bind(mut s, key, reply)
+    // Declaring a changed selection on the next draw would override the
+    // next arrow key. Adopt it only when the field gives up focus.
+    if selection == s.composer.field.selection { s.composer.live = .None; return false }
+    s.composer.live = .Some(selection)
+    if s.composer.rows.is_empty() { return false }
+    s.composer.rows = []
+    scene.invalidate()
+    true
+}

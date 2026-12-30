@@ -1,0 +1,83 @@
+namespace splack
+
+/// Route through the same input and caret reconciliation as the Mac window.
+priv fn editor_input(mut b: NavBench, ev: ui.Input) {
+    nav_input(mut b, ev)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+}
+
+priv fn editor_action(mut b: NavBench, move msg: Msg) {
+    ui.dispatch_with(mut b.scene, mut b.s, move msg, draw, interact)
+    nav_frame(mut b)
+    if view_settle(mut b.s, mut b.scene) { nav_frame(mut b) }
+}
+
+test "closing search, settings and message actions returns typing to the same draft" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    editor_action(mut b, .Thread(.Open(0)))
+    let thread = compose_key(b.s, true)
+    for reply in [true, false] {
+        let id = if reply { thread_focus(b.s) } else { main_focus(b.s) }
+        editor_input(mut b, .Focus { id })
+        for key in "kf,".chars() {
+            editor_input(mut b, .Key { key: .Char { ch: key }, mods: ui.Mods { cmd: true } })
+            editor_input(mut b, .Key { key: .Escape })
+            assert b.scene.focused() == id
+            editor_input(mut b, .Commit { text: if reply { "r" } else { "m" } })
+        }
+        editor_action(mut b, if reply { .ThreadMore(0) } else { .More(0) })
+        editor_input(mut b, .Key { key: .Escape })
+        assert b.scene.focused() == id
+    }
+    assert b.s.drafts.lookup("G") == .Some("mmm") && b.s.threads.drafts.lookup(thread) == .Some("rrr")
+    editor_action(mut b, .Thread(.Close))
+    editor_input(mut b, .Commit { text: "!" })
+    assert b.s.drafts.lookup("G") == .Some("mmm!")
+    editor_action(mut b, .Nav(.Open("B")))
+    editor_input(mut b, .Commit { text: "other" })
+    assert b.s.drafts.lookup("B") == .Some("other")
+}
+
+test "picker replaces an editor selection and supports Undo in either composer" {
+    for reply in [false, true] {
+        let b = nav_bench(demo(), 820.0, 520.0)
+        if reply { editor_action(mut b, .Thread(.Open(0))) }
+        else { editor_input(mut b, .Focus { id: main_focus(b.s) }) }
+        editor_input(mut b, .Commit { text: "A🌍B" })
+        editor_input(mut b, .Key { key: .Left })
+        editor_input(mut b, .Key { key: .Left, mods: ui.Mods { shift: true } })
+        editor_action(mut b, if reply { .Thread(.Picker(.Compose)) } else { .Emoji })
+        editor_input(mut b, .Commit { text: "rocket" })
+        editor_input(mut b, .Key { key: .Enter })
+        assert b.s.composer.field.value == "A🚀B" && b.s.composer.reply == reply
+        editor_input(mut b, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+        assert b.s.composer.field.value == "A🌍B"
+    }
+}
+
+test "a timeline reaction leaves the selected thread and reply intact" {
+    let s = demo()
+    update(mut s, .Thread(.Open(0)))
+    let key = compose_key(s, true)
+    update(mut s, .Thread(.Edit("not sent")))
+    update(mut s, .React(3, 0))
+    assert compose_key(s, true) == key && s.threads.drafts.lookup(key) == .Some("not sent")
+    assert (s.history.lookup("G") ?? [])[3].reactions[0].mine
+    update(mut s, .React(0, 0))
+    let .Some(i) = s.threads.selected else { assert false; return }
+    assert s.threads.items[i].root.reactions[0].mine && s.pending.is_empty()
+}
+
+test "Shift Return splits an edit at the selection and continues before the suffix" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    editor_action(mut b, .More(2))
+    editor_action(mut b, .Actions(.Edit))
+    editor_input(mut b, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    editor_input(mut b, .Commit { text: "first🌍last" })
+    for _ in 0..4u64 { editor_input(mut b, .Key { key: .Left }) }
+    editor_input(mut b, .Key { key: .Left, mods: ui.Mods { shift: true } })
+    editor_input(mut b, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+    assert b.s.actions.lines == ["first", "last"]
+    editor_input(mut b, .Commit { text: "the " })
+    assert actions_text(b.s) == "first\nthe last"
+}

@@ -24,6 +24,8 @@ priv struct Actions {
     /// The edited text. A native field holds one line, so each line has its own.
     lines: Vec<str> = []
     line: u64 = 0
+    selection: Option<ui.doc.Selection> = .None
+    at_start: bool = false
     /// How far the lines are scrolled, when there are more than fit.
     scroll: f32 = 0.0
     /// The highlighted choice in the menu.
@@ -41,7 +43,7 @@ priv enum ActionMsg {
     /// Carry out the edit or the deletion.
     Save, Confirm
     Type { line: u64, text: str }
-    /// Start a new line after this one, or remove this empty one.
+    /// Split the line at the selection, or remove this empty one.
     Break(u64), Join(u64)
     Scroll(f32), Line { from: u64, down: bool }, Choice { from: u64, down: bool }
     /// Give up the edit. `Close` keeps it for later instead.
@@ -69,10 +71,7 @@ priv fn actions_here(s: State, t: ActionTarget) -> bool {
 
 /// Where keyboard focus belongs: in the dialog, or back in the message field once it is closed.
 priv fn actions_focus(s: State) -> ui.Id {
-    if !actions_visible(s) {
-        if s.threads.selected.is_some() { return thread_focus(s) }
-        return ui.key("window").child("root").child("main").child("compose").child("input${current(s)}")
-    }
+    if !actions_visible(s) { return editor_focus(s) }
     let panel = ui.key("window").child("actions").child("center").child("panel")
     if actions_saving(s) { return panel.child("buttons").child("cancel") }
     match s.actions.stage {
@@ -83,6 +82,24 @@ priv fn actions_focus(s: State) -> ui.Id {
             if s.actions.choice < names.len() { panel.child("menu").child(names[s.actions.choice]) } else { panel.child("buttons").child("cancel") }
         }
     }
+}
+
+/// The edit dialog has a field per line. Clicking a different line can move
+/// the caret without sending a `.Type` event.
+priv fn actions_settle(mut a: Actions, mut scene: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let list = ui.key("window").child("actions").child("center").child("panel").child("lines")
+    if id != list.child("line${a.line}") {
+        let at = for i in 0..a.lines.len() { if id == list.child("line$i") { break i } } else { return false }
+        a.line = at
+        a.at_start = false
+    }
+    if std.mem.replace(mut a.at_start, false) && scene.eph.caret_to(id, 0) {
+        a.selection = .Some(ui.doc.Selection {})
+        scene.invalidate()
+        return true
+    }
+    a.selection = field_selection(scene, id)
+    false
 }
 
 priv fn actions_same(s: State, a: Post, b: Post) -> bool {
@@ -258,6 +275,8 @@ priv fn actions_scroll(mut a: Actions, y: f32) {
 /// Move the caret to a line, scrolling just enough to show it.
 priv fn actions_line(mut a: Actions, line: u64) {
     a.line = line
+    a.selection = .None
+    a.at_start = false
     a.moves += 1
     let top = line.to_f32() * ACTIONS_LINE
     let y = a.scroll
@@ -329,16 +348,26 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
         .Type { line, text } => if s.actions.stage == .Edit && line < s.actions.lines.len() {
             s.actions.lines[line] = move text
             s.actions.line = line
+            s.actions.selection = .None
+            s.actions.at_start = false
             s.actions.error = ""
         }
         .Break(at) => if s.actions.stage == .Edit && at < s.actions.lines.len() {
+            let text = s.actions.lines[at].clone()
+            let lo = text.len()
+            let hi = lo
+            if s.actions.line == at && s.actions.selection is .Some(sel) {
+                lo = text.floor_char_boundary(std.num.min(text.len(), sel.start()))
+                hi = text.floor_char_boundary(std.num.min(text.len(), std.num.max(sel.anchor, sel.caret)))
+            }
             let next: Vec<str> = []
             for i in 0..s.actions.lines.len() {
-                next.push(s.actions.lines[i].clone())
-                if i == at { next.push("") }
+                if i == at { next.push(text[0..lo].clone()); next.push(text[hi..text.len()].clone()) }
+                else { next.push(s.actions.lines[i].clone()) }
             }
             s.actions.lines = move next
             actions_line(mut s.actions, at + 1)
+            s.actions.at_start = true
         }
         .Join(at) => if s.actions.stage == .Edit && at < s.actions.lines.len() && s.actions.lines.len() > 1 && s.actions.lines[at].is_empty() {
             let _ = s.actions.lines.try_remove(at)
