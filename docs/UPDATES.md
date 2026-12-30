@@ -8,7 +8,7 @@ Splack updates itself from [GitHub Releases](https://github.com/DreamyMemories/s
 
 - Splack checks once a day and downloads a newer version. Turn this off under **Settings → Updates**. **Check for updates** still works.
 - When a download is ready, **Update ready** appears under your conversations. Nothing is installed until you choose **Install & Restart**.
-- Splack first saves your drafts and confirms that they are on disk. It refuses to restart while a send, edit, upload, file download or sign-in is unfinished, or if a draft can’t be saved.
+- Splack first saves your drafts and confirms that they are on disk. It waits for pending work and refuses to restart if a draft can’t be saved. Send or remove any attachments and resolve unconfirmed notification replies before restarting.
 - If Splack can’t replace itself, **Show in Finder** reveals the checked ZIP. Quit Splack, unzip the file and drag the new version to Applications.
 
 Splack can’t replace itself when it runs from the disk image, a temporary copy made by macOS or another disk, or when your account can’t change its folder. It never asks for an administrator password. If another copy of Splack is open, quit it first.
@@ -25,7 +25,7 @@ The updater is a separate helper with no access to accounts, messages or the Key
 4. **Archive.** The exact size and SHA-256 from the signed file, **before unpacking**. Then every entry has to be a plain file or folder inside `Splack.app`, with limits on number and size.
 5. **App.** The property list has to match the signed file. The code signature has to be intact, with the expected identifiers and the hardened runtime.
 
-Steps 2 to 5 run again at installation, on a fresh copy in a private folder. The new app then replaces the old one in a single step, so there is always a complete app in place. If the new version exits before it reports that it started, the previous one is put back and opened.
+Steps 2 to 5 run again at installation, on a fresh copy in a private folder. A check can’t replace a verified download with an older version or build. If the download changes after you choose **Install & Restart**, Splack asks you to review it again. The new app replaces the old one in a single step, so there is always a complete app in place. If the new version exits before it reports that it started, the previous one is put back and opened.
 
 Splack does not remove quarantine, change Gatekeeper settings or ask for more permissions. The updater’s downloads do not normally get a quarantine attribute, because macOS adds one only for apps that request it. If one is present, it stays.
 

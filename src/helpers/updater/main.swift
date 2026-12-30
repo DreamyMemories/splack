@@ -1,6 +1,6 @@
 // Checks for, downloads and installs signed Splack updates. Run by src/updates.blood.
 //
-//     updater status | check | download | automatic | reveal | install
+//     updater status | check | download | automatic | reveal | install SHA256
 //
 // It has no access to accounts, the Keychain or messages. See docs/UPDATES.md.
 import Foundation
@@ -41,13 +41,13 @@ do {
         case "download" where arguments.count == 1: _ = send(try updater.download())
         case "automatic" where arguments.count == 1: _ = send(try updater.automatic())
         case "reveal" where arguments.count == 1: _ = send(try updater.reveal())
-        case "install" where arguments.count == 1:
+        case "install" where arguments.count == 2:
             // The finisher must hear from the app itself, not from something that borrowed its helper.
-            let line = try Detached.firstLine(["finish", String(getppid())])
+            let line = try Detached.firstLine(["finish", String(getppid()), arguments[1]])
             try FileHandle.standardOutput.write(contentsOf: line + Data("\n".utf8))
         case "finish":
-            guard arguments.count == 2, let pid = pid_t(arguments[1]) else { throw UpdateFailure("Open Splack to install this update.") }
-            try updater.finish(for: pid) { output in
+            guard arguments.count == 3, let pid = pid_t(arguments[1]) else { throw UpdateFailure("Open Splack to install this update.") }
+            try updater.finish(for: pid, expected: arguments[2]) { output in
                 let sent = send(output)
                 // Nobody reads anything after the reply. Replace the descriptor instead of closing it,
                 // so that no file opened later can become standard output.
@@ -55,7 +55,7 @@ do {
                 return null >= 0 && dup2(null, STDOUT_FILENO) >= 0 && close(null) == 0 && sent
             }
         default:
-            throw UpdateFailure("usage: updater status | check | download | automatic | reveal | install")
+            throw UpdateFailure("usage: updater status | check | download | automatic | reveal | install SHA256")
         }
     } catch {
         _ = send(updater.failed(error))

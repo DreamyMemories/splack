@@ -165,10 +165,10 @@ struct Mac {
     func text(_ name: String) -> String { (try? String(contentsOf: folder.appending(path: name), encoding: .utf8)) ?? "" }
     func reply(_ name: String) -> Output? { try? JSONDecoder().decode(Output.self, from: Data(text(name).utf8)) }
 
-    func start(_ argument: String) -> Process {
+    func start(_ argument: String, digest: String? = nil) -> Process {
         let process = Process()
         process.executableURL = app.appending(path: "Contents/MacOS/Splack")
-        process.arguments = [argument]
+        process.arguments = argument == "install" ? [argument, digest ?? (try! updater.status()).sha256] : [argument]
         try! process.run()
         usleep(200_000)
         return process
@@ -351,7 +351,7 @@ check(output.version == "0.3.0" && !output.ready && !output.latest && output.blo
 check(mac.names.isEmpty && Stub.requests.count == 2, "without downloading it")
 check(Stub.requests.allSatisfy { $0.value(forHTTPHeaderField: "User-Agent") == "Splack" && $0.value(forHTTPHeaderField: "Cookie") == nil && $0.httpMethod == "GET" }, "anonymous requests")
 output = try mac.updater.download()
-check(output.version == "0.3.0" && output.ready, "a download is ready")
+check(output.version == "0.3.0" && output.ready && output.sha256 == details.sha256, "a download is ready")
 check(mac.names == ["Splack-0.3.0-macos-arm64.zip", "ready.json"], "only the archive and its signature are kept")
 let before = Stub.requests.count
 check(try mac.updater.download().ready && Stub.requests.count == before + 2, "a second download reuses the archive")
@@ -367,6 +367,21 @@ check(try mac.updater.automatic().ready && Stub.requests.count == requests + 2, 
 mac.updater.now = { .now.addingTimeInterval(-99 * 3_600) }
 check(try mac.updater.automatic().ready && Stub.requests.count == requests + 4, "a clock set back does not stop them")
 mac.updater.now = { .now }
+
+// An older signed update must not displace a newer signed download.
+for recipe in [Recipe(version: "0.2.9", build: "99"), Recipe(build: "4"), Recipe(mode: "changed")] {
+    let data = zip(makeApp(recipe, in: folder("stale")))
+    publish(data, manifest(data, recipe))
+    let checked = try mac.updater.check()
+    check(checked.ready && checked.sha256 == details.sha256, "a check keeps the newer or identical release")
+    let downloaded = try mac.updater.download()
+    check(downloaded.ready && downloaded.sha256 == details.sha256 && Stub.requests.count == 4, "a manual download does not replace it")
+    mac.updater.now = { .now.addingTimeInterval(25 * 3_600) }
+    let automatic = try mac.updater.automatic()
+    check(automatic.ready && automatic.sha256 == details.sha256 && Stub.requests.count == 6, "an automatic download does not replace it")
+    mac.updater.now = { .now }
+}
+publish(good, details)
 
 // What is on disk is never trusted
 let archive = mac.updates.appending(path: details.archiveName)
@@ -457,6 +472,11 @@ func install(_ mac: Mac, for pid: pid_t, quit: Int = 5, start: Int = 10, launche
 func leftovers(_ mac: Mac) -> [String] { mac.names.filter { !$0.hasSuffix(".zip") && $0 != "ready.json" } }
 
 // The whole path, with the real helper in its own processes
+mac = ready()
+mac.start("install", digest: String(repeating: "0", count: 64)).waitUntilExit()
+check(mac.reply("reply")?.error.contains("downloaded update changed") == true, "a different release needs fresh confirmation")
+check(mac.version == "0.2.0" && mac.text("launched").isEmpty && mac.settle().ready, "nothing is installed on stale confirmation")
+
 mac = ready()
 let app = mac.start("install")
 app.waitUntilExit()

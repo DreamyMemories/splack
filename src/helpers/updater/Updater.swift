@@ -10,6 +10,8 @@ struct Output: Codable, Equatable {
     /// A newer signed release, and whether its archive is downloaded and checked.
     var version = ""
     var ready = false
+    /// Identifies the exact download offered for Install & Restart.
+    var sha256 = ""
     /// The signed release was read and is not newer than this build.
     var latest = false
     /// Why Splack can’t replace this copy of itself.
@@ -49,27 +51,30 @@ struct Updater: Sendable {
         let (bundle, store) = try open()
         let lock = try store.lock(waiting: 5)
         defer { withExtendedLifetime(lock) {} }
-        return try report(fetch(store).manifest, bundle, store)
+        return try report(fetch(store).manifest, bundle, store, ready: staged(store, bundle))
     }
 
-    func download() throws -> Output {
+    func download() throws -> Output { try download(automatic: false) }
+
+    /// At most once a day, however often Splack is opened.
+    func automatic() throws -> Output { try download(automatic: true) }
+
+    private func download(automatic: Bool) throws -> Output {
         let (bundle, store) = try open()
         let lock = try store.lock(waiting: 5)
         defer { withExtendedLifetime(lock) {} }
-        let (manifest, envelope) = try fetch(store)
-        if manifest.isNewer(than: bundle.version, build: bundle.build), manifest.runsHere, staged(store, bundle) != manifest {
-            try stage(manifest, envelope, store)
-        }
-        return try report(manifest, bundle, store)
-    }
-
-    /// At most once a day, however often Splack is opened.
-    func automatic() throws -> Output {
-        let (bundle, store) = try open()
-        if let last = saved(store).checked, (0..<Self.checkInterval).contains(now().timeIntervalSince(last)) {
+        if automatic, let last = saved(store).checked, (0..<Self.checkInterval).contains(now().timeIntervalSince(last)) {
             return output(bundle, store)
         }
-        return try download()
+        let (manifest, envelope) = try fetch(store)
+        var ready = staged(store, bundle)
+        // A cached GitHub response can be newer than the running app but older
+        // than the verified download. Only move forward, including within a version.
+        if manifest.runsHere, manifest.isNewer(than: ready?.version ?? bundle.version, build: ready?.build ?? bundle.build) {
+            try stage(manifest, envelope, store)
+            ready = staged(store, bundle)
+        }
+        return try report(manifest, bundle, store, ready: ready)
     }
 
     func reveal() throws -> Output {
@@ -87,13 +92,16 @@ struct Updater: Sendable {
     }
 
     /// The part of an installation that outlives Splack.
-    func finish(for pid: pid_t, reply: (Output) -> Bool) throws {
+    func finish(for pid: pid_t, expected: String, reply: (Output) -> Bool) throws {
         let (bundle, store) = try open()
         let lock = try store.lock(waiting: 5)
         defer { withExtendedLifetime(lock) {} }
         guard let manifest = staged(store, bundle) else { throw UpdateFailure("Download the update again before installing it.") }
+        guard manifest.sha256 == expected else {
+            throw UpdateFailure("The downloaded update changed. Review it before installing.")
+        }
         setOutcome(nil, store)
-        var output = output(bundle, store)
+        var output = output(bundle, store, ready: manifest)
         output.leaving = true
         let result = try installer(store).run(for: pid, manifest, archive: store.path(manifest.archiveName)) { reply(output) }
         setOutcome(result, store)
@@ -131,7 +139,6 @@ struct Updater: Sendable {
         guard mkdir(trial.path, 0o700) == 0 else { throw Store.failure }
         try AppBundle.verify(Archive.unpack(archive, into: trial), manifest)
 
-        store.remove(Self.readyName)
         guard rename(archive.path, store.path(manifest.archiveName).path) == 0 else { throw Store.failure }
         try store.write(envelope, Self.readyName)
         clean(store, try AppBundle(app))
@@ -160,8 +167,9 @@ struct Updater: Sendable {
 
     // MARK: Replies
 
-    private func report(_ manifest: Manifest, _ bundle: AppBundle, _ store: Store) throws -> Output {
-        var result = output(bundle, store)
+    private func report(_ manifest: Manifest, _ bundle: AppBundle, _ store: Store, ready: Manifest?) throws -> Output {
+        var result = output(bundle, store, ready: ready)
+        if let ready, !manifest.isNewer(than: ready.version, build: ready.build) { return result }
         guard manifest.isNewer(than: bundle.version, build: bundle.build) else {
             // An older reply from GitHub does not take back an update that is already here.
             result.latest = !result.ready
@@ -170,17 +178,19 @@ struct Updater: Sendable {
         guard manifest.runsHere else {
             throw UpdateFailure("Splack \(manifest.version) needs macOS \(manifest.minimumSystem) or later.")
         }
-        if staged(store, bundle).map({ $0 == manifest || !manifest.isNewer(than: $0.version, build: $0.build) }) != true {
-            result.version = manifest.version
-            result.ready = false
-        }
+        result.version = manifest.version
+        result.ready = false
+        result.sha256 = ""
         return result
     }
 
     private func output(_ bundle: AppBundle, _ store: Store) -> Output {
-        let ready = staged(store, bundle)
+        output(bundle, store, ready: staged(store, bundle))
+    }
+
+    private func output(_ bundle: AppBundle, _ store: Store, ready: Manifest?) -> Output {
         let state = saved(store)
-        var result = Output(current: bundle.version, version: ready?.version ?? "", ready: ready != nil)
+        var result = Output(current: bundle.version, version: ready?.version ?? "", ready: ready != nil, sha256: ready?.sha256 ?? "")
         result.blocked = installer(store).blocked() ?? ""
         result.outcome = state.outcome ?? ""
         result.checked = state.checked.map(Self.describe) ?? ""

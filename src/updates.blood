@@ -18,7 +18,7 @@ priv struct UpdatePrefs { automatic: bool = true }
 @derive(Eq, std.Json)
 priv struct UpdateReply {
     error: str = "", configured: bool = true, current: str = ""
-    version: str = "", ready: bool = false, latest: bool = false
+    version: str = "", ready: bool = false, sha256: str = "", latest: bool = false
     blocked: str = "", outcome: str = "", checked: str = "", leaving: bool = false
 }
 
@@ -73,6 +73,7 @@ priv fn update_update(mut s: State, msg: UpdateMsg) {
         }
         .Install => {
             if !update_ready(s) || !s.updates.reply.blocked.is_empty() || s.updates.phase != .Idle || s.updates.helper.is_empty() { return }
+            if s.updates.reply.sha256.is_empty() { s.updates.error = "Check the download again before installing."; return }
             s.updates.error = update_objection(s)
             if s.updates.error.is_empty() { s.updates.phase = .Saving; s.updates.flush = true }
         }
@@ -155,6 +156,8 @@ priv fn update_step(mut s: State, now: u64, busy: bool) -> bool {
 /// A background check can answer while an installation is being prepared. Only the reply to the
 /// command that the current phase waits for may end it.
 priv fn update_receive(mut s: State, verb: str, move reply: UpdateReply, now: u64) {
+    // The digest on the page when Install was clicked is the one the installer must recheck.
+    if update_closing(s) && verb != "install" { return }
     let expected = match s.updates.phase { .Checking => "check", .Downloading => "download", .Preparing => "install", _ => "" }
     let mine = verb == expected
     if mine { s.updates.phase = .Idle }
@@ -207,11 +210,15 @@ priv fn update_run(move task: UpdateTask) -> UpdateReply needs { std.sys.Process
     move reply
 }
 
-priv fn update_start(verb: str, helper: str, window: u64) -> Option<UpdateWorker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+priv fn update_request(verb: str, u: Updates) -> Request {
+    Request { helper: u.helper.clone(), verb: verb.clone(), id: if verb == "install" { u.reply.sha256.clone() } else { "" }, body: "" }
+}
+
+priv fn update_start(verb: str, u: Updates, window: u64) -> Option<UpdateWorker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
     let cancelled = std.sync.Channel.new<bool>(1)
     let stop = cancelled.sink()
     let done = std.sync.Channel.new<bool>(1)
-    let req = Request { helper: helper.clone(), verb: verb.clone(), id: "", body: "" }
+    let req = update_request(verb, u)
     match std.sys.Thread.spawn(UpdateTask { req: move req, cancelled: move cancelled, window, done: done.sink() }, std.sys.Thread.Options {}, update_run) {
         .Ok(job) => .Some(UpdateWorker { verb: verb.clone(), stop: move stop, done: move done, job: move job })
         .Err(err) => {
@@ -260,7 +267,7 @@ priv fn update_advance(mut s: State, jobs: std.sync.Channel<UpdateWorker>, windo
     update_next(mut s, now)
     if jobs.len() == 0 && !s.updates.queued.is_empty() {
         let verb = std.mem.take(mut s.updates.queued)
-        if update_start(verb, s.updates.helper, window) is .Some(worker) { update_keep(jobs, move worker) }
+        if update_start(verb, s.updates, window) is .Some(worker) { update_keep(jobs, move worker) }
         else { update_receive(mut s, verb, UpdateReply { error: "Couldn’t start the updater." }, now) }
         dirty = true
     }
