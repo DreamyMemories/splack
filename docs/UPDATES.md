@@ -2,16 +2,16 @@
 
 Splack updates itself from [GitHub Releases](https://github.com/DreamyMemories/splack/releases). Each update has a small file, `splack-update.json`, signed with a key that only the maintainer has. The public half of that key is compiled into Splack.
 
-**Coming from 0.1.0?** Install the first version with the public key by hand. After that, Splack can verify later updates. You don’t need a signing key or a GitHub account.
+**Coming from 0.1.0?** Install 0.2.0 by hand. It is the first version with the public key, so Splack can verify later updates. You don’t need a signing key or a GitHub account.
 
-The 0.2.0 development build includes the public key. Until the latest GitHub release includes `splack-update.json`, **Settings → Version** will say “The latest release doesn’t include a signed update.” A build without a public key skips update checks entirely.
+If the latest GitHub release has no `splack-update.json`, **Settings → Version** will say “The latest release doesn’t include a signed update.” A build without a public key skips update checks entirely.
 
 ## Using it
 
 - **Settings → Version** shows a green tick and **Up to date** once a check confirms that you have the latest signed release. Otherwise it offers the update, or **Retry** if the check failed. The installed version, build number and What’s new list are underneath and work offline. When Splack finds a newer signed release, its highlights replace the installed ones. Splack keeps the signed details from the last check so you can read them again before downloading. If the release has no highlights, the list stays labelled with the installed version.
 - Splack checks once a day and downloads a newer version. Turn this off on the same page. **Check for updates** still works.
 - When a download is ready, **Update ready** appears under your conversations. Nothing is installed until you choose **Install & Restart**.
-- Splack first saves your drafts and confirms that they are on disk. It waits for pending work and refuses to restart if a draft can’t be saved. Send or remove any attachments and resolve unconfirmed notification replies before restarting.
+- Splack first saves your drafts and confirms that they are on disk. It waits for pending work and refuses to restart if a draft can’t be saved. Send or remove any attachments, save or cancel unfinished message edits and resolve unconfirmed notification replies before restarting.
 - If Splack can’t replace itself, **Show in Finder** reveals the checked ZIP. Quit Splack, unzip the file and drag the new version to Applications.
 
 Splack can’t replace itself when it runs from the disk image, a temporary copy made by macOS or another disk, or when your account can’t change its folder. It never asks for an administrator password. If another copy of Splack is open, quit it first.

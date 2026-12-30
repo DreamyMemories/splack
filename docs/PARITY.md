@@ -1,6 +1,6 @@
-# What the 0.2.0 development build supports
+# What Splack 0.2.0 supports
 
-For the published version, see [0.1.0](https://github.com/DreamyMemories/splack/blob/v0.1.0/docs/PARITY.md).
+For the previous version, see [0.1.0](https://github.com/DreamyMemories/splack/blob/v0.1.0/docs/PARITY.md).
 
 Splack connects up to eight accounts: any mix of Slack workspaces and Google Chat accounts. Switch from the workspace rail or **⌘K**, or view several side by side. Manage sign-ins under **Settings → Accounts**.
 
@@ -24,9 +24,9 @@ Splack connects up to eight accounts: any mix of Slack workspaces and Google Cha
 
 Choose **Customize Splack** before signing in, or pick your preferences after connecting your first account. You can go straight to your messages with **Open Splack**. The welcome screen offers Mocha, Blood Red and Latte, app zoom, notifications and two independent keyboard options. Both keyboard options and notifications start off. In a short window, **More options** takes you to the controls below the previews.
 
-The blue preview shows how **↑** in an empty draft opens your last message for editing. Another **↑** skips other people’s messages, **↓** goes forward and **Esc** goes back to the draft. In a thread, these keys browse your replies. Once you change the text, press **Return** to save, **Esc** to keep the edit in memory or **Cancel** to discard it.
+The blue preview shows how **↑** in an empty draft opens your last message for editing. Another **↑** skips other people’s messages, **↓** goes forward and **Esc** goes back to the draft. In a thread, these keys browse your replies. Once you change the text, press **Return** to save, **Esc** to close the editor and keep your changes, or **Cancel** to discard them. Edit the same message again to pick up where you left off. Splack keeps up to 20 unfinished edits per account, only [until you quit or sign out](STORAGE.md#what-comes-back).
 
-The red preview shows how **Esc** leaves the composer, **k** and **j** select messages and **i** returns to typing. It follows your Vim bindings. Click either preview to play or pause, or focus it and press **←** or **→** to step through it. Both use fictional messages. With macOS Reduce Motion on, playback starts only when you ask and the keys stay in place.
+The red preview shows how **Esc** leaves the composer, **k** and **j** select messages and **i** returns to typing. It follows your Vim bindings. In Vim navigation, **l** opens the selected message’s thread, then moves to its reply box. **h** closes the thread, then goes to the sidebar. To move between split panes, use **⌥⌘** and an arrow, **⌘[** or **⌘]**. Click either preview to play or pause, or focus it and press **←** or **→** to step through it. Both use fictional messages. With macOS Reduce Motion on, playback starts only when you ask and the keys stay in place.
 
 Revisit the previews under **Settings → Keyboard shortcuts → Preview keys**. Choose **Version** in the sidebar for the installed build, release highlights and newer versions. [Updates](UPDATES.md) explains how newer releases are checked.
 
@@ -67,7 +67,7 @@ Open **⌘K** and start typing. Try `>` for actions, `@` for people and groups o
 - While Splack runs, it also checks other conversations and followed threads of every connected account in the background: about every 20 seconds for the open account, every minute for the others, and less often when the window is in the background. It stops for an account that needs you to reconnect, and never asks by itself.
 - Open **Inbox** with **⇧⌘A**. Keys **1–5** select All, Unread, Mentions, Direct messages or Thread replies. Press **j** or **k** to move, **u** to mark an item read or unread and **Return** to open it. **⌘J** jumps to the first unread message in a conversation. Your read markers stay local.
 - Splack normally refreshes the active conversation every 20 seconds, the open thread about every minute and the conversation list about every five minutes. Provider limits and connection failures can extend those intervals. Splack checks periodically while running; quitting stops notifications and sync.
-- **Settings → Version** checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Install & Restart**. People using 0.1.0 need to install the first version with the public key by hand.
+- **Settings → Version** checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Install & Restart**. People using 0.1.0 need to install 0.2.0 by hand.
 
 ## Verification
 
@@ -77,6 +77,6 @@ Offline paste checks used 32 generated responses with 31 tables, including multi
 
 A separate Slack self-DM check verified a parent and reply, edits, reactions, files shared together with a caption, downloads, image thumbnails and deletion of those test items. A connected Slack window also passed read-only checks for Inbox, palette sections, nested splits, maximizing a pane and restoring the original view.
 
-On macOS we verified notification permission, audio output during a sound preview and delivery of a local test to Notification Center. Banner appearance and a real inline reply still need a manual check. Google writes, Slack reply broadcasts and authenticated private link previews have offline coverage only. Complex Slack app cards and forwarded content can differ from the official client.
+On macOS we verified notification permission, audio output during a sound preview and delivery of a local test to Notification Center. Banner appearance and a real inline reply still need a manual check. Google writes, Slack reply broadcasts, authenticated private link previews and signed updates have offline coverage only. Complex Slack app cards and forwarded content can differ from the official client.
 
 See [local storage and recovery](STORAGE.md), [performance measurements](PERFORMANCE.md), [Slack limits](SLACK.md#limits) and [Google Chat limits](GOOGLE.md#limits).

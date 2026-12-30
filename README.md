@@ -25,7 +25,7 @@ Tokens stay in Keychain. Signing out clears that account’s saved drafts and hi
 
 ## Getting around
 
-These are the defaults in the 0.2.0 development build. Change them in **Settings → Keyboard shortcuts**. Choose **Preview keys** there or **Customize Splack** on the welcome screen to see arrow editing and Vim in action.
+These are the defaults in 0.2.0. Change them in **Settings → Keyboard shortcuts**. Choose **Preview keys** there or **Customize Splack** on the welcome screen to see arrow editing and Vim in action.
 
 | Shortcut | Action |
 | --- | --- |
@@ -51,9 +51,9 @@ These are the defaults in the 0.2.0 development build. Change them in **Settings
 
 Drag a pane by its title to move it, or drag a divider to resize it. Right-click a conversation to open it in a new tab or split. Drag conversations to reorder them or click a section heading to collapse it.
 
-With **Edit with arrow keys** on, press `↑` in an empty draft to edit your last message. Use `↑` and `↓` to browse your messages, `Return` to save or `Esc` to go back.
+With **Edit with arrow keys** on, press `↑` in an empty draft to edit your last message. Use `↑` and `↓` to browse your messages, `Return` to save or `Esc` to go back. `Esc` keeps unfinished changes until you quit or sign out.
 
-In Vim mode, press `Esc` to navigate, `h` / `l` to change panes, `j` / `k` to move, `g` / `G` to jump to the first or last loaded message, `i` to type, `a` to react, `r` to reply, `t` for My threads and `/` to search.
+In Vim mode, press `Esc` to navigate, `h` / `l` to move between the sidebar, messages and thread, `j` / `k` to go down or up, `g` / `G` to jump to the first or last loaded message, `i` to type, `a` to react, `r` to reply, `t` for My threads and `/` to search.
 
 ## How much RAM?
 
