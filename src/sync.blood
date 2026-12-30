@@ -247,9 +247,12 @@ priv fn sync_queue(mut s: State, slot: str, mut rec: SyncSlot, now: u64) {
         if host == "slack" {
             ask.discover = rec.discover <= now
             if ask.discover { rec.discover = now + SYNC_DISCOVER }
-            ask.hints = rec.hints <= now
-            if ask.hints { rec.hints = now + SYNC_HINTS * (1u64 << rec.penalty) }
         }
+    }
+    // Google's list of unread messages needs no cursor, so the first pass can ask for it as well.
+    if !list && (host == "google" || !rec.epoch.is_empty()) {
+        ask.hints = rec.hints <= now
+        if ask.hints { rec.hints = now + SYNC_HINTS * (1u64 << rec.penalty) }
     }
     s.serial += 1
     s.work.push(Request {
@@ -514,7 +517,6 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
                 for page in pages { sync_merge(mut rec, view, page, mut a.rooms, mut a.history, mut a.threads, mut news) }
             })
         }
-        if reply.hintsFailed { rec.hints = now + SYNC_NO_HINTS }
         sync_trim(mut rec)
     }
     if r.verb == "sync" && slot_host(slot) == "slack" && (reply.account == r.account || reply.account.is_empty()) {
@@ -525,10 +527,12 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
         if rec.heard { s.moves.recent += 1; s.storage.history.changed = true }
         if rec.bold { s.moves.unread += 1 }
     } else if rec.heard { let _ = s.accounts.modify(slot, { mut a => a.storage.history.changed = true }) }
+    if reply.hintsFailed { rec.hints = now + SYNC_NO_HINTS }
+    let marked = r.verb == "sync" && google_unread(mut s, slot, r.account, reply, now)
     sync_schedule(mut s, slot, mut rec, reply, !news.is_empty(), now)
     s.sync.slots.insert(slot.clone(), move rec)
     sync_announce(mut s, slot, r.account, move news)
-    posts || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
+    posts || marked || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
 }
 
 /// Only an explicit reconnect in Settings may continue from here.
@@ -723,7 +727,7 @@ priv fn sync_thread(mut threads: Threads, mut history: Map<str, Vec<Post>>, view
         let yours = if parent is .Some(p) { p.mine || p.mentioned || p.participating } else { false }
         if named || mine || yours {
             // Opening it asks for the original message when the history does not have it.
-            let root = parent.clone() ?? Post { author: posts[0].author.clone(), time: posts[0].time.clone(), text: "Loading original message…", ts: if view.host == "slack" { id.clone() } else { "" }, thread: id.clone() }
+            let root = parent.clone() ?? Post { author: posts[0].author.clone(), time: posts[0].time.clone(), text: THREAD_LOADING.clone(), ts: if view.host == "slack" { id.clone() } else { "" }, thread: id.clone() }
             let t = Thread { id: id.clone(), room: room.clone(), count: if view.host == "google" { root.replies } else { 0u64 }, root: move root }
             thread_note(mut t)
             at = sync_thread_add(mut threads, view, move t)

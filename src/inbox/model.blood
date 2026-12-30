@@ -23,7 +23,12 @@ priv struct InboxMark { key: str, at: u64 }
 
 /// One message, or a whole conversation, set by hand. It wins over the marks.
 @derive(std.Json)
-priv struct InboxFlag { key: str, root: str = "", at: u64 = 0, unread: bool }
+priv struct InboxFlag {
+    key: str, root: str = "", at: u64 = 0, unread: bool
+    /// The conversation, if Google listed the message as unread. Such a flag lasts until a complete
+    /// list leaves the message out. Once read here it stays, so that a later list can't undo that.
+    remote: str = ""
+}
 
 /// The part of the encrypted history file that belongs to the inbox.
 @derive(std.Default, std.Json)
@@ -272,10 +277,14 @@ priv fn inbox_within(host: str, root: str, item: str) -> bool { root == item || 
 priv fn inbox_read(mut book: InboxBook, host: str, room: str, root: str, at: u64) {
     let last = at
     for item in book.items { if item.room == room && inbox_within(host, root, item.root) { last = std.num.max(last, item.at) } }
+    for key in book.flags.keys_view() {
+        if book.flags.get_view(key) is .Some(flag) && flag.remote == room && flag.root == root { last = std.num.max(last, flag.at) }
+    }
     // A thread that is still loading has nothing to mark yet. A mark at 0 would make all of it news.
     if last > 0 || root.is_empty() { inbox_advance(mut book, if root.is_empty() { room.clone() } else { inbox_thread_key(room, root) }, last) }
     let prefix = inbox_room_key(room)
-    if !book.flags.is_empty() { book.flags.retain { key, flag => !key.starts_with(prefix) || !inbox_within(host, root, flag.root) } }
+    // Google keeps a thread unread after the conversation around it was read.
+    if !book.flags.is_empty() { book.flags.retain { key, flag => !key.starts_with(prefix) || !inbox_within(host, root, flag.root) || (!flag.remote.is_empty() && flag.root != root) } }
 }
 
 // ---- collecting
@@ -284,9 +293,17 @@ priv fn inbox_order(a: InboxItem, b: InboxItem) -> Ordering {
     if a.at == b.at { std.text.cmp(b.post.ts, a.post.ts) } else { b.at.cmp(a.at) }
 }
 
-priv fn inbox_trim(mut items: Vec<InboxItem>) {
-    items.sort_by { a, b => inbox_order(a, b) }
-    if items.len() > INBOX_KEPT { items = items.slice(0, INBOX_KEPT) }
+/// Keep the newest items, and older ones that Google lists as unread. There are at most `GOOGLE_UNREAD`.
+priv fn inbox_trim(mut book: InboxBook) {
+    book.items.sort_by { a, b => inbox_order(a, b) }
+    while book.items.len() > INBOX_KEPT { let _ = book.items.try_remove(inbox_edge(book)) }
+}
+
+/// The oldest item that can be let go.
+priv fn inbox_edge(book: InboxBook) -> u64 {
+    let i = book.items.len() - 1
+    while i > 0 && google_flagged(book, book.items[i]) { i -= 1 }
+    i
 }
 
 /// Whether a message belongs in the inbox at all.
@@ -313,20 +330,24 @@ priv fn inbox_same(item: InboxItem, room: Room, found: InboxFound, post: Post) -
 /// Replace the items between `first` and `last` with what a page has there, oldest first. A page
 /// of a conversation has no `thread`. Most pages bring nothing new, and then nothing is copied.
 priv fn inbox_replace(mut book: InboxBook, host: str, room: Room, thread: str, posts: Vec<Post>, found: Vec<InboxFound>, first: u64, last: u64) {
+    // A page can leave out replies, so it can't take away one that Google lists as unread.
+    let kept: Set<str> = Set.new()
+    for key in book.flags.keys_view() { if book.flags.get_view(key) is .Some(flag) && flag.remote == room.id { let _ = kept.insert(key.clone()) } }
+    if !kept.is_empty() { for f in found { let _ = kept.remove(search_key_in(room.id, posts[f.post])) } }
     let left = found.len()
     let same = for item in book.items {
-        if !inbox_covers(item, host, room.id, thread, first, last) { continue }
+        if !inbox_covers(item, host, room.id, thread, first, last) || (!kept.is_empty() && kept.contains(inbox_item_key(item))) { continue }
         if left == 0 || !inbox_same(item, room, found[left - 1], posts[found[left - 1].post]) { break false }
         left -= 1
     } else { true }
     // Older ones than a full inbox keeps are missing on purpose.
-    if same && left > 0 { same = book.items.len() == INBOX_KEPT && found[..left].all(|f| f.at > 0 && f.at < book.items[INBOX_KEPT - 1].at) }
+    if same && left > 0 { same = book.items.len() == INBOX_KEPT && found[..left].all(|f| f.at > 0 && f.at < book.items[inbox_edge(book)].at) }
     if same { return }
     let timeless: Set<str> = Set.new()
     for f in found { if f.at == 0 { let _ = timeless.insert(search_key_in(room.id, posts[f.post])) } }
-    book.items.retain { item => !inbox_covers(item, host, room.id, thread, first, last) && (item.at > 0 || !timeless.contains(inbox_item_key(item))) }
+    book.items.retain { item => (!inbox_covers(item, host, room.id, thread, first, last) || kept.contains(inbox_item_key(item))) && (item.at > 0 || !timeless.contains(inbox_item_key(item))) }
     for f in found { book.items.push(inbox_item(room, f.root, posts[f.post], f.at)) }
-    inbox_trim(mut book.items)
+    inbox_trim(mut book)
     book.changed = true
 }
 
@@ -346,7 +367,7 @@ priv fn inbox_first(book: InboxBook, posts: Vec<Post>, room: str, from: Option<u
     let flagged = book.flags.keys_view().find_index(|key| key.starts_with(prefix)).is_some()
     if !flagged && from.is_none() { return "" }
     for post in posts {
-        if flagged && book.flags.get_view(search_key_in(room, post)) is .Some(flag) {
+        if flagged && book.flags.get_view(search_key_in(room, post)) is .Some(flag) && (flag.remote.is_empty() || flag.root.is_empty()) {
             if flag.unread { return search_key_in(room, post) }
             continue
         }
@@ -401,7 +422,7 @@ priv fn inbox_collect(s: State, mut book: InboxBook, host: str, room: Room) -> b
     if host == "google" {
         for t in s.threads.items {
             if t.room != room.id { continue }
-            roots.insert(t.id.clone(), t.root.ts.clone())
+            if !t.root.ts.is_empty() { roots.insert(t.id.clone(), t.root.ts.clone()) }
             involved.insert(t.id.clone(), thread_involved(t))
         }
     }
@@ -462,7 +483,16 @@ priv fn inbox_scan_thread(mut s: State, i: u64) {
     }
     // An open thread is read even while the conversation beside it is scrolled away.
     if s.threads.selected == .Some(i) && !s.inbox.away && !s.inbox.open && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !image_modal(s) {
+        let listed = google_held(book, t.room, t.id)
         inbox_read(mut book, host, t.room, t.id, last)
+        inbox_put(mut s, slot, move book)
+        if listed {
+            s.threads.items[i].fresh = false
+            s.threads.items[i].ping = false
+            google_settle(mut s, at)
+        }
+        inbox_index(mut s)
+        return
     }
     inbox_put(mut s, slot, move book)
     inbox_index(mut s)
@@ -490,7 +520,7 @@ priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: s
     if inbox_wants(room, post, reply, involved) {
         book.items.retain { item => !inbox_named(item, key) }
         book.items.push(inbox_item(room, root, post, at))
-        inbox_trim(mut book.items)
+        inbox_trim(mut book)
         book.changed = true
     }
     if here && room.id == current(s) && s.inbox.visit.room == room.id {
@@ -707,9 +737,11 @@ priv fn inbox_set(mut s: State, slot: str, key: str, unread: bool) {
         room = book.items[i].room.clone()
         root = book.items[i].root.clone()
         let at = book.items[i].at
-        let _ = book.flags.shift_remove(key)
-        if inbox_fresh(book, host, room, root, book.items[i].post, at) != unread {
-            book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread })
+        let old = book.flags.shift_remove(key)
+        // The next list from Google may not know of this choice, so it is always written down.
+        let google = host == "google"
+        if inbox_fresh(book, host, room, root, book.items[i].post, at) != unread || (google && old.is_some()) {
+            book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread, remote: if google && !unread { room.clone() } else { "" } })
         }
         if !unread { let _ = book.flags.shift_remove(inbox_room_key(room)) }
     }
@@ -721,6 +753,8 @@ priv fn inbox_set(mut s: State, slot: str, key: str, unread: bool) {
     if !unread && !root.is_empty() && slot == active_slot(s) && thread_find(s, room, root) is .Some(t) && !inbox_thread_unread(s, slot, room, root) {
         s.threads.items[t].ping = false
         s.threads.items[t].fresh = false
+    } else if !unread && !root.is_empty() && host == "google" && slot != active_slot(s) && !inbox_thread_unread(s, slot, room, root) {
+        let _ = s.accounts.modify(slot, { mut a => google_quiet(mut a.threads, room, root) })
     }
 }
 
@@ -747,6 +781,10 @@ priv fn inbox_mark_room(mut s: State, id: str, unread: bool) {
     else {
         inbox_read(mut book, slot_host(slot), id, "", 0)
         inbox_reach(s, mut book, id)
+        for root in google_roots(book, id) {
+            inbox_read(mut book, slot_host(slot), id, root, 0)
+            google_quiet(mut s.threads, id, root)
+        }
     }
     if id == s.inbox.visit.room { s.inbox.visit.held = unread; s.inbox.visit.due = false; if !unread { s.inbox.visit.line = "" } }
     inbox_put(mut s, slot, move book)
@@ -765,6 +803,7 @@ priv fn inbox_from(mut s: State, room: str, root: str, post: Post) {
     let at = inbox_at(post)
     let key = search_key_in(room, post)
     let book = inbox_take(mut s, slot, inbox_account(s))
+    google_from(mut book, room, root, at)
     book.flags.retain { _, flag => flag.unread || flag.at < at || !flag.key.starts_with(inbox_room_key(room)) || !inbox_within(host, root, flag.root) }
     if at > 0 {
         for mark in [if root.is_empty() { room.clone() } else { inbox_thread_key(room, root) }, if host == "google" { room.clone() } else { "" }] {
@@ -981,11 +1020,16 @@ priv fn inbox_restore(mut s: State, move saved: SavedInbox, allowed: Set<str>) {
         if !allowed.contains(item.room) || item.post.room != item.room || have.contains(inbox_item_key(item)) { continue }
         book.items.push(move item)
     }
-    inbox_trim(mut book.items)
-    book.changed = true
     for mark in saved.marks { inbox_advance(mut book, mark.key, mark.at) }
-    for flag in move saved.flags { if !book.flags.contains(flag.key) { book.flags.insert(flag.key.clone(), move flag) } }
+    for flag in move saved.flags {
+        if !flag.remote.is_empty() && !allowed.contains(flag.remote) { continue }
+        if !book.flags.contains(flag.key) { book.flags.insert(flag.key.clone(), move flag) }
+    }
+    inbox_trim(mut book)
+    book.changed = true
+    let waiting = google_rooms(book)
     inbox_put(mut s, slot, move book)
+    if inbox_embolden(mut s.rooms, waiting) { s.moves.unread += 1 }
 }
 
 /// A workspace in the background is saved the same way as the open one, under its own account and

@@ -1,0 +1,215 @@
+namespace splack
+
+// What Google itself lists as unread. Its read time of a conversation says nothing about the threads
+// in it, so a reply can be unread although everything around it was read. Each one becomes a flag of
+// the inbox with the conversation in `remote`. Nothing here is news: no cursor moves and no
+// notification appears.
+
+/// Unread messages taken over from Google per account, newest first.
+priv const GOOGLE_UNREAD: u64 = 100
+
+/// Whether Google lists this item as unread, and it was not read here.
+priv fn google_flagged(book: InboxBook, item: InboxItem) -> bool {
+    if book.flags.is_empty() { return false }
+    if book.flags.get_view(inbox_item_key(item)) is .Some(flag) { flag.unread && !flag.remote.is_empty() } else { false }
+}
+
+/// Whether a thread of the conversation is unread, or this one.
+priv fn google_held(book: InboxBook, room: str, root: str = "") -> bool {
+    for key in book.flags.keys_view() {
+        if book.flags.get_view(key) is .Some(flag) && flag.unread && flag.remote == room && !flag.root.is_empty() && (root.is_empty() || flag.root == root) { return true }
+    }
+    false
+}
+
+/// The same for the open account.
+priv fn google_waiting(s: State, room: str, root: str = "") -> bool {
+    if s.host != "google" { return false }
+    if s.inbox.books.get_view(active_slot(s)) is .Some(book) { book.account == s.account && google_held(book, room, root) } else { false }
+}
+
+/// The conversations with an unread thread.
+priv fn google_rooms(book: InboxBook) -> Set<str> {
+    let rooms: Set<str> = Set.new()
+    for key in book.flags.keys_view() {
+        if book.flags.get_view(key) is .Some(flag) && flag.unread && !flag.remote.is_empty() && !flag.root.is_empty() { let _ = rooms.insert(flag.remote.clone()) }
+    }
+    move rooms
+}
+
+/// The threads of a conversation that Google listed, read here or not.
+priv fn google_roots(book: InboxBook, room: str) -> Vec<str> {
+    let roots: Vec<str> = []
+    for key in book.flags.keys_view() {
+        if book.flags.get_view(key) is .Some(flag) && flag.remote == room && !flag.root.is_empty() && !roots.contains(flag.root) { roots.push(flag.root.clone()) }
+    }
+    move roots
+}
+
+/// Marking unread from a message on is a choice made here, which no list from Google may undo.
+priv fn google_from(mut book: InboxBook, room: str, root: str, at: u64) {
+    for key in book.flags.keys_view().to_vec() {
+        let .Some(flag) = book.flags.get_cloned(key) else { continue }
+        if flag.remote != room || flag.at < at || (!root.is_empty() && flag.root != root) { continue }
+        flag.unread = true
+        flag.remote = ""
+        book.flags.insert(key.clone(), move flag)
+    }
+}
+
+priv fn google_quiet(mut threads: Threads, room: str, root: str) {
+    let .Some(i) = thread_at(threads, room, root) else { return }
+    threads.items[i].fresh = false
+    threads.items[i].ping = false
+}
+
+/// A thread of the open account was read. Its conversation may have nothing else unread. Behind a
+/// full-width thread it was not seen, so then only its read times can say so.
+priv fn google_settle(mut s: State, i: u64) {
+    let r = s.rooms[i]
+    if s.panes.solo && r.active > r.seen && r.active > r.read { return }
+    let id = r.id.clone()
+    let slot = active_slot(s)
+    let unread = inbox_room_unread(s, slot, id)
+    inbox_bold(mut s, slot, id, unread)
+}
+
+/// The newest known reply of a thread that isn't loaded.
+priv fn google_excerpt(s: State, t: Thread) -> str {
+    if s.inbox.books.get_view(active_slot(s)) is .Some(book) {
+        for item in book.items { if item.room == t.room && item.root == t.id { return thread_cut(inbox_excerpt(item.post), 200) } }
+    }
+    "Open the thread to read it."
+}
+
+/// Whether the message can be shown, as far as it says itself.
+priv fn google_usable(item: GoogleUnread) -> bool {
+    let post = item.post
+    !post.mine && !post.notice && !post.ts.is_empty() && inbox_at(post) > 0 && (post.room.is_empty() || post.room == item.room) && (!post.reply || !post.thread.is_empty())
+}
+
+/// Take over a list of unread messages for the account it was asked for. Returns whether anything
+/// changed; the same list again never does.
+priv fn google_unread(mut s: State, slot: str, account: str, reply: Reply, now: u64) -> bool {
+    if slot_host(slot) != "google" || reply.account != account || inbox_owner(s, slot) != .Some(account.clone()) { return false }
+    let complete = reply.googleUnreadComplete && !reply.hintsFailed && reply.error.is_empty()
+    if !complete && reply.googleUnread.is_empty() { return false }
+    let active = slot == active_slot(s)
+    let open = sync_view(s, slot, account, now).thread
+    let watched = if active && inbox_watching(s) { current(s) } else { "" }
+    let book = inbox_take(mut s, slot, account)
+    let changed = google_take(mut book, inbox_rooms(s, slot), reply.googleUnread, open, watched)
+    // Conversations and threads in which something was read elsewhere.
+    let cleared: Vec<(str, str)> = []
+    if complete { cleared = google_clear(mut book, reply.googleUnread) }
+    let moved = false
+    if active { moved = google_threads(mut s.threads, s.history, book, reply.googleUnread, cleared) }
+    else { let _ = s.accounts.modify(slot, { mut a => moved = google_threads(mut a.threads, a.history, book, reply.googleUnread, cleared) }) }
+    if moved && active { s.viewport = ThreadWindow {} }
+    changed = changed || moved || !cleared.is_empty()
+    let waiting = google_rooms(book)
+    inbox_put(mut s, slot, move book, !changed)
+    if active { if inbox_embolden(mut s.rooms, waiting) { s.moves.unread += 1; changed = true } }
+    else { let _ = s.accounts.modify(slot, { mut a => if inbox_embolden(mut a.rooms, waiting) { changed = true } }) }
+    for (room, _) in cleared {
+        // Anything still listed there keeps the dot, even if it has no place in the inbox.
+        if reply.googleUnread.find_index(|item| item.room == room).is_none() && !inbox_room_unread(s, slot, room) { inbox_bold(mut s, slot, room, false) }
+    }
+    if changed { inbox_index(mut s) }
+    changed
+}
+
+/// Add what is listed. `open` is the thread and `watched` the conversation that is being read.
+priv fn google_take(mut book: InboxBook, rooms: Vec<Room>, list: Vec<GoogleUnread>, open: str, watched: str) -> bool {
+    if list.is_empty() { return false }
+    let places: Map<str, u64> = Map.new()
+    for i in 0..rooms.len() { if !rooms[i].gone { places.insert(rooms[i].id.clone(), i) } }
+    let count: u64 = 0
+    for key in book.flags.keys_view() { if book.flags.get_view(key) is .Some(flag) && flag.unread && !flag.remote.is_empty() { count += 1 } }
+    let changed = false
+    let added = false
+    for item in list {
+        let post = item.post
+        let .Some(place) = places.get_cloned(item.room) else { continue }
+        let room = rooms[place]
+        // Other talk in a space is not for the inbox. The list of conversations knows about it.
+        if !google_usable(item) || (!post.reply && !room.dm && !room.group && !post.mentioned) { continue }
+        let root = if post.reply { post.thread.clone() } else { "" }
+        let at = inbox_at(post)
+        let key = search_key_in(room.id, post)
+        if book.flags.get_cloned(key) is .Some(flag) {
+            if !flag.unread {
+                // Read here, and Google doesn't know.
+                if flag.remote.is_empty() { flag.remote = room.id.clone(); book.flags.insert(key.clone(), move flag); changed = true }
+                continue
+            }
+            if flag.remote.is_empty() { continue }
+        } else {
+            let mark = if root.is_empty() { room.id.clone() } else { inbox_thread_key(room.id, root) }
+            let read = book.marks.get_cloned(mark) ?? 0
+            if root.is_empty() { read = std.num.max(read, inbox_moment(room.seen)) }
+            if read >= at || (root.is_empty() && room.id == watched) { continue }
+            if !root.is_empty() && mark == open { inbox_advance(mut book, mark, at); changed = true; continue }
+            if count >= GOOGLE_UNREAD { continue }
+            count += 1
+            book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread: true, remote: room.id.clone() })
+            changed = true
+        }
+        // A message that is already there has its whole text.
+        if book.items.find_index(|old| inbox_named(old, key)).is_none() { book.items.push(inbox_item(room, root, post, at)); added = true }
+    }
+    if added { inbox_trim(mut book); book.changed = true }
+    changed || added
+}
+
+/// Let go of what a complete list leaves out, and return where that was unread.
+priv fn google_clear(mut book: InboxBook, list: Vec<GoogleUnread>) -> Vec<(str, str)> {
+    let listed: Set<str> = Set.new()
+    for item in list { let _ = listed.insert(search_key_in(item.room, item.post)) }
+    let cleared: Vec<(str, str)> = []
+    for key in book.flags.keys_view().to_vec() {
+        let .Some(flag) = book.flags.get_cloned(key) else { continue }
+        if flag.remote.is_empty() || listed.contains(key) { continue }
+        let _ = book.flags.shift_remove(key)
+        if flag.unread { cleared.push((flag.remote.clone(), flag.root.clone())) }
+        // The marks here may not reach it. Moving them could read other messages.
+        if inbox_reached(book, "google", flag.remote, flag.root) is .Some(mark) && flag.at > mark {
+            flag.unread = false
+            flag.remote = ""
+            book.flags.insert(key.clone(), move flag)
+        }
+    }
+    move cleared
+}
+
+/// Show the unread threads as such, also ones that were never loaded.
+priv fn google_threads(mut threads: Threads, history: Map<str, Vec<Post>>, book: InboxBook, list: Vec<GoogleUnread>, cleared: Vec<(str, str)>) -> bool {
+    let changed = false
+    for (room, root) in cleared {
+        if root.is_empty() || google_held(book, room, root) { continue }
+        let left = book.items.find_index(|item| item.room == room && item.root == root && inbox_fresh(book, "google", room, root, item.post, item.at)).is_some()
+        if !left && thread_at(threads, room, root) is .Some(i) && (threads.items[i].fresh || threads.items[i].ping) { google_quiet(mut threads, room, root); changed = true }
+    }
+    for item in list {
+        let post = item.post
+        if !google_usable(item) || !post.reply { continue }
+        let .Some(flag) = book.flags.get_view(search_key_in(item.room, post)) else { continue }
+        if !flag.unread || flag.remote.is_empty() { continue }
+        if thread_at(threads, item.room, post.thread) is .Some(i) {
+            if !threads.items[i].fresh || (post.mentioned && !threads.items[i].ping) { changed = true }
+            threads.items[i].fresh = true
+            if post.mentioned { threads.items[i].ping = true; threads.items[i].named = true }
+            continue
+        }
+        // Never at the cost of a thread that is already known. The inbox can still open this one.
+        if threads.items.len() >= THREADS_KEPT { continue }
+        // The excerpt is not a reply to show or edit. Opening the thread loads its messages.
+        let root = Post { author: post.author.clone(), user: post.user.clone(), time: post.time.clone(), date: post.date.clone(), created: post.created.clone(), text: THREAD_LOADING.clone(), thread: post.thread.clone() }
+        if history.get_view(item.room) is .Some(posts) && posts.find_index(|p| p.thread == post.thread && !p.reply && !p.ts.is_empty()) is .Some(i) { root = posts[i].clone() }
+        let t = Thread { id: post.thread.clone(), room: item.room.clone(), count: std.num.max(root.replies, 1u64), root: move root, fresh: true, ping: post.mentioned, named: post.mentioned }
+        thread_note(mut t)
+        threads.items.push(move t)
+        changed = true
+    }
+    changed
+}

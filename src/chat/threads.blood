@@ -115,7 +115,9 @@ priv fn thread_has_draft(s: State, t: Thread) -> bool {
     thread_drafted(s.threads.drafts, t) || (!s.shots.trays.is_empty() && shot_drafted(s, thread_draft_key(t)))
 }
 
-priv fn thread_listed(s: State, t: Thread) -> bool { thread_involved(t) || thread_has_draft(s, t) }
+priv fn thread_listed(s: State, t: Thread) -> bool {
+    thread_involved(t) || thread_has_draft(s, t) || (t.fresh && google_waiting(s, t.room, t.id))
+}
 
 priv fn thread_waiting(s: State, t: Thread, verb: str) -> bool {
     if s.pending == verb && s.threads.target_room == t.room && s.threads.target == t.id { return true }
@@ -158,7 +160,14 @@ priv fn thread_involved(t: Thread) -> bool {
     t.following || t.named || t.joined || t.root.participating || (t.root.mine && t.count > 0)
 }
 
+/// Stands in for a first message that isn't loaded yet.
+priv const THREAD_LOADING: str = "Loading original message…"
+
+/// Whether only replies of a Google thread are known. It may stay so until the thread is opened.
+priv fn thread_rootless(t: Thread) -> bool { t.root.text == THREAD_LOADING && (t.root.ts.is_empty() || (t.root.ts == t.id && t.id.starts_with("spaces/"))) }
+
 priv fn thread_title(t: Thread) -> str {
+    if thread_rootless(t) { return if t.root.author.is_empty() { "Reply in a thread" } else { "Reply from ${thread_cut(t.root.author, 40)}" } }
     let end = t.root.text.find("\n") ?? t.root.text.len()
     thread_cut(t.root.text[0..end].clone(), 55)
 }
@@ -243,12 +252,17 @@ priv fn thread_absorb(mut s: State, refresh: bool = false) {
             if first.broadcast { continue }
             let last = g.posts.len() - 1
             let total = std.num.max(first.replies, last)
+            // A Google thread known only by its replies gets its first message. Its count is not news.
+            if s.live && !first.ts.is_empty() && !first.reply && thread_find(s, room, g.id) is .Some(i) && s.threads.items[i].root.ts.is_empty() {
+                s.threads.items[i].root = first.clone()
+                s.threads.items[i].count = std.num.max(total, s.threads.items[i].count)
+            }
             if total == 0 {
                 // A remote edit or the last reply being removed can leave
                 // a remembered parent without any reply count.
                 if refresh && thread_find(s, room, g.id) is .Some(i) && s.threads.items[i].root.ts == first.ts {
                     s.threads.items[i].root = first.clone()
-                    if s.threads.items[i].count > 0 {
+                    if s.threads.items[i].count > 0 && !google_waiting(s, room, g.id) {
                         s.threads.items[i].count = 0
                         s.threads.items[i].replies = []
                         s.threads.items[i].fresh = false
@@ -260,6 +274,7 @@ priv fn thread_absorb(mut s: State, refresh: bool = false) {
             let t = Thread { id: g.id.clone(), room: room.clone(), root: first.clone(), count: total, loaded: !s.live }
             for j in 1..g.posts.len() { t.replies.push(posts[g.posts[j]].clone()) }
             thread_note(mut t)
+            t.fresh = google_waiting(s, room, g.id)
             found.push(move t)
         }
     }
@@ -1120,6 +1135,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
             let names = last.author.split(" ")
             let unread = t.ping || t.fresh
             let meta = if unread { type_style(mut v, 12.0, p.text, true) } else { small }
+            let said = if t.replies.is_empty() && thread_rootless(t) { google_excerpt(s, t) } else { thread_cut(last.text, 200) }
             v.col_ix(i, ui.Box { style: row, gap: 7.0 }) { mut v =>
                 v.on_click(.Thread(.Jump(i)))
                 v.describe_label(thread_title(t))
@@ -1134,12 +1150,12 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
                     v.text("time", last.time, meta)
                 }
                 v.text("title", thread_title(t), type_style(mut v, 15.0, p.text, unread))
-                rich_text(s, mut v, mut cache, "snippet", "${thread_cut(names[0], 20)}: ${thread_cut(last.text, 200)}", 13.0, if unread { p.text } else { p.soft }, p, width - 36.0, 2)
+                rich_text(s, mut v, mut cache, "snippet", "${thread_cut(names[0], 20)}: $said", 13.0, if unread { p.text } else { p.soft }, p, width - 36.0, 2)
                 v.row("status", ui.Box { gap: 7.0, align: .Center }) { mut v =>
                     thread_faces(s, mut v, t)
                     v.text("count", thread_replies(t.count), small)
                     v.space()
-                    v.text("why", if thread_has_draft(s, t) { "Draft" } else if t.following { "Following" } else if t.named { "Mentioned you" } else { "Participating" }, small)
+                    v.text("why", if thread_has_draft(s, t) { "Draft" } else if t.following { "Following" } else if t.named { "Mentioned you" } else if thread_involved(t) { "Participating" } else { "Unread reply" }, small)
                 }
             }
             v.row("line$i", ui.Box { pad: ui.Insets.xy(10.0, 0.0) }) { mut v => thread_rule(mut v, "rule", p) }
