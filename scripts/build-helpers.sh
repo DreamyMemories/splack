@@ -4,8 +4,10 @@ cd "$(dirname "$0")/.."
 bin=${1:-Splack.app/Contents/MacOS}
 mkdir -p "$bin" .build/helpers
 # Stable input paths and incremental builds preserve Keychain access for unchanged helpers.
-for helper in slack google; do
+for helper in slack google links; do
     set -- src/helpers/"$helper"/*.swift src/helpers/*.swift
+    # Link previews share only the Keychain policy with the account helpers.
+    if [ "$helper" = links ]; then set -- src/helpers/links/*.swift src/helpers/KeychainPolicy.swift; fi
     for source in scripts/build-helpers.sh "$@"; do
         if [ ! -x ".build/helpers/$helper" ] || [ "$source" -nt ".build/helpers/$helper" ]; then
             swiftc -target arm64-apple-macosx15.0 -O "$@" -o ".build/helpers/$helper.new"

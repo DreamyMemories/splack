@@ -423,6 +423,64 @@ Stub.answer { $0.query("pageToken") == nil ? (200, #"{"messages":["# + message("
 result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
 check(result.messages.count == 1 && result.error == "network error (messages.list): connection lost", "partial data with error")
 
+// Sync: one listing, then only the conversations that changed
+func space(_ id: String, _ time: String, type: String = "SPACE") -> String {
+    #"{"name":"spaces/\#(id)","spaceType":"\#(type)"\#(type == "SPACE" ? #","displayName":"\#(id)""# : ""),"lastActiveTime":"2026-01-02T\#(time)Z"}"#
+}
+func syncPlan(_ json: String) -> SyncRequest { try! JSONDecoder().decode(SyncRequest.self, from: Data(json.utf8)) }
+func validPlan(_ plan: SyncRequest) -> Bool {
+    plan.isValid(room: isSpace, thread: { isChild($1, "threads", of: $0) }, time: isGoogleTime)
+}
+check((try? Command(["sync"])) != nil && (try? Command(["sync", "x"])) == nil, "sync takes no arguments")
+check(!KeychainPolicy.interactive(["sync"]), "sync never asks for access")
+for (bad, why) in [(#"{"epoch":"2026-01-02"}"#, "time"), (#"{"take":21}"#, "budget"),
+                   (#"{"rooms":[{"id":"spaces/A","after":"2026-01-02T00:00:00Z\" OR x","active":""}]}"#, "injected filter")] {
+    check(!validPlan(syncPlan(bad)), "refuses a bad \(why)")
+}
+check(precise("2026-01-02T09:00:00Z") < precise("2026-01-02T09:00:00.1Z") && precise("2026-01-02T09:00:00.1Z") == precise("2026-01-02T09:00:00.100Z"), "times compare as text")
+var syncCache = Cache(account: me)
+let spacesNow = [space("A", "09:00:00.500"), space("B", "09:10:00"), space("C", "08:00:00"), space("D", "09:20:00", type: "DIRECT_MESSAGE"),
+                 space("E", "07:00:00"), space("F", "09:15:00")].joined(separator: ",")
+Stub.answer { call in
+    switch call.url.path {
+    case "/v1/spaces": return (200, #"{"spaces":[\#(spacesNow)]}"#)
+    case "/v1/spaces/D/members": return (200, #"{"memberships":[{"member":{"name":"users/1"}},{"member":{"name":"users/2","displayName":"Bea","type":"HUMAN"}}]}"#)
+    case "/v1/spaces/F/messages": return (403, #"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#)
+    case let path where path.hasSuffix("/messages"):
+        let id = path.split(separator: "/")[2]
+        return (200, #"{"messages":[\#((message("M2", "T", reply: true) + "," + message("M1", "T")).replacingOccurrences(of: "spaces/A/", with: "spaces/\(id)/"))]}"#)
+    default: return (404, "{}")
+    }
+}
+let baseline = await sync(SyncRequest(), me: me, client: api, cache: &syncCache)
+check(baseline.clock == "2026-01-02T09:20:00Z" && baseline.pages == nil && Stub.calls.count == 1, "the newest activity is where news begins")
+let knownRooms = #""epoch":"2026-01-02T08:30:00Z","rooms":[{"id":"spaces/A","after":"2026-01-02T08:30:00Z","active":"2026-01-02T09:00:00.500Z"},{"id":"spaces/F","after":"2026-01-02T08:30:00Z","active":""},{"id":"spaces/B","after":"2026-01-02T09:05:00.25Z","active":"2026-01-02T09:05:00.25Z"},{"id":"spaces/C","after":"2026-01-02T08:30:00Z","active":""}]"#
+check(validPlan(syncPlan("{\(knownRooms)}")), "a real plan")
+Stub.answer { call in
+    switch call.url.path {
+    case "/v1/spaces": return (200, #"{"spaces":[\#(spacesNow)]}"#)
+    case "/v1/spaces/D/members": return (200, #"{"memberships":[{"member":{"name":"users/1"}},{"member":{"name":"users/2","displayName":"Bea","type":"HUMAN"}}]}"#)
+    case "/v1/spaces/F/messages": return (403, #"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#)
+    case let path where path.hasSuffix("/messages"):
+        let id = path.split(separator: "/")[2]
+        return (200, #"{"messages":[\#((message("M2", "T", reply: true) + "," + message("M1", "T")).replacingOccurrences(of: "spaces/A/", with: "spaces/\(id)/"))]}"#)
+    default: return (404, "{}")
+    }
+}
+var synced = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, client: api, cache: &syncCache)
+check(synced.error.isEmpty && synced.pages?.map(\.room) == ["spaces/D", "spaces/F", "spaces/B"], "only what changed: \(synced.pages?.map(\.room) ?? []) \(synced.error)")
+check(synced.pages?[1].gone == true && synced.pages?[2].active == "2026-01-02T09:10:00Z", "permission loss and the activity to remember")
+check(synced.pages?[2].messages.map(\.reply) == [nil, true] && synced.pages?[2].messages.first?.ts == "spaces/B/messages/M1", "oldest first, replies marked")
+check(synced.rooms.map(\.id) == ["spaces/D"] && synced.rooms.first?.name == "Bea" && synced.rooms.first?.user == "users/2", "a new direct message has its name")
+check(Stub.calls.first { $0.url.path == "/v1/spaces/B/messages" }?.query("filter") == #"createTime > "2026-01-02T09:05:00.25Z""#, "incremental")
+synced = await sync(syncPlan(#"{\#(knownRooms),"take":1}"#), me: me, client: api, cache: &syncCache)
+check(synced.hasMore == true && synced.pages?.count == 1, "the budget holds and the rest is announced")
+Stub.answer { call in
+    call.url.path == "/v1/spaces" ? (200, #"{"spaces":[\#(spacesNow)]}"#) : (429, #"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#)
+}
+synced = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, client: api, cache: &syncCache)
+check(synced.error.hasPrefix("rate limited by Google (messages.list)") && Stub.calls.count == 2 && synced.rooms.isEmpty, "a quota stops the pass: \(synced.error)")
+
 // Replies
 Stub.answer { _ in (200, #"{"messages":["# + [message("2", "T", reply: true), message("1", "T")].joined(separator: ",") + "]}") }
 result = await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, client: api, cache: &cache)
@@ -850,8 +908,8 @@ let authorize = URLComponents(url: OAuth.authorizeURL(
 func parameter(_ name: String) -> String? { authorize.queryItems?.first { $0.name == name }?.value }
 check(parameter("code_challenge") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "RFC 7636 example challenge")
 check(parameter("scope") == (OAuth.scopes + [OAuth.readStateScope]).joined(separator: " ") && parameter("redirect_uri") == "http://127.0.0.1:5", "authorize URL")
-func grant(scope: String, aud: String = installed.client_id) throws -> Session {
-    let claims = OAuth.base64URL(Data(#"{"sub":"77","aud":"\#(aud)"}"#.utf8))
+func grant(scope: String, aud: String = installed.client_id, extra: String = "") throws -> Session {
+    let claims = OAuth.base64URL(Data(#"{"sub":"77","aud":"\#(aud)"\#(extra)}"#.utf8))
     return try JSONDecoder().decode(TokenReply.self, from: Data(
         #"{"access_token":"a","refresh_token":"r","expires_in":3600,"scope":"\#(scope)","id_token":"h.\#(claims).s"}"#.utf8))
         .session(client: installed)
@@ -860,6 +918,10 @@ let session = try grant(scope: OAuth.scopes.joined(separator: " "))
 check(session.me == "users/77" && !session.needsRefresh && !session.readState, "session without read state")
 let full = try grant(scope: (OAuth.scopes + [OAuth.readStateScope]).joined(separator: " "))
 check(full.readState, "session with read state")
+let hosted = try grant(scope: OAuth.scopes.joined(separator: " "), extra: #","hd":"acme.example\nx""#)
+check(session.domain == nil && hosted.domain?.hasPrefix("acme.example") == true && hosted.domain?.contains("\n") == false, "the organization is optional and one line")
+let kept = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(session))
+check(kept.domain == nil && kept.me == session.me, "sessions saved without an organization still open")
 check(error { _ = try grant(scope: "openid") }.contains("chat.messages"), "missing permissions")
 check(error { _ = try grant(scope: OAuth.scopes.joined(separator: " "), aud: "other") }.contains("identify"), "wrong audience")
 

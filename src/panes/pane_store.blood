@@ -1,0 +1,102 @@
+namespace splack
+
+// The layout file holds opaque IDs only: no names, messages or drafts. A room in it is a hint.
+// Nothing of it is shown until its account has listed that room again in this window.
+priv const PANES_BYTES: u64 = 16384
+
+@derive(std.Json)
+priv struct SavedPane { slot: str, account: str, room: str, thread: str = "", inbox: bool = false }
+
+/// A pane, or the split that is followed by its two sides.
+@derive(std.Json)
+priv struct SavedNode { pane: Option<SavedPane> = .None, down: bool = false, share: f32 = 0.5 }
+
+/// `active` counts the panes in reading order.
+@derive(std.Json)
+priv struct SavedPanes { version: u64, active: u64, zoom: bool = false, nodes: Vec<SavedNode> = [] }
+
+priv fn pane_encode(s: State) -> str {
+    if !pane_split(s) { return "" }
+    let book = SavedPanes { version: 1, active: 0, zoom: s.panes.zoom }
+    let n: u64 = 0
+    for node in s.panes.nodes {
+        match node {
+            .Split { down, share } => book.nodes.push(SavedNode { down, share })
+            .Leaf(id) => {
+                let .Some(i) = pane_index(s, id) else { return "" }
+                let pane = s.panes.items[i]
+                let saved = if id == s.panes.active {
+                    book.active = n
+                    let thread = if s.threads.selected is .Some(at) { s.threads.items[at].id.clone() } else { "" }
+                    SavedPane { slot: active_slot(s), account: s.account.clone(), room: current(s), thread: move thread, inbox: s.threads.inbox }
+                } else { SavedPane { slot: pane.slot.clone(), account: pane.account.clone(), room: pane.room.clone(), thread: pane.thread.clone(), inbox: pane.inbox } }
+                book.nodes.push(SavedNode { pane: .Some(move saved) })
+                n += 1
+            }
+        }
+    }
+    std.json.encode(book)
+}
+
+priv fn pane_known(p: SavedPane) -> bool {
+    slot_connects(p.slot) && local_account(p.account) && !p.room.is_empty() && p.room.len() <= 512 && p.thread.len() <= 512
+}
+
+/// Take over a saved layout around the conversation that is being restored as the active pane.
+/// Anything damaged leaves the window with one pane.
+priv fn pane_decode(mut s: State, json: str) -> bool {
+    let .Ok(book) = (try std.json.decode<SavedPanes>(json)) else { return false }
+    if book.version != 1 || book.nodes.len() < 3 || book.nodes.len() > PANES_MAX * 2 - 1 { return false }
+    let nodes: Vec<PaneNode> = []
+    let items: Vec<Pane> = []
+    for node in book.nodes {
+        if node.pane is .Some(p) {
+            if !pane_known(p) { return false }
+            let id = items.len() + 1
+            nodes.push(.Leaf(id))
+            items.push(Pane { id, slot: p.slot.clone(), account: p.account.clone(), room: p.room.clone(), thread: p.thread.clone(), inbox: p.inbox })
+        } else { nodes.push(.Split { down: node.down, share: node.share }) }
+    }
+    if !tree_valid(nodes) || items.len() < 2 || book.active >= items.len() { return false }
+    s.panes.next = items.len() + 1
+    s.panes.active = book.active + 1
+    s.panes.zoom = book.zoom
+    s.panes.nodes = move nodes
+    s.panes.items = move items
+    // Its thread opens once the account has listed the room.
+    s.panes.items[book.active].waiting = true
+    true
+}
+
+priv fn pane_load(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() || s.host == "demo" { return }
+    if (try std.sys.Fs.read_regular_bounded_nofollow("${s.prefs}.panes", PANES_BYTES)) is .Ok(data) && (try data.to_str()) is .Ok(json) {
+        s.panes.saved = json.clone()
+        let _ = pane_decode(mut s, json)
+    }
+}
+
+/// Whether the layout on screen is one to come back to. Until an account has confirmed the
+/// restored places, and while a pane is still connecting, the last file stays as it is.
+priv fn pane_keeps(s: State) -> bool {
+    if s.prefs.is_empty() || s.panes.frozen || !s.panes.ready || pane_dragging(s) { return false }
+    if !pane_split(s) { return true }
+    if !s.live || s.rooms.is_empty() || !local_account(s.account) { return false }
+    for pane in s.panes.items { if pane.id == s.panes.active && pane.waiting { return false } }
+    true
+}
+
+priv fn pane_save(mut s: State) needs { std.sys.Fs } {
+    if !pane_keeps(s) { return }
+    let json = pane_encode(s)
+    if json == s.panes.saved { return }
+    s.panes.saved = json.clone()
+    std.sys.Fs.write_atomic("${s.prefs}.panes", json) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the pane layout." }
+}
+
+/// `--demo --panes`: three fictional conversations, one of them with a draft.
+priv fn pane_demo(mut s: State) {
+    pane_open(mut s, false, "D")
+    pane_open(mut s, true, "M")
+    s.drafts.insert("D", "The new set reads well. Could the gear lose a little weight?")
+}

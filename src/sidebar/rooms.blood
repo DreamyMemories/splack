@@ -17,7 +17,7 @@ priv struct RoomPrefs {
 priv enum RoomSection { Pinned, Channels, Groups, Direct, Hidden }
 
 @derive(Copy, Eq)
-priv enum NavRow { Inbox, Head(RoomSection), Room(u64), Threads }
+priv enum NavRow { Unified, Inbox, Head(RoomSection), Room(u64), Threads }
 
 /// What the rows were built from. A different value means they are out of date.
 @derive(Copy, Eq)
@@ -53,12 +53,16 @@ priv struct RoomNav {
 }
 
 priv enum NavMsg {
+    /// Open a room in a new pane beside the active one.
+    Split { room: str, down: bool }
     Scroll { dy: f32, view: f32 }
     Open(str)
     Toggle { section: RoomSection, view: f32 }
     Pin(str)
     Hide(str)
-    /// ⌘⇧P, or ⌘⇧H when `hide`. `follow` keeps keyboard focus in the list; without it, focus stays
+    /// Turn this conversation's notifications off or on.
+    Mute(str)
+    /// The pin shortcut, or the hide one when `hide`. `follow` keeps keyboard focus in the list; without it, focus stays
     /// where it is, such as in the composer.
     Shortcut { room: str, hide: bool, follow: bool, view: f32 }
     /// Move a room one place within its section.
@@ -68,6 +72,8 @@ priv enum NavMsg {
     Menu { room: str, view: f32 }
     MenuStep(bool)
     CloseMenu, DismissMenu, ToggleRail
+    /// Mark a conversation read or unread, on this Mac only.
+    Mark { room: str, unread: bool }
     Press { room: str, top: f32, view: f32 }
     Drag(f32)
     /// `inside` says whether the pointer was still over the pressed row.
@@ -203,7 +209,7 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
     rows.clear()
     tops.clear()
     spots.clear()
-    if !s.rooms.is_empty() { rows.push(.Inbox) }
+    if !s.rooms.is_empty() { rows.push(.Unified); rows.push(.Inbox) }
     for section in [RoomSection.Pinned, RoomSection.Channels, RoomSection.Groups, RoomSection.Direct, RoomSection.Hidden] {
         let k = nav_index(section)
         if nav.sections[k].is_empty() { continue }
@@ -224,7 +230,7 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
             .Head(_) => NAV_HEAD
             .Threads => next.lines.to_f32() * 30.0 + 2.0
             .Room(i) => { spots[i] = r; NAV_ROW }
-            .Inbox => NAV_ROW
+            .Unified | .Inbox => NAV_ROW
         }
     }
     tops.push(y)
@@ -379,18 +385,23 @@ priv fn nav_pull(nav: RoomNav, view: f32, offset: f32) -> f32 {
 }
 
 @derive(Copy, Eq)
-priv enum NavAction { Pin, Unpin, Up, Down, Hide, Show }
+priv enum NavAction { Pin, Unpin, Up, Down, Mute, Unmute, Hide, Show, Read, Unread, Right, Below }
 
 priv fn nav_actions(s: State, nav: RoomNav, room: u64) -> Vec<NavAction> {
     let section = nav_section(nav.prefs, s.rooms[room])
-    if section == .Hidden { return [.Show] }
+    let mark = if s.rooms[room].unread { NavAction.Read } else { NavAction.Unread }
+    if section == .Hidden { return [.Show, mark] }
     let list: Vec<NavAction> = [if section == .Pinned { .Unpin } else { .Pin }]
     let k = nav_index(section)
     if nav.sections[k].find_index({ i => i == room }) is .Some(at) {
         if at > 0 { list.push(.Up) }
         if at + 1 < nav.sections[k].len() { list.push(.Down) }
     }
+    list.push(if notify_muted(s, s.account, s.rooms[room].id) { .Unmute } else { .Mute })
     list.push(.Hide)
+    list.push(mark)
+    list.push(.Right)
+    list.push(.Below)
     move list
 }
 
@@ -409,18 +420,28 @@ priv fn nav_ready(s: State) -> bool {
         !emoji_open(s) && s.profile.is_none() && !actions_visible(s) && s.nav.drag.is_none()
 }
 
-/// The pin and hide shortcuts for whatever is focused in the row of `room`.
+/// A conversation shortcut applies to the focused row, even if another room is open.
 priv fn nav_row_keys(s: State, mut v: ui.View<Msg>, room: str, view: f32) {
     if !nav_ready(s) { return }
-    v.on_key(.Char { ch: 'p' }, ui.Mods { cmd: true, shift: true }, .Nav(.Shortcut { room: room.clone(), hide: false, follow: true, view }))
-    v.on_key(.Char { ch: 'h' }, ui.Mods { cmd: true, shift: true }, .Nav(.Shortcut { room: room.clone(), hide: true, follow: true, view }))
+    key_on(s, mut v, .Pin, .Nav(.Shortcut { room: room.clone(), hide: false, follow: true, view }))
+    key_on(s, mut v, .Hide, .Nav(.Shortcut { room: room.clone(), hide: true, follow: true, view }))
+    if !s.keys.prefs.is_empty() {
+        key_on(s, mut v, .Mute, .Nav(.Mute(room.clone())))
+        if key_find(s.keys, .Read).chord.is_some() && nav_find(s, room) is .Some(i) {
+            key_on(s, mut v, .Read, .Nav(.Mark { room: room.clone(), unread: !s.rooms[i].unread }))
+        }
+    }
 }
 
 /// The same shortcuts for a whole window or menu.
 priv fn nav_keys(s: State, mut v: ui.View<Msg>, room: str, follow: bool, view: f32) {
     if room.is_empty() || !nav_ready(s) { return }
-    v.key(.Char { ch: 'p' }, ui.Mods { cmd: true, shift: true }, .Nav(.Shortcut { room: room.clone(), hide: false, follow, view }))
-    v.key(.Char { ch: 'h' }, ui.Mods { cmd: true, shift: true }, .Nav(.Shortcut { room: room.clone(), hide: true, follow, view }))
+    key_bind(s, mut v, .Pin, .Nav(.Shortcut { room: room.clone(), hide: false, follow, view }))
+    key_bind(s, mut v, .Hide, .Nav(.Shortcut { room: room.clone(), hide: true, follow, view }))
+    if follow && !s.keys.prefs.is_empty() && nav_find(s, room) is .Some(i) {
+        key_bind(s, mut v, .Mute, .Nav(.Mute(room.clone())))
+        key_bind(s, mut v, .Read, .Nav(.Mark { room: room.clone(), unread: !s.rooms[i].unread }))
+    }
 }
 
 priv fn nav_toggle(mut list: Vec<str>, id: str) {
@@ -433,7 +454,25 @@ priv fn room_nav_update(mut s: State, move action: NavMsg) {
         s.nav.focus = .Some(ui.Id.none())
         return
     }
+    if action is .Mute(id) {
+        s.nav.menu = .None
+        s.nav.focus = .Some(nav_row_id(id))
+        notification_update(mut s, .Mute(id.clone()))
+        return
+    }
+    if action is .Split { room, down } {
+        s.nav.drag = .None
+        s.nav.menu = .None
+        if nav_find(s, room).is_some() { pane_open(mut s, down, room) }
+        return
+    }
     // Messages name the room, so a list that changed since it was drawn cannot open another one.
+    if action is .Mark { room, unread } {
+        s.nav.menu = .None
+        s.nav.focus = .Some(nav_row_id(room))
+        inbox_mark_room(mut s, room, unread)
+        return
+    }
     if action is .Open(id) {
         s.nav.drag = .None
         s.nav.menu = .None
@@ -450,7 +489,7 @@ priv fn room_nav_update(mut s: State, move action: NavMsg) {
 priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64> {
     if nav.built != .Some(nav_stamp(s, nav)) { nav_build(s, mut nav, "") }
     match move action {
-        .Open(_) | .ToggleRail => {}
+        .Open(_) | .Mark { .. } | .Split { .. } | .ToggleRail | .Mute(_) => {}
         .Scroll { dy, view } => {
             nav_settle(s, mut nav, view)
             nav.menu = .None
@@ -637,6 +676,7 @@ priv fn nav_draw(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
                     }
                     let r = nav_source(d, from, gap)
                     match nav.rows[r] {
+                        .Unified => inbox_entry(s, mut v, p)
                         .Inbox => nav_inbox(s, mut v, p)
                         .Head(section) => nav_head(s, nav, mut v, p, section, view)
                         .Threads => {
@@ -715,8 +755,9 @@ priv fn nav_head(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, sectio
 /// One conversation. `top` is where it is drawn in the viewport.
 priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64, top: f32, view: f32, lifted: bool, slide: bool) {
     let room = s.rooms[i]
-    let selected = !s.settings && s.active == i
+    let selected = !s.settings && !s.inbox.open && s.active == i
     let draft = s.drafts.contains(room.id)
+    let muted = notify_muted(s, s.account, room.id)
     let section = nav_section(nav.prefs, room)
     let list = nav_index(section)
     let movable = section != .Hidden && nav.sections[list].len() > 1 && !nav.prefs.collapsed.contains(nav_key(section))
@@ -725,17 +766,17 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
         v.on_click(.Nav(.Open(room.id.clone())))
         v.on_right_click(.Nav(.Menu { room: room.id.clone(), view }))
         let status = if room.dm && !room.group { presence_label(s.art, room.user) } else { "" }
-        v.describe_label("${if room.group { "Group chat" } else if room.dm { "Direct message" } else { "Channel" }}: ${room.name}${if status.is_empty() { "" } else { ", $status" }}${if room.unread { ", unread" } else { "" }}${if draft { ", draft" } else { "" }}")
+        v.describe_label("${if room.group { "Group chat" } else if room.dm { "Direct message" } else { "Channel" }}: ${room.name}${if status.is_empty() { "" } else { ", $status" }}${if room.unread { ", unread" } else { "" }}${if draft { ", draft" } else { "" }}${if muted { ", muted" } else { "" }}")
         v.on_key(.Down, ui.Mods {}, .Nav(.Step { room: room.id.clone(), down: true, view }))
         v.on_key(.Up, ui.Mods {}, .Nav(.Step { room: room.id.clone(), down: false, view }))
         // A window shortcut switches Blood to keyboard focus. Release the
         // clicked row on rail changes without disturbing drafts in either pane.
-        v.on_key(.Char { ch: '/' }, ui.Mods { cmd: true }, .Nav(.ToggleRail))
+        key_on(s, mut v, .Rail, .Nav(.ToggleRail))
         nav_row_keys(s, mut v, room.id, view)
-        if s.layout.vim { vim_room_keys(mut v, room.id, view) }
-        v.on_key(.Down, ui.Mods { opt: true }, .Nav(.Move { room: room.id.clone(), down: true, view }))
-        v.on_key(.Up, ui.Mods { opt: true }, .Nav(.Move { room: room.id.clone(), down: false, view }))
-        v.on_key(.F { n: 10 }, ui.Mods { shift: true }, .Nav(.Menu { room: room.id.clone(), view }))
+        if s.layout.vim { vim_room_keys(s, mut v, room.id, view) }
+        key_on(s, mut v, .RoomDown, .Nav(.Move { room: room.id.clone(), down: true, view }))
+        key_on(s, mut v, .RoomUp, .Nav(.Move { room: room.id.clone(), down: false, view }))
+        key_on(s, mut v, .RoomMenu, .Nav(.Menu { room: room.id.clone(), view }))
         if lifted { v.on_key(.Escape, ui.Mods {}, .Nav(.Cancel)) }
         if movable {
             v.on_drag { e => match e.kind {
@@ -763,9 +804,10 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
                     else if room.dm { art_avatar(s, mut v, "avatar", room.user, room.name, 22.0, if selected { p.selected } else { p.sidebar }) }
                     else { v.text("mark", "#", type_style(mut v, 19.0, if selected { p.link } else { p.muted }, false)) }
                 }
-                let width = panel_sizes(s, v.width()).rooms - 24.0 - 50.0 - (if room.unread { 18.0 } else { 0.0 }) - (if draft { 22.0 } else { 0.0 })
+                let width = panel_sizes(s, v.width()).rooms - 24.0 - 50.0 - (if room.unread { 18.0 } else { 0.0 }) - (if draft { 22.0 } else { 0.0 }) - (if muted { 20.0 } else { 0.0 })
                 v.text_box("name", nav_name(mut v, room.name, room.unread, width), .Hug, .Hug, type_style(mut v, 13.0, p.text, room.unread))
                 v.space()
+                if muted { v.icon("muted", "bell.slash", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) }) }
                 if draft { v.text("draft", "✎", type_style(mut v, 11.0, p.muted, true)) }
                 if room.unread { v.text("unread", "●", type_style(mut v, 9.0, p.emphasis ?? p.accent, true)) }
             }
@@ -830,13 +872,21 @@ priv fn nav_menu(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
                 nav_keys(s, mut v, menu.room, true, view)
                 for k in 0..actions.len() {
                     let (label, hint) = match actions[k] {
-                        .Pin => ("Pin", "⌘⇧P"), .Unpin => ("Unpin", "⌘⇧P"), .Up => ("Move up", "⌥↑"), .Down => ("Move down", "⌥↓")
-                        .Hide => ("Hide from sidebar", "⌘⇧H"), .Show => ("Show in sidebar", "⌘⇧H")
+                        .Pin => ("Pin", key_label(s, .Pin)), .Unpin => ("Unpin", key_label(s, .Pin))
+                        .Up => ("Move up", key_label(s, .RoomUp)), .Down => ("Move down", key_label(s, .RoomDown))
+                        .Right => ("Open in split right", ""), .Below => ("Open in split below", "")
+                        .Hide => ("Hide from sidebar", key_label(s, .Hide)), .Show => ("Show in sidebar", key_label(s, .Hide))
+                        .Read => ("Mark as read", key_label(s, .Read)), .Unread => ("Mark as unread", key_label(s, .Read))
+                        .Mute => ("Mute notifications", key_label(s, .Mute)), .Unmute => ("Unmute notifications", key_label(s, .Mute))
                     }
                     let id = menu.room.clone()
                     let msg: NavMsg = match actions[k] {
                         .Pin | .Unpin => .Pin(id)
+                        .Mute | .Unmute => .Mute(id)
                         .Hide | .Show => .Hide(id)
+                        .Read | .Unread => .Mark { room: id, unread: actions[k] == .Unread }
+                        .Right => .Split { room: id, down: false }
+                        .Below => .Split { room: id, down: true }
                         .Up => .Move { room: id, down: false, view }
                         .Down => .Move { room: id, down: true, view }
                     }

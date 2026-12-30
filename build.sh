@@ -21,7 +21,7 @@ cp notices/blood/* "$app/Resources/notices/blood/"
 cp notices/README.md notices/LICENSE.* "$app/Resources/notices/"
 cp docs/THEMES.md "$app/Resources/docs/"
 identity=${SPLACK_SIGN_IDENTITY:--}
-for helper in slack google; do
+for helper in slack google links; do
     codesign --force --options runtime --sign "$identity" --identifier "local.splack.desktop.$helper" "$app/MacOS/$helper"
 done
 codesign --force --options runtime --sign "$identity" "$stage/Splack.app"

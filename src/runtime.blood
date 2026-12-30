@@ -48,21 +48,30 @@ shareable extern service WindowInbox {
 /// IDs. Delivery still compares against the original, editable draft.
 priv fn posting_text(r: Request) -> str {
     let source = if r.wire.is_empty() { r.body } else { r.wire }
-    if (r.verb == "send" || r.verb == "reply") && source.contains("|") { return table_wire(source) }
+    if (r.verb == "send" || r.verb == "reply" || inline_write(r.verb)) && source.contains("|") { return table_wire(source) }
     source.clone()
+}
+
+/// The slot and the account lead, so an older helper refuses the command instead of using another sign-in.
+priv fn helper_args(r: Request) -> Vec<str> {
+    let args: Vec<str> = []
+    if !r.slot.is_empty() && r.slot != "slack" && r.slot != "google" { args.push("--slot=${r.slot}") }
+    if !r.account.is_empty() { args.push("--account=${r.account}") }
+    args.push(match r.verb {
+        "earlier" | "around" => "history", "roster" | "resume-slot" | "sync-list" => "list"
+        "inline-send" => "send", "inline-reply" => "reply", _ => r.verb.clone()
+    })
+    for part in [r.id.clone(), r.argument.clone(), r.extra.clone()] { if !part.is_empty() { args.push(part.clone()) } }
+    move args
 }
 
 priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(r.helper)
-    if !r.account.is_empty() { std.sys.arg(mut cmd, "--account=${r.account}") }
-    std.sys.arg(mut cmd, match r.verb { "earlier" | "around" => "history", "roster" => "list", _ => r.verb })
-    if !r.id.is_empty() { std.sys.arg(mut cmd, r.id) }
-    if !r.argument.is_empty() { std.sys.arg(mut cmd, r.argument) }
-    if !r.extra.is_empty() { std.sys.arg(mut cmd, r.extra) }
-    let seconds: u64 = match r.verb { "login" | "unlock" => 360, "upload" | "download" => 3700, "state-load" | "state-save" => 4, _ => 75 }
+    for arg in helper_args(r) { std.sys.arg(mut cmd, arg) }
+    let seconds: u64 = match r.verb { "login" | "unlock" => 360, "upload" | "download" => 3700, "state-load" | "state-save" => 4, "card" => 30, _ => 75 }
     std.sys.timeout(mut cmd, seconds * 1_000_000_000)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    let posting = r.verb == "send" || r.verb == "reply"
+    let posting = r.verb == "send" || r.verb == "reply" || inline_write(r.verb)
     let body = if posting { posting_text(r) } else { "" }
     child.write_all(if posting { body } else if r.wire.is_empty() { r.body } else { r.wire }) catch { std.sys.IoError { .. } => {
         std.sys.IoChild.abort(move child)
@@ -100,6 +109,7 @@ priv fn waiting(s: State, verb: str, id: str) -> bool {
 }
 
 priv fn changes_server(verb: str) -> bool {
+    if inline_write(verb) { return true }
     match verb {
         "send" | "reply" | "react" | "unreact" | "edit" | "delete" | "upload" | "logout" => true
         _ => false
@@ -112,7 +122,7 @@ priv fn writes_pending(s: State) -> bool {
 }
 
 priv fn changing_account(s: State) -> bool {
-    waiting(s, "list", "") || waiting(s, "login", "") || waiting(s, "logout", "") || waiting(s, "unlock", "")
+    waiting(s, "list", "") || waiting(s, "login", "") || waiting(s, "logout", "") || waiting(s, "unlock", "") || waiting(s, "forget", "")
 }
 
 priv fn activity(s: State, id: str) -> str {
@@ -153,7 +163,7 @@ priv fn capture_request(mut s: State) {
         s.error = "Remove pasted mention codes before sending a selected mention."
         return
     }
-    if (s.locked || (s.expired && r.verb != "list")) && r.verb != "login" && r.verb != "logout" && r.verb != "unlock" && r.verb != "setup" {
+    if (s.locked || (s.expired && r.verb != "list")) && r.verb != "login" && r.verb != "logout" && r.verb != "unlock" && r.verb != "setup" && r.verb != "forget" {
         if r.verb == "edit" || r.verb == "delete" {
             actions_reply(mut s, r.verb, Reply { error: "Reconnect in Settings → Accounts before saving changes." })
         }
@@ -195,9 +205,23 @@ priv fn capture_request(mut s: State) {
     s.work.push(move r)
 }
 
+/// Find what is new in an answer first, and announce it once the answer has been applied.
 priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None) {
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return }
     let .Some(r) = s.work.try_remove(index) else { return }
+    if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, now); return }
+    if inline_write(r.verb) { inline_received(mut s, move r, move reply); return }
+    if sync_work(r) { sync_receive(mut s, r, move reply, now); return }
+    if r.slot != request_slot(s) && r.slot != active_slot(s) { return }
+    let news = sync_note(mut s, r, reply, now)
+    let account = r.account.clone()
+    let slot = active_slot(s)
+    receive_reply(mut s, move r, move reply, now, move picture, move restored)
+    if news.is_empty() { return }
+    sync_announce(mut s, slot, account, move news)
+}
+
+priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64, move picture: Option<image.Image>, move restored: Option<Restored>) {
     if !r.account.is_empty() && r.account != s.account { return }
     if reply.needsApproval {
         if r.verb == "replies" && thread_find(s, r.id, r.thread) is .Some(i) {
@@ -207,7 +231,11 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move
         apply_reply(mut s, move reply)
         return
     }
-    if r.verb == "login" && s.host == "slack" && reply.error.is_empty() && slack_client_id(r.id) { s.slack_client = r.id.clone() }
+    if r.verb == "login" && s.host == "slack" && reply.error.is_empty() && slack_client_id(r.id) {
+        // Another workspace can need another Slack app. It must not replace the first one's.
+        if s.slot > 1 { s.setup.used_client = r.id.clone() }
+        if s.slot <= 1 || s.slack_client.is_empty() { s.slack_client = r.id.clone() }
+    }
     if s.live && r.verb != "login" && r.verb != "logout" && r.verb != "setup" {
         if reply.accountChanged || signed_out(reply.error) { s.expired = true; s.paused = true }
     }
@@ -258,8 +286,13 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move
         history_context(mut s, r, move reply)
         return
     }
-    if r.verb == "roster" { roster_receive(mut s, move reply); return }
-    if r.verb == "history" && r.id == here && reply.error.is_empty() && !here.is_empty() { roster_seen(mut s, s.active, reply.active) }
+    if r.verb == "roster" {
+        if reply.account == s.account && !reply.rooms.is_empty() { account_note(mut s, reply.account, reply.accountName) }
+        roster_receive(mut s, move reply)
+        return
+    }
+    if r.verb == "list" && account_repeats(mut s, reply) { capture_request(mut s); return }
+    if r.verb == "history" && r.id == here && reply.error.is_empty() && !here.is_empty() && inbox_watching(s) { roster_seen(mut s, s.active, reply.active) }
     if r.verb == "history" && r.id != here {
         if reply.error.is_empty() { history_page(mut s, r.id, move reply.messages, reply.hasMore) }
         return
@@ -326,6 +359,7 @@ priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move
         if restore { local_restore(mut s, move data, prefill) }
         else if r.restore && (r.verb == "history" || r.verb == "list") { local_recover(mut s, move data) }
     }
+    if r.verb == "list" { pane_arrive(mut s) }
     search_sync(mut s)
     capture_request(mut s)
     if loaded { roster_settle(mut s) }
@@ -340,10 +374,10 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
     let reply = fetch(req, cancelled)
     let restored: Option<Restored> = .None
     if req.restore && !reply.accountChanged && !reply.needsApproval && !cancelled.is_closed() {
-        let key = if req.verb == "list" && !reply.rooms.is_empty() { reply.account.clone() }
+        let key = if (req.verb == "list" || req.verb == "resume-slot") && !reply.rooms.is_empty() { reply.account.clone() }
             else if req.verb == "history" { req.account.clone() } else { "" }
         if local_account(key) {
-            let load = Request { helper: req.helper.clone(), verb: "state-load", account: key.clone(), id: "", body: "" }
+            let load = Request { helper: req.helper.clone(), slot: req.slot.clone(), verb: "state-load", account: key.clone(), id: "", body: "" }
             restored = .Some(local_decode(key, fetch(load, cancelled)))
         }
     }
@@ -392,15 +426,19 @@ priv fn enqueue(jobs: std.sync.Channel<Worker>, move worker: Worker) {
 }
 
 /// Both the worker launcher and the sleep decision must agree on what's
-/// runnable. A prefetch never occupies the last foreground slot.
+/// runnable. Neither a prefetch nor a sync pass occupies the last foreground
+/// slot, and accounts sync one after the other.
 priv fn next_work(s: State, count: u64) -> Option<u64> {
     if count >= MAX_WORKERS { return .None }
     let first = s.work.find_index(|r| !r.started && !r.background)
     if first.is_some() { return first }
-    let normal = s.work.find_index(|r| !r.started && !r.prefetch)
+    let normal = s.work.find_index(|r| !r.started && !r.prefetch && !sync_work(r))
     if normal.is_some() || count >= MAX_WORKERS - 1 { return normal }
-    s.work.find_index(|r| !r.started)
+    let syncing = s.work.find_index(|r| r.started && sync_work(r)).is_some()
+    s.work.find_index(|r| !r.started && !(syncing && sync_work(r)))
 }
+
+priv fn sync_work(r: Request) -> bool { r.verb == "sync" || r.verb == "sync-list" }
 
 priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, WindowInbox } {
     let dirty = false
@@ -465,15 +503,17 @@ priv fn save_prefs(mut s: State, theme: u64, layout: Layout, connected: bool, ro
     if layout != s.layout {
         std.sys.Fs.write_atomic("${s.prefs}.layout", std.json.encode(s.layout)) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the sidebar layout." }
     }
-    if (s.live && (!connected || host != s.host || room != current(s))) || (connected && s.host == "demo") {
+    if (s.live && (!connected || host != active_slot(s) || room != current(s))) || (connected && s.host == "demo") {
         std.sys.Fs.write_atomic("${s.prefs}.place", std.json.encode(last_place(s))) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the last conversation." }
     }
 }
 
 /// Use the frontmost enabled control. Move and wheel handlers also get a
 /// press route, but only a click binding should turn the arrow into a hand.
-priv fn pointer_cursor(scene: ui.Scene<Msg>, resizing: bool = false) -> ui.PointerCursor {
+priv fn pointer_cursor(scene: ui.Scene<Msg>, resizing: bool = false, grip: Option<PaneGrip> = .None) -> ui.PointerCursor {
     let id = scene.hovered()
+    if grip is .Some(held) { return if held.down { .ResizeNS } else { .ResizeEW } }
+    if pane_edge_at(id) is .Some(down) { return if down { .ResizeNS } else { .ResizeEW } }
     if resizing || id == panel_id(.Rooms) || id == panel_id(.Thread) { return .ResizeEW }
     if id.is_none() { return .Default }
     let .Some(pick) = scene.control(id) else { return .Default }
@@ -556,13 +596,23 @@ priv fn window_inputs(mut window: ui.Window, wait: u64, mut events: [ui.engine.H
     true
 }
 
+/// The local date for searches such as `before:today`. Asking twice a minute is enough.
+priv fn today_sync(mut s: State, now: u64) needs { std.sys.Clock } {
+    if now < s.today_due { return }
+    s.today_due = now + 30_000_000_000
+    let local = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => return }
+    s.today = "${local.date}"
+}
+
 /// Let macOS block until input arrives. Network deadlines never keep the display
 /// link running; only motion requests another frame.
-priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, WindowInbox, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, WindowInbox, NotifySys, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    NotifySys.window(window.host_handle())
     let scene = ui.Scene.open<Msg>(256, 1100.0, 760.0)
     let _ = window.font(MD_ITALIC, "HelveticaNeue-Italic", ui.FACE_REGULAR)
     let _ = window.font(MD_BOLD_ITALIC, "HelveticaNeue-BoldItalic", ui.FACE_BOLD)
     font_restore(mut window, mut s)
+    cards_load(mut s)
     let resources = std.path.join(std.path.parent(std.path.parent(s.helper) ?? "") ?? "", "Resources/Mark.png")
     if (try std.sys.Fs.read_regular_bounded_nofollow(resources, 131072)) is .Ok(bytes) {
         if (try image.decode(bytes.view_of(), image.Caps { max_pixels: 65536 })) is .Ok(mark) {
@@ -571,6 +621,8 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
     }
     let jobs = std.sync.Channel.new<Worker>(MAX_WORKERS)
     defer std.sync.Channel.close_drain(move jobs) { move item => stop_worker(move item) }
+    let cards = std.sync.Channel.new<CardWorker>(CARD_WORKERS)
+    defer std.sync.Channel.close_drain(move cards) { move item => card_stop(move item) }
     let writer = std.sync.Channel.new<LocalWorker>(1)
     defer std.sync.Channel.close_drain(move writer) { move item => let _ = local_join(move item) }
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
@@ -581,12 +633,13 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
     let layout = s.layout
     let client = s.slack_client.clone()
     let connected = s.live
-    let provider = s.host.clone()
+    let provider = active_slot(s)
     let room = current(s)
     let first = true
     capture_request(mut s)
     loop {
         let now = std.sys.Clock.now()
+        today_sync(mut s, now)
         if now >= next {
             next = now + SYNC_INTERVAL
             s.art.scan = true
@@ -602,6 +655,12 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
             s.profile_panel.anchor = box
         }
         if advance_work(mut s, jobs, window.host_handle(), now) { scene.invalidate() }
+        resume_workspaces(mut s, now)
+        if cards_advance(mut s, cards, window.host_handle(), now) { scene.invalidate() }
+        cards_save(mut s)
+        if notification_pump(mut s) { scene.invalidate() }
+        if notification_advance(mut s) { scene.invalidate() }
+        let sync = sync_scan(mut s, now, std.sys.Clock.wall().ns, caret.window)
         if restoring && !setup_visible(s) && s.live { first = true }
         if moves != s.actions.moves { ui.dispatch_with(mut scene, mut s, .Actions(.Focus), draw, on) }
         if s.setup.choosing {
@@ -624,16 +683,19 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
             scene.invalidate()
         }
         sidebar_sync(mut s)
+        key_sync(mut s)
+        pane_save(mut s)
         if roster_apply(mut s) { scene.invalidate() }
         if local_advance(mut s, writer, window.host_handle(), now) { scene.invalidate() }
         nav_reveal(mut s)
         save_prefs(mut s, theme, layout, connected, room, provider)
+        accounts_sync(mut s)
         slack_client_sync(mut s, client)
         client = s.slack_client.clone()
         theme = s.theme
         layout = s.layout
         connected = s.live
-        provider = s.host.clone()
+        provider = active_slot(s)
         room = current(s)
         let kind = caret_step(mut caret, s, mut scene, mut window)
         if !profile && s.profile.is_some() {
@@ -661,7 +723,7 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
             scene.invalidate()
             kind = caret_step(mut caret, s, mut scene, mut window)
         }
-        let _ = window.set_cursor(pointer_cursor(scene, s.panel_drag.is_some()))
+        let _ = window.set_cursor(pointer_cursor(scene, s.panel_drag.is_some(), s.panes.grip))
         let active = scene.wants_frame()
         let frame = kind
         if kind is ui.engine.FrameKind.Idle && caret_sync(mut caret, s, mut scene, std.sys.Clock.now()) {
@@ -674,10 +736,12 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         animating = active
         if !(kind is ui.engine.FrameKind.Idle) { s.art.scan = true }
         art_scan(mut s, scene, now, caret.window != .Inactive)
+        cards_scan(mut s, scene, now, caret.window == .Active, !(kind is ui.engine.FrameKind.Idle))
         let prefetch = prefetch_scan(mut s, scene, now, caret.window)
         let time = std.sys.Clock.now()
         let wait = if next > time { (next - time + 999_999) / 1_000_000 } else { 0u64 }
         if prefetch > 0 { wait = std.num.min(wait, if prefetch > time { (prefetch - time + 999_999) / 1_000_000 } else { 0 }) }
+        if sync > 0 { wait = std.num.min(wait, if sync > time { (sync - time + 999_999) / 1_000_000 } else { 0 }) }
         if !s.art.previews.queue.is_empty() || next_work(s, jobs.len()).is_some() { wait = 0 }
         else if animating || !s.art.queue.is_empty() { wait = std.num.min(wait, 16u64) }
         else if s.art.scan && s.art.next_scan > now {
@@ -687,15 +751,22 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         // Workers wake the window themselves; this also bounds the delay if
         // the native event inbox happened to be full at completion.
         if jobs.len() > 0 { wait = std.num.min(wait, 1500u64) }
-        wait = local_wait(s, time, wait, writer.len() != 0)
+        wait = cards_wait(s, time, local_wait(s, time, wait, writer.len() != 0), cards.len())
         wait = hint_wait(s.hint, time, caret_wait(caret, time, wait))
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
         if !window_inputs(mut window, wait, mut into, mut scene, mut s) { break }
         let previous_focus = caret.window
         caret_events(mut caret, mut into)
-        if previous_focus != caret.window { s.art.scan = true }
+        s.arrivals.window = caret.window
+        if inbox_attend(mut s, caret.window == .Inactive) { scene.invalidate() }
+        if previous_focus != caret.window { s.art.scan = true; s.cards.scan = true }
     }
     sidebar_sync(mut s)
+    key_sync(mut s)
+    cards_save(mut s)
+    pane_save(mut s)
     save_prefs(mut s, theme, layout, connected, room, provider)
+    accounts_sync(mut s)
+    notification_finish(mut s)
     local_finish(mut s, writer)
 }

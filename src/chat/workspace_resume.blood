@@ -1,0 +1,79 @@
+namespace splack
+
+/// Reopen additional saved workspaces one at a time. A remembered conversation
+/// can select a room only after the helper has confirmed a fresh membership list.
+priv fn resume_workspaces(mut s: State, now: u64) {
+    if !s.live || s.prefs.is_empty() || now < s.arrivals.resume_at ||
+       changing_account(s) || setup_busy(s) || s.work.len() >= MAX_WORKERS - 1 ||
+       waiting(s, "resume-slot", "") || waiting(s, "history", current(s)) { return }
+    s.arrivals.resume_at = now + SYNC_INTERVAL
+    for slot in saved_slots(s) {
+        if slot == active_slot(s) || s.accounts.contains(slot) || !s.recent.contains(slot) { continue }
+        if (s.arrivals.retry.lookup(slot) ?? 0) > now { continue }
+        let host = slot_host(slot)
+        if host != "slack" && host != "google" { continue }
+        s.serial += 1
+        s.work.push(Request {
+            helper: workspace_helper(s, slot), slot: slot.clone(), verb: "resume-slot"
+            id: "", body: "", argument: LIST_RESUME, serial: s.serial, restore: true, background: true
+        })
+        return
+    }
+}
+
+priv fn workspace_helper(s: State, slot: str) -> str {
+    if slot_host(slot) == "google" { std.path.join(std.path.parent(s.helper) ?? ".", "google") } else { s.helper.clone() }
+}
+
+priv fn resume_received(mut s: State, r: Request, move reply: Reply, move restored: Option<Restored>, now: u64) {
+    s.arrivals.resume_at = 0
+    let slot = r.slot
+    if !s.live || slot.is_empty() || slot == active_slot(s) || s.accounts.contains(slot) ||
+       !s.recent.contains(slot) || !saved_slots(s).contains(slot) || s.prefs.is_empty() { return }
+    if reply.needsApproval || reply.accountChanged || signed_out(reply.error) {
+        // Only an explicit Reconnect can resolve this. Never open a prompt here.
+        s.arrivals.retry.insert(slot.clone(), std.u64.MAX)
+        return
+    }
+    if !local_account(reply.account) || reply.rooms.is_empty() {
+        s.arrivals.retry.insert(slot.clone(), now + 300_000_000_000)
+        return
+    }
+    // Another Mac window may have signed a different person into the same
+    // slot while this request was running. Only a foreground open can adopt it.
+    if saved_account(s, slot) is .Some(i) && !s.book.items[i].account.is_empty() && s.book.items[i].account != reply.account {
+        s.arrivals.retry.insert(slot.clone(), std.u64.MAX)
+        return
+    }
+    for other in saved_slots(s) {
+        if other != slot && slot_host(other) == slot_host(slot) && inbox_owner(s, other) == .Some(reply.account.clone()) {
+            s.arrivals.retry.insert(slot.clone(), std.u64.MAX)
+            return
+        }
+    }
+    let last = s.recent.lookup(slot) ?? ""
+    let active = reply.rooms.find_index(|room| room.id == last) ?? 0
+    let other = State {
+        host: slot_host(slot), slot: slot_number(slot), helper: s.helper.clone(), prefs: s.prefs.clone(), live: true
+        account: move reply.account, rooms: move reply.rooms, active
+        mentions: Mentions { people: move reply.people }
+        inbox: Inbox { away: true }
+    }
+    if move restored is .Some(documents) { local_restore(mut other, move documents, false) }
+    else { local_warning(mut other.storage) }
+    if other.locked {
+        s.arrivals.retry.insert(slot.clone(), std.u64.MAX)
+        return
+    }
+    let _ = s.arrivals.retry.remove(slot)
+    account_record(mut s, slot, other.account, reply.accountName)
+    let complete = reply.error.is_empty()
+    s.rosters.insert(slot.clone(), RosterClock {
+        hold: if complete { ROSTER_HOLD } else { ROSTER_HOLD_FAILED }
+        due: if complete { ROSTER_DUE } else { ROSTER_DUE_FAILED }
+    })
+    if other.inbox.books.remove(active_slot(other)) is .Some(book) { s.inbox.books.insert(slot.clone(), move book) }
+    s.accounts.insert(slot.clone(), park_account(mut other))
+    pane_sync(mut s)
+    inbox_index(mut s)
+}

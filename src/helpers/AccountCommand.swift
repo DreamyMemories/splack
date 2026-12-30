@@ -24,7 +24,7 @@ struct AccountCommand {
         }
         let key = option.dropFirst(prefix.count)
         guard key.utf8.count == 32, key.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-              input.count >= 2, !["login", "logout", "unlock", "setup"].contains(input[1]),
+              input.count >= 2, !["login", "logout", "forget", "unlock", "setup"].contains(input[1]),
               input[1] != "list" || !input.contains(ListMode.resume.rawValue) else {
             throw Changed()
         }

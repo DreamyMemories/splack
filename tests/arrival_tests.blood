@@ -1,0 +1,230 @@
+namespace splack
+
+priv const ARRIVAL_ACCOUNT: str = "dddd3333eeee2222ffff1111aaaa0000"
+
+priv fn arrival_other(mut s: State) {
+    s.recent.insert("google", "spaces/B")
+    resume_workspaces(mut s, 10)
+    assert waiting(s, "resume-slot", "")
+    let files = Restored {
+        drafts_revision: TEST_REVISION, history_revision: "empty"
+        drafts: .Some(SavedDrafts { version: 1, account: ARRIVAL_ACCOUNT, items: [
+            SavedDraft { room: "spaces/B", text: "private" },
+            SavedDraft { room: "spaces/gone", text: "no longer visible" }
+        ] })
+    }
+    let rooms: Vec<Room> = [Room { id: "spaces/A", name: "Announcements" }, Room { id: "spaces/B", name: "Bea", dm: true }]
+    receive(mut s, s.serial, Reply { account: ARRIVAL_ACCOUNT, rooms }, 20, .None, .Some(files))
+}
+
+test "workspace resume restores only confirmed memberships in the background" {
+    let s = storage_live()
+    s.drafts.insert("C1", "my current draft")
+    let generation = s.generation
+    arrival_other(mut s)
+    assert current(s) == "C1" && s.generation == generation && s.host == "slack"
+    assert s.drafts.lookup("C1") == .Some("my current draft") && s.drafts.len() == 1
+    assert !s.storage.drafts.changed && !s.storage.history.changed && s.work.is_empty()
+    let .Some(a) = s.accounts.get_view("google") else { assert false; return }
+    assert a.active == 1 && a.account == ARRIVAL_ACCOUNT
+    assert a.drafts.lookup("spaces/B") == .Some("private") && !a.drafts.contains("spaces/gone")
+    assert a.storage.deferred.len() == 1 && a.storage.drafts.revision == TEST_REVISION
+    resume_workspaces(mut s, 50_000_000_000)
+    assert s.work.is_empty()
+    switch_provider(mut s, "google")
+    assert current(s) == "spaces/B" && s.drafts.lookup("spaces/B") == .Some("private")
+}
+
+test "workspace resume never competes with launch or starts interactive sign-in" {
+    let s = storage_live()
+    s.recent.insert("google", "spaces/B")
+    queue_do(mut s, .Refresh)
+    resume_workspaces(mut s, 100)
+    assert !waiting(s, "resume-slot", "")
+    queue_answer(mut s, "history", "C1", Reply {})
+    resume_workspaces(mut s, 200)
+    assert s.work.len() == 1 && s.work[0].slot == "google" && s.work[0].helper == "/helpers/google"
+    assert s.work[0].argument == LIST_RESUME && s.work[0].background && s.work[0].restore
+    receive(mut s, s.serial, Reply { needsApproval: true })
+    resume_workspaces(mut s, 1_000_000_000_000)
+    assert s.work.is_empty() && !s.locked && !s.settings && s.accounts.is_empty() && s.error.is_empty()
+    let demo_state = demo()
+    demo_state.recent.insert("slack", "C1")
+    resume_workspaces(mut demo_state, 100)
+    assert demo_state.work.is_empty()
+}
+
+test "workspace resume backs off on failure and drops answers for a removed workspace" {
+    let s = storage_live()
+    s.recent.insert("google", "spaces/B")
+    resume_workspaces(mut s, 10)
+    receive(mut s, s.serial, Reply { error: "offline" }, 20)
+    resume_workspaces(mut s, 40)
+    assert s.work.is_empty() && s.error.is_empty()
+    resume_workspaces(mut s, 600_000_000_000)
+    assert s.work.len() == 1
+    let _ = s.recent.remove("google")
+    receive(mut s, s.serial, Reply { account: ARRIVAL_ACCOUNT, rooms: [Room { id: "spaces/B", name: "Bea" }] })
+    assert s.accounts.is_empty() && current(s) == "C1"
+}
+
+test "notification delivery deduplicates by account room and post and respects window focus" {
+    let s = storage_live()
+    let room = s.rooms[0].clone()
+    let post = queue_post("12.000003", "a new message")
+    let account = s.account.clone()
+    s.arrivals.window = .Active
+    assert arrival_here(s, "slack", room.id, "") && !arrival_here(s, "slack", "C2", "")
+    s.timeline.held = true
+    assert !arrival_here(s, "slack", room.id, "")
+    s.timeline.held = false
+    s.arrivals.window = .Inactive
+    assert !arrival_here(s, "slack", room.id, "")
+    activity_arrived(mut s, "slack", ARRIVAL_ACCOUNT, room, "", post)
+    post.mine = true
+    activity_arrived(mut s, "slack", account, room, "", post)
+    post.mine = false
+    activity_arrived(mut s, "slack", account, room, "1.000001", post)
+    assert s.arrivals.recent.is_empty()
+    activity_arrived(mut s, "slack", account, room, "", post)
+    activity_arrived(mut s, "slack", account, room, "", post)
+    assert s.arrivals.recent.len() == 1
+}
+
+test "inline notification replies are single use and never consume a draft or selected mentions" {
+    let s = storage_live()
+    let source = s.rooms[0].clone()
+    let account = s.account.clone()
+    let post = queue_post("12.000003", "Question")
+    post.mentioned = true
+    s.history.insert("C1", [post.clone()])
+    activity_arrived(mut s, "slack", account, source, "", post)
+    let key = "C1/12.000003"
+    s.threads.drafts.insert(key.clone(), "unrelated draft")
+    s.mentions.marks.insert(key.clone(), [Mention { start: 0, end: 4, person: Person { id: "U2", name: "Ann" } }])
+    let address = NoticeAddress { slot: "slack", account: account.clone(), room: "C1", post: post.ts.clone() }
+    for _ in 0..2u64 { notification_respond(mut s, address, "Hi @Ann") }
+    assert s.work.len() == 1 && writes_pending(s)
+    let r = s.work[0].clone()
+    assert r.verb == "inline-reply" && r.id == "C1" && r.argument == post.ts && r.thread == post.ts
+    assert r.extra == "--mentions=" && r.body == "Hi @Ann" && r.account == account && r.slot == "slack"
+    assert !local_drafts(s).items[0].uncertain
+    queue_answer(mut s, "inline-reply", "C1", Reply {})
+    assert s.threads.drafts.lookup(key) == .Some("unrelated draft") && s.mentions.marks.contains(key)
+    assert !writes_pending(s)
+}
+
+test "inactive workspace notification reply stays on its thread and a failure stays private" {
+    let s = storage_live()
+    arrival_other(mut s)
+    let room = Room { id: "spaces/B", name: "Bea", dm: true }
+    let post = queue_post("spaces/B/messages/reply", "An answer")
+    post.thread = "spaces/B/threads/root"
+    activity_arrived(mut s, "google", ARRIVAL_ACCOUNT, room, post.thread, post)
+    let address = NoticeAddress { slot: "google", account: ARRIVAL_ACCOUNT, room: room.id.clone(), post: post.ts.clone() }
+    notification_respond(mut s, address, "other thread")
+    assert !writes_pending(s)
+    address.root = post.thread.clone()
+    notification_respond(mut s, address, "a private reply")
+    assert s.work.len() == 1 && s.work[0].id == room.id && s.work[0].argument == post.thread
+    assert s.work[0].helper == "/helpers/google" && s.work[0].account == ARRIVAL_ACCOUNT
+    let serial = s.serial
+    receive(mut s, serial, Reply { error: "not confirmed" })
+    assert !writes_pending(s) && s.arrivals.failures.len() == 1 && !s.error.contains("private reply")
+    notice_problem(mut s, serial, true)
+    assert s.clipboard.is_empty()
+    switch_provider(mut s, "google")
+    notice_problem(mut s, serial, true)
+    assert s.clipboard == "a private reply" && s.drafts.lookup(room.id) == .Some("private")
+    notice_problem(mut s, serial, false)
+    assert s.arrivals.failures.is_empty()
+}
+
+test "notification to a DM sends to the room and cannot cross an account change" {
+    let s = storage_live()
+    s.rooms[1].dm = true
+    let room = s.rooms[1].clone()
+    let post = queue_post("12.000003", "Hi")
+    let account = s.account.clone()
+    activity_arrived(mut s, "slack", account, room, "", post)
+    s.account = ARRIVAL_ACCOUNT
+    let address = NoticeAddress { slot: "slack", account: account.clone(), room: "C2", post: post.ts.clone() }
+    notification_respond(mut s, address, "No")
+    assert s.work.is_empty()
+    s.account = account.clone()
+    notification_respond(mut s, address, "Yes")
+    assert s.work.len() == 1 && s.work[0].verb == "inline-send" && s.work[0].argument == "--mentions="
+    assert s.work[0].body == "Yes" && current(s) == "C1"
+    receive(mut s, s.serial, Reply { needsApproval: true })
+    assert s.locked && s.paused && !writes_pending(s)
+}
+
+test "opening a desktop notification navigates to its cached account and never sends" {
+    let s = storage_live()
+    arrival_other(mut s)
+    notification_respond(mut s, NoticeAddress { slot: "google", account: ARRIVAL_ACCOUNT, room: "spaces/B", post: "spaces/B/messages/1" }, "")
+    assert s.host == "google" && current(s) == "spaces/B" && !writes_pending(s)
+    assert s.drafts.lookup(current(s)) == .Some("private")
+    assert waiting(s, "history", "spaces/B")
+}
+
+test "a previous login's notification cannot send even after reconnecting as the same person" {
+    let s = storage_live()
+    let room = s.rooms[0].clone()
+    let account = s.account.clone()
+    let post = queue_post("12.000003", "Question")
+    activity_arrived(mut s, "slack", account, room, "", post)
+    let address = s.arrivals.recent[0].address.clone()
+    s.pending = "login"
+    apply_reply(mut s, Reply {})
+    s.pending = ""
+    notification_respond(mut s, address, "out of date")
+    assert s.arrivals.recent.is_empty() && !writes_pending(s) && s.error.contains("expired")
+}
+
+test "a dormant workspace keeps its unread messages and encrypted searches until opened" {
+    let s = storage_live()
+    let slot = "google"
+    let room = "spaces/B"
+    s.recent.insert(slot.clone(), room.clone())
+    resume_workspaces(mut s, 10)
+    let post = Post { author: "Bea", room: room.clone(), ts: "spaces/B/messages/1", created: "2026-12-30T10:11:12", text: "Hello", time: "10:11" }
+    let data = Restored {
+        drafts_revision: "empty", history_revision: TEST_REVISION
+        history: .Some(SavedHistory {
+            version: 1, account: ARRIVAL_ACCOUNT, room: room.clone(), searches: ["from:Bea"]
+            activity: SavedInbox { marks: [InboxMark { key: room.clone(), at: inbox_at(post) - 1 }] }
+            pages: [SavedRoom { id: room.clone(), posts: [post.clone()], more: false }]
+        })
+    }
+    receive(mut s, s.serial, Reply { account: ARRIVAL_ACCOUNT, rooms: [Room { id: room.clone(), name: "Bea", dm: true }] }, 15, .None, .Some(data))
+    assert inbox_badge(s) == 1 && inbox_unread(s, slot, room, "", post)
+    assert s.storage.searches.is_empty() && s.inbox.rows[0].slot == slot
+    inbox_set(mut s, slot, s.inbox.rows[0].key.clone(), false)
+    inbox_flush(mut s, 20, true)
+    assert s.saves.len() == 1 && s.saves[0].account == ARRIVAL_ACCOUNT
+    assert s.saves[0].document is .History(book) && book.searches == ["from:Bea"] && book.activity.items.len() == 1
+}
+
+test "a background sync mention reaches Inbox and the Mac once, even after a repeated read" {
+    let s = sync_two()
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    let now = T0 + 80 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let post = sync_post("101.000001", "Please look")
+    post.mentioned = true
+    let page = Reply { account: SYNC_ME, pages: [SyncPage { room: "C2", messages: [post.clone()] }] }
+    let _ = sync_answer(mut s, "slack", now, page.clone())
+    assert s.inbox.rows.len() == 1 && inbox_badge(s) == 1 && notify_badge(s) == "1"
+    assert s.notify.targets.len() == 1 && s.notify.queue.len() == 1 && s.notify.targets[0].at.room == "C2"
+    assert !s.notify.queue[0].body.contains(post.text)
+    let _ = sync_look(mut s, now + SYNC_BACKGROUND)
+    let _ = sync_answer(mut s, "slack", now + SYNC_BACKGROUND, page)
+    assert s.inbox.rows.len() == 1 && s.notify.targets.len() == 1
+    let id = s.notify.targets[0].id
+    notification_event(mut s, NOTIFY_REPLY, id, 0, "Coming")
+    let .Some(at) = s.work.find_index(|r| r.verb == "inline-reply") else { assert false; return }
+    assert s.work[at].slot == "slack" && s.work[at].thread == post.ts && s.work[at].id == "C2"
+    assert s.host == "google" && s.work[at].account == SYNC_ME
+}

@@ -49,6 +49,10 @@ SPLACK_MANUAL_OAUTH=1 ./google login
 
 The command prints nothing and waits. Within five minutes, open <http://127.0.0.1:47825/start> in a browser on the same Mac. It redirects to Google, and approval returns to the same port. The usual state and PKCE checks apply. The link contains the state and the PKCE challenge, but never the verifier, client secret or tokens. While it waits, any program on this Mac can open that address, so use it only for the sign-in.
 
+### Another Google account
+
+Choose **Settings → Accounts → Add Google account**, then pick the other account in your browser. The same desktop client works for accounts that it allows. Splack names accounts after their organization, or the person if Google doesn’t say. You can rename and reorder accounts on the same page.
+
 ### What is stored
 
 - **Keychain**, service `splack.google-cli`: the tokens, your user ID, and a copy of the client ID and secret. The helper refreshes the access token itself. If macOS needs permission after a rebuild, sync pauses. Choose **Settings → Accounts → Reconnect → Review Keychain access**. Only grant ongoing access if you trust the build.
@@ -66,6 +70,7 @@ For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These e
 ./google logout
 ./google list
 ./google list --resume
+printf '{"epoch":"2026-01-02T09:00:00Z","rooms":[{"id":"spaces/AAAA","after":"2026-01-02T09:30:00Z","active":""}],"take":8}' | ./google sync
 ./google history spaces/AAAA
 ./google history spaces/AAAA --before=2026-01-02T09:30:00.123456Z,spaces/AAAA/messages/BBBB.CCCC
 ./google replies spaces/AAAA spaces/AAAA/threads/BBBB
@@ -80,6 +85,12 @@ printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
 ./google download spaces/AAAA/messages/CCCC/attachments/DDDD
 ```
 
+### More than one account
+
+Every command takes a leading `--slot=google:N`, with N from 2 to 8, for a further account. It comes before `--account=KEY`. Each slot has its own Keychain item, caches and encrypted files. Without it, a command uses the first account, as always. The app picks the slot for you.
+
+**`forget`** removes a slot’s saved session, cache and drafts from this Mac without revoking access. The app uses it when you sign in twice as the same person, because revoking the copy could end the original.
+
 `ROOM` is an `id` from `list`. `THREAD` and `TS` are the `thread` and `ts` of a message in that room.
 
 - **`login`** signs you in, replacing any saved session.
@@ -87,6 +98,7 @@ printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
 - **`logout`** revokes access and removes the session and cache. If Google cannot be reached, the local copy is still removed and `error` says so. `google.json` stays. Revocation can sign your Google account out of other clients in the same Cloud project. Colleagues who signed in with their own Google accounts keep their access.
 - **`list`** returns named spaces first, with `dm` false, then group chats and direct messages, with `dm` true. Google leaves most direct messages unnamed, so they are named after their members.
 - **`list --resume`** gets a fresh list of conversations, looking up missing names and reusing remembered unread states. Splack checks unread activity in the background after the conversation loads. **`list --refresh`** checks up to 30 rooms during routine refreshes. Subsequent commands can be bound to the original account with a leading `--account=KEY` from `list`.
+- **`sync`** is the app's background refresh. It reads a plan from stdin, lists the conversations once, and returns `pages`: the messages, thread replies included, after each cursor in up to `take` conversations that were active since. A pass without changes is a single listing. With an empty `epoch` it reads no messages and returns only a starting time as `clock`. It never asks for access.
 - **`history`** returns up to 40 top-level messages, oldest first. Times are local and 24-hour. If `hasMore` is true, **Load earlier** uses `--before=CREATE_TIME,MESSAGE` with the exact `createTime` and `ts` of the oldest loaded post. Preserve the fractional seconds and resource name. The helper scans from newest to oldest so later replies still count toward earlier messages.
 - **`replies`** returns the first message of a thread and its replies, oldest first, up to the latest 200.
 - **`send`** posts UTF-8 text from stdin as a new top-level message, up to 32,000 bytes.
@@ -155,6 +167,7 @@ Messages:
 - **`ts`** is Google's message ID. **`created`** is its UTC timestamp to the millisecond, used to sort threads and search results. **`createTime`** is the full timestamp used for pagination.
 - **`formatted`** is optional display text from Google’s Markdown `formattedText`. It is omitted when it would replace a readable name with an internal tag. `text` remains the source for copies, search and edits. **`edited`** indicates a user edit. Successful sends and replies can return `sent` with the confirmed message and thread IDs.
 - **`thread`** is the thread name to pass to `replies` and `reply`.
+- **`reply`** is present and true for a reply in a thread.
 - **`user`** is the sender's ID.
 - **`date`** is the local day as `yyyy-MM-dd`, for day dividers. **`time`** is the local time.
 - **`files`** lists files that `download` can fetch. `size` is always 0, meaning unknown, because Google does not report it.
@@ -179,7 +192,8 @@ Messages:
 - **Editing** starts from plain text, so formatting and custom link text from the original are lost. `@Full Name` becomes a mention again, unless you pass `--mentions=`.
 - **History off:** Google does not return messages from rooms where history is turned off.
 - **Failed sends:** a dropped connection is retried once with the same request ID, so Google posts the message only once. If the retry fails too, `error` says the message may have been sent.
-- **Rate limits** are reported, not retried.
+- **Rate limits** are reported, not retried. The app's background refresh waits, then reads less for a while.
+- **Background refresh** reads the newest 100 messages per conversation and pass. If more arrive between two passes, the older ones are not announced.
 - **Busy threads:** each history request scans at most six pages of 100 messages, including replies, and can return fewer than 40 top-level posts. Splack keeps up to 200 top-level posts in the open conversation. A deleted cursor message or a very active room can put the requested page out of reach.
 - **Names:** Google may leave out names of people who have left or whom you don't share a conversation with. Their user ID is shown instead. Direct message names refresh after a week, and at most 200 new ones are looked up per run. Member lists used for mentions refresh after a day, when a name is not found, or when `--mentions` lists someone.
 - **Links:** supported Markdown links keep their targets in the display copy. Google can omit a target from the underlying plain text.

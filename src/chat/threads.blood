@@ -124,7 +124,7 @@ priv fn thread_waiting(s: State, t: Thread, verb: str) -> bool {
 
 /// The reply field, for `cmds.focus` after opening a thread.
 priv fn thread_focus(s: State) -> ui.Id {
-    let pane = ui.key("window").child("root").child("thread")
+    let pane = pane_scope(s).child("thread")
     if s.threads.selected is .Some(i) {
         draft_focus(s, thread_draft_key(s.threads.items[i]), true)
     } else { pane }
@@ -193,7 +193,7 @@ priv fn thread_add(mut s: State, move t: Thread) -> u64 {
     let at: Option<u64> = .None
     for i in 0..s.threads.items.len() {
         let old = s.threads.items[i]
-        if s.threads.selected == .Some(i) || (old.id == s.threads.target && old.room == s.threads.target_room) ||
+        if s.threads.selected == .Some(i) || pane_shows(s, old.room, old.id) || (old.id == s.threads.target && old.room == s.threads.target_room) ||
            thread_waiting(s, old, "reply") || thread_waiting(s, old, "replies") || thread_waiting(s, old, "upload") { continue }
         if at is .Some(j) {
             let protected = thread_has_draft(s, old)
@@ -211,7 +211,7 @@ priv fn thread_add(mut s: State, move t: Thread) -> u64 {
 priv fn thread_rest(mut s: State) {
     let .Some(i) = s.threads.selected else { return }
     let n = s.threads.items[i].replies.len()
-    if !s.live || n <= REPLIES_RESTING { return }
+    if !s.live || n <= REPLIES_RESTING || pane_shows(s, s.threads.items[i].room, s.threads.items[i].id) { return }
     s.threads.items[i].replies = s.threads.items[i].replies.slice(n - REPLIES_RESTING, n)
     s.threads.items[i].loaded = false
 }
@@ -413,6 +413,7 @@ priv fn thread_select(mut s: State, i: u64) {
     s.threads.items[i].ping = false
     s.threads.items[i].fresh = false
     if s.live { s.threads.items[i].loaded = false; s.threads.items[i].asked = false }
+    inbox_scan_thread(mut s, i)
     thread_sync(mut s)
 }
 
@@ -470,7 +471,7 @@ priv fn thread_reveal(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let .Some(i) = s.threads.selected else { return false }
     let t = s.threads.items[i]
     if thread_draft_key(t) != goal.key { return false }
-    let list = ui.key("window").child("root").child("thread").child("feed${goal.key}")
+    let list = pane_scope(s).child("thread").child("feed${goal.key}")
     if scene.rect_of(list).is_none() {
         // Settings can cover the pane.
         s.threads.reveal = .Some(move goal)
@@ -510,6 +511,7 @@ priv fn thread_enter_room(mut s: State, i: u64) -> bool {
         history_resume(mut s)
         s.work.retain { r => r.verb != "profile" }
         s.active = at
+        inbox_enter(mut s)
         restore_position(mut s)
         s.vim = Vim {}
         let latest = s.rooms[at].active.clone()
@@ -726,7 +728,9 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         s.background_sync = !selected
         return
     }
-    let parent = !reply.messages.is_empty() && !reply.messages[0].ts.is_empty() && reply.messages[0].ts == s.threads.items[i].root.ts
+    let parent = !reply.messages.is_empty() && !reply.messages[0].ts.is_empty() && (reply.messages[0].ts == s.threads.items[i].root.ts ||
+        // A Google mention in an unknown thread arrives before the thread's first message is known.
+        (s.host == "google" && s.threads.items[i].root.ts.is_empty() && !reply.messages[0].reply))
     if background && !aimed && s.threads.items[i].loaded && parent && reply.messages[0] == s.threads.items[i].root &&
        reply.messages.len() == s.threads.items[i].replies.len() + 1 {
         let same = for j in 1..reply.messages.len() {
@@ -742,7 +746,7 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     }
     // Never lower the count: a shortened page would look like new activity on the next refresh.
     s.threads.items[i].count = std.num.max(s.threads.items[i].count, replies.len())
-    let keep = if s.threads.selected == .Some(i) { REPLIES_KEPT } else { REPLIES_RESTING }
+    let keep = if s.threads.selected == .Some(i) || pane_shows(s, room, id) { REPLIES_KEPT } else { REPLIES_RESTING }
     let n = replies.len()
     s.threads.items[i].replies = if n > keep { replies.slice(n - keep, n) } else { move replies }
     s.threads.items[i].loaded = true
@@ -754,6 +758,7 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         if r.mine { s.threads.items[i].joined = true } else if r.mentioned { s.threads.items[i].named = true }
     }
     thread_store(mut s, i)
+    inbox_scan_thread(mut s, i)
     if current(s) != room {
         if s.threads.inbox { s.viewport = ThreadWindow {} }
         return
@@ -952,14 +957,16 @@ priv fn thread_picked(mut s: State, key: str, target: str, value: str) {
 }
 
 /// Reaction chips, wrapped to the message width.
-priv fn thread_reactions(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, at: u64, width: f32) {
+priv fn thread_reactions(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, at: u64, width: f32, reader: Reader = .Active) {
     let lines: Vec<Vec<u64>> = [[]]
     let labels: Vec<str> = []
     let x: f32 = 0.0
     for j in 0..std.num.min(20u64, post.reactions.len()) {
         let r = post.reactions[j]
-        let picture = s.art.images.contains("emoji:${r.name}")
-        let symbol = if r.glyph.is_empty() { emoji_find(s, r.name) ?? thread_cut(glyph(r.name), 14) } else { r.glyph.clone() }
+        let own = reader != .Foreign
+        let picture = own && s.art.images.contains("emoji:${r.name}")
+        let known: Option<str> = if own { emoji_find(s, r.name) } else if rich_known(s, r.name, 0, true) is .Some(.Glyph(g)) { .Some(g.clone()) } else { .None }
+        let symbol = if r.glyph.is_empty() { known ?? thread_cut(glyph(r.name), 14) } else { r.glyph.clone() }
         let label = if picture { "  ${r.count}" } else { "$symbol  ${r.count}" }
         let w = v.measure_text(label, ui.Font.sized(12.0, ui.FACE_REGULAR)) + (if picture { 36.0 } else { 20.0 })
         if x > 0.0 && x + w > width { lines.push([]); x = 0.0 }
@@ -978,8 +985,8 @@ priv fn thread_reactions(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, 
                         border: .Some(ink(if r.mine { p.accent } else { p.border })), border_w: 1.0
                     })
                     v.row_ix(j, ui.Box { w: .Hug, style: chip, align: .Center }) { mut v =>
-                        v.on_click(.Thread(.React { post: at, name: r.name.clone() }))
-                        let _ = art_emoji(s.art, mut v, "emoji", r.name, 16.0)
+                        if reader == .Active { v.on_click(.Thread(.React { post: at, name: r.name.clone() })) }
+                        if reader != .Foreign { let _ = art_emoji(s.art, mut v, "emoji", r.name, 16.0) }
                         v.text_box("reaction", labels[j], .Hug, .Hug, type_style(mut v, 12.0, if r.mine { p.text } else { p.emphasis ?? p.text }, false))
                     }
                 }
@@ -988,30 +995,35 @@ priv fn thread_reactions(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, 
     }
 }
 
-priv fn thread_post(s: State, mut v: ui.View<Msg>, mut names: RichNames, p: Palette, t: Thread, at: u64, width: f32) {
+priv fn thread_post(s: State, mut v: ui.View<Msg>, mut names: RichNames, p: Palette, t: Thread, at: u64, width: f32, reader: Reader = .Active) {
     let post = if at == 0 { t.root } else { t.replies[at - 1] }
-    let selected = !s.vim.key.is_empty() && s.vim.pane == .Replies && vim_post_key(post) == s.vim.key
+    let active = reader == .Active
+    let person = active && s.host == "slack" && !post.user.is_empty()
+    let selected = active && !s.vim.key.is_empty() && s.vim.pane == .Replies && vim_post_key(post) == s.vim.key
     v.row_ix(at, ui.Box { gap: 10.0, style: vim_highlight(mut v, p, selected) }) { mut v =>
-        v.on_right_click(.ThreadMore(at))
-        art_avatar(s, mut v, "avatar", post.user, post.author, 30.0, p.bg)
-        if s.host == "slack" && !post.user.is_empty() { v.on_click(.Profile(post.user.clone(), v.scope_id().child("avatar"))); v.describe_label("Profile of ${post.author}") }
+        if active { v.on_right_click(.ThreadMore(at)) }
+        art_avatar(s, mut v, "avatar", if reader == .Foreign { "" } else { post.user }, post.author, 30.0, p.bg)
+        if person { v.on_click(.Profile(post.user.clone(), v.scope_id().child("avatar"))); v.describe_label("Profile of ${post.author}") }
         v.col("content", ui.Box { gap: 5.0 }) { mut v =>
             v.row("meta", ui.Box { h: .Fixed(24.0), gap: 9.0, align: .Center }) { mut v =>
                 let room = width - (if post.edited { 267.0 } else { 223.0 })
                 v.text("name", thread_fit(mut v, post.author, 13.0, true, room), type_style(mut v, 13.0, author_color(p, post.user, post.author), true))
-                if s.host == "slack" && !post.user.is_empty() { v.on_click(.Profile(post.user.clone(), v.scope_id().child("name"))) }
+                if person { v.on_click(.Profile(post.user.clone(), v.scope_id().child("name"))) }
                 v.text("time", if post.edited { "${post.time} · edited" } else { post.time.clone() }, type_style(mut v, 12.0, p.muted, false))
                 if post.mentioned && !post.mine && !post.text.contains("@You") { v.text("ping", "@", type_style(mut v, 12.0, p.emphasis ?? p.accent, true)) }
                 v.space()
-                icon_action(mut v, p, IconAction { key: "react", label: "Add reaction", symbol: "face.smiling", size: 24.0, tint: p.muted, pressed: p.border, opacity: 0.5 }, .Thread(.Picker(.Post(at))))
-                icon_action(mut v, p, IconAction { key: "more", label: "More actions", symbol: "ellipsis", size: 24.0, tint: p.muted, pressed: p.border, opacity: 0.5 }, .ThreadMore(at))
+                if active {
+                    icon_action(mut v, p, IconAction { key: "react", label: "Add reaction", symbol: "face.smiling", size: 24.0, tint: p.muted, pressed: p.border, opacity: 0.5 }, .Thread(.Picker(.Post(at))))
+                    icon_action(mut v, p, IconAction { key: "more", label: "More actions", symbol: "ellipsis", size: 24.0, tint: p.muted, pressed: p.border, opacity: 0.5 }, .ThreadMore(at))
+                }
             }
             let display = if post.formatted.is_empty() { post.text } else { post.formatted }
             rich_text(s, mut v, mut names, "body", display, message_size(s), p.text, p, width - 76.0, std.u64.MAX)
+            if active { cards_view(s, mut v, p, t.room, card_links(s, post), width - 76.0, 1.0) }
             if s.live {
-                for j in 0..post.files.len() { attachment(s, mut v, p, post.files[j], j, width - 76.0, 0.0) }
+                for j in 0..post.files.len() { attachment(s, mut v, p, post.files[j], j, width - 76.0, 0.0, active) }
             }
-            if !post.reactions.is_empty() { thread_reactions(s, mut v, p, post, at, width - 76.0) }
+            if !post.reactions.is_empty() { thread_reactions(s, mut v, p, post, at, width - 76.0, reader) }
         }
     }
 }
@@ -1152,9 +1164,11 @@ priv fn thread_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     let window = v.width()
     let width = panel_sizes(s, window).thread
     // Narrow windows give the chat and the pane the whole width, like focus mode.
-    let focus = s.layout.focus || panel_narrow(s, window)
+    // In a split, the pane's own frame is around both.
+    let covers = pane_split(s) && panel_sizes(s, window).main == 0.0
+    let focus = s.layout.focus || panel_narrow(s, window) || pane_split(s)
     v.spacer("threadGap", .Fixed(if focus { 0.0 } else { FRAME }), .Fixed(1.0))
-    if focus { v.rect("threadEdge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.border)) }) }) }
+    if focus && !covers { v.rect("threadEdge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.border)) }) }) }
     let surface = v.style(ui.Style {
         bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: if focus { 0.0 } else { 1.0 }
         radius: if focus { 0.0 } else { 12.0 }, clip_children: true

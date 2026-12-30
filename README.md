@@ -33,6 +33,7 @@ For **Slack**, ask a teammate for the workspace’s public Client ID or [create 
 - **Resizable panels.** Drag either divider or double-click to reset it. The thread pane keeps the reply you’re reading in view. Use the bookmark to find a thread later in **My threads → Following**.
 - **Actions beside the message.** Hover for rounded controls and shortcut hints. Click **…** or right-click to copy, edit or delete your own messages. Reactions, profiles, edits and delete confirmations open beside the conversation. You can attach a file directly to a thread.
 - **Slack details.** Active and away indicators, workspace emoji, inline image previews and edited labels. Small previews sharpen in place as you scroll.
+- **Split conversations.** Press **⌘D** or **⇧⌘D** to put up to six conversations side by side, from Slack and Google Chat together. Each pane keeps its own place, thread and draft, and the arrangement comes back the next time you open Splack. Try it with `open -n Splack.app --args --demo --panes`.
 - **64 themes.** Catppuccin Mocha is still the default. Choose **Blood Red** in **Settings → Appearance**, pick an installed font and adjust message size from 12 to 20 pt.
 
 ## Getting around
@@ -41,17 +42,26 @@ For **Slack**, ask a teammate for the workspace’s public Client ID or [create 
 | --- | --- |
 | **⌘K** | Open the palette. Start with `@` for people and groups, `#` for channels and spaces, or `>` for actions. |
 | **Tab** · **⇧Tab** | Cycle through All, Conversations, Messages and Actions in the palette. |
+| **⌘⇧A** | Open Inbox: direct messages, mentions and thread replies from your connected accounts. |
+| **⌘J** | Jump to the first unread message in the conversation. |
 | **⌘F** | Find messages, including the query you started in ⌘K. |
 | **⇧Return** · **⇧⌘E** | Add a line or continue a list · Preview the draft. |
 | **⌘B** · **⌘I** · **⇧⌘C** | Bold · Italic · Inline code. |
 | **⌘⇧P** · **⌘⇧H** | Pin or unpin · Hide or restore a conversation. |
 | **⌥↑** · **⌥↓** | Move the focused conversation within its section. |
 | **⌘/** · **⌘.** | Toggle the workspace rail · Hide both sidebars for focus mode. |
+| **⌘D** · **⇧⌘D** | Split right · Split down. |
+| **⌘[** · **⌘]** · **⌃⌘ arrows** | Previous pane · Next pane · Focus the pane in that direction. |
+| **⇧⌘.** · **⇧⌘W** | Zoom the pane or show all panes · Close the pane. |
 | **⌘R** · **⌘,** | Refresh · Open Settings. |
+
+Drag a pane by its title to move it, or drag the space between panes to resize them. Right-click a conversation in the sidebar to open it in a new pane.
 
 Drag conversations to reorder them or click a section heading to collapse it. To restore a hidden conversation, expand **Hidden**, right-click the row and choose **Show in sidebar**.
 
-Turn on **Settings → Keyboard shortcuts → Vim navigation**. Press `Esc` to navigate, `h` / `l` to change panes, `j` / `k` to move, `g` / `G` to jump to the first or last loaded message, `i` to type, `r` to reply, `t` for My threads and `/` to search.
+Open **Settings → Keyboard shortcuts** and click a shortcut to change it. Splack warns you when the keys are already in use and keeps typing, editing and macOS keys out of reach. You can remove a shortcut, reset it or reset them all.
+
+Turn on **Vim navigation** on the same page. Its keys can be changed too. By default, press `Esc` to navigate, `h` / `l` to change panes, `j` / `k` to move, `g` / `G` to jump to the first or last loaded message, `i` to type, `r` to reply, `t` for My threads and `/` to search.
 
 ## How much RAM?
 
@@ -82,7 +92,7 @@ open Splack.app
 
 To try the tour’s colors without signing in, run `open -n Splack.app --args --demo --blood-red --expanded --thread`.
 
-Run `blood test` for quick checks and `sh scripts/test-helpers.sh` for the offline Slack and Google fixtures. We run [GitHub Actions](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml) manually when preparing a release. See [AGENTS.md](AGENTS.md) for packaging instructions.
+Run `blood test` for quick checks and `sh scripts/test-helpers.sh` for the offline Slack, Google and link preview fixtures. We run [GitHub Actions](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml) manually when preparing a release. See [AGENTS.md](AGENTS.md) for packaging instructions.
 
 ## Credits
 

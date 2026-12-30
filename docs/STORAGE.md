@@ -7,6 +7,7 @@ Splack saves drafts for connected accounts on this Mac. You can quit with a half
 - Unsent messages and replies, including the people you explicitly chose to mention. If a send was still in progress when Splack closed, check the conversation before trying again. Reopening never sends a draft.
 - Recent messages from up to 12 conversations. The open conversation can hold 200 top-level messages. Other conversations normally keep the most recent 40.
 - Up to 100 threads, the open thread or My threads view, the selected filter, followed threads, expanded messages and reading positions. The open thread can keep 200 replies; inactive threads keep up to 20 each.
+- Inbox: up to 200 recent direct messages, mentions and thread replies per account, and what you have read or marked unread. This read state stays on this Mac. Splack never changes it in Slack or Google Chat, though reading in Google Chat elsewhere also marks messages read here.
 
 If a conversation is missing from the list at launch, Splack keeps its draft out of view. A later refresh can bring it back. Opening a draft with `--compose` also checks access. If a saved draft already exists, that draft takes precedence.
 
@@ -14,26 +15,32 @@ The demo uses fictional conversations. Launching with `--demo` or `--headless-re
 
 ## What is encrypted
 
-Splack keeps two files, `drafts` and `history`, under each provider’s folder:
+Splack keeps two files, `drafts` and `history`, under each account’s folder. The first Slack workspace and the first Google account use the provider’s name. Others add a number:
 
 ```text
 ~/Library/Application Support/Splack/slack/
 ~/Library/Application Support/Splack/google/
+~/Library/Application Support/Splack/slack-2/
 ```
 
-The helpers use Apple CryptoKit’s AES-256-GCM with a random key stored in the provider’s login Keychain item (`splack.slack-cli` or `splack.google-cli`). Decryption checks the provider, account and file type. The folders are private to the current macOS user and marked for exclusion from backups. Treat drafts as local, with no recovery copy on another device.
+The helpers use Apple CryptoKit’s AES-256-GCM with a random key stored in that account’s login Keychain item (`splack.slack-cli` or `splack.google-cli`, then `splack.slack-cli-2` and so on). Every account has its own key. Decryption checks the provider, the account and its number, and the file type. The folders are private to the current macOS user and marked for exclusion from backups. Treat drafts as local, with no recovery copy on another device.
 
-Drafts have a separate 2 MiB limit per provider. History has an 8 MiB limit. These limits include the encoded metadata. If history gets too large, Splack drops inactive replies and conversations first. An oversized draft collection causes a save warning. A history eviction cannot remove a saved draft.
+Each account has 2 MiB for drafts and 8 MiB for history, including encoded metadata. If history gets too large, Splack drops inactive replies and conversations first, then the messages listed in Inbox. Read markers stay. An oversized draft collection causes a save warning. A history eviction cannot remove a saved draft.
 
-**Signing out removes the local key and clears saved drafts and history for that provider.** Switching between Slack and Google Chat keeps both accounts. Reconnect to the same account to keep its drafts. Replacing it with another account discards its key. Copy important drafts before signing out, replacing a sign-in or reverting to a build that predates encrypted storage.
+**Signing out removes the local key and clears saved drafts and history for that account.** Other accounts keep theirs, and switching between accounts keeps them all. Reconnect to the same account to keep its drafts. Replacing it with another account discards its key. Copy important drafts before signing out, replacing a sign-in or reverting to a build that predates encrypted storage.
 
 ## What is stored separately
 
 | Location | Contents |
 | --- | --- |
-| `~/Library/Preferences/local.splack.theme` and companion files | Theme, font, panel widths, Vim preference, last provider and conversation IDs, sidebar order, pins, hidden conversations, collapsed sections and the public Slack Client ID |
-| `~/Library/Caches/splack.slack-cli/` | Slack user and workspace IDs, names, avatars and workspace emoji |
-| `~/Library/Caches/Splack/google-cache.json` | Google Chat names, member lists used for mentions, read times and reaction ownership |
+| `~/Library/Preferences/local.splack.theme` and companion files | Theme, font, panel widths, Vim preference, changed keyboard shortcuts, last provider and conversation IDs, sidebar order, pins, hidden conversations, collapsed sections and the public Slack Client ID |
+| `~/Library/Preferences/local.splack.theme.panes` | Split layout, active pane, opaque account keys, conversation and thread IDs. Splack confirms membership before showing a conversation. |
+| `~/Library/Preferences/local.splack.theme.links` | Link preview mode and whether GitHub and Linear are connected. [Keys are in the Keychain and previews stay in memory](LINKS.md#privacy). |
+| `~/Library/Preferences/local.splack.theme.notify` | [Notification settings](NOTIFICATIONS.md), names of imported sounds, and the account and conversation IDs you muted |
+| `~/Library/Sounds/Splack-*` | Copies of the sounds you chose for notifications |
+| `~/Library/Preferences/local.splack.theme.accounts` | Account order, display names, last conversation IDs, an opaque account key for each and the public Client ID of additional Slack workspaces. |
+| `~/Library/Caches/splack.slack-cli/` | Slack user and workspace IDs, names, avatars and workspace emoji. Additional workspaces use `splack.slack-cli-2/` and so on. |
+| `~/Library/Caches/Splack/google-cache.json` | Google Chat names, member lists used for mentions, read times and reaction ownership. Additional accounts use `google-cache-2.json` and so on. |
 
 These preferences and caches are outside the encrypted message files. The original Google OAuth client JSON stays where you put it. Keep it private. Files you download and content you copy to the clipboard are outside Splack’s storage.
 

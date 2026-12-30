@@ -1,0 +1,336 @@
+namespace splack
+
+priv const ACCOUNT_A: str = "11112222333344445555666677778888"
+priv const ACCOUNT_B: str = "88887777666655554444333322221111"
+priv const ACCOUNT_C: str = "0123456789abcdef0123456789abcdef"
+
+/// Every account has the same room IDs on purpose.
+priv fn slot_reply(account: str, name: str) -> Reply {
+    Reply { account: account.clone(), accountName: name.clone(), rooms: [Room { id: "C1", name: "general" }, Room { id: "C2", name: "random" }] }
+}
+
+/// Slack open and confirmed, with a second workspace signed in after it.
+priv fn slot_pair() -> State {
+    let s = setup_fixture("slack")
+    s.prefs = "/prefs/theme"
+    s.helper = "/helpers/slack"
+    receive(mut s, s.serial, slot_reply(ACCOUNT_A, "Acme"))
+    queue_do(mut s, .Setup(.Continue))
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "from Acme")] })
+    queue_do(mut s, .Edit("Acme draft"))
+    slot_add_account(mut s, "slack", "77.88", slot_reply(ACCOUNT_B, "Beta"))
+    move s
+}
+
+priv fn slot_add_account(mut s: State, host: str, client: str, move reply: Reply) {
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Add(host.clone())))
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    if host == "slack" { queue_do(mut s, .Setup(.Client(client.clone()))) } else { s.setup.google_file = "/example/client.json" }
+    queue_do(mut s, .Setup(.Authorize))
+    receive(mut s, s.serial, Reply {})
+    queue_answer(mut s, "list", "", move reply)
+}
+
+priv fn slot_list(slots: Vec<str>) -> str { std.text.join(slots, " ") }
+
+test "only exact slots are accepted, and the first ones keep their old names" {
+    for (slot, host, n) in [("slack", "slack", 1u64), ("google", "google", 1), ("demo", "demo", 1), ("slack:2", "slack", 2), ("google:8", "google", 8)] {
+        assert slot_number(slot) == n && slot_host(slot) == host && slot_option(slot) == (if n > 1 { slot.clone() } else { "" })
+    }
+    for bad in ["", "slack:", "slack:0", "slack:1", "slack:02", "slack:9", "slack:2 ", "Slack:2", "demo:2", "slack2", "teams", "slack:2/../x", "--slot=slack"] {
+        assert slot_number(bad) == 0 && slot_host(bad).is_empty() && !slot_connects(bad)
+        let s = demo()
+        switch_provider(mut s, bad)
+        assert s.host == "demo" && s.pending.is_empty()
+    }
+    let s = demo()
+    assert active_slot(s) == "demo" && request_slot(s).is_empty() && saved_slots(s).is_empty()
+    s.host = "slack"
+    assert active_slot(s) == "slack" && request_slot(s).is_empty() && slot_label(s, "slack") == "Slack"
+}
+
+test "a single account sends exactly the old commands" {
+    let s = queue_live()
+    s.pending = "history"
+    let r = request_for(s)
+    assert r.slot.is_empty() && slot_list(helper_args(r)) == "--account=${s.account} history C1"
+    s.slot = 2
+    s.pending = "history"
+    assert slot_list(helper_args(request_for(s))) == "--slot=slack:2 --account=${s.account} history C1"
+    s.pending = "login"
+    s.setup.client_id = "1.2"
+    assert slot_list(helper_args(request_for(s))) == "--slot=slack:2 login 1.2"
+}
+
+test "a second workspace keeps rooms with the same IDs, drafts, saves and requests apart" {
+    let s = slot_pair()
+    assert active_slot(s) == "slack:2" && s.host == "slack" && s.account == ACCOUNT_B && s.setup.page == .Ready
+    assert slot_list(saved_slots(s)) == "slack slack:2" && slot_label(s, "slack") == "Acme" && slot_label(s, "slack:2") == "Beta"
+    // The first workspace's own Client ID stays the default.
+    assert s.book.items[1].client == "77.88" && s.accounts.contains("slack") && s.accounts.len() == 1
+    queue_do(mut s, .Setup(.Continue))
+    assert s.drafts.is_empty() && s.history.is_empty()
+    for r in s.work { assert r.slot == "slack:2" && r.account == ACCOUNT_B }
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "from Beta")] })
+    s.storage.drafts.revision = "empty"
+    queue_do(mut s, .Edit("Beta draft"))
+    queue_do(mut s, .Provider("slack"))
+    assert active_slot(s) == "slack" && s.account == ACCOUNT_A && s.drafts.lookup("C1") == .Some("Acme draft")
+    assert queue_text(s, "C1") == "from Acme;"
+    for r in s.work { assert r.slot.is_empty() && r.account == ACCOUNT_A }
+    // The save made on the way out belongs to the workspace that was left.
+    assert s.saves.len() == 1 && s.saves[0].host == "slack:2" && s.saves[0].account == ACCOUNT_B
+    let result = local_result(s.saves[0])
+    result.revision = TEST_REVISION
+    local_complete(mut s, result, 0)
+    assert s.storage.drafts.revision != TEST_REVISION
+    s.work = []
+    queue_do(mut s, .Provider("slack:2"))
+    assert s.drafts.lookup("C1") == .Some("Beta draft") && queue_text(s, "C1") == "from Beta;" && s.storage.drafts.revision == TEST_REVISION
+}
+
+test "every kind of background request names its slot" {
+    let s = slot_pair()
+    queue_do(mut s, .Setup(.Continue))
+    queue_answer(mut s, "history", "C1", Reply {})
+    s.work = []
+    s.rosters.insert("slack:2", RosterClock { hold: 0, due: 0 })
+    s.rosters.insert("slack", RosterClock { hold: 2, due: 9 })
+    roster_request(mut s, true)
+    emoji_fetch(mut s)
+    assert waiting(s, "roster", "") && waiting(s, "emoji", "")
+    // The other workspace's clock runs by itself.
+    roster_tick(mut s)
+    assert s.rosters.get_cloned("slack") == .Some(RosterClock { hold: 1, due: 8 })
+    s.art.presence = PresenceCache {}
+    presence_scan(mut s, ["U1"], 1_000_000_000_000)
+    for r in s.work { assert r.slot == "slack:2" && slot_list(helper_args(r)).starts_with("--slot=slack:2 --account=$ACCOUNT_B ") }
+    assert waiting(s, "presence", "")
+}
+
+test "the same person twice drops the new session without touching the first" {
+    let s = slot_pair()
+    queue_do(mut s, .Setup(.Continue))
+    queue_answer(mut s, "history", "C1", Reply {})
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Add("slack")))
+    assert active_slot(s) == "slack:3"
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    queue_do(mut s, .Setup(.Client("77.88")))
+    queue_do(mut s, .Setup(.Authorize))
+    receive(mut s, s.serial, Reply {})
+    queue_answer(mut s, "list", "", slot_reply(ACCOUNT_A, "Acme"))
+    assert s.work.len() == 1 && slot_list(helper_args(s.work[0])) == "--slot=slack:3 forget" && !s.live
+    // Leaving now would leave the session behind.
+    queue_do(mut s, .Setup(.Back))
+    assert waiting(s, "forget", "")
+    queue_answer(mut s, "forget", "", Reply { needsApproval: true })
+    assert active_slot(s) == "slack:2" && s.live && !s.locked && s.setup.page == .Welcome && s.error.contains("Acme is already connected")
+    assert slot_list(saved_slots(s)) == "slack slack:2"
+}
+
+test "signing in as another slot's account keeps this one's drafts and asks again" {
+    let s = slot_pair()
+    s.expired = true
+    s.drafts.insert("C1", "Beta draft")
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Connect("slack:2")))
+    queue_answer(mut s, "list", "", Reply { error: "token_revoked" })
+    // This workspace signed in with its own app, so its Client ID is used again.
+    assert waiting(s, "login", "77.88")
+    receive(mut s, s.serial, Reply {})
+    queue_answer(mut s, "list", "", slot_reply(ACCOUNT_A, "Acme"))
+    queue_answer(mut s, "forget", "", Reply {})
+    assert s.live && s.expired && active_slot(s) == "slack:2" && s.account == ACCOUNT_B && s.setup.page == .Slack
+    assert s.drafts.lookup("C1") == .Some("Beta draft") && s.error.contains("Acme")
+    queue_do(mut s, .Setup(.Authorize))
+    receive(mut s, s.serial, Reply {})
+    queue_answer(mut s, "list", "", slot_reply(ACCOUNT_B, "Beta"))
+    assert !s.expired && s.drafts.lookup("C1") == .Some("Beta draft")
+}
+
+test "an account that opens from its own saved session is never dropped" {
+    let s = demo()
+    s.recent.insert("google", "C1")
+    s.recent.insert("google:2", "C1")
+    accounts_restore(mut s, AccountBook { version: 1, items: [SavedAccount { slot: "google:2", account: ACCOUNT_A.clone() }] })
+    start_account(mut s, Place { host: "google", room: "C1" }, "")
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", slot_reply(ACCOUNT_A, ""))
+    assert s.live && !waiting(s, "forget", "") && active_slot(s) == "google"
+}
+
+test "signing out of one workspace returns to the one before it and frees the slot" {
+    let s = slot_pair()
+    slot_add_account(mut s, "google", "", slot_reply(ACCOUNT_C, "acme.example"))
+    assert slot_list(saved_slots(s)) == "slack slack:2 google" && active_slot(s) == "google"
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Disconnect("slack:2")))
+    assert s.setup.page == .Disconnect
+    queue_do(mut s, .Setup(.Confirm))
+    assert s.work.len() == 1 && slot_list(helper_args(s.work[0])) == "--slot=slack:2 logout"
+    queue_answer(mut s, "logout", "", Reply {})
+    assert active_slot(s) == "google" && s.live && slot_list(saved_slots(s)) == "slack google" && s.setup.page == .Welcome
+    assert free_slot(s, "slack") == .Some("slack:2") && free_slot(s, "google") == .Some("google:2")
+    // With one of each left, the providers' own names are enough again.
+    assert slot_label(s, "slack") == "Slack" && slot_label(s, "google") == "Google Chat"
+}
+
+test "an ended or unopened account can be reconnected or removed without loading it" {
+    let s = demo()
+    let last = accounts_restore(mut s, AccountBook { version: 1, active: "slack:2", items: [
+        SavedAccount { slot: "slack", name: "Acme", account: ACCOUNT_A.clone() }
+        SavedAccount { slot: "slack:2", name: "Beta", account: ACCOUNT_B.clone(), client: "77.88", room: "C2" }
+    ] })
+    s.recent.insert("slack", "C1")
+    let .Some(place) = saved_place(s, last, .Some(Place { host: "slack", room: "C1" })) else { assert false; return }
+    start_account(mut s, place, "")
+    s.setup.page = .Restoring
+    capture_request(mut s)
+    assert s.destination == "C2" && slot_list(helper_args(s.work[0])) == "--slot=slack:2 list --resume"
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    // A launch never opens a browser. The account stays in Settings but leaves the rail.
+    assert s.setup.page == .Slack && s.work.is_empty()
+    assert slot_list(saved_slots(s)) == "slack" && slot_list(known_slots(s)) == "slack slack:2"
+    queue_do(mut s, .Setup(.Back))
+    queue_do(mut s, .Setup(.Disconnect("slack:2")))
+    queue_do(mut s, .Setup(.Confirm))
+    assert s.work.len() == 1 && slot_list(helper_args(s.work[0])) == "--slot=slack:2 logout"
+    queue_answer(mut s, "logout", "", Reply {})
+    assert slot_list(known_slots(s)) == "slack" && s.host == "demo" && s.setup.page == .Welcome
+}
+
+test "accounts can be reordered and renamed, and names stay distinct" {
+    let s = slot_pair()
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Move { slot: "slack:2", up: true }))
+    assert slot_list(saved_slots(s)) == "slack:2 slack" && slot_list(rail_slots(s)) == "slack:2 slack"
+    queue_do(mut s, .Setup(.Move { slot: "slack:2", up: true }))
+    queue_do(mut s, .Setup(.Move { slot: "slack", up: false }))
+    queue_do(mut s, .Setup(.Move { slot: "google", up: true }))
+    assert slot_list(saved_slots(s)) == "slack:2 slack"
+    queue_do(mut s, .Setup(.Rename("slack")))
+    queue_do(mut s, .Setup(.Title("  Client\nwork  ")))
+    queue_do(mut s, .Setup(.SaveTitle))
+    assert slot_label(s, "slack") == "Client work" && s.setup.page == .Welcome && slot_initials(s, "slack") == "CW"
+    // A refreshed name does not undo it, and an empty title does.
+    account_rename(mut s, "slack:2", "Second")
+    account_note(mut s, ACCOUNT_B, "Beta Ltd")
+    assert slot_label(s, "slack:2") == "Second"
+    account_rename(mut s, "slack:2", "")
+    assert slot_label(s, "slack:2") == "Beta Ltd" && slot_initials(s, "slack:2") == "BL"
+    account_rename(mut s, "slack", "")
+    account_note(mut s, ACCOUNT_B, "Acme")
+    assert slot_label(s, "slack") == "Acme (1)" && slot_label(s, "slack:2") == "Acme (2)"
+    // Another person in the same slot starts without the old title.
+    account_rename(mut s, "slack:2", "Mine")
+    account_note(mut s, ACCOUNT_C, "")
+    assert slot_label(s, "slack:2") == "Slack 2" && slot_title(s, "slack:2") == "Slack 2"
+    account_note(mut s, ACCOUNT_C, "é界 x")
+    assert slot_initials(s, "slack:2") == "éX"
+}
+
+test "the number of accounts is bounded" {
+    let s = slot_pair()
+    let items: Vec<SavedAccount> = []
+    for n in 1..12u64 { items.push(SavedAccount { slot: if n == 1 { "slack" } else { "slack:$n" } }) }
+    s.book.items = []
+    accounts_restore(mut s, AccountBook { version: 1, items })
+    assert known_slots(s).len() == ACCOUNT_LIMIT && free_slot(s, "slack").is_none() && free_slot(s, "google").is_none()
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Add("google")))
+    assert s.error.contains("up to 8") && active_slot(s) == "slack:2" && s.work.is_empty()
+}
+
+test "the account file remembers order, selection and place, but no messages or drafts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let s = slot_pair()
+        queue_do(mut s, .Setup(.Continue))
+        queue_do(mut s, .Open(1))
+        queue_do(mut s, .Edit("private words"))
+        account_move(mut s, "slack:2", true)
+        accounts_sync(mut s)
+        save_prefs(mut s, s.theme, s.layout, true, "C1", "slack")
+        let json: str = std.sys.Fs.read_text("/prefs/theme.accounts")?
+        assert !json.contains("private") && !json.contains("draft") && !json.contains("from Acme")
+        // An older version still finds the first workspace where it was.
+        let place = std.json.decode<Place>(std.sys.Fs.read_text("/prefs/theme.place")?)?
+        assert place.host == "slack" && place.room == "C1"
+        let next = demo()
+        next.prefs = "/prefs/theme"
+        remember_places(mut next, place)
+        let last = accounts_load(mut next)
+        assert last == "slack:2" && slot_list(saved_slots(next)) == "slack:2 slack" && next.recent.lookup("slack:2") == .Some("C2")
+        assert next.book.items[0].client == "77.88" && !next.book.changed
+        let .Some(open) = saved_place(next, last, .Some(place)) else { assert false; return }
+        start_account(mut next, open, "")
+        assert active_slot(next) == "slack:2" && next.destination == "C2" && next.pending == "list"
+        // Nothing is open yet, so the file keeps its selection.
+        next.book.changed = true
+        accounts_sync(mut next)
+        assert std.json.decode<AccountBook>(std.sys.Fs.read_text("/prefs/theme.accounts")?)?.active == "slack:2"
+    }
+}
+
+test "a missing, damaged or newer account file leaves the first accounts as they were" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        for json in ["", "{broken", r#"{"version":2,"active":"slack:2"}"#, r#"{"version":1,"active":"slack:2","items":[{"slot":"slack:99"},{"slot":"../x"},{"slot":"demo"},{"slot":"slack:2","account":"nope"}]}"#] {
+            if !json.is_empty() { std.sys.write_text("/prefs/theme.accounts", json)? }
+            let s = demo()
+            s.prefs = "/prefs/theme"
+            remember_places(mut s, Place { host: "google", room: "C1", other: "C2" })
+            let last = accounts_load(mut s)
+            let .Some(place) = saved_place(s, last, .Some(Place { host: "google", room: "C1" })) else { assert false; return }
+            assert place.host == "google" && slot_list(saved_slots(s)) == "slack google" && s.book.items.is_empty()
+            s.book.changed = true
+            accounts_sync(mut s)
+            if json.contains("\"version\":2") { assert std.sys.Fs.read_text("/prefs/theme.accounts")? == json }
+        }
+    }
+}
+
+test "Settings, the rail and the menus list every account and stay inside the window" {
+    for (width, height) in [(820.0f32, 520.0f32), (1100.0, 760.0)] {
+        for extra in [0u64, 5] {
+            let s = slot_pair()
+            for n in 3..3 + extra { s.recent.insert("slack:$n", "C1"); let _ = account_entry(mut s, "slack:$n") }
+            queue_do(mut s, .Setup(.Continue))
+            s.layout.expanded = true
+            let b = nav_bench(move s, width, height)
+            let root = ui.key("window").child("root")
+            let .Some(gear) = b.scene.rect_of(root.child("rail").child("settings")) else { assert false; return }
+            assert gear.y + gear.h <= height
+            assert account_options(b.s)[0].0 == "Acme" && switch_commands(b.s).find_index(|item| item.entry.name == "Switch to Acme").is_some()
+            if extra == 0 {
+                let .Some(add) = b.scene.rect_of(root.child("rail").child("add")) else { assert false; return }
+                assert add.y + add.h <= gear.y
+                nav_input(mut b, .Activate { id: root.child("rail").child("workspaceslack") })
+                assert active_slot(b.s) == "slack"
+                b.s.pending = ""
+            }
+            nav_input(mut b, .Activate { id: root.child("rail").child("settings") })
+            nav_input(mut b, .Activate { id: root.child("settings").child("header").child("Accounts") })
+            let page = root.child("settings").child("onboarding").child("Your accounts")
+            let .Some(pane) = b.scene.rect_of(page) else { assert false; return }
+            assert pane.y >= 44.0 && pane.y + pane.h <= height - 20.0 && pane.x >= 0.0 && pane.x + pane.w <= width
+            let row = page.child("providers").child("slack:2")
+            assert b.scene.rect_of(row.child("arrange")).is_some() && b.scene.rect_of(row.child("signout")).is_some()
+            let .Some(name) = b.scene.rect_of(row.child("details")) else { assert false; return }
+            let .Some(tools) = b.scene.rect_of(row.child("arrange")) else { assert false; return }
+            assert name.x + name.w <= tools.x
+        }
+    }
+}
+
+test "a stopped account asks to reconnect from the rail" {
+    let s = slot_pair()
+    queue_do(mut s, .Setup(.Continue))
+    s.work = []
+    s.expired = true
+    assert account_stopped(s, "slack:2") == (false, true) && account_stopped(s, "slack") == (false, false)
+    queue_do(mut s, .Provider("slack:2"))
+    assert waiting(s, "list", "") && s.work[0].slot == "slack:2" && s.setup.page == .Waiting
+}

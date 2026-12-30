@@ -1,0 +1,227 @@
+namespace splack
+
+/// Six conversations fit a large display. Their pages also stay well below `SAVED_ROOMS`,
+/// so an open pane can never push another one out of memory.
+priv const PANES_MAX: u64 = 6
+priv const PANE_MIN_W: f32 = 300.0
+priv const PANE_MIN_H: f32 = 220.0
+priv const PANE_GAP: f32 = 8.0
+
+/// Splits nest to any depth. The tree is stored in prefix order: a split is followed by all of
+/// its first side, then all of its second. That makes a cycle or a shared child impossible,
+/// also when the layout comes from a damaged file.
+@derive(Copy, Eq)
+priv enum PaneNode {
+    Leaf(u64)
+    /// `down` puts the second side below the first instead of to its right. `share` is the
+    /// part of the space that the first side gets.
+    Split { down: bool, share: f32 }
+}
+
+@derive(Copy, Eq)
+priv enum PaneSide { Left, Right, Up, Down, Center }
+
+@derive(Copy)
+priv struct PaneFrame { id: u64, rect: ui.Rect }
+
+/// A divider. `size` is what the first side has of the `span` both sides share.
+@derive(Copy)
+priv struct PaneEdge { node: u64, down: bool, rect: ui.Rect, size: f32, lo: f32, hi: f32, span: f32 }
+
+priv struct PaneLayout { frames: Vec<PaneFrame> = [], edges: Vec<PaneEdge> = [] }
+
+/// Just past the last node of the part that starts at `at`.
+priv fn tree_end(nodes: Vec<PaneNode>, at: u64) -> u64 {
+    let open: u64 = 1
+    let i = at
+    while open > 0 && i < nodes.len() {
+        if nodes[i] is .Leaf(_) { open -= 1 } else { open += 1 }
+        i += 1
+    }
+    i
+}
+
+priv fn tree_leaves(nodes: Vec<PaneNode>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for node in nodes { if node is .Leaf(id) { ids.push(id) } }
+    move ids
+}
+
+/// One complete tree with distinct panes and usable shares.
+priv fn tree_valid(nodes: Vec<PaneNode>) -> bool {
+    let open: u64 = 1
+    let ids: Vec<u64> = []
+    for node in nodes {
+        if open == 0 { return false }
+        match node {
+            .Leaf(id) => {
+                if id == 0 || ids.contains(id) || ids.len() == PANES_MAX { return false }
+                ids.push(id)
+                open -= 1
+            }
+            .Split { share, .. } => {
+                if !std.f32.is_finite(share) || share <= 0.0 || share >= 1.0 { return false }
+                open += 1
+            }
+        }
+    }
+    open == 0
+}
+
+priv fn tree_find(nodes: Vec<PaneNode>, id: u64) -> Option<u64> {
+    for i in 0..nodes.len() { if nodes[i] is .Leaf(own) && own == id { return .Some(i) } }
+    .None
+}
+
+/// The split directly around the part that starts at `at`.
+priv fn tree_parent(nodes: Vec<PaneNode>, at: u64) -> Option<u64> {
+    for i in 0..at {
+        if nodes[i] is .Split { .. } && (i + 1 == at || tree_end(nodes, i + 1) == at) { return .Some(i) }
+    }
+    .None
+}
+
+/// Put pane `id` next to `target`. `side` says where the new pane goes.
+priv fn tree_insert(mut nodes: Vec<PaneNode>, target: u64, id: u64, side: PaneSide) -> bool {
+    let .Some(at) = tree_find(nodes, target) else { return false }
+    if side == .Center || tree_find(nodes, id).is_some() { return false }
+    let first = side == .Left || side == .Up
+    let next: Vec<PaneNode> = []
+    for i in 0..nodes.len() {
+        if i != at { next.push(nodes[i]); continue }
+        next.push(.Split { down: side == .Up || side == .Down, share: 0.5 })
+        next.push(.Leaf(if first { id } else { target }))
+        next.push(.Leaf(if first { target } else { id }))
+    }
+    nodes = move next
+    true
+}
+
+/// The other side of its split takes over the space of a removed pane.
+priv fn tree_remove(mut nodes: Vec<PaneNode>, id: u64) -> bool {
+    let .Some(at) = tree_find(nodes, id) else { return false }
+    let .Some(parent) = tree_parent(nodes, at) else { return false }
+    let next: Vec<PaneNode> = []
+    for i in 0..nodes.len() { if i != at && i != parent { next.push(nodes[i]) } }
+    nodes = move next
+    true
+}
+
+priv fn tree_swap(mut nodes: Vec<PaneNode>, a: u64, b: u64) -> bool {
+    let .Some(i) = tree_find(nodes, a) else { return false }
+    let .Some(j) = tree_find(nodes, b) else { return false }
+    if i == j { return false }
+    nodes[i] = .Leaf(b)
+    nodes[j] = .Leaf(a)
+    true
+}
+
+/// Take a pane out and put it at one side of another. The other panes keep their order.
+priv fn tree_move(mut nodes: Vec<PaneNode>, id: u64, target: u64, side: PaneSide) -> bool {
+    if id == target { return false }
+    if side == .Center { return tree_swap(mut nodes, id, target) }
+    let next = nodes.clone()
+    if !tree_remove(mut next, id) || !tree_insert(mut next, target, id, side) || next == nodes { return false }
+    nodes = move next
+    true
+}
+
+/// Lay the panes of the nearest split out the other way.
+priv fn tree_rotate(mut nodes: Vec<PaneNode>, id: u64) -> bool {
+    let .Some(at) = tree_find(nodes, id) else { return false }
+    let .Some(parent) = tree_parent(nodes, at) else { return false }
+    let .Split { down, share } = nodes[parent] else { return false }
+    nodes[parent] = .Split { down: !down, share }
+    true
+}
+
+/// Give every pane in a run of splits the same room, not just both sides of each split.
+priv fn tree_even(mut nodes: Vec<PaneNode>) {
+    for i in 0..nodes.len() {
+        let .Split { down, .. } = nodes[i] else { continue }
+        let first = tree_run(nodes, i + 1, down).to_f32()
+        let second = tree_run(nodes, tree_end(nodes, i + 1), down).to_f32()
+        nodes[i] = .Split { down, share: first / (first + second) }
+    }
+}
+
+/// How many panes the part at `at` has in a row in one direction.
+priv fn tree_run(nodes: Vec<PaneNode>, at: u64, along: bool) -> u64 {
+    let .Split { down, .. } = nodes[at] else { return 1 }
+    if down != along { return 1 }
+    tree_run(nodes, at + 1, along) + tree_run(nodes, tree_end(nodes, at + 1), along)
+}
+
+/// The smallest space in which every pane of the part at `at` stays usable.
+priv fn tree_min(nodes: Vec<PaneNode>, at: u64) -> ui.Size {
+    if at >= nodes.len() { return ui.Size { w: PANE_MIN_W, h: PANE_MIN_H } }
+    let .Split { down, .. } = nodes[at] else { return ui.Size { w: PANE_MIN_W, h: PANE_MIN_H } }
+    let a = tree_min(nodes, at + 1)
+    let b = tree_min(nodes, tree_end(nodes, at + 1))
+    if down { ui.Size { w: std.num.max(a.w, b.w), h: a.h + b.h + PANE_GAP } }
+    else { ui.Size { w: a.w + b.w + PANE_GAP, h: std.num.max(a.h, b.h) } }
+}
+
+/// Place the part at `at` in `area`. A saved share is kept, but cannot make a pane too small.
+priv fn tree_place(nodes: Vec<PaneNode>, at: u64, area: ui.Rect, mut out: PaneLayout) {
+    match nodes[at] {
+        .Leaf(id) => out.frames.push(PaneFrame { id, rect: area })
+        .Split { down, share } => {
+            let second = tree_end(nodes, at + 1)
+            let a = tree_min(nodes, at + 1)
+            let b = tree_min(nodes, second)
+            let span = (if down { area.h } else { area.w }) - PANE_GAP
+            let lo = if down { a.h } else { a.w }
+            let hi = std.num.max(lo, span - (if down { b.h } else { b.w }))
+            let size = std.num.clamp((span * share).round(), lo, hi)
+            let edge = if down { ui.Rect { x: area.x, y: area.y + size, w: area.w, h: PANE_GAP } }
+                else { ui.Rect { x: area.x + size, y: area.y, w: PANE_GAP, h: area.h } }
+            out.edges.push(PaneEdge { node: at, down, rect: edge, size, lo, hi, span })
+            tree_place(nodes, at + 1, if down { ui.Rect { h: size, ..area } } else { ui.Rect { w: size, ..area } }, mut out)
+            tree_place(nodes, second, if down { ui.Rect { y: area.y + size + PANE_GAP, h: span - size, ..area } }
+                else { ui.Rect { x: area.x + size + PANE_GAP, w: span - size, ..area } }, mut out)
+        }
+    }
+}
+
+/// The nearest pane in a direction, preferring the one that lines up best with this one.
+priv fn tree_toward(layout: PaneLayout, id: u64, side: PaneSide) -> Option<u64> {
+    let .Some(from) = layout.frames.find_index(|f| f.id == id) else { return .None }
+    let a = layout.frames[from].rect
+    let best: Option<u64> = .None
+    let least: f32 = 0.0
+    for f in layout.frames {
+        if f.id == id { continue }
+        let b = f.rect
+        let away = match side {
+            .Left => a.x - b.x - b.w
+            .Right => b.x - a.x - a.w
+            .Up => a.y - b.y - b.h
+            .Down => b.y - a.y - a.h
+            .Center => -1.0
+        }
+        if away < 0.0 { continue }
+        let across = side == .Left || side == .Right
+        let shared = if across { std.num.min(a.y + a.h, b.y + b.h) - std.num.max(a.y, b.y) }
+            else { std.num.min(a.x + a.w, b.x + b.w) - std.num.max(a.x, b.x) }
+        if shared <= 0.0 { continue }
+        let score = away * 10_000.0 - shared
+        if best.is_none() || score < least { best = .Some(f.id); least = score }
+    }
+    best
+}
+
+/// Where a pane dropped at `x`, `y` would go: the middle swaps, and each edge splits.
+priv fn tree_drop(layout: PaneLayout, id: u64, x: f32, y: f32) -> Option<(u64, PaneSide)> {
+    for f in layout.frames {
+        let r = f.rect
+        if x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h { continue }
+        if f.id == id { return .None }
+        let u = (x - r.x) / r.w
+        let w = (y - r.y) / r.h
+        let edge = std.num.min(std.num.min(u, 1.0 - u), std.num.min(w, 1.0 - w))
+        if edge > 0.28 { return .Some((f.id, .Center)) }
+        return .Some((f.id, if edge == u { .Left } else if edge == 1.0 - u { .Right } else if edge == w { .Up } else { .Down }))
+    }
+    .None
+}

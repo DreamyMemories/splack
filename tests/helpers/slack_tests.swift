@@ -881,6 +881,113 @@ output = await slack("replies", "C1", ts)
 check(output.messages.count == Limit.replies && output.messages.first?.text == "root" && output.messages.last?.text == "r299"
     && output.messages[1].text == "r101", "long thread")
 
+// MARK: Sync
+
+setenv("SLACK_TOKEN", "xoxp-sync", 1)
+func syncRun(_ json: String) async -> Output { await slack("sync", input: Data(json.utf8)) }
+let syncMe = #"{"ok":true,"team_id":"T1","user_id":"U1"}"#
+func syncAnswer(_ messages: String, more: Bool = false) -> Stub.Answer { ok(#"{"ok":true,"messages":[\#(messages)],"has_more":\#(more)}"#) }
+
+// A workspace plan travels over a pipe. Its size can exceed the pipe buffer.
+do {
+    let rooms = (0..<1_000).map { #"{"id":"C\#($0)","after":"1712404801.000000","active":""}"# }.joined(separator: ",")
+    let data = Data(#"{"rooms":[\#(rooms)],"take":8}"#.utf8)
+    let pipe = Pipe()
+    let writer = pipe.fileHandleForWriting
+    Thread.detachNewThread {
+        defer { try? writer.close() }
+        for offset in stride(from: 0, to: data.count, by: 2048) {
+            try? writer.write(contentsOf: data[offset..<min(offset + 2048, data.count)])
+        }
+    }
+    let plan = SyncRequest.read(pipe.fileHandleForReading)
+    try? pipe.fileHandleForReading.close()
+    check(plan?.take == 8 && plan?.rooms.last?.id == "C999", "sync reads the entire pipe")
+    let tooLarge = await syncRun("{}" + String(repeating: " ", count: SyncRequest.bytes))
+    check(!tooLarge.error.isEmpty, "sync bounds the entire plan")
+}
+
+for bad in ["", "{", #"{"epoch":"x"}"#, #"{"epoch":"","rooms":[{"id":"C1&x","after":"1.000000","active":""}]}"#,
+            #"{"take":21}"#, #"{"rooms":[{"id":"C1","after":"","active":""}]}"#,
+            #"{"threads":[{"room":"C1","id":"5","after":"1.000000"}]}"#] {
+    Stub.answer { _ in ok() }
+    let refusal = await syncRun(bad)
+    check(!refusal.error.isEmpty && Stub.calls.isEmpty, "refuses the plan \(bad)")
+}
+
+// The first run reads nothing: it only learns from Slack what time it is.
+Stub.answer { _ in (200, syncMe, ["Date": "Sat, 06 Apr 2024 12:00:01 GMT"]) }
+output = await syncRun(#"{"epoch":"","rooms":[{"id":"C1","after":"1.000000","active":""}],"take":5}"#)
+check(output.clock == "1712404801.000000" && output.pages == nil && Stub.methods == ["auth.test"], "baseline: \(output)")
+
+Stub.answer { call in
+    switch call.method {
+    case "auth.test": return ok(syncMe)
+    case "users.info": return ok(#"{"ok":true,"user":{"id":"\#(call.fields["user"]!)","name":"Ana"}}"#)
+    case "users.conversations":
+        return ok(#"{"ok":true,"channels":[{"id":"D1","user":"U2","is_im":true},{"id":"D9","user":"U3","is_im":true}]}"#)
+    case "search.messages" where call.fields["query"] == "to:me": return ok(#"{"ok":true,"messages":{"matches":[]}}"#)
+    case "search.messages":
+        return ok("""
+            {"ok":true,"messages":{"matches":[
+            {"channel":{"id":"C7"},"ts":"300.000000","user":"U2","text":"not shown"},
+            {"channel":{"id":"C8"},"ts":"300.000000","user":"U2","text":"x","permalink":"https://x.slack.com/archives/C8/p1?thread_ts=50.000000"},
+            {"channel":{"id":"C9"},"ts":"300.000000","user":"U2","text":"already read"},
+            {"channel":{"id":"C6"},"ts":"300.000000","user":"U2","text":"not a member"},
+            {"channel":{"id":"C5"},"ts":"300.000000","user":"U1","text":"mine"},
+            {"channel":{"id":"C5"},"ts":"90.000000","user":"U2","text":"before the epoch"}]}}
+            """)
+    case "conversations.history" where call.fields["channel"] == "C2": return refused("not_in_channel")
+    case "conversations.history":
+        return syncAnswer(#"{"ts":"300.000000","user":"U2","text":"new"},{"ts":"299.000000","user":"U2","text":"joined","subtype":"channel_join"},{"ts":"200.000000","user":"U2","text":"old"}"#)
+    case "conversations.replies":
+        return syncAnswer(#"{"ts":"\#(call.fields["ts"]!)","thread_ts":"\#(call.fields["ts"]!)","user":"U1","text":"root","reply_count":2},{"ts":"310.000000","thread_ts":"\#(call.fields["ts"]!)","user":"U2","text":"<@U1> hi"}"#, more: true)
+    default: return refused("unexpected")
+    }
+}
+output = await syncRun("""
+    {"epoch":"100.000000","take":2,"takeThreads":1,"discover":true,"hints":true,"rooms":[
+    {"id":"C1","after":"200.000000","active":""},{"id":"C2","after":"100.000000","active":""},{"id":"D1","after":"100.000000","active":""},
+    {"id":"C5","after":"100.000000","active":""},{"id":"C7","after":"100.000000","active":""},{"id":"C8","after":"100.000000","active":""},
+    {"id":"C9","after":"300.000000","active":""}],
+    "threads":[{"room":"C1","id":"40.000000","after":"250.000000"},{"room":"C1","id":"41.000000","after":"250.000000"}]}
+    """)
+let syncOrder = (output.pages ?? []).map { "\($0.room)/\($0.thread)" }
+check(output.error.isEmpty && syncOrder == ["D9/", "C1/", "C2/", "C7/", "C1/40.000000", "C8/50.000000"], "what is read, in order: \(syncOrder) \(output.error)")
+check(output.rooms.map(\.id) == ["D9"] && output.rooms.first?.name == "Ana" && output.rooms.first?.dm == true, "a new direct message is introduced")
+if let pages = output.pages, pages.count == 6 {
+    check(pages[1].messages.map(\.ts) == ["299.000000", "300.000000"], "only what follows the cursor, oldest first")
+    check(pages[1].messages.map(\.notice) == [true, nil], "joining is not a message")
+    check(pages[2].gone && pages[2].messages.isEmpty && !pages[1].gone, "a lost channel does not stop the others")
+    check(pages[4].more && pages[4].messages.map(\.ts) == ["40.000000", "310.000000"] && pages[4].messages[0].replies == 2, "a thread")
+    check(pages[4].messages[1].mentioned && !pages[1].messages.contains { $0.text == "not shown" }, "search results are never shown")
+}
+check(Stub.calls.first { $0.method == "conversations.history" && $0.fields["channel"] == "C1" }?.fields["oldest"] == "200.000000", "incremental")
+check(Stub.methods.filter { $0 == "search.messages" }.count == 2 && Stub.calls.allSatisfy { $0.host == "slack.com" }, "two searches")
+
+// A quota ends that kind of read, keeps what arrived and leaves the other method alone.
+Stub.answer { call in
+    if call.method == "conversations.history" {
+        return call.fields["channel"] == "C1" ? syncAnswer(#"{"ts":"300.000000","user":"U1","text":"a"}"#) : (429, "", ["Retry-After": "33"])
+    }
+    return call.method == "conversations.replies" ? syncAnswer("") : ok(syncMe)
+}
+let three = #""rooms":[{"id":"C1","after":"1.000000","active":""},{"id":"C2","after":"1.000000","active":""},{"id":"C3","after":"1.000000","active":""}],"threads":[{"room":"C1","id":"4.000000","after":"1.000000"}]"#
+output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,\#(three)}"#)
+check(output.error.contains("conversations.history); retry after 33s") && output.pages?.map(\.room) == ["C1", "C1"], "quota: \(output.error)")
+check(Stub.calls.filter { $0.method == "conversations.history" }.count == 2, "nothing after a refusal")
+Stub.answer { $0.method == "auth.test" ? ok(syncMe) : nil }
+output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,\#(three)}"#)
+check(output.error.hasPrefix("network error") && Stub.calls.filter { $0.method.hasPrefix("conversations") }.count == 1, "offline costs one attempt")
+Stub.answer { $0.method == "search.messages" ? refused("missing_scope") : $0.method == "auth.test" ? ok(syncMe) : syncAnswer("") }
+output = await syncRun(#"{"epoch":"1.000000","take":1,"hints":true,\#(three)}"#)
+check(output.error.isEmpty && output.hintsFailed == true && output.pages?.count == 1, "search is optional")
+check(!KeychainPolicy.interactive(["sync"]) && !KeychainPolicy.interactive(["--account=\(String(repeating: "a", count: 32))", "sync"]), "never asks for access")
+Stub.answer { _ in ok(syncMe) }
+output = await slack("--account=" + String(repeating: "a", count: 32), "sync", text: #"{"epoch":"1.000000","take":1,\#(three)}"#)
+check(output.accountChanged == true && !Stub.methods.contains { $0.hasPrefix("conversations") }, "bound to the account")
+setenv("SLACK_TOKEN", "xoxp-test", 1)
+
 // MARK: Formatting
 
 check(plainText("<@U1> <@U1|bob> <@U2> <#C1> <!here> <!subteam^S1|@team> <https://x> <https://x|https://x> <", names: ["U1": "A<b>&amp;"])

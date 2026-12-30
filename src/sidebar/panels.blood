@@ -18,6 +18,8 @@ priv struct Panels {
     main: f32
     thread: f32
     spare: f32
+    /// What the sidebar can still take. In a split that depends on all panes.
+    room_spare: f32
 }
 
 @derive(Copy)
@@ -38,14 +40,16 @@ priv enum PanelMsg {
     Reset(Panel), ResetBoth
 }
 
-priv fn panel_narrow(s: State, window: f32) -> bool { window < 1040.0 && thread_open(s) }
+priv fn panel_narrow(s: State, window: f32) -> bool { window < 1040.0 && !s.inbox.open && thread_open(s) && !pane_split(s) }
 
 /// The sidebar, message layout, popovers and virtualized replies must all
 /// agree about the available width, including during pointer capture.
 priv fn panel_sizes(s: State, window: f32) -> Panels {
+    if pane_split(s) && !s.inbox.open { return pane_sizes(s, window, pane_window(s).h) }
     let focus = s.layout.focus || panel_narrow(s, window)
     let rail: f32 = if !focus && s.layout.expanded { RAIL_WIDTH + 1.0 } else { 0.0 }
-    let gap: f32 = if !thread_open(s) { 0.0 } else if focus { 1.0 } else { FRAME }
+    let replies = !s.inbox.open && thread_open(s)
+    let gap: f32 = if !replies { 0.0 } else if focus { 1.0 } else { FRAME }
     let available = window - rail - gap - (if focus { 0.0 } else { FRAME })
     // Focus mode also puts the window controls and search in the main pane.
     let minimum: f32 = if focus { 384.0 } else { 348.0 }
@@ -55,16 +59,17 @@ priv fn panel_sizes(s: State, window: f32) -> Panels {
     if s.panel_drag is .Some(drag) && drag.window == window {
         if drag.panel == .Rooms { rooms = drag.width } else { thread = drag.width }
     }
-    let room_limit = available - minimum - (if thread_open(s) { THREAD_MIN } else { 0.0 })
+    let room_limit = available - minimum - (if replies { THREAD_MIN } else { 0.0 })
     rooms = if focus { 0.0 } else { std.num.clamp(rooms, ROOMS_MIN, std.num.clamp(room_limit, ROOMS_MIN, ROOMS_MAX)) }
     let thread_limit = std.num.clamp(available - rooms - minimum, THREAD_MIN, THREAD_MAX)
-    thread = if thread_open(s) { std.num.clamp(thread, THREAD_MIN, thread_limit) } else { 0.0 }
+    thread = if replies { std.num.clamp(thread, THREAD_MIN, thread_limit) } else { 0.0 }
     let main = available - rooms - thread
-    Panels { rail, rooms, main, thread, spare: std.num.max(0.0f32, main - minimum) }
+    let spare = std.num.max(0.0f32, main - minimum)
+    Panels { rail, rooms, main, thread, spare, room_spare: spare }
 }
 
 priv fn panel_limits(p: Panels, panel: Panel) -> (f32, f32, f32) {
-    if panel == .Rooms { (p.rooms, ROOMS_MIN, std.num.min(ROOMS_MAX, p.rooms + p.spare)) }
+    if panel == .Rooms { (p.rooms, ROOMS_MIN, std.num.min(ROOMS_MAX, p.rooms + p.room_spare)) }
     else { (p.thread, THREAD_MIN, std.num.min(THREAD_MAX, p.thread + p.spare)) }
 }
 
@@ -110,12 +115,12 @@ priv fn panel_id(panel: Panel) -> ui.Id {
     ui.key("window").child(if panel == .Rooms { "roomDivider" } else { "threadDivider" }).child("handle")
 }
 
-priv fn panel_handle(s: State, mut v: ui.View<Msg>, p: Palette, sizes: Panels, panel: Panel, x: f32) {
+priv fn panel_handle(s: State, mut v: ui.View<Msg>, p: Palette, sizes: Panels, panel: Panel, x: f32, top: f32 = FRAME, bottom: f32 = FRAME) {
     let rooms = panel == .Rooms
     let active = s.panel_drag is .Some(drag) && drag.panel == panel
     let window = v.width()
     let (width, min, max) = panel_limits(sizes, panel)
-    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x - PANEL_HIT / 2.0, top: FRAME, bottom: FRAME } })
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: x - PANEL_HIT / 2.0, top, bottom } })
     v.row(if rooms { "roomDivider" } else { "threadDivider" }, ui.Box { style: layer, h: .Fill }) { mut v =>
         v.col("handle", ui.Box { w: .Fixed(PANEL_HIT), h: .Fill, align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
             // Pointer capture is handled below; Return and accessibility press reset.
@@ -150,7 +155,13 @@ priv fn panel_handles(s: State, mut v: ui.View<Msg>, p: Palette) {
     if s.settings || setup_visible(s) { return }
     let widths = panel_sizes(s, v.width())
     if widths.rooms > 0.0 { panel_handle(s, mut v, p, widths, .Rooms, widths.rail + widths.rooms) }
-    if widths.thread > 0.0 {
+    if pane_split(s) {
+        if widths.thread > 0.0 && widths.main > 0.0 {
+            let r = pane_frame(s, v.width(), v.height())
+            let below = v.height() - r.y - r.h
+            panel_handle(s, mut v, p, widths, .Thread, r.x + widths.main + 0.5, r.y, below)
+        }
+    } else if widths.thread > 0.0 {
         let inset = if widths.rooms > 0.0 { FRAME * 1.5 } else { 0.5 }
         let x = v.width() - widths.thread - inset
         panel_handle(s, mut v, p, widths, .Thread, x)

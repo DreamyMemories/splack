@@ -1,0 +1,139 @@
+namespace splack
+
+/// `bridge.m`. Main thread only. Text goes to macOS in memory: never in arguments or files.
+extern service NotifySys {
+    fn attach() -> i32 = "splack_notify_attach"
+    fn window(host: u64) = "splack_notify_window"
+    fn active() -> i32 = "splack_notify_active"
+    fn clear() = "splack_notify_clear"
+    fn status() = "splack_notify_status"
+    /// The only call that can show the permission prompt.
+    fn request() = "splack_notify_request"
+    fn settings() -> i32 = "splack_notify_settings"
+    fn preview(sound: [u8]) -> i32 = "splack_notify_preview"
+    fn import_sound(path: [u8], mut name: [u8]) -> i64 = "splack_notify_import"
+    fn forget(name: [u8]) = "splack_notify_forget"
+    fn post(id: u64, group: u64, title: [u8], subtitle: [u8], body: [u8], sound: [u8], reply: u32) -> i32 = "splack_notify_post"
+    fn remove(id: u64) = "splack_notify_remove"
+    fn next(mut kind: u32, mut id: u64, mut value: u32) -> i64 = "splack_notify_next"
+    fn text(mut out: [u8]) -> u64 = "splack_notify_text"
+}
+
+priv const NOTIFY_STATUS: u32 = 1
+priv const NOTIFY_OPEN: u32 = 2
+priv const NOTIFY_REPLY: u32 = 3
+priv const NOTIFY_STALE_REPLY: u32 = 4
+priv const NOTIFY_LONG_REPLY: u32 = 5
+priv const NOTIFY_FAILED: u32 = 6
+
+/// Before the window opens, so macOS can hand over the click or reply that launched the app.
+/// Does nothing in the demo or until the user has turned notifications on.
+priv fn notification_attach(mut s: State) needs { NotifySys } {
+    if s.prefs.is_empty() || s.notify.attached { return }
+    if NotifySys.attach() == 0 { s.notify.access = .Unavailable; return }
+    s.notify.attached = true
+    s.notify.refresh = true
+}
+
+priv fn notification_load(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() { return }
+    if (try std.sys.Fs.read_regular_bounded_nofollow("${s.prefs}.notify", 262144)) is .Ok(data) &&
+       (try data.to_str()) is .Ok(json) && (try std.json.decode<NotifyPrefs>(json)) is .Ok(prefs) {
+        s.notify.prefs = notify_checked(move prefs)
+    }
+}
+
+priv fn notification_save(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() || s.notify.saved == s.notify.revision { return }
+    s.notify.saved = s.notify.revision
+    std.sys.Fs.write_atomic("${s.prefs}.notify", std.json.encode(s.notify.prefs)) catch {
+        std.sys.IoError { .. } => s.notify.error = "Couldn’t save the notification settings."
+    }
+}
+
+/// Take what macOS reported since the last turn. Returns whether anything changed.
+priv fn notification_pump(mut s: State) -> bool needs { NotifySys } {
+    if !s.notify.attached { return false }
+    let dirty = false
+    loop {
+        let kind: u32 = 0
+        let id: u64 = 0
+        let value: u32 = 0
+        let size = NotifySys.next(mut kind, mut id, mut value)
+        if size < 0 { break }
+        let text = ""
+        if size > 0 {
+            let bytes = std.buf.filled<u8>(size.to_u64(), 0)
+            let n = NotifySys.text(mut std.buf.slice_mut<u8>(mut bytes, 0, size.to_u64()))
+            text = std.bytes.to_str(std.buf.slice<u8>(bytes, 0, n)) ?? ""
+        }
+        notification_event(mut s, kind, id, value, text)
+        // Each click or reply can ask for one request. Queue it before the next one replaces it.
+        capture_request(mut s)
+        dirty = true
+    }
+    dirty
+}
+
+/// Do what the settings page and `notification_arrived` asked for. Returns whether to draw again.
+priv fn notification_advance(mut s: State) -> bool needs { NotifySys, ui.desktop.Host, std.sys.Fs } {
+    let live = !s.prefs.is_empty()
+    let dirty = false
+    if live && s.notify.prefs.enabled { notification_attach(mut s) }
+    let front = NotifySys.active() != 0
+    // System Settings may have changed while Splack was in the background.
+    if front && !s.notify.front && s.notify.attached { s.notify.refresh = true }
+    s.notify.front = front
+    notification_retire(mut s)
+    if std.mem.replace(mut s.notify.ask, false) && s.notify.attached { NotifySys.request() }
+    else if std.mem.replace(mut s.notify.refresh, false) && s.notify.attached { NotifySys.status() }
+    if std.mem.replace(mut s.notify.system, false) && live && NotifySys.settings() == 0 {
+        s.notify.error = "Couldn’t open System Settings."
+        dirty = true
+    }
+    let sound = std.mem.take(mut s.notify.preview)
+    if !sound.is_empty() && NotifySys.preview(std.bytes.of_str(sound).view_of()) != 0 {
+        s.notify.error = "That sound is missing or can’t be played. Choose another one."
+        dirty = true
+    }
+    if std.mem.replace(mut s.notify.choosing, .None) is .Some(kind) { notification_choose(mut s, kind); dirty = true }
+    for file in std.mem.take(mut s.notify.forget) { if live { NotifySys.forget(std.bytes.of_str(file).view_of()) } }
+    if s.notify.attached {
+        for id in std.mem.take(mut s.notify.remove) { NotifySys.remove(id) }
+        for note in std.mem.take(mut s.notify.queue) {
+            let _ = NotifySys.post(note.id, note.group, std.bytes.of_str(note.title).view_of(), std.bytes.of_str(note.subtitle).view_of(), std.bytes.of_str(note.body).view_of(), std.bytes.of_str(note.sound).view_of(), if note.reply { 1 } else { 0 })
+        }
+        if std.mem.replace(mut s.notify.clear, false) { NotifySys.clear() }
+    }
+    let badge = notify_badge(s)
+    if live && badge != s.notify.badge {
+        s.notify.badge = badge.clone()
+        let label: Option<str> = if badge.is_empty() { .None } else { .Some(badge) }
+        if (try ui.desktop.set_dock_badge(label)) is .Err(_) { s.notify.error = "Couldn’t update the Dock badge." }
+    }
+    notification_save(mut s)
+    dirty
+}
+
+priv fn notification_choose(mut s: State, kind: NotifyKind) needs { NotifySys, ui.desktop.Host } {
+    if s.prefs.is_empty() { return }
+    let picked = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Choose a notification sound"), prompt: .Some("Use Sound")
+        allowed_extensions: ["wav", "aiff", "aif", "caf", "mp3", "m4a"]
+    })
+    match move picked {
+        .Err(_) => s.notify.error = "Couldn’t open the file picker."
+        .Ok(files) => if files is .Some(paths) && paths.len() == 1 {
+            let name = std.buf.filled<u8>(64, 0)
+            let size = NotifySys.import_sound(std.bytes.of_str(paths[0]).view_of(), mut std.buf.slice_mut<u8>(mut name, 0, 64))
+            let file = if size > 0 { std.bytes.to_str(std.buf.slice<u8>(name, 0, size.to_u64())) ?? "" } else { "" }
+            notification_imported(mut s, kind, paths[0], file, size)
+        }
+    }
+}
+
+/// On the way out. Nothing would answer a click on what is still showing.
+priv fn notification_finish(mut s: State) needs { NotifySys, std.sys.Fs } {
+    notification_save(mut s)
+    if s.notify.attached { NotifySys.clear(); NotifySys.window(0) }
+}

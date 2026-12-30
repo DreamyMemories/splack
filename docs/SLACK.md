@@ -52,6 +52,10 @@ An ad-hoc rebuild can change the helper’s identity. If access needs approval, 
 
 The manifest leaves token rotation off, so you stay signed in. If you turn it on, the helper refreshes the token itself, but you must sign in again after 30 days without use.
 
+### Another workspace
+
+Choose **Settings → Accounts → Add Slack workspace**, then pick the other workspace in your browser. A Slack app that isn’t distributed only works in the workspace that created it, so you may need another Client ID. Splack remembers the Client ID for each workspace. You can rename and reorder accounts on the same page.
+
 ### What is cached
 
 `~/Library/Caches/splack.slack-cli` holds people's names, your user and workspace IDs, the emoji list, and small copies of workspace emoji and profile photos. It holds no tokens or messages. The helper clears this cache on `login` and `logout`. It is safe to delete. Private image previews stay in memory. [Drafts and recent history](STORAGE.md) live in separate encrypted files.
@@ -95,6 +99,7 @@ For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These e
 ./slack list
 ./slack list --resume
 ./slack emoji
+printf '{"epoch":"1712345678.000000","rooms":[{"id":"C0123456789","after":"1712345678.123456","active":""}],"take":8}' | ./slack sync
 ./slack history C0123456789
 ./slack history C0123456789 --before=1712345678.123456
 ./slack history C0123456789 --around=1712345678.123456
@@ -115,13 +120,20 @@ printf '{"emoji":["party-parrot"],"users":["U0123456789"]}' | ./slack art
 ./slack huddle C0123456789
 ```
 
+### More than one account
+
+Every command takes a leading `--slot=slack:N`, with N from 2 to 8, for a further workspace. It comes before `--account=KEY`. Each slot has its own Keychain item, caches and encrypted files. Without it, a command uses the first account, as always. The app picks the slot for you.
+
+**`forget`** removes a slot’s saved session, cache and drafts from this Mac without revoking access. The app uses it when you sign in twice as the same person, because revoking the copy could end the original.
+
 `ROOM` is an ID from `list`, not a channel name. `TS` and `THREAD` are the `ts` and `thread` values of a message. Pass them back exactly as text; converting them to numbers loses digits.
 
 - **`login`** signs you in, replacing any saved session. It waits until you finish in the browser.
 - **`unlock`** explicitly asks macOS for access to your saved session. `needsApproval: true` on other commands means you need to reconnect.
 - **`logout`** revokes the token and removes the session and Client ID from the Keychain. If Slack cannot be reached, the local copy is still removed and `error` says so. The Slack app itself stays in your workspace. `SLACK_TOKEN` is not affected.
-- **`list`** returns the unarchived conversations you belong to: channels first, then direct messages. `dm` is true for both one-to-one and group messages. `people` contains known names and IDs for mentions. When available, `account` identifies the local sidebar preferences for this sign-in.
+- **`list`** returns the unarchived conversations you belong to: channels first, then direct messages. `dm` is true for both one-to-one and group messages. `people` contains known names and IDs for mentions. When available, `account` identifies the local sidebar preferences for this sign-in, and `accountName` is the workspace’s name.
 - **`list --resume`** fetches the current conversation list and reuses names up to seven days old. It looks up missing names. **`list --refresh`** limits individual lookups to ten for routine background refreshes. Splack binds subsequent requests to the account with a leading `--account=KEY` from `list`.
+- **`sync`** is the app's background refresh. It reads a plan from stdin and returns `pages`: the messages after each cursor in the first `take` rooms and `takeThreads` threads. With an empty `epoch` it reads no messages and returns only Slack's time as `clock`. `discover` looks for new direct messages. `hints` searches for mentions to decide which few extra conversations to read; the search results themselves are never returned. It never asks for access.
 - **`history`** returns up to 40 top-level messages, oldest first, with local dates and times. `--before=TS` fetches earlier messages, `--around=TS` opens context for a top-level post, and `hasMore` reports whether earlier messages remain. Use the parent’s `thread` for a reply.
 - **`replies ROOM THREAD`** returns the thread's first message, then up to 199 of its newest replies, oldest first. Threads over about 1,000 messages are cut short, and `error` says so.
 - **`send`** posts UTF-8 text from stdin, up to 40,000 characters after escaping. Mentions are plain text by default. With `--mentions=U123,U456`, exact `<@U123>` and `<@U456>` tokens notify the chosen people. Both `send` and `reply` accept up to 50 IDs. Slack still applies formatting such as `*bold*`, and may split text over 4,000 characters into several messages.
@@ -158,6 +170,7 @@ In each message, `reactions` lists Slack shortcodes without colons, and may incl
 - **`user`** is the author's user ID, for `profile`. It is empty for some apps.
 - **`room`** is the conversation ID in `search` results, and empty elsewhere.
 - **`files`** lists files that `download` can fetch, as `{"id":"F0123456789","name":"plan.pdf","size":5120}`. Deleted files, and files stored outside Slack, are left out, and appear in `text` as `[file: name]` instead.
+- **`notice`** is present and true for lines that nobody wrote, such as someone joining.
 - **`participating`** is true when you have replied in the message's thread. Slack lists only some of the people who replied, so it can be false in busy threads.
 
 In each room, `group` is true for group messages, and `user` is the other person's user ID in a one-to-one message.
@@ -193,6 +206,7 @@ Successful sends and replies can include `sent` with the accepted room, thread a
 ## Limits
 
 - **Rate limits:** the helper reports an error such as `rate limited by Slack (users.info); retry after 30s`. Wait that long before running the command again. The Mac app pauses history requests across conversations for the affected account and retries the active conversation automatically. It never retries a send for you.
+- **Background refresh:** Slack has no request for what changed, so conversations take turns: at most about eight history and three thread reads per pass, plus up to four suggested by search. A quiet channel in a large workspace can be minutes behind. Direct messages, pinned and recently active conversations come first. If more than 100 messages (15 for unlisted apps) arrive in a channel between two reads, only the newest are announced. After a rate limit, Splack waits as long as Slack asks and then reads less for a while.
 - **Uncertain changes:** if the connection fails during `send`, `reply`, `upload`, `edit`, `delete`, `react` or `unreact`, the error says the change may have happened. Check Slack before retrying.
 - **Unlisted distributed apps** get at most 15 messages per `conversations.history` or `conversations.replies` request and one request per minute, so `history` and `replies` may return partial data with a rate limit error. Internal apps, created in your own workspace as above, are not affected.
 - **File transfers** time out after an hour. File contents go only to and from `files.slack.com`, redirects are refused, and your token is never sent anywhere else. Files that an app keeps outside Slack must be opened in Slack.

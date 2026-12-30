@@ -1,0 +1,352 @@
+namespace splack
+
+priv fn pane_bench(w: f32 = 1440.0, h: f32 = 900.0) -> NavBench {
+    let b = nav_bench(demo(), w, h)
+    editor_input(mut b, .Resize { width: w, height: h })
+    move b
+}
+
+/// "general" on the left, "design" above Maya's conversation on the right. Maya's is active.
+priv fn pane_three() -> NavBench {
+    let b = pane_bench()
+    pane_demo(mut b.s)
+    editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+    editor_action(mut b, .Pane(.Focus { id: 3, editor: .Default }))
+    move b
+}
+
+/// Slack is active with two rooms, and Google Chat waits in the background.
+priv fn pane_live() -> State {
+    let s = live_threads()
+    s.account = "google-key"
+    s.history.insert("B", [Post { author: "Cy", time: "10:00", ts: "9", thread: "t9", text: "Numbers" }])
+    s.drafts.insert("A", "to ops")
+    switch_provider(mut s, "slack")
+    s.pending = ""
+    s.live = true
+    s.account = "slack-key"
+    s.rooms = [Room { id: "A", name: "general" }, Room { id: "C", name: "random" }]
+    for id in ["A", "C"] { s.history.insert(id.clone(), [Post { author: "Dee", time: "11:00", ts: "7", text: "Slack $id" }]) }
+    move s
+}
+
+priv fn pane_rect(b: NavBench, id: u64) -> ui.Rect { nav_rect(b, pane_card(id)) }
+priv fn pane_key(mut b: NavBench, key: ui.KeyIn, shift: bool = false, ctrl: bool = false) {
+    editor_input(mut b, .Key { key, mods: ui.Mods { cmd: true, shift, ctrl } })
+}
+
+priv fn pane_writes(s: State) -> Vec<str> { ["${r.verb} ${r.account} ${r.id} ${r.body}" for r in s.work if changes_server(r.verb)] }
+
+test "the tree splits, moves, swaps and collapses while staying valid" {
+    let nodes: Vec<PaneNode> = [.Leaf(1)]
+    assert tree_insert(mut nodes, 1, 2, .Right) && tree_insert(mut nodes, 2, 3, .Down) && tree_insert(mut nodes, 1, 4, .Left)
+    assert tree_valid(nodes) && tree_leaves(nodes) == [4, 1, 2, 3]
+    assert tree_swap(mut nodes, 4, 3) && tree_leaves(nodes) == [3, 1, 2, 4]
+    assert tree_move(mut nodes, 3, 2, .Up) && tree_valid(nodes) && tree_leaves(nodes) == [1, 3, 2, 4]
+    assert tree_move(mut nodes, 1, 4, .Center) && tree_leaves(nodes) == [4, 3, 2, 1]
+    assert !tree_move(mut nodes, 1, 1, .Left) && !tree_insert(mut nodes, 99, 5, .Left)
+    for id in [3u64, 1, 4] { assert tree_remove(mut nodes, id) && tree_valid(nodes) }
+    assert tree_leaves(nodes) == [2] && !tree_valid([PaneNode.Leaf(1), PaneNode.Leaf(2)]) && !tree_valid([])
+}
+
+test "every arrangement fills its area without overlap and respects the smallest size" {
+    let area = ui.Rect { x: 20.0, y: 8.0, w: 1300.0, h: 900.0 }
+    for shape in 0..64u64 {
+        let nodes: Vec<PaneNode> = [.Leaf(1)]
+        for k in 0..3u64 {
+            let side = [PaneSide.Left, PaneSide.Right, PaneSide.Up, PaneSide.Down][(shape >> (k * 2)) % 4]
+            assert tree_insert(mut nodes, k + 1, k + 2, side)
+        }
+        let out = PaneLayout {}
+        tree_place(nodes, 0, area, mut out)
+        assert out.frames.len() == 4 && out.edges.len() == 3
+        let least = tree_min(nodes, 0)
+        for i in 0..4u64 {
+            let r = out.frames[i].rect
+            assert r.x >= area.x && r.y >= area.y && r.x + r.w <= area.x + area.w + 0.01 && r.y + r.h <= area.y + area.h + 0.01
+            if least.w <= area.w && least.h <= area.h { assert r.w >= PANE_MIN_W - 0.01 && r.h >= PANE_MIN_H - 0.01 }
+            for j in 0..i {
+                let q = out.frames[j].rect
+                assert r.x >= q.x + q.w || q.x >= r.x + r.w || r.y >= q.y + q.h || q.y >= r.y + r.h
+            }
+        }
+    }
+}
+
+test "⌘D and ⌘⇧D split the focused pane, offer conversations and stop at the limit" {
+    let b = pane_bench()
+    pane_key(mut b, .Char { ch: 'd' })
+    assert b.s.panes.items.len() == 2 && b.s.panes.active == 2 && b.s.switching
+    assert current(b.s) == b.s.panes.items[0].room
+    editor_input(mut b, .Key { key: .Escape })
+    assert !b.s.switching && pane_rect(b, 1).x < pane_rect(b, 2).x && pane_rect(b, 1).y == pane_rect(b, 2).y
+    pane_key(mut b, .Char { ch: 'd' }, true)
+    editor_input(mut b, .Key { key: .Escape })
+    assert b.s.panes.items.len() == 3 && pane_rect(b, 2).x == pane_rect(b, 3).x && pane_rect(b, 2).y < pane_rect(b, 3).y
+    assert b.scene.focused() == main_focus(b.s)
+    let wide = pane_bench(3000.0, 1800.0)
+    for _ in 0..9u64 { editor_action(mut wide, .Pane(.Split { down: false })); editor_action(mut wide, .Close); editor_action(mut wide, .Pane(.Even)) }
+    assert wide.s.panes.items.len() == PANES_MAX && !wide.s.error.is_empty()
+    let small = pane_bench(820.0, 520.0)
+    editor_action(mut small, .Pane(.Split { down: false }))
+    editor_action(mut small, .Close)
+    let n = small.s.panes.items.len()
+    editor_action(mut small, .Pane(.Split { down: false }))
+    assert small.s.panes.items.len() == n && !small.s.error.is_empty()
+}
+
+test "typing goes to the focused pane and each pane keeps its own draft and thread" {
+    let b = pane_three()
+    editor_input(mut b, .Commit { text: "for Maya" })
+    assert drafted(b.s, false) == "for Maya"
+    nav_click(mut b, pane_body(1))
+    editor_input(mut b, .Tick { now_ns: b.now })
+    assert b.s.panes.active == 1 && current(b.s) == "G" && b.scene.focused() == main_focus(b.s)
+    editor_input(mut b, .Commit { text: "for general" })
+    editor_action(mut b, .Thread(.Open(0)))
+    editor_input(mut b, .Commit { text: "in the thread" })
+    let thread = compose_key(b.s, true)
+    pane_key(mut b, .Right, false, true)
+    assert b.s.panes.active != 1 && !thread_open(b.s) && b.s.drafts.lookup("M") == .Some("for Maya")
+    pane_key(mut b, .Left, false, true)
+    assert b.s.panes.active == 1 && thread_open(b.s) && compose_key(b.s, true) == thread
+    assert drafted(b.s, true) == "in the thread" && b.scene.focused() == thread_focus(b.s)
+    editor_input(mut b, .Commit { text: "!" })
+    assert drafted(b.s, true) == "in the thread!" && drafted(b.s, false) == "for general"
+}
+
+test "no click anywhere in an inactive pane does more than choose or close it" {
+    let r = pane_rect(pane_three(), 1)
+    for step in 0..120u64 {
+        let b = pane_three()
+        if step >= 60 {
+            editor_action(mut b, .Pane(.Focus { id: 1, editor: .Default }))
+            editor_action(mut b, .Thread(.Open(0)))
+            editor_action(mut b, .Pane(.Focus { id: 3, editor: .Default }))
+        }
+        let before = std.json.encode(b.s.history.get_cloned("G") ?? [])
+        let x = r.x + 6.0 + (step % 6).to_f32() * (r.w - 12.0) / 5.0
+        let y = r.y + 6.0 + (step % 60 / 6).to_f32() * (r.h - 12.0) / 9.0
+        editor_input(mut b, .Move { x, y })
+        assert b.s.panes.active == 3
+        editor_input(mut b, .Down { x, y })
+        editor_input(mut b, .Up { x, y })
+        assert b.s.panes.active == 1 || pane_index(b.s, 1).is_none()
+        assert b.s.work.is_empty() && b.s.pending.is_empty() && !emoji_open(b.s) && b.s.profile.is_none()
+        assert std.json.encode(b.s.history.get_cloned("G") ?? []) == before
+    }
+}
+
+test "every control in an inactive pane binds a pane action or a link and nothing else" {
+    let b = pane_three()
+    editor_action(mut b, .Pane(.Focus { id: 1, editor: .Default }))
+    editor_action(mut b, .Thread(.Open(0)))
+    editor_action(mut b, .Pane(.Focus { id: 3, editor: .Default }))
+    let decl = b.scene.slab.v.decl
+    let .Some(block) = b.scene.routing.current else { assert false; return }
+    let seen: u64 = 0
+    for id in [1u64, 2] {
+        let .Some(top) = decl.find(pane_card(id)) else { assert false; return }
+        for i in top.to_u64()..decl.end[top.to_u64()].to_u64() {
+            if decl.msg[i] is .Some(at) {
+                let msg = b.scene.bindings[block].msgs[at.to_u64()]
+                assert msg is .Pane(_) || msg is .Link(_)
+                seen += 1
+            }
+        }
+    }
+    assert seen >= 6
+}
+
+test "a write from any pane goes to that pane's account and room, and an open write blocks the switch" {
+    let s = pane_live()
+    pane_open(mut s, false, "C")
+    s.panes.items.push(Pane { id: 3, slot: "google", account: "google-key", room: "A" })
+    assert tree_insert(mut s.panes.nodes, 2, 3, .Down)
+    s.panes.next = 4
+    assert pane_targets(s, "slack") == ["C", "A"] && pane_targets(s, "google") == ["A"] && pane_targets(s, "demo").is_empty()
+    queue_do(mut s, .Edit("to random"))
+    queue_do(mut s, .Send)
+    let writes = pane_writes(s)
+    assert writes.len() == 1 && writes[0] == "send slack-key C to random"
+    // Both services have a room "A". The send still running keeps Slack in front.
+    queue_do(mut s, .Pane(.Focus { id: 3, editor: .Default }))
+    assert s.host == "slack" && s.panes.active == 2 && !s.error.is_empty() && current(s) == "C"
+    queue_do(mut s, .Pane(.Focus { id: 1, editor: .Default }))
+    assert s.panes.active == 1 && current(s) == "A" && pane_writes(s) == ["send slack-key C to random"]
+    queue_answer(mut s, "send", "C", Reply {})
+    s.work = []
+    s.pending = ""
+    queue_do(mut s, .Pane(.Focus { id: 3, editor: .Default }))
+    assert s.host == "google" && s.account == "google-key" && current(s) == "A" && s.panes.active == 3
+    assert drafted(s, false) == "to ops"
+    s.work = []
+    s.pending = ""
+    queue_do(mut s, .Send)
+    assert pane_writes(s) == ["send google-key A to ops"]
+    assert pane_targets(s, "slack").len() == 2
+}
+
+test "a pane shows nothing once its room or identity is gone" {
+    let s = pane_live()
+    pane_open(mut s, false, "C")
+    assert pane_room(s, s.panes.items[0]).is_some()
+    s.panes.items[0].account = "someone-else"
+    assert pane_room(s, s.panes.items[0]).is_none() && pane_targets(s, "slack") == ["C"]
+    assert !pane_focus(mut s, 1) && s.panes.active == 2
+    s.panes.items[0].account = "slack-key"
+    s.rooms = [Room { id: "C", name: "random" }]
+    s.active = 0
+    assert pane_room(s, s.panes.items[0]).is_none() && !pane_focus(mut s, 1) && current(s) == "C"
+    s.panes.items[0].account = "someone-else"
+    pane_sync(mut s)
+    assert !pane_split(s) && current(s) == "C"
+}
+
+test "dragging a divider follows the pointer, clamps, cancels and resets" {
+    let b = pane_three()
+    let edge = pane_edge_id(0, false)
+    let r = nav_rect(b, edge)
+    let before = pane_rect(b, 1).w
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 3.0)
+    editor_input(mut b, .Move { x, y })
+    assert b.scene.hovered() == edge && pointer_cursor(b.scene) == .ResizeEW
+    editor_input(mut b, .Down { x, y })
+    editor_input(mut b, .Move { x: x + 60.0, y: 30.0 })
+    assert feed_near(pane_rect(b, 1).w, before + 60.0)
+    editor_input(mut b, .Move { x: x + 4000.0, y: 30.0 })
+    assert pane_rect(b, 2).w >= PANE_MIN_W - 1.0
+    editor_input(mut b, .Key { key: .Escape })
+    assert b.s.panes.grip.is_none() && feed_near(pane_rect(b, 1).w, before)
+    editor_input(mut b, .Up { x, y })
+    nav_wait(mut b, 40)
+    editor_input(mut b, .Move { x, y })
+    editor_input(mut b, .Down { x, y })
+    editor_input(mut b, .Move { x: x - 50.0, y })
+    editor_input(mut b, .Up { x: x - 50.0, y })
+    assert b.s.panes.grip.is_none() && feed_near(pane_rect(b, 1).w, before - 50.0)
+    editor_action(mut b, .Pane(.Reset(0)))
+    assert feed_near(pane_rect(b, 1).w, before)
+    let row = nav_rect(b, pane_edge_id(2, true))
+    editor_input(mut b, .Move { x: row.x + row.w / 2.0, y: row.y + row.h / 2.0 })
+    assert pointer_cursor(b.scene) == .ResizeNS
+}
+
+test "carrying a header onto another pane moves it, and Escape leaves it" {
+    for escape in [true, false] {
+        let b = pane_three()
+        let grip = nav_rect(b, pane_body(2).child("main").child("top").child("grip"))
+        let to = pane_rect(b, 1)
+        let (x, y) = (grip.x + 20.0, grip.y + grip.h / 2.0)
+        editor_input(mut b, .Move { x, y })
+        editor_input(mut b, .Down { x, y })
+        editor_input(mut b, .Move { x: x - 40.0, y })
+        editor_input(mut b, .Move { x: to.x + 12.0, y: to.y + to.h / 2.0 })
+        assert if b.s.panes.lift is .Some(lift) { lift.live && lift.target == .Some((1, .Left)) } else { false }
+        if escape { editor_input(mut b, .Key { key: .Escape }) }
+        editor_input(mut b, .Up { x: to.x + 12.0, y: to.y + to.h / 2.0 })
+        assert b.s.panes.lift.is_none() && b.s.panes.active == 3
+        assert tree_leaves(b.s.panes.nodes) == (if escape { [1, 2, 3] } else { [2, 1, 3] })
+    }
+}
+
+test "zoom and small windows show the active pane alone and bring the layout back" {
+    let b = pane_three()
+    let before = pane_rect(b, 1)
+    pane_key(mut b, .Char { ch: '.' }, true)
+    assert b.s.panes.zoom && b.scene.rect_of(pane_card(1)).is_none() && pane_rect(b, 3).w > before.w
+    pane_key(mut b, .Char { ch: ']' })
+    assert b.s.panes.active == 1 && b.scene.rect_of(pane_card(3)).is_none()
+    editor_action(mut b, .Pane(.Zoom))
+    assert pane_rect(b, 1) == before
+    editor_input(mut b, .Resize { width: 820.0, height: 420.0 })
+    assert b.scene.rect_of(pane_card(1)).is_some() && b.scene.rect_of(pane_card(3)).is_none() && !b.s.panes.zoom
+    editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+    assert pane_rect(b, 1) == before && b.scene.rect_of(pane_card(3)).is_some()
+}
+
+test "closing the active pane chooses its neighbour and the last close restores one pane" {
+    let b = pane_three()
+    pane_key(mut b, .Char { ch: 'w' }, true)
+    assert b.s.panes.active == 2 && b.s.panes.items.len() == 2 && current(b.s) == "D"
+    editor_action(mut b, .Pane(.Close(.Some(1))))
+    assert !pane_split(b.s) && b.s.panes.nodes.is_empty() && current(b.s) == "D"
+    assert b.scene.focused() == main_focus(b.s) && b.scene.rect_of(ui.key("window").child("root").child("main")).is_some()
+    editor_input(mut b, .Commit { text: " more" })
+    assert drafted(b.s, false).contains(" more")
+}
+
+test "each pane scrolls on its own and keeps its place when chosen" {
+    let s = demo()
+    for id in ["G", "D"] {
+        let posts: Vec<Post> = []
+        for i in 0..80u64 { posts.push(Post { author: "Maya Chen", time: "10:00", ts: "${1000 + i}", text: "$id message $i" }) }
+        s.history.insert(id.clone(), move posts)
+    }
+    let b = nav_bench(move s, 1440.0, 900.0)
+    editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+    pane_open(mut b.s, false, "D")
+    editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+    let r = pane_rect(b, 1)
+    editor_input(mut b, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy: -600.0 })
+    let held = b.s.panes.items[0].timeline
+    let (at, ts) = (held.at, held.ts.clone())
+    assert b.s.panes.active == 2 && !b.s.timeline.held && b.s.panes.items[0].timeline.held && at < 79
+    editor_action(mut b, .Pane(.Focus { id: 1, editor: .Default }))
+    assert b.s.timeline.held && b.s.timeline.ts == ts && b.s.timeline.at == at
+    editor_action(mut b, .Pane(.Focus { id: 2, editor: .Default }))
+    assert !b.s.timeline.held && b.s.panes.items[0].timeline.ts == ts
+}
+
+test "the saved layout has IDs only, survives a round trip and refuses damage" {
+    let s = pane_live()
+    pane_open(mut s, true, "C")
+    s.drafts.insert("C", "secret words")
+    s.panes.zoom = true
+    let json = pane_encode(s)
+    for word in ["secret", "general", "random", "Dee", "Slack A"] { assert !json.contains(word) }
+    let next = demo()
+    // Only well-formed account keys are taken.
+    assert !pane_decode(mut next, json) && !pane_split(next)
+    let key = "a".repeat(32)
+    let good = json.replace("slack-key", key)
+    assert local_account(key) && pane_decode(mut next, good)
+    assert next.panes.zoom && tree_leaves(next.panes.nodes) == [1, 2] && next.panes.active == 2 && next.panes.items[0].room == "A"
+    assert pane_room(next, next.panes.items[0]).is_none() && pane_targets(next, "slack").is_empty()
+    for bad in ["", "[]", good.replace("\"version\":1", "\"version\":2"), good.replace("\"active\":1", "\"active\":7"), good[0..good.len() - 3].clone()] {
+        let fresh = demo()
+        assert !pane_decode(mut fresh, bad) && fresh.panes.items.is_empty()
+    }
+}
+
+test "a restored layout waits for the account to list its rooms" {
+    let key = "a".repeat(32)
+    let made = pane_live()
+    pane_open(mut made, false, "C")
+    let json = pane_encode(made).replace("slack-key", key)
+    let s = demo()
+    start_account(mut s, Place { host: "slack", room: "C" }, "")
+    assert pane_decode(mut s, json) && !pane_keeps(s)
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account: key.clone(), rooms: [Room { id: "A", name: "general" }, Room { id: "C", name: "random" }] })
+    assert s.live && s.panes.items.len() == 2 && s.panes.active == 2 && current(s) == "C"
+    assert pane_targets(s, "slack") == ["C", "A"]
+    let other = demo()
+    start_account(mut other, Place { host: "slack", room: "C" }, "")
+    assert pane_decode(mut other, json)
+    capture_request(mut other)
+    queue_answer(mut other, "list", "", Reply { account: "b".repeat(32), rooms: [Room { id: "A", name: "general" }, Room { id: "C", name: "random" }] })
+    assert !pane_split(other)
+}
+
+test "the palette and the room menu split the active pane" {
+    let b = pane_bench()
+    let list: Vec<SwitchCommand> = []
+    pane_commands(b.s, mut list)
+    assert list.len() == 2 && list[0].action is .Pane(.Split { down: false }) && list[1].action is .Pane(.Split { down: true })
+    editor_action(mut b, .Nav(.Split { room: "B", down: true }))
+    assert pane_split(b.s) && current(b.s) == "B" && b.s.panes.items[0].room == "G" && !b.s.switching
+    list = []
+    pane_commands(b.s, mut list)
+    assert list.len() > 6
+}

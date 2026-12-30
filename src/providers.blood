@@ -15,7 +15,10 @@ priv fn remember_places(mut s: State, place: Place) {
 
 priv fn last_place(s: State) -> Place {
     if s.live {
-        return Place { host: s.host.clone(), room: current(s), other: s.recent.lookup(other_provider(s.host)) ?? "" }
+        let other = s.recent.lookup(other_provider(s.host)) ?? ""
+        if s.slot <= 1 { return Place { host: s.host.clone(), room: current(s), other } }
+        // This file only knows the first slots. The account book remembers the others.
+        if s.recent.get_cloned(s.host) is .Some(room) { return Place { host: s.host.clone(), room, other } }
     }
     // Signing out of the only loaded account can still leave a saved one.
     for host in ["slack", "google"] {
@@ -24,9 +27,16 @@ priv fn last_place(s: State) -> Place {
     Place { host: "demo", room: "" }
 }
 
+/// What to open at launch. The account book knows about every slot, but the place decides between the
+/// first ones, because an older version may have been used since.
+priv fn saved_place(s: State, last: str, first: Option<Place>) -> Option<Place> {
+    if slot_number(last) > 1 { return .Some(Place { host: last.clone(), room: s.recent.lookup(last) ?? "" }) }
+    first.clone()
+}
+
 /// The account must confirm that the room is accessible before we show a draft.
 priv fn start_account(mut s: State, place: Place, move draft: str) {
-    if place.host != "slack" && place.host != "google" { return }
+    if !slot_connects(place.host) { return }
     switch_provider(mut s, place.host)
     s.destination = place.room.clone()
     s.prefill = move draft
@@ -69,6 +79,9 @@ priv fn reset_demo(mut s: State) {
     next.theme = s.theme
     next.fonts.current = s.fonts.current.clone()
     next.layout = s.layout
+    key_stop(mut s.keys)
+    next.keys = std.mem.replace(mut s.keys, Keymap {})
+    next.keys.focus = .None
     next.mark = s.mark
     next.google_config = s.google_config
     next.slack_client = s.slack_client.clone()
@@ -76,16 +89,51 @@ priv fn reset_demo(mut s: State) {
     next.art = std.mem.replace(mut s.art, ArtCache {})
     next.generation = s.generation + 1
     next.serial = s.serial
+    next.book = std.mem.replace(mut s.book, Accounts {})
     next.accounts = std.mem.take(mut s.accounts)
     next.recent = std.mem.take(mut s.recent)
     next.rosters = std.mem.take(mut s.rosters)
+    next.arrivals = std.mem.replace(mut s.arrivals, Arrivals {})
     next.saves = std.mem.take(mut s.saves)
+    next.today = s.today.clone()
+    next.today_due = s.today_due
+    if next.inbox.books.remove("demo") is .Some(book) { s.inbox.books.insert("demo", move book) }
+    next.inbox = std.mem.replace(mut s.inbox, Inbox {})
+    next.inbox.visit = InboxVisit {}
+    next.cards = cards_carry(mut s.cards)
+    next.notify = std.mem.replace(mut s.notify, Notify {})
+    next.notify.page = false
+    next.notify.menu = .None
+    // Background reads name their account, so they can finish while another one opens.
+    next.sync = std.mem.replace(mut s.sync, SyncState {})
+    next.work = std.mem.take(mut s.work)
+    next.work.retain { r => sync_work(r) || r.verb == "resume-slot" }
+    next.panes = std.mem.replace(mut s.panes, Panes {})
     s = move next
+    inbox_index(mut s)
 }
 
-priv fn switch_provider(mut s: State, host: str) {
-    if !s.pending.is_empty() || (host != "slack" && host != "google" && host != "demo") { return }
-    if host == s.host { return }
+/// Park an account without copying any of its history or draft text.
+priv fn park_account(mut s: State) -> Account {
+    Account {
+        account: s.account.clone(), locked: s.locked, expired: s.expired
+        retry: s.retry
+        rooms: std.mem.take(mut s.rooms), active: s.active
+        drafts: std.mem.take(mut s.drafts), history: std.mem.take(mut s.history)
+        mentions: std.mem.replace(mut s.mentions, Mentions {})
+        failures: std.mem.take(mut s.failures)
+        more: std.mem.take(mut s.more)
+        threads: std.mem.replace(mut s.threads, Threads {})
+        storage: std.mem.replace(mut s.storage, LocalStorage {})
+        pace: std.mem.replace(mut s.prefetch.pace, PrefetchPace {})
+    }
+}
+
+/// Open another slot, such as "google" or "slack:2". Each keeps its own drafts, history and place.
+priv fn switch_provider(mut s: State, slot: str) {
+    if !s.pending.is_empty() || slot_number(slot) == 0 { return }
+    let from = active_slot(s)
+    if slot == from { return }
     if writes_pending(s) {
         s.error = "Wait for your changes to finish before switching accounts."
         return
@@ -99,25 +147,15 @@ priv fn switch_provider(mut s: State, host: str) {
         if s.threads.selected is .Some(i) && thread_waiting(s, s.threads.items[i], "replies") {
             s.threads.items[i].asked = false
         }
-        if !s.rooms.is_empty() { s.recent.insert(s.host.clone(), current(s)) }
-        let previous = Account {
-            account: s.account.clone(), locked: s.locked, expired: s.expired
-            retry: s.retry
-            rooms: std.mem.take(mut s.rooms), active: s.active
-            drafts: std.mem.take(mut s.drafts), history: std.mem.take(mut s.history)
-            mentions: std.mem.replace(mut s.mentions, Mentions {})
-            failures: std.mem.take(mut s.failures)
-            more: std.mem.take(mut s.more)
-            threads: std.mem.replace(mut s.threads, Threads {})
-            storage: std.mem.replace(mut s.storage, LocalStorage {})
-            pace: std.mem.replace(mut s.prefetch.pace, PrefetchPace {})
-        }
-        s.accounts.insert(s.host.clone(), move previous)
+        if !s.rooms.is_empty() { s.recent.insert(from.clone(), current(s)) }
+        let previous = park_account(mut s)
+        s.accounts.insert(move from, move previous)
     }
     reset_demo(mut s)
-    if host == "demo" { return }
-    s.host = host.clone()
-    if s.accounts.remove(host) is .Some(account) {
+    if slot == "demo" { inbox_enter(mut s); return }
+    s.host = slot_host(slot)
+    s.slot = slot_number(slot)
+    if s.accounts.remove(slot) is .Some(account) {
         let Account { rooms, active, drafts, history, threads, account: key, more, locked, expired, retry, mentions, failures, storage, pace } = move account
         s.locked = locked
         s.expired = expired
@@ -138,6 +176,7 @@ priv fn switch_provider(mut s: State, host: str) {
         restore_position(mut s)
         s.background_sync = true
         s.pending = if s.rooms.is_empty() { "list" } else { "history" }
+        inbox_enter(mut s)
     } else {
         s.rooms = []
         s.mentions = Mentions {}
@@ -154,23 +193,23 @@ priv fn cache_room(mut s: State, room: str, move posts: Vec<Post>) {
     s.storage.history.changed = true
     let _ = s.history.shift_remove(room)
     if s.history.len() >= SAVED_ROOMS {
-        // A late response from another conversation must not evict the open one.
-        let at: u64 = if s.history.keys_view()[0] == current(s) { 1 } else { 0 }
+        // A late response from another conversation must not evict an open one.
+        let here = current(s)
+        let at = s.history.keys_view().find_index(|id| id != here && !pane_shows(s, id)) ?? 0
         let oldest = s.history.keys_view()[at].clone()
         let _ = s.history.shift_remove(oldest)
         let _ = s.more.remove(oldest)
         let _ = s.storage.positions.remove(oldest)
     }
     s.history.insert(room.clone(), move posts)
+    inbox_scan(mut s, room)
 }
 
-priv fn helper_path(s: State) -> str {
-    if s.host == "google" { std.path.join(std.path.parent(s.helper) ?? ".", "google") } else { s.helper.clone() }
-}
+priv fn helper_path(s: State) -> str { workspace_helper(s, active_slot(s)) }
 
 priv fn request_for(s: State) -> Request {
     let helper = helper_path(s)
-    let req = Request { helper, verb: s.pending.clone(), id: "", body: "" }
+    let req = Request { helper, slot: request_slot(s), verb: s.pending.clone(), id: "", body: "" }
     if !s.prefs.is_empty() && (s.host == "slack" || s.host == "google") {
         req.restore = s.pending == "list" || (s.pending == "history" && !s.background_sync && local_unavailable(s.storage))
     }
@@ -191,7 +230,7 @@ priv fn request_for(s: State) -> Request {
         "send" => { req.id = current(s); req.body = s.submitted.clone() }
         "earlier" => { req.id = current(s); req.argument = "--before=${s.before}" }
         "around" => { req.id = current(s); req.argument = "--around=${s.context}" }
-        "search" => req.body = s.search.submitted.clone()
+        "search" => req.body = query_wire(s, s.search.submitted)
         "history" | "huddle" | "web-huddle" => req.id = current(s)
         "upload" => {
             req.id = if s.threads.target.is_empty() { current(s) } else { s.threads.target_room.clone() }

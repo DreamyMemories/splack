@@ -38,11 +38,14 @@ priv struct SavedHistory {
     version: u64, account: str, room: str
     pages: Vec<SavedRoom> = []
     threads: Vec<Thread> = []
+    searches: Vec<str> = []
     selected: str = ""
     inbox: bool = false
     from_inbox: bool = false
     filter: str = ""
     thread_scroll: Option<f32> = .None
+    /// Read state and recent activity. Older builds ignore it.
+    activity: SavedInbox = SavedInbox {}
 }
 
 priv struct Restored {
@@ -226,50 +229,72 @@ priv fn restore_deferred(mut s: State) {
 }
 
 priv fn remember_position(mut s: State) {
-    if !s.live || !s.context.is_empty() || s.timeline.room.is_empty() || s.timeline.room != current(s) { return }
-    let id = s.timeline.room.clone()
-    let _ = s.storage.positions.remove(id)
-    if !s.history.contains(id) || (!s.timeline.held && s.timeline.opened.is_empty()) { return }
-    let spot = Position { ts: if s.timeline.held { s.timeline.ts.clone() } else { "" }, lift: s.timeline.lift, head: s.timeline.head }
-    if !s.timeline.opened.is_empty() && s.history.get_view(id) is .Some(posts) {
-        for post in posts { if s.timeline.opened.contains(post.ts) { spot.opened.push(post.ts.clone()) } }
-    }
-    s.storage.positions.insert(id, move spot)
+    if !s.context.is_empty() || s.timeline.room != current(s) { return }
+    let spot = position_of(s, s.timeline)
+    position_save(mut s, s.timeline.room.clone(), move spot)
 }
 
-priv fn restore_position(mut s: State) {
-    let room = current(s)
-    s.timeline = Timeline { room: room.clone() }
-    let .Some(pos) = s.storage.positions.get_view(room) else { return }
-    let .Some(posts) = s.history.get_view(room) else { return }
-    if pos.opened.len() <= HISTORY_LIMIT {
-        for ts in pos.opened { let _ = s.timeline.opened.insert(ts.clone()) }
+/// Where a conversation is being read, or none if it follows the newest message.
+priv fn position_of(s: State, t: Timeline) -> Option<Position> {
+    let .Some(posts) = s.history.get_view(t.room) else { return .None }
+    if !t.held && t.opened.is_empty() { return .None }
+    let spot = Position { ts: if t.held { t.ts.clone() } else { "" }, lift: t.lift, head: t.head }
+    if !t.opened.is_empty() {
+        for post in posts { if t.opened.contains(post.ts) { spot.opened.push(post.ts.clone()) } }
     }
-    if pos.ts.is_empty() || !std.f32.is_finite(pos.lift) || std.f32.abs(pos.lift) > 1_000_000.0 { return }
-    let .Some(at) = posts.find_index(|p| p.ts == pos.ts) else { return }
-    s.timeline.at = at
-    s.timeline.ts = pos.ts.clone()
-    s.timeline.held = true
-    s.timeline.lift = pos.lift
-    if pos.head is .Some(h) && h >= 0.0 && h <= 1000.0 { s.timeline.head = .Some(h) }
+    .Some(move spot)
+}
+
+priv fn position_save(mut s: State, room: str, move spot: Option<Position>) {
+    if !s.live || room.is_empty() { return }
+    let _ = s.storage.positions.remove(room)
+    if move spot is .Some(at) { s.storage.positions.insert(room.clone(), move at) }
+}
+
+priv fn restore_position(mut s: State) { s.timeline = position_timeline(s, current(s)) }
+
+priv fn position_timeline(s: State, room: str) -> Timeline {
+    let t = Timeline { room: room.clone() }
+    let .Some(pos) = s.storage.positions.get_view(room) else { return move t }
+    let .Some(posts) = s.history.get_view(room) else { return move t }
+    if pos.opened.len() <= HISTORY_LIMIT {
+        for ts in pos.opened { let _ = t.opened.insert(ts.clone()) }
+    }
+    if pos.ts.is_empty() || !std.f32.is_finite(pos.lift) || std.f32.abs(pos.lift) > 1_000_000.0 { return move t }
+    let .Some(at) = posts.find_index(|p| p.ts == pos.ts) else { return move t }
+    t.at = at
+    t.ts = pos.ts.clone()
+    t.held = true
+    t.lift = pos.lift
+    if pos.head is .Some(h) && h >= 0.0 && h <= 1000.0 { t.head = .Some(h) }
+    move t
 }
 
 priv fn local_history(s: State) -> SavedHistory {
+    let room = current(s)
+    let book = history_book(s.account, room, if s.context.is_empty() { "" } else { room }, s.history, s.more, s.threads, s.storage)
+    book.activity = inbox_save(s, active_slot(s))
+    move book
+}
+
+/// The history of one account, open or not. `skip` is a page that isn't the latest one.
+priv fn history_book(account: str, room: str, skip: str, history: Map<str, Vec<Post>>, more: Map<str, bool>, threads: Threads, storage: LocalStorage) -> SavedHistory {
     let book = SavedHistory {
-        version: 1, account: s.account.clone(), room: current(s)
-        inbox: s.threads.inbox, from_inbox: s.threads.from_inbox
-        filter: match s.threads.filter { .All => "", .Mentions => "mentions", .Unread => "unread", .Following => "following" }
+        version: 1, account: account.clone(), room: room.clone()
+        searches: storage.searches.clone()
+        inbox: threads.inbox, from_inbox: threads.from_inbox
+        filter: match threads.filter { .All => "", .Mentions => "mentions", .Unread => "unread", .Following => "following" }
     }
-    for id in s.history.keys_view() {
-        if !s.context.is_empty() && id == book.room { continue }
-        let .Some(posts) = s.history.get_view(id) else { continue }
-        book.pages.push(SavedRoom { id: id.clone(), posts: posts.to_owned(), more: s.more.lookup(id) ?? false, position: s.storage.positions.lookup(id) })
+    for id in history.keys_view() {
+        if !skip.is_empty() && id == skip { continue }
+        let .Some(posts) = history.get_view(id) else { continue }
+        book.pages.push(SavedRoom { id: id.clone(), posts: posts.to_owned(), more: more.lookup(id) ?? false, position: storage.positions.lookup(id) })
     }
-    if s.threads.selected is .Some(i) {
-        book.selected = s.threads.items[i].id.clone()
-        book.thread_scroll = s.storage.thread_scroll
+    if threads.selected is .Some(i) {
+        book.selected = threads.items[i].id.clone()
+        book.thread_scroll = storage.thread_scroll
     }
-    book.threads = s.threads.items.clone()
+    book.threads = threads.items.clone()
     move book
 }
 
@@ -301,6 +326,8 @@ priv fn local_history_json(move book: SavedHistory) -> str {
     json = std.json.encode(book)
     if json.len() <= HISTORY_BYTES { return move json }
     book.threads = []
+    // Marks stay: without them everything would look read.
+    book.activity.items = []
     if !book.pages.is_empty() && book.pages[0].posts.len() > 40 {
         let n = book.pages[0].posts.len()
         book.pages[0].posts = book.pages[0].posts.slice(n - 40, n)
@@ -309,7 +336,17 @@ priv fn local_history_json(move book: SavedHistory) -> str {
     std.json.encode(book)
 }
 
+priv fn restore_searches(mut storage: LocalStorage, move searches: Vec<str>) {
+    for query in move searches {
+        if storage.searches.len() >= SAVED_KEPT { break }
+        if query.len() > SAVED_BYTES || query.trim().is_empty() || query.contains("\0") || query.contains("\n") ||
+           query.contains("\r") || storage.searches.contains(query) { continue }
+        storage.searches.push(move query)
+    }
+}
+
 priv fn restore_history(mut s: State, move book: SavedHistory, allowed: Set<str>, prefill: bool) {
+    restore_searches(mut s.storage, move book.searches)
     for page in move book.pages {
         if !allowed.contains(page.id) || page.posts.len() > HISTORY_LIMIT || s.history.contains(page.id) { continue }
         if move page.position is .Some(pos) { s.storage.positions.insert(page.id.clone(), move pos) }
@@ -349,7 +386,14 @@ priv fn local_restore(mut s: State, move data: Restored, prefill: bool) {
     if data.locked { s.locked = true; s.paused = true; return }
     let allowed: Set<str> = Set.new()
     for room in s.rooms { let _ = allowed.insert(room.id.clone()) }
-    if move data.history is .Some(book) && book.account == s.account { restore_history(mut s, move book, allowed, prefill) }
+    if move data.history is .Some(book) && book.account == s.account {
+        inbox_restore(mut s, std.mem.take(mut book.activity), allowed)
+        restore_history(mut s, move book, allowed, prefill)
+        for id in s.history.keys_view().to_vec() { if id != current(s) || s.inbox.away { inbox_scan(mut s, id) } }
+        for i in 0..s.threads.items.len() { inbox_scan_thread(mut s, i) }
+        if !s.inbox.away { inbox_enter(mut s) }
+        s.storage.history.changed = false
+    }
     if move data.drafts is .Some(book) && book.account == s.account {
         s.storage.base.view = book.items.clone()
         restore_drafts(mut s, move book, allowed)
@@ -373,6 +417,11 @@ priv fn local_recover(mut s: State, move data: Restored) {
     if s.storage.history.revision.is_empty() && !s.storage.history.failed && !data.history_revision.is_empty() {
         s.storage.history.revision = move data.history_revision
         if move data.history is .Some(book) && book.account == s.account {
+            restore_searches(mut s.storage, move book.searches)
+            let allowed: Set<str> = Set.new()
+            for room in s.rooms { let _ = allowed.insert(room.id.clone()) }
+            inbox_restore(mut s, std.mem.take(mut book.activity), allowed)
+            inbox_index(mut s)
             for t in move book.threads {
                 if t.id.is_empty() || !t.following || nav_find(s, t.room).is_none() { continue }
                 if thread_find(s, t.room, t.id) is .Some(i) { s.threads.items[i].following = true }

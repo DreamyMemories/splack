@@ -3,6 +3,7 @@
 - [x] **First run.** Connect Slack or Google Chat in Settings, restore the last conversation and handle cancelled sign-in.
 - [x] **Sidebar.** Drag to reorder, pin favourites, collapse groups and restore hidden conversations.
 - [x] **Keyboard.** Offer Vim navigation for conversations, messages and threads.
+- [x] **Panes.** Split, resize, rearrange and restore conversations from both services.
 - [x] **Performance.** Publish [reproducible macOS measurements](PERFORMANCE.md).
 - [ ] **Messaging.** Confirm a live Google Chat send and threaded reply with a consenting recipient. Verify Slack thread replies and file transfers in a test workspace.
 - [ ] **Distribution.** Sign with Developer ID and notarize the app.

@@ -1,7 +1,7 @@
 namespace splack
 
 /// When the conversation list may be asked for again, counted in passes of `.Sync`.
-/// Kept per provider, so switching back and forth never asks sooner.
+/// Kept per account slot, so switching back and forth never asks sooner.
 @derive(Copy, Eq)
 priv struct RosterClock {
     /// Passes before ⌘R may ask.
@@ -26,7 +26,7 @@ priv const ROSTER_DUE_FAILED: u64 = 90
 
 /// Start waiting again. A partial list counts as a failure: a quota may be the reason.
 priv fn roster_wait(mut s: State, ok: bool) {
-    s.rosters.insert(s.host.clone(), if ok { RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE } }
+    s.rosters.insert(active_slot(s), if ok { RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE } }
         else { RosterClock { hold: ROSTER_HOLD_FAILED, due: ROSTER_DUE_FAILED } })
 }
 
@@ -34,32 +34,34 @@ priv fn roster_wait(mut s: State, ok: bool) {
 /// if that fails or takes long. A quota that is already used up keeps its longer wait.
 priv fn roster_owed(mut s: State, limited: bool) {
     if s.host != "google" { return }
-    let clock = s.rosters.get_cloned(s.host) ?? RosterClock { hold: 0, due: 0 }
-    s.rosters.insert(s.host.clone(), if limited { RosterClock { full: true, ..clock } } else { RosterClock { hold: 0, due: 2, full: true } })
+    let clock = s.rosters.get_cloned(active_slot(s)) ?? RosterClock { hold: 0, due: 0 }
+    s.rosters.insert(active_slot(s), if limited { RosterClock { full: true, ..clock } } else { RosterClock { hold: 0, due: 2, full: true } })
 }
 
 /// The open conversation has loaded, so a list that is owed need not wait for `.Sync`.
 priv fn roster_settle(mut s: State) {
-    let .Some(clock) = s.rosters.get_cloned(s.host) else { return }
+    let .Some(clock) = s.rosters.get_cloned(active_slot(s)) else { return }
     // A hold means that a quota was used up.
     if !clock.full || clock.hold > 0 { return }
-    s.rosters.insert(s.host.clone(), RosterClock { due: 0, ..clock })
+    s.rosters.insert(active_slot(s), RosterClock { due: 0, ..clock })
     roster_request(mut s, false)
 }
 
 priv fn roster_tick(mut s: State) {
-    for host in ["slack", "google"] {
-        let .Some(clock) = s.rosters.get_cloned(host) else { continue }
+    let slots: Vec<str> = []
+    for slot in s.rosters.keys_view() { slots.push(slot.clone()) }
+    for slot in slots {
+        let .Some(clock) = s.rosters.get_cloned(slot) else { continue }
         clock.hold -= std.num.min(clock.hold, 1u64)
         clock.due -= std.num.min(clock.due, 1u64)
-        s.rosters.insert(host.clone(), clock)
+        s.rosters.insert(slot.clone(), clock)
     }
 }
 
 /// Whether something on screen refers to rooms by place, or would move under the pointer.
 priv fn roster_blocked(s: State) -> bool {
     s.switching || s.search.open || s.settings || setup_visible(s) || s.account_menu || s.nav.drag.is_some() || s.nav.menu.is_some() ||
-        s.panel_drag.is_some() || format_open(s) || s.actions.stage != .Hidden || emoji_open(s) || s.profile.is_some() ||
+        s.panel_drag.is_some() || pane_dragging(s) || format_open(s) || s.actions.stage != .Hidden || emoji_open(s) || s.profile.is_some() ||
         !s.composer.rows.is_empty() || !s.pending.is_empty()
 }
 
@@ -67,12 +69,12 @@ priv fn roster_blocked(s: State) -> bool {
 priv fn roster_request(mut s: State, manual: bool) {
     if !s.live || s.locked || s.expired || s.account.is_empty() || s.roster.is_some() || !s.pending.is_empty() { return }
     if changing_account(s) || waiting(s, "roster", "") || s.work.len() >= 8 { return }
-    let .Some(clock) = s.rosters.get_cloned(s.host) else { return }
+    let .Some(clock) = s.rosters.get_cloned(active_slot(s)) else { return }
     if clock.stopped || (if manual { clock.hold > 0 } else { clock.due > 0 || s.paused || roster_blocked(s) }) { return }
     // Counted from here as well, in case the request is cancelled.
     roster_wait(mut s, true)
     s.serial += 1
-    s.work.push(Request { helper: helper_path(s), account: s.account.clone(), verb: "roster", id: "", body: "", argument: if clock.full { "" } else { LIST_REFRESH.clone() }, serial: s.serial, background: true })
+    s.work.push(Request { helper: helper_path(s), slot: request_slot(s), account: s.account.clone(), verb: "roster", id: "", body: "", argument: if clock.full { "" } else { LIST_REFRESH.clone() }, serial: s.serial, background: true })
 }
 
 /// The answer never touches `error`, except when the account itself is no longer the same.
@@ -80,7 +82,7 @@ priv fn roster_receive(mut s: State, move reply: Reply) {
     roster_wait(mut s, reply.error.is_empty() && !reply.rooms.is_empty() && !reply.account.is_empty())
     if reply.account.is_empty() { return }
     if reply.account != s.account {
-        s.rosters.insert(s.host.clone(), RosterClock { hold: 0, due: 0, stopped: true })
+        s.rosters.insert(active_slot(s), RosterClock { hold: 0, due: 0, stopped: true })
         if s.error.is_empty() { s.error = "Couldn’t confirm the signed-in account. Reopen Splack before trying again." }
         return
     }
@@ -109,6 +111,8 @@ priv fn roster_merge(old: Room, new: Room, complete: bool) -> Room {
     room.seen = old.seen.clone()
     // The unread state may be what could not be read.
     if !complete && old.unread { room.unread = true }
+    // Slack's list never has one, so only Splack knows.
+    if new.active.is_empty() && old.unread { room.unread = true }
     if !room.seen.is_empty() && room.active <= room.seen { room.unread = false }
     move room
 }
@@ -169,13 +173,18 @@ priv fn roster_apply(mut s: State) -> bool {
     let shown = nav.shown.clone()
     let offset = nav.offset
 
+    let reads: Map<str, str> = Map.new()
+    for room in s.rooms { reads.insert(room.id.clone(), room.read.clone()) }
     s.rooms = move rooms
     s.viewport = ThreadWindow {}
     s.active = nav_find(s, here) ?? 0
-    let latest = s.rooms[s.active].active.clone()
-    roster_seen(mut s, s.active, latest)
+    if inbox_watching(s) {
+        let latest = s.rooms[s.active].active.clone()
+        roster_seen(mut s, s.active, latest)
+    }
     if !reply.people.is_empty() { s.mentions.people = std.mem.take(mut reply.people) }
     roster_forget(mut s, gone)
+    inbox_listed(mut s, reads)
     restore_deferred(mut s)
 
     nav.built = .None
@@ -192,6 +201,7 @@ priv fn roster_apply(mut s: State) -> bool {
 priv fn roster_forget(mut s: State, gone: Map<str, bool>) {
     if gone.is_empty() { return }
     s.work.retain { job => !job.prefetch || !gone.contains(job.id) }
+    inbox_gone(mut s, gone)
     s.storage.history.changed = true
     for id in gone.keys_view() {
         let _ = s.prefetch.pages.shift_remove(id)

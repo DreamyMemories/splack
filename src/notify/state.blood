@@ -1,0 +1,365 @@
+namespace splack
+
+@derive(Copy, Eq)
+priv enum NotifyKind { Direct, Mention, Thread }
+
+/// What macOS allows. `Refused` means it said no without asking.
+@derive(Copy, Eq)
+priv enum NotifyAccess { Unknown, Ask, Denied, Allowed, Refused, Unavailable }
+
+/// An imported sound: Splack's copy in ~/Library/Sounds and the name the user knows it by.
+@derive(Eq, std.Json)
+priv struct CustomSound { file: str, name: str }
+
+/// Saved without names or messages. A muted conversation is an opaque account and room ID.
+@derive(Eq, std.Json)
+priv struct NotifyPrefs {
+    enabled: bool = false
+    direct: bool = true, mention: bool = true, thread: bool = true
+    /// "" for none, "drop", "system:Glass" or "custom:" and a file.
+    direct_sound: str = "drop", mention_sound: str = "drop", thread_sound: str = "drop"
+    /// Say who wrote and where.
+    names: bool = true
+    /// Quote the message. Off at first, because macOS keeps what a notification says.
+    text: bool = false
+    badge: bool = true
+    custom: Vec<CustomSound> = []
+    muted: Vec<str> = []
+}
+
+/// Where a notification leads. Kept in memory only, so a click after a relaunch goes nowhere
+/// instead of to the wrong place.
+priv struct NotifyTarget { id: u64, at: NoticeAddress }
+
+priv struct NotifyNote { id: u64, group: u64, title: str, subtitle: str = "", body: str, sound: str = "", reply: bool = false }
+
+priv struct Notify {
+    prefs: NotifyPrefs = NotifyPrefs {}
+    revision: u64 = 0
+    saved: u64 = 0
+    access: NotifyAccess = .Unknown
+    /// Sounds or banners are off for Splack in System Settings.
+    silent: bool = false
+    hidden: bool = false
+    /// The settings tab, its open sound menu and what went wrong there.
+    page: bool = false
+    menu: Option<NotifyKind> = .None
+    popover: Popover = Popover {}
+    error: str = ""
+    /// Whether Splack is the app in use.
+    front: bool = false
+    attached: bool = false
+    serial: u64 = 0
+    targets: Vec<NotifyTarget> = []
+    /// Messages already announced, oldest first.
+    seen: Vec<str> = []
+    /// Work for `notification_advance`.
+    queue: Vec<NotifyNote> = []
+    remove: Vec<u64> = []
+    forget: Vec<str> = []
+    preview: str = ""
+    choosing: Option<NotifyKind> = .None
+    ask: bool = false
+    refresh: bool = false
+    system: bool = false
+    clear: bool = false
+    /// What the Dock icon shows now.
+    badge: str = ""
+}
+
+priv enum NotifyMsg {
+    Show, Enable, Kind(NotifyKind), Names, Text, Badge, Mute(str)
+    Menu(NotifyKind), CloseMenu, Sound(str), Preview(str), Import, Forget(str), System
+}
+
+priv const NOTIFY_TARGETS: u64 = 100
+priv const NOTIFY_SEEN: u64 = 400
+priv const NOTIFY_QUEUE: u64 = 12
+priv const NOTIFY_MUTED: u64 = 2000
+priv const NOTIFY_CUSTOM: u64 = 8
+
+priv fn notify_system_sounds() -> Vec<str> {
+    ["Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink"]
+}
+
+priv fn notify_file(name: str) -> bool {
+    if name.len() != 19 || !name.starts_with("Splack-") || !name.ends_with(".caf") { return false }
+    for i in 7..15u64 {
+        let c = name.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn notify_sound_known(prefs: NotifyPrefs, sound: str) -> bool {
+    if sound.is_empty() || sound == "drop" { return true }
+    for name in notify_system_sounds() { if sound == "system:$name" { return true } }
+    for item in prefs.custom { if sound == "custom:${item.file}" { return true } }
+    false
+}
+
+/// Settings from disk, without anything this version can't use.
+priv fn notify_checked(move prefs: NotifyPrefs) -> NotifyPrefs {
+    prefs.custom.retain { item => notify_file(item.file) }
+    prefs.custom.truncate(NOTIFY_CUSTOM)
+    prefs.muted.truncate(NOTIFY_MUTED)
+    if !notify_sound_known(prefs, prefs.direct_sound) { prefs.direct_sound = "drop" }
+    if !notify_sound_known(prefs, prefs.mention_sound) { prefs.mention_sound = "drop" }
+    if !notify_sound_known(prefs, prefs.thread_sound) { prefs.thread_sound = "drop" }
+    move prefs
+}
+
+priv fn notify_on(prefs: NotifyPrefs, kind: NotifyKind) -> bool {
+    match kind { .Direct => prefs.direct, .Mention => prefs.mention, .Thread => prefs.thread }
+}
+
+priv fn notify_sound(prefs: NotifyPrefs, kind: NotifyKind) -> str {
+    match kind { .Direct => prefs.direct_sound.clone(), .Mention => prefs.mention_sound.clone(), .Thread => prefs.thread_sound.clone() }
+}
+
+priv fn notify_set_sound(mut prefs: NotifyPrefs, kind: NotifyKind, sound: str) {
+    match kind { .Direct => prefs.direct_sound = sound.clone(), .Mention => prefs.mention_sound = sound.clone(), .Thread => prefs.thread_sound = sound.clone() }
+}
+
+priv fn notify_sound_name(prefs: NotifyPrefs, sound: str) -> str {
+    if sound.is_empty() { return "None" }
+    if sound == "drop" { return "Blood Drop" }
+    for item in prefs.custom { if sound == "custom:${item.file}" { return item.name.clone() } }
+    if sound.starts_with("system:") { sound[7..sound.len()].clone() } else { "Blood Drop" }
+}
+
+priv fn notify_muted(s: State, account: str, room: str) -> bool { s.notify.prefs.muted.contains("$account/$room") }
+
+priv fn notify_badge(s: State) -> str {
+    let n = if s.live && s.notify.prefs.badge { inbox_badge(s) } else { 0u64 }
+    if n == 0 { "" } else if n > 99 { "99+" } else { "$n" }
+}
+
+/// Whether the account is still signed in and still lists the room.
+priv fn notify_reachable(s: State, t: NoticeAddress) -> bool {
+    if t.slot == active_slot(s) { return s.live && s.account == t.account && nav_find(s, t.room).is_some() }
+    if s.accounts.get_view(t.slot) is .Some(saved) { return saved.account == t.account && saved.rooms.find_index(|r| r.id == t.room).is_some() }
+    false
+}
+
+/// Whether the user is part of a thread, as far as this Mac knows.
+priv fn notify_involved(s: State, slot: str, room: str, root: str) -> bool {
+    if slot == active_slot(s) {
+        return if thread_find(s, room, root) is .Some(i) { thread_involved(s.threads.items[i]) } else { false }
+    }
+    if s.accounts.get_view(slot) is .Some(saved) {
+        for t in saved.threads.items { if t.room == room && t.id == root { return thread_involved(t) } }
+    }
+    false
+}
+
+/// Whether the user is looking at that conversation or thread right now.
+priv fn notify_visible(s: State, t: NoticeAddress) -> bool {
+    if !s.notify.front || t.slot != active_slot(s) || s.account != t.account || current(s) != t.room { return false }
+    if s.settings || setup_visible(s) || s.inbox.open || s.switching || s.search.open || s.locked || s.expired { return false }
+    if t.root.is_empty() { return s.context.is_empty() && !s.timeline.held }
+    if s.threads.selected is .Some(i) { !s.threads.inbox && s.threads.items[i].room == t.room && s.threads.items[i].id == t.root } else { false }
+}
+
+/// Why to announce a message: the first reason that applies and is turned on.
+priv fn notify_kind(s: State, slot: str, room: Room, root: str, post: Post) -> Option<NotifyKind> {
+    let prefs = s.notify.prefs
+    if (room.dm || room.group) && prefs.direct { return .Some(.Direct) }
+    if post.mentioned && prefs.mention { return .Some(.Mention) }
+    if !root.is_empty() && prefs.thread && (post.participating || notify_involved(s, slot, room.id, root)) { return .Some(.Thread) }
+    .None
+}
+
+/// Announce a new message. Call it once for each message that arrived, for any connected account:
+/// this ignores your own, muted, repeated and visible ones, and channel messages that don't concern
+/// you. `slot` is the account's key in `State.accounts`, or `active_slot`. `root` is the thread's ID,
+/// or empty for a top-level message. For a thread this Mac hasn't loaded, set `post.participating`
+/// if the user takes part in it.
+priv fn notification_arrived(mut s: State, slot: str, account: str, room: Room, root: str, post: Post) {
+    let access = s.notify.access
+    if !s.notify.prefs.enabled || !(access == .Allowed || access == .Unknown) { return }
+    if post.mine || post.ts.is_empty() || notify_muted(s, account, room.id) { return }
+    let key = "$account/${room.id}/${post.ts}"
+    let target = NoticeAddress { slot: slot.clone(), account: account.clone(), room: room.id.clone(), root: root.clone(), post: post.ts.clone() }
+    if s.notify.seen.contains(key) || notify_visible(s, target) { return }
+    let .Some(kind) = notify_kind(s, slot, room, root, post) else { return }
+    s.notify.seen.push(move key)
+    if s.notify.seen.len() > NOTIFY_SEEN { let _ = s.notify.seen.try_remove(0) }
+    s.notify.serial += 1
+    let id = s.notify.serial
+    let group = id
+    for t in s.notify.targets { if t.at.account == account && t.at.room == room.id { group = t.id; break } }
+    let note = notify_note(s.notify.prefs, kind, room, slot_host(slot) == "google", root, post)
+    note.id = id
+    note.group = group
+    s.notify.queue.push(move note)
+    s.notify.targets.push(NotifyTarget { id, at: move target })
+    // A burst shows its newest messages. The rest are still in the conversation.
+    if s.notify.queue.len() > NOTIFY_QUEUE && s.notify.queue.try_remove(0) is .Some(old) { s.notify.targets.retain { t => t.id != old.id } }
+    if s.notify.targets.len() > NOTIFY_TARGETS && s.notify.targets.try_remove(0) is .Some(old) { s.notify.remove.push(old.id) }
+}
+
+/// What a notification says, within the user's privacy choices.
+priv fn notify_note(prefs: NotifyPrefs, kind: NotifyKind, room: Room, plain: bool, root: str, post: Post) -> NotifyNote {
+    let what = match kind { .Direct => "New direct message", .Mention => "New mention", .Thread => "New reply in a thread" }
+    if kind == .Direct && room.group { what = "New group message" }
+    let title = what.clone()
+    let place = ""
+    if prefs.names {
+        title = thread_cut(post.author.trim(), 80)
+        if title.is_empty() { title = "Splack" }
+        let name = thread_cut(room.name.trim(), 80)
+        if room.group || (!room.dm && plain) { place = move name } else if !room.dm { place = "#$name" }
+        if !root.is_empty() { place = if place.is_empty() { "Thread" } else { "Thread in $place" } }
+    }
+    let body = if prefs.text { thread_cut(post.text.trim(), 240) } else { "" }
+    if body.is_empty() {
+        body = if prefs.text && !post.files.is_empty() { "Sent a file" } else if prefs.names { what.clone() } else { "Open Splack to read it." }
+    }
+    NotifyNote { id: 0, group: 0, title, subtitle: place, body, sound: notify_sound(prefs, kind), reply: true }
+}
+
+/// Tell the user that a reply they sent from a notification went nowhere. They may not be looking
+/// at Splack, so this is a notification too. It never repeats what they wrote.
+priv fn notification_unsent(mut s: State, reason: str) {
+    s.error = reason.clone()
+    s.notify.serial += 1
+    s.notify.queue.push(NotifyNote { id: s.notify.serial, group: s.notify.serial, title: "Reply not sent", body: reason.clone() })
+}
+
+/// Handle one report from `bridge.m`.
+priv fn notification_event(mut s: State, kind: u32, id: u64, value: u32, text: str) {
+    if kind == NOTIFY_STATUS {
+        s.notify.access = match value % 16 { 1 => .Ask, 2 => .Denied, 3 => .Allowed, 4 => .Refused, _ => .Unknown }
+        s.notify.silent = (value / 16) % 2 == 1
+        s.notify.hidden = (value / 32) % 2 == 1
+        return
+    }
+    if kind == NOTIFY_FAILED { s.notify.refresh = true; s.notify.error = "macOS didn’t accept the last notification."; return }
+    if kind == NOTIFY_STALE_REPLY { notification_unsent(mut s, "That notification was from before Splack last opened."); return }
+    let target: Option<NotifyTarget> = .None
+    if s.notify.targets.find_index(|t| t.id == id) is .Some(at) { target = s.notify.targets.try_remove(at) }
+    let .Some(t) = target else {
+        if kind != NOTIFY_OPEN { notification_unsent(mut s, "That conversation is no longer open to replies from here.") }
+        return
+    }
+    s.notify.remove.push(t.id)
+    if kind == NOTIFY_LONG_REPLY { notification_unsent(mut s, "The reply was too long. Write it in Splack."); return }
+    if !notify_reachable(s, t.at) {
+        if kind == NOTIFY_REPLY { notification_unsent(mut s, "That account or conversation is no longer connected.") }
+        return
+    }
+    if kind == NOTIFY_REPLY && text.trim().is_empty() { return }
+    if kind == NOTIFY_OPEN || kind == NOTIFY_REPLY {
+        notification_respond(mut s, t.at, if kind == NOTIFY_REPLY { text.trim() } else { "" })
+    }
+}
+
+/// Take back notifications the user has now seen, and those of accounts and rooms that are gone.
+priv fn notification_retire(mut s: State) {
+    if s.notify.targets.is_empty() { return }
+    let gone: Vec<u64> = []
+    for t in s.notify.targets {
+        if notify_visible(s, t.at) || notify_muted(s, t.at.account, t.at.room) || !notify_reachable(s, t.at) { gone.push(t.id) }
+    }
+    if gone.is_empty() { return }
+    s.notify.targets.retain { t => !gone.contains(t.id) }
+    s.notify.queue.retain { n => !gone.contains(n.id) }
+    s.notify.remove.append_move(move gone)
+}
+
+priv fn notify_change(mut n: Notify) { n.revision += 1; n.error = "" }
+
+/// The outcome of choosing a sound file. `code` is what `bridge.m` returned.
+priv fn notification_imported(mut s: State, kind: NotifyKind, path: str, file: str, code: i64) {
+    if !notify_file(file) {
+        s.notify.error = match code {
+            -2 => "Choose a sound shorter than 30 seconds. macOS won’t play a longer one."
+            -4 => "Couldn’t copy the sound to your Library folder."
+            _ => "Couldn’t read that sound. Choose a mono or stereo audio file."
+        }
+        return
+    }
+    let parts = path.split("/")
+    let name = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    let dot = name.rfind(".") ?? 0
+    if dot > 0 { name = name[0..dot].clone() }
+    name = thread_cut(ui.field_single_line(name).trim(), 40)
+    if name.is_empty() { name = "Custom sound" }
+    s.notify.prefs.custom.push(CustomSound { file: file.clone(), name })
+    notify_set_sound(mut s.notify.prefs, kind, "custom:$file")
+    notify_change(mut s.notify)
+}
+
+priv fn notify_toggle_mute(mut s: State, room: str) {
+    let key = "${s.account}/$room"
+    if s.notify.prefs.muted.contains(key) { s.notify.prefs.muted.retain { x => x != key } }
+    else if s.notify.prefs.muted.len() < NOTIFY_MUTED { s.notify.prefs.muted.push(move key) }
+    else { s.error = "Unmute a conversation before muting another one."; return }
+    notify_change(mut s.notify)
+}
+
+priv fn notification_update(mut s: State, move msg: NotifyMsg) {
+    match move msg {
+        .Show => {
+            if setup_visible(s) { setup_leave(mut s) }
+            s.settings = true
+            s.shortcuts = false
+            s.switching = false
+            s.search.open = false
+            s.profile = .None
+            s.filter = ""
+            s.notify.page = true
+            s.notify.menu = .None
+            s.notify.error = ""
+            s.notify.refresh = true
+        }
+        .Enable => {
+            let on = !s.notify.prefs.enabled
+            s.notify.prefs.enabled = on
+            notify_change(mut s.notify)
+            if on { s.notify.ask = !s.prefs.is_empty() }
+            else {
+                s.notify.ask = false
+                s.notify.queue = []
+                s.notify.targets = []
+                s.notify.clear = true
+            }
+        }
+        .Kind(kind) => {
+            match kind {
+                .Direct => s.notify.prefs.direct = !s.notify.prefs.direct
+                .Mention => s.notify.prefs.mention = !s.notify.prefs.mention
+                .Thread => s.notify.prefs.thread = !s.notify.prefs.thread
+            }
+            notify_change(mut s.notify)
+        }
+        .Names => { s.notify.prefs.names = !s.notify.prefs.names; notify_change(mut s.notify) }
+        .Text => { s.notify.prefs.text = !s.notify.prefs.text; notify_change(mut s.notify) }
+        .Badge => { s.notify.prefs.badge = !s.notify.prefs.badge; notify_change(mut s.notify) }
+        .Mute(room) => if nav_find(s, room).is_some() { notify_toggle_mute(mut s, room) }
+        .Menu(kind) => { s.notify.menu = .Some(kind); s.notify.popover = Popover {}; s.notify.error = "" }
+        .CloseMenu => s.notify.menu = .None
+        .Sound(sound) => if s.notify.menu is .Some(kind) && notify_sound_known(s.notify.prefs, sound) {
+            notify_set_sound(mut s.notify.prefs, kind, sound)
+            s.notify.menu = .None
+            notify_change(mut s.notify)
+        }
+        .Preview(sound) => { s.notify.error = ""; s.notify.preview = move sound }
+        .Import => if s.notify.menu is .Some(kind) {
+            s.notify.menu = .None
+            if s.prefs.is_empty() { s.notify.error = "The demo doesn’t copy files. Open Splack normally to add a sound." }
+            else if s.notify.prefs.custom.len() >= NOTIFY_CUSTOM { s.notify.error = "Remove a custom sound before adding another one." }
+            else { s.notify.error = ""; s.notify.choosing = .Some(kind) }
+        }
+        .Forget(file) => {
+            if s.notify.prefs.custom.find_index(|c| c.file == file) is .None { return }
+            s.notify.prefs.custom.retain { c => c.file != file }
+            // Whatever used it goes back to the first sound.
+            s.notify.prefs = notify_checked(std.mem.replace(mut s.notify.prefs, NotifyPrefs {}))
+            notify_change(mut s.notify)
+            s.notify.forget.push(move file)
+        }
+        .System => s.notify.system = true
+    }
+}

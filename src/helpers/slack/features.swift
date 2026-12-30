@@ -106,7 +106,7 @@ private struct UploadTicket: Decodable {
     var file_id: String
 }
 
-private struct SearchReply: Decodable {
+struct SearchReply: Decodable {
     struct Channel: Decodable {
         var id: String?
         var name: String?
@@ -368,7 +368,7 @@ private func search(_ query: String, client: Client, cache: Cache) async throws 
 }
 
 /// Search omits thread_ts, but links to replies carry it.
-private func threadInLink(_ link: String?) -> String? {
+func threadInLink(_ link: String?) -> String? {
     guard let link, let items = URLComponents(string: link)?.queryItems,
           let thread = items.first(where: { $0.name == "thread_ts" })?.value, isTimestamp(thread) else { return nil }
     return thread
@@ -634,11 +634,11 @@ struct ArtStore: Sendable {
 
     init(directory: URL? = nil, session: URLSession? = nil) {
         #if SLACK_TESTS
-        self.directory = directory ?? TestHooks.cache.appendingPathComponent("art", isDirectory: true)
+        self.directory = directory ?? TestHooks.folder.appendingPathComponent("art", isDirectory: true)
         #else
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.directory = directory ?? caches.appendingPathComponent("splack.slack-cli/art", isDirectory: true)
+        self.directory = directory ?? caches.appendingPathComponent(AccountSlot.name("splack.slack-cli") + "/art", isDirectory: true)
         #endif
         self.session = session ?? transferSession(idle: 10, total: 20)
     }

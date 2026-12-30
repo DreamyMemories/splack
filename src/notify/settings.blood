@@ -1,0 +1,149 @@
+namespace splack
+
+priv fn notify_page_open(s: State) -> bool { s.settings && s.notify.page && !s.shortcuts && !setup_visible(s) }
+priv fn notify_menu_open(s: State) -> bool { s.notify.menu.is_some() && notify_page_open(s) }
+
+priv fn notify_kind_key(kind: NotifyKind) -> str { match kind { .Direct => "direct", .Mention => "mention", .Thread => "thread" } }
+
+priv fn notify_list_id() -> ui.Id { ui.key("window").child("root").child("settings").child("notifications") }
+
+/// The button the open sound menu hangs from.
+priv fn notify_trigger(s: State) -> ui.Id {
+    let .Some(kind) = s.notify.menu else { return ui.Id.none() }
+    notify_list_id().child(notify_kind_key(kind)).child("sound")
+}
+
+priv fn notify_status(s: State) -> str {
+    let n = s.notify
+    if n.access == .Unavailable { return "Notifications only work from Splack.app." }
+    if !n.prefs.enabled { return "macOS asks for permission when you turn this on." }
+    if s.prefs.is_empty() { return "The demo doesn’t send notifications." }
+    match n.access {
+        .Unknown => "Checking with macOS…"
+        .Ask => "Waiting for permission from macOS."
+        .Denied => "macOS is blocking notifications from Splack."
+        .Refused => "macOS didn’t allow notifications for this copy of Splack."
+        .Allowed => if n.hidden { "On, but banners are off in System Settings." }
+            else if n.silent { "On, but sounds are off in System Settings." }
+            else { "On. Focus and Do Not Disturb still apply." }
+        .Unavailable => ""
+    }
+}
+
+/// The two lines at the start of a row.
+priv fn notify_words(mut v: ui.View<Msg>, p: Palette, title: str, hint: str) {
+    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+        v.text("title", title, type_style(mut v, 14.0, p.text, false))
+        if !hint.is_empty() { v.text_box("hint", hint, .Fill, .Hug, type_style(mut v, 12.0, p.muted, false)) }
+    }
+}
+
+priv fn notify_switch(mut v: ui.View<Msg>, p: Palette, label: str, on: bool, move msg: NotifyMsg) {
+    let hit = v.style(ui.Style { radius: 13.0, pad: ui.Insets.all(2.0) })
+    v.row("toggle", ui.Box { style: hit, w: .Hug, h: .Fixed(26.0), align: .Center }) { mut v =>
+        v.on_click(.Notify(move msg))
+        v.describe_label(label)
+        v.describe_switch(on)
+        let track = v.style(ui.Style { radius: 11.0, bg: .Some(ink(if on { p.accent } else { p.border })), pad: ui.Insets.all(3.0) })
+        v.row("switch", ui.Box { style: track, w: .Fixed(38.0), h: .Fixed(22.0), align: .Center, justify: if on { .End } else { .Start } }) { mut v =>
+            v.rect("thumb", ui.Box { style: v.style(ui.Style { radius: 8.0, bg: .Some(ink(if on { p.bg } else { p.text })) }), w: .Fixed(16.0), h: .Fixed(16.0) })
+        }
+    }
+}
+
+priv fn notify_row(mut v: ui.View<Msg>, p: Palette, key: str, title: str, hint: str, on: bool, move msg: NotifyMsg) {
+    v.row(key, ui.Box { align: .Center, gap: 12.0, min_h: 46.0 }) { mut v =>
+        notify_words(mut v, p, title, hint)
+        notify_switch(mut v, p, title, on, move msg)
+    }
+}
+
+priv fn notify_kind_row(s: State, mut v: ui.View<Msg>, p: Palette, kind: NotifyKind, title: str, hint: str) {
+    let sound = notify_sound(s.notify.prefs, kind)
+    let name = notify_sound_name(s.notify.prefs, sound)
+    v.row(notify_kind_key(kind), ui.Box { align: .Center, gap: 10.0, min_h: 46.0 }) { mut v =>
+        notify_words(mut v, p, title, hint)
+        if !sound.is_empty() { icon_button(mut v, p, "speaker.wave.2", "Play $name", .Notify(.Preview(sound.clone()))) }
+        let box = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), hover_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("sound", ui.Box { w: .Fixed(164.0), h: .Fixed(34.0), align: .Center, style: box }) { mut v =>
+            v.on_click(.Notify(.Menu(kind)))
+            v.describe_label("$title sound: $name")
+            v.text("name", fit_line(mut v, name, 13.0, false, 118.0), type_style(mut v, 13.0, p.text, false))
+            v.space()
+            v.icon("arrow", "chevron.down", ui.Size { w: 11.0, h: 11.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+        }
+        notify_switch(mut v, p, title, notify_on(s.notify.prefs, kind), .Kind(kind))
+    }
+}
+
+priv fn notify_head(mut v: ui.View<Msg>, p: Palette, key: str, title: str) {
+    v.col(key, ui.Box { h: .Fixed(if v.height() < 610.0 { 24.0 } else { 38.0 }), justify: .End }) { mut v =>
+        v.text("title", title, type_style(mut v, 12.0, p.muted, true))
+        v.describe_heading()
+    }
+}
+
+priv fn notify_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let n = s.notify
+    v.scroll("notifications", ui.Box { h: .Fill, gap: if v.height() < 610.0 { 3.0 } else { 4.0 } }) { mut v =>
+        notify_row(mut v, p, "enabled", "Notifications", notify_status(s), n.prefs.enabled, .Enable)
+        if n.prefs.enabled && (n.access == .Denied || n.access == .Refused || n.hidden || n.silent) {
+            v.row("system", ui.Box { w: .Hug }) { mut v => control(mut v, p, "Open System Settings", false, .Notify(.System)) }
+        }
+        if !n.error.is_empty() { v.text_box("error", n.error, .Fill, .Hug, type_style(mut v, 13.0, p.emphasis ?? p.text, false)) }
+        notify_head(mut v, p, "about", "Notify me about")
+        notify_kind_row(s, mut v, p, .Direct, "Direct messages", "People and group chats")
+        notify_kind_row(s, mut v, p, .Mention, "Mentions", "When someone @mentions you")
+        notify_kind_row(s, mut v, p, .Thread, "Threads", "Replies in threads you follow or took part in")
+        notify_head(mut v, p, "privacy", "What to show")
+        notify_row(mut v, p, "names", "Names", "The sender and the conversation", n.prefs.names, .Names)
+        notify_row(mut v, p, "text", "Message text", "macOS stores it on this Mac until you clear the notification.", n.prefs.text, .Text)
+        notify_row(mut v, p, "badge", "Dock badge", "Unread count on the Splack icon", n.prefs.badge, .Badge)
+        let quiet = n.prefs.muted.len()
+        v.text_box("muted", "${if quiet == 0 { "" } else if quiet == 1 { "1 conversation is muted. " } else { "$quiet conversations are muted. " }}Right-click a conversation to mute or unmute it.",
+            .Fill, .Hug, type_style(mut v, 12.0, p.muted, false))
+    }
+}
+
+/// Picking a sound doesn't play it. Only its speaker button does.
+priv fn notify_option(mut v: ui.View<Msg>, p: Palette, sound: str, name: str, chosen: bool) {
+    let row = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets { left: 10.0, right: 4.0 } })
+    v.row("sound$sound", ui.Box { style: row, h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(.Notify(.Sound(sound.clone())))
+        v.describe_label("$name${if chosen { ", selected" } else { "" }}")
+        v.text("name", fit_line(mut v, name, 13.0, false, 134.0), type_style(mut v, 13.0, p.text, false))
+        if chosen { v.text("selected", "✓", type_style(mut v, 13.0, p.accent, true)) }
+        v.space()
+        if sound.starts_with("custom:") {
+            icon_button(mut v, p, "trash", "Remove $name", .Notify(.Forget(sound[7..sound.len()].clone())), 24.0)
+        }
+        if !sound.is_empty() { icon_button(mut v, p, "speaker.wave.2", "Play $name", .Notify(.Preview(sound.clone())), 24.0) }
+    }
+}
+
+priv fn notify_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let .Some(kind) = s.notify.menu else { return }
+    let prefs = s.notify.prefs
+    let now = notify_sound(prefs, kind)
+    popover(mut v, p, "sounds", "Notification sound", s.notify.popover, PopoverSpec { width: 248.0 }, .Notify(.CloseMenu)) { mut v =>
+        v.scroll("list", ui.Box { h: .Fixed(std.num.min(326.0f32, v.height() - 120.0)) }) { mut v =>
+            notify_option(mut v, p, "", "None", now.is_empty())
+            notify_option(mut v, p, "drop", "Blood Drop", now == "drop")
+            for item in prefs.custom {
+                let sound = "custom:${item.file}"
+                notify_option(mut v, p, sound, item.name, now == sound)
+            }
+            for name in notify_system_sounds() {
+                let sound = "system:$name"
+                notify_option(mut v, p, sound, name, now == sound)
+            }
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
+        let item = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(10.0, 0.0) })
+        v.row("import", ui.Box { style: item, h: .Fixed(32.0), align: .Center }) { mut v =>
+            v.on_click(.Notify(.Import))
+            v.describe_label("Choose a sound file")
+            v.text("label", "Choose a file…", type_style(mut v, 13.0, p.text, false))
+        }
+    }
+}

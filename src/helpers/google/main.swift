@@ -50,6 +50,7 @@ struct Room: Encodable, Sendable {
     var user: String  // the other person in a one-to-one message, or empty
     var unread: Bool
     var active: String?  // when something was last posted, comparable as text
+    var read: String? = nil  // when it was last read anywhere, in the same form
 }
 
 struct Reaction: Encodable, Sendable {
@@ -78,6 +79,7 @@ struct Message: Encodable, Sendable {
     var edited: Bool?
     var formatted: String?
     var editing: String?
+    var reply: Bool? = nil  // true for a reply in a thread
 }
 
 struct FileInfo: Encodable, Sendable {
@@ -92,10 +94,13 @@ struct Output: Encodable, Sendable {
     var messages: [Message] = []
     var sent: Receipt?
     var account: String?
+    var accountName: String?  // only from `list`: the organization or person, to tell several sign-ins apart
     var needsApproval: Bool?
     var accountChanged: Bool?
     var active: String?  // only from `history`: when the newest message was posted, as in Room
     var hasMore: Bool?
+    var pages: [SyncPage]?  // only from `sync`
+    var clock: String?  // only from the first `sync`: messages after this time are new
     var savedDrafts: String?  // from `state-load` or a conflicting draft save
     var savedHistory: String?
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
@@ -812,9 +817,9 @@ struct Cache: Codable, Equatable {
     init(account: String) { self.account = account }
 
     #if GOOGLE_TESTS
-    static let file = TestHooks.support.appending(path: "google-cache.json")
+    static var file: URL { TestHooks.support.appending(path: AccountSlot.name("google-cache") + ".json") }
     #else
-    static let file = URL.cachesDirectory.appending(path: "Splack/google-cache.json")
+    static var file: URL { URL.cachesDirectory.appending(path: "Splack/" + AccountSlot.name("google-cache") + ".json") }
     #endif
 
     /// Another account's names are never used.
@@ -910,24 +915,8 @@ func accountKey(_ me: String) -> String? {
 /// up: unread states and old names are the remembered ones until the app asks for a full list.
 func list(me: String, unread: Bool = true, _ mode: ListMode = .full, client: Client, cache: inout Cache) async -> Output {
     var output = Output(account: accountKey(me))
-    var spaces: [Space] = []
-    var token = ""
-    do {
-        for _ in 0..<Limit.roomPages {
-            var query = [("pageSize", "1000"), ("fields", SpacePage.fields)]
-            if !token.isEmpty { query.append(("pageToken", token)) }
-            let page: SpacePage = try await client.get("spaces.list", "spaces", query)
-            spaces += page.spaces ?? []
-            token = page.nextPageToken ?? ""
-            if token.isEmpty || spaces.count >= Limit.rooms { break }
-        }
-        if !token.isEmpty || spaces.count > Limit.rooms {
-            output.error = "room list truncated at \(min(spaces.count, Limit.rooms))"
-        }
-    } catch {
-        output.error = describe(error)
-    }
-    spaces = Array(spaces.filter { isSpace($0.name) }.prefix(Limit.rooms))
+    let (spaces, problem) = await allSpaces(client: client)
+    output.error = problem
 
     // Independent lookups, so run them side by side.
     let nameless = roomsToName(
@@ -946,17 +935,7 @@ func list(me: String, unread: Bool = true, _ mode: ListMode = .full, client: Cli
     for (space, state) in states.values { cache.unread[space.name] = state }
     if output.error.isEmpty, let error = names.error ?? states.error { output.error = error.text }
 
-    output.rooms = spaces.map { space in
-        let direct = space.spaceType == "DIRECT_MESSAGE"
-        let group = space.spaceType == "GROUP_CHAT"
-        let name = firstNonEmpty(space.displayName, cache.rooms[space.name]?.name)
-            ?? (direct ? "Direct message" : group ? "Group chat" : space.name)
-        return Room(
-            id: space.name, name: clean(name, limit: Limit.nameCharacters), dm: direct || group, group: group,
-            user: direct ? cache.rooms[space.name]?.user ?? "" : "",
-            unread: unread && cache.unread[space.name]?.unread ?? false,
-            active: firstNonEmpty(space.lastActiveTime).map(sortable))
-    }
+    output.rooms = spaces.map { room($0, unread: unread, cache: cache) }
     // Finder order. Copying each name into Foundation's own storage once makes it compare faster.
     output.rooms = output.rooms.map { (room: $0, name: NSMutableString(string: $0.name)) }.sorted { left, right in
         if left.room.dm != right.room.dm { return !left.room.dm }
@@ -964,6 +943,42 @@ func list(me: String, unread: Bool = true, _ mode: ListMode = .full, client: Cli
         return order == .orderedSame ? left.room.id < right.room.id : order == .orderedAscending
     }.map(\.room)
     return output
+}
+
+/// Every conversation, or as many as could be read along with what went wrong.
+func allSpaces(client: Client) async -> (spaces: [Space], error: String) {
+    var spaces: [Space] = []
+    var token = ""
+    var problem = ""
+    do {
+        for _ in 0..<Limit.roomPages {
+            var query = [("pageSize", "1000"), ("fields", SpacePage.fields)]
+            if !token.isEmpty { query.append(("pageToken", token)) }
+            let page: SpacePage = try await client.get("spaces.list", "spaces", query)
+            spaces += page.spaces ?? []
+            token = page.nextPageToken ?? ""
+            if token.isEmpty || spaces.count >= Limit.rooms { break }
+        }
+        if !token.isEmpty || spaces.count > Limit.rooms {
+            problem = "room list truncated at \(min(spaces.count, Limit.rooms))"
+        }
+    } catch {
+        problem = describe(error)
+    }
+    return (Array(spaces.filter { isSpace($0.name) }.prefix(Limit.rooms)), problem)
+}
+
+func room(_ space: Space, unread: Bool, cache: Cache) -> Room {
+    let direct = space.spaceType == "DIRECT_MESSAGE"
+    let group = space.spaceType == "GROUP_CHAT"
+    let name = firstNonEmpty(space.displayName, cache.rooms[space.name]?.name)
+        ?? (direct ? "Direct message" : group ? "Group chat" : space.name)
+    return Room(
+        id: space.name, name: clean(name, limit: Limit.nameCharacters), dm: direct || group, group: group,
+        user: direct ? cache.rooms[space.name]?.user ?? "" : "",
+        unread: unread && cache.unread[space.name]?.unread ?? false,
+        active: firstNonEmpty(space.lastActiveTime).map(sortable),
+        read: unread ? firstNonEmpty(cache.unread[space.name]?.read) : nil)
 }
 
 /// Google does not name direct messages, so name them after their members and remember the result.
@@ -1068,8 +1083,10 @@ func messagePage(
 }
 
 /// Verify full message pages before using any returned resource names for further requests.
-func conversationPage(_ room: String, thread: String? = nil, token: String, client: Client) async throws -> MessagePage {
-    let filter = thread.map { "thread.name = \($0)" }
+func conversationPage(
+    _ room: String, thread: String? = nil, after: String? = nil, token: String, client: Client
+) async throws -> MessagePage {
+    let filter = thread.map { "thread.name = \($0)" } ?? after.map { "createTime > \"\($0)\"" }
     var page = try await messagePage(room, filter: filter, token: token, client: client)
     guard var messages = page.messages else { return page }
     for index in messages.indices {
@@ -1239,7 +1256,8 @@ func render(
             replies: summary.replies, mine: mine,
             mentioned: !mine && message.mentions.contains { $0 == me || $0 == "users/all" },
             participating: summary.involvesMe, edited: message.lastUpdateTime?.isEmpty == false ? true : nil,
-            formatted: formatted, editing: mine && markup != nil && markup != message.text ? "flattens" : nil)
+            formatted: formatted, editing: mine && markup != nil && markup != message.text ? "flattens" : nil,
+            reply: message.threadReply == true ? true : nil)
     }
 }
 
@@ -1593,6 +1611,7 @@ struct Session: Codable, Sendable {
     var refreshToken: String
     var expiresAt: Date
     var readState: Bool  // whether the optional permission was granted
+    var domain: String?  // the organization, when Google says; only for telling sign-ins apart
     var state: SavedState.Key?  // survives token refreshes and signing in to the same account again
 
     var needsRefresh: Bool { expiresAt.timeIntervalSinceNow < 300 }
@@ -1607,7 +1626,7 @@ extension Session {
 
 /// One generic password in the login keychain holds the whole session.
 enum Keychain {
-    private static let service = "splack.google-cli"
+    static var service: String { AccountSlot.name("splack.google-cli") }
     private static var item: [CFString: Any] {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: "session"]
     }
@@ -1628,7 +1647,7 @@ enum Keychain {
     static func read() throws -> Data? {
         var query = item
         query[kSecReturnData] = true
-        query.merge(KeychainPolicy.readOptions(Array(CommandLine.arguments.dropFirst()))) { _, option in option }
+        query.merge(KeychainPolicy.readOptions(AccountSlot.processArguments(provider: "google"))) { _, option in option }
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
@@ -1641,7 +1660,7 @@ enum Keychain {
         let value: [CFString: Any] = [kSecValueData: try JSONEncoder().encode(session)]
         var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
         if status == errSecItemNotFound {
-            let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Google session"]) { $1 }
+            let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Google session" + (AccountSlot.number == 1 ? "" : " \(AccountSlot.number)")]) { $1 }
             status = SecItemAdd(new as CFDictionary, nil)
         }
         try check(status)
@@ -1664,9 +1683,9 @@ enum Keychain {
 /// Serializes session changes between processes. Close the descriptor to unlock.
 func lockSession() throws -> Int32 {
     #if GOOGLE_TESTS
-    let path = TestHooks.support.path + ".lock"
+    let path = AccountSlot.name(TestHooks.support.path) + ".lock"
     #else
-    let path = NSTemporaryDirectory() + "splack.google-cli.lock"
+    let path = NSTemporaryDirectory() + AccountSlot.name("splack.google-cli") + ".lock"
     #endif
     let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
     guard descriptor >= 0 else { throw GoogleError.usage("cannot lock the Google session") }
@@ -1754,7 +1773,7 @@ enum OAuth {
 }
 
 struct TokenReply: Decodable {
-    private struct Claims: Decodable { var sub: String; var aud: String }
+    private struct Claims: Decodable { var sub: String; var aud: String; var hd: String? }
 
     var access_token: String?
     var refresh_token: String?
@@ -1780,21 +1799,23 @@ struct TokenReply: Decodable {
         guard let refresh = firstNonEmpty(refresh_token) else {
             throw GoogleError.usage("Google did not return a refresh token")
         }
+        let claims = try claims(clientID: client.client_id)
         return Session(
-            client: client, me: try user(clientID: client.client_id), accessToken: try accessToken(),
+            client: client, me: "users/" + claims.sub, accessToken: try accessToken(),
             refreshToken: refresh, expiresAt: Date(timeIntervalSinceNow: expires_in ?? 3600),
-            readState: granted.contains(OAuth.readStateScope))
+            readState: granted.contains(OAuth.readStateScope),
+            domain: firstNonEmpty(claims.hd).map { clean($0, limit: Limit.nameCharacters) })
     }
 
     /// The ID token comes straight from Google over TLS, so its signature needs no separate check.
-    private func user(clientID: String) throws -> String {
+    private func claims(clientID: String) throws -> Claims {
         let parts = (id_token ?? "").split(separator: ".")
         guard parts.count == 3, let data = OAuth.decodeBase64URL(parts[1]),
               let claims = try? JSONDecoder().decode(Claims.self, from: data), claims.aud == clientID,
               claims.sub.wholeMatch(of: #/[0-9]{1,255}/#) != nil else {
             throw GoogleError.usage("Google did not identify the account")
         }
-        return "users/" + claims.sub
+        return claims
     }
 }
 
@@ -1823,6 +1844,16 @@ func login(from config: URL = Installed.file) async throws {
     let lock = try lockSession()
     defer { close(lock) }
     try SavedState.saveSignIn(session)
+}
+
+/// Drops a sign-in that turned out to be connected in another slot. Providers can share one grant between
+/// sign-ins of the same person, so revoking it here would end the other one as well.
+func forget() throws {
+    let lock = try lockSession()
+    defer { close(lock) }
+    try Keychain.delete()
+    SavedState.forget()
+    Cache.delete()
 }
 
 /// Always forgets the local session, even when Google cannot be reached.
@@ -2048,7 +2079,9 @@ func parseEmoji(_ text: String) -> Emoji? {
 enum Command {
     case login
     case logout
+    case forget
     case list(ListMode)
+    case sync
     case history(String, before: String?)
     case replies(String, thread: String)
     // `mentions` is nil without the option, which leaves "@Full Name" to be resolved.
@@ -2062,7 +2095,7 @@ enum Command {
     case download(String)
 
     private static let usage = """
-        usage: google login | logout | list [--refresh or --resume] | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
+        usage: google login | logout | forget | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
         upload ROOM [THREAD] | download FILE_ID
         """
@@ -2115,10 +2148,12 @@ enum Command {
         switch (arguments.first, arguments.count) {
         case ("login", 1): self = .login
         case ("logout", 1): self = .logout
+        case ("forget", 1): self = .forget
         case ("list", 1): self = .list(.full)
         case ("list", 2):
             guard let mode = ListMode(rawValue: arguments[1]), mode != .full else { throw GoogleError.usage(Self.usage) }
             self = .list(mode)
+        case ("sync", 1): self = .sync
         case ("history", 2): self = .history(try room(), before: nil)
         case ("history", 3):
             let space = try room()
@@ -2169,13 +2204,25 @@ extension AccountCommand {
 /// Stands in for everything outside the process.
 enum TestHooks {
     nonisolated(unsafe) static var protocols: [AnyClass] = []
-    nonisolated(unsafe) static var keychain: Data?
+    nonisolated(unsafe) static var keychains: [Int: Data] = [:]
+    static var keychain: Data? {
+        get { keychains[AccountSlot.number] }
+        set { keychains[AccountSlot.number] = newValue }
+    }
     static let support = FileManager.default.temporaryDirectory
         .appendingPathComponent("google-tests-\(UUID().uuidString)", isDirectory: true)
 }
 #endif
 
+/// The slot applies to everything the command does, including its refreshes and uploads.
 func run(_ input: [String]) async -> Output {
+    guard let (slot, arguments) = try? AccountSlot.split(input, provider: SavedState.provider) else {
+        return Output(error: AccountSlot.Invalid.message)
+    }
+    return await AccountSlot.$number.withValue(slot) { await runInSlot(arguments) }
+}
+
+private func runInSlot(_ input: [String]) async -> Output {
     do {
         let request = try AccountCommand(input)
         let arguments = request.arguments
@@ -2202,12 +2249,21 @@ func run(_ input: [String]) async -> Output {
         }
         let command = try Command(arguments)
         var text = ""
+        var plan = SyncRequest()
         switch command {
+        case .sync:
+            guard let request = SyncRequest.read(),
+                  request.isValid(room: isSpace, thread: { isChild($1, "threads", of: $0) }, time: isGoogleTime)
+            else { throw GoogleError.usage("sync takes its plan as JSON on stdin") }
+            plan = request
         case .login:
             try await login()
             return Output()
         case .logout:
             try await logout()
+            return Output()
+        case .forget:
+            try forget()
             return Output()
         case .upload(let room, let thread):
             _ = try await request.signedIn()  // before asking for a file
@@ -2229,9 +2285,12 @@ func run(_ input: [String]) async -> Output {
                 cache.save()
             }
         }
-        return try await perform(
-            command, text: text, me: session.me, unread: session.readState,
+        var output = try await perform(
+            command, text: text, plan: plan, me: session.me, unread: session.readState,
             client: Client(token: session.accessToken), cache: &cache)
+        // Two of someone's accounts usually share a name, but not an organization.
+        if case .list = command { output.accountName = firstNonEmpty(session.domain, cache.users[session.me]) }
+        return output
     } catch is AccountCommand.Changed {
         return Output(error: AccountCommand.Changed.message, accountChanged: true)
     } catch is KeychainPolicy.ApprovalRequired {
@@ -2243,13 +2302,15 @@ func run(_ input: [String]) async -> Output {
 
 /// Every command that uses the cache.
 func perform(
-    _ command: Command, text: String, me: String, unread: Bool, client: Client, cache: inout Cache
+    _ command: Command, text: String, plan: SyncRequest = SyncRequest(), me: String, unread: Bool, client: Client, cache: inout Cache
 ) async throws -> Output {
     switch command {
-    case .login, .logout, .upload, .download:
+    case .login, .logout, .forget, .upload, .download:
         break  // handled by run
     case .list(let mode):
         return await list(me: me, unread: unread, mode, client: client, cache: &cache)
+    case .sync:
+        return await sync(plan, me: me, client: client, cache: &cache)
     case .history(let room, let before):
         return await history(room: room, before: before, me: me, client: client, cache: &cache)
     case .replies(let room, let thread):

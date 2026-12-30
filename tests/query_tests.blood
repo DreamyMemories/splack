@@ -1,0 +1,341 @@
+namespace splack
+
+/// Two accounts with the same channel name, a locked third, and dated messages.
+priv fn query_state() -> State {
+    let s = queue_live()
+    s.today = "2026-12-30"
+    s.rooms = [Room { id: "C1", name: "general" }, Room { id: "C2", name: "design-system", unread: true }, Room { id: "D1", name: "Maya Chen", dm: true, user: "U1" }]
+    s.mentions.people = [Person { id: "U1", name: "Maya Chen" }, Person { id: "U2", name: "Jon Bell" }]
+    s.threads = Threads { seeded: true }
+    s.history.insert("C1", [
+        Post { author: "Maya Chen", user: "U1", date: "2026-12-20", time: "09:00", text: "Launch plan https://example.com", ts: "1.1", thread: "1.1", room: "C1" }
+        Post { author: "Jon Bell", user: "U2", date: "2026-12-29", time: "10:00", text: "Launch budget", ts: "2.1", thread: "2.1", mentioned: true, files: [FileInfo { id: "F", name: "budget.png", width: 40 }] }
+    ])
+    s.history.insert("C2", [Post { author: "Me", date: "2026-12-30", time: "08:00", text: "Launch colors", ts: "3.1", thread: "3.1", mine: true }, Post { author: "Maya Chen", date: "2026-12-30", time: "08:05", text: "Lovely", ts: "3.2", thread: "3.2", reactions: [Reaction { name: "heart", count: 1 }] }])
+    s.threads.items.push(Thread {
+        id: "2.1", room: "C1", count: 1, fresh: true
+        root: Post { author: "Jon Bell", date: "2026-12-29", time: "10:00", text: "Launch budget", ts: "2.1", thread: "2.1", mentioned: true, files: [FileInfo { id: "F", name: "budget.png", width: 40 }] }
+        replies: [Post { author: "Maya Chen", date: "2026-12-29", time: "11:00", text: "Launch approved", ts: "2.2", thread: "2.1" }]
+    })
+    s.accounts.insert("google", Account {
+        account: "google-one", locked: false, expired: false, active: 0, drafts: Map.new(), mentions: Mentions {}, failures: Map.new(), more: Map.new(), threads: Threads { seeded: true }
+        rooms: [Room { id: "spaces/A", name: "general" }, Room { id: "spaces/B", name: "Priya Shah", dm: true, unread: true }]
+        history: Map.new()
+    })
+    s.accounts.with_value_mut(0) { mut a =>
+        a.history.insert("spaces/B", [Post { author: "Priya Shah", date: "2026-12-30", time: "09:30", text: "Launch lunch?", ts: "spaces/B/messages/1", thread: "spaces/B/threads/1", created: "2026-12-30T09:30:00.000" }])
+        a.history.insert("spaces/A", [Post { author: "Toni", date: "2026-12-01", time: "09:30", text: "Launch rota", ts: "spaces/A/messages/1", thread: "spaces/A/threads/1", created: "2026-12-01T09:30:00.000" }])
+    }
+    move s
+}
+
+priv fn query_find(mut s: State, text: str) -> str {
+    if !s.switching { update(mut s, .Switch); update(mut s, .SwitchTab(.Messages)) }
+    update(mut s, .Filter(text.clone()))
+    let ids: Vec<str> = []
+    for hit in s.quick.messages { ids.push(hit.post.ts.clone()) }
+    std.text.join(ids, " ")
+}
+
+priv fn query_labels(s: State) -> str { std.text.join([item.label.clone() for item in s.quick.completions], ",") }
+
+test "tokens keep quoted names together and leave addresses and times as words" {
+    let tokens = query_tokens("  from:\"Maya Chen\" https://a.b/c 12:30 note:x form:jo \"big plan\" in:\"open en")
+    assert tokens.len() == 7
+    assert tokens[0].op == .Some(.From) && tokens[0].value == "Maya Chen" && tokens[0].start == 2
+    assert tokens[1].op.is_none() && tokens[1].value == "https://a.b/c" && tokens[2].op.is_none() && tokens[3].op.is_none()
+    assert tokens[4].op == .Some(.From) && tokens[5].value == "big plan" && tokens[5].op.is_none()
+    assert tokens[6].op == .Some(.In) && tokens[6].value == "open en"
+    assert query_tokens("").is_empty() && query_tokens("\"\"").is_empty() && query_tokens("é:ü").len() == 1
+    for name in ["form", "frmo", "befor", "aftre", "BY"] { assert query_op(std.text.ascii_lower_str(name)).is_some() }
+    for name in ["note", "https", "time", "todo", "i", ""] { assert query_op(name).is_none() }
+}
+
+test "dates resolve from today and reject what is not a day" {
+    let today = "2026-03-01"
+    assert query_date("today", today) == .Some("2026-03-01") && query_date("Yesterday", today) == .Some("2026-02-28")
+    assert query_date("2w", today) == .Some("2026-02-15") && query_date("2024-02-29", "") == .Some("2024-02-29")
+    for word in ["2026-02-30", "2026-0", "xd", "d", "99999d", ""] { assert query_date(word, today).is_none() }
+    assert query_date("today", "").is_none()
+}
+
+test "filters combine across accounts, history and threads" {
+    let s = query_state()
+    assert query_find(mut s, "launch") == "spaces/B/messages/1 3.1 2.2 2.1 1.1 spaces/A/messages/1"
+    assert s.quick.messages[0].slot == "google" && s.quick.messages[0].account == "google-one"
+    assert switch_where(s, s.quick.messages[0]) == "Google Chat · Priya Shah" && switch_where(s, s.quick.messages[1]) == "Slack · #design-system"
+    assert query_find(mut s, "from:maya launch") == "2.2 1.1"
+    assert query_find(mut s, "from:\"Maya Chen\" from:jon launch") == "2.2 2.1 1.1"
+    assert query_find(mut s, "form:mayq launch") == "2.2 1.1"
+    assert query_find(mut s, "from:me") == "3.1" && query_find(mut s, "from:nobodyhere").is_empty()
+    assert query_find(mut s, "in:general launch") == "2.2 2.1 1.1 spaces/A/messages/1"
+    assert query_find(mut s, "in:#desgin-system") == "3.2 3.1" && query_find(mut s, "in:@general").is_empty()
+    assert query_find(mut s, "has:file") == "2.1" && query_find(mut s, "has:image from:jon") == "2.1"
+    assert query_find(mut s, "has:links") == "1.1" && query_find(mut s, "has:reaction") == "3.2" && query_find(mut s, "has:nonsense").is_empty()
+    assert query_find(mut s, "frm:mya hsa:lnk bef:2026-12-30") == "1.1"
+    assert query_find(mut s, "is:mention") == "2.1" && query_find(mut s, "is:thread") == "2.2 2.1"
+    assert query_find(mut s, "is:dm") == "spaces/B/messages/1"
+    // An unread room or thread, without what you wrote there.
+    assert query_find(mut s, "is:unread") == "spaces/B/messages/1 3.2 2.2 2.1"
+    assert query_find(mut s, "after:yesterday") == "spaces/B/messages/1 3.2 3.1"
+    assert query_find(mut s, "before:2026-12-20") == "spaces/A/messages/1"
+    assert query_find(mut s, "after:2026-12-19 before:2026-12-30 from:maya has:link") == "1.1"
+    assert query_find(mut s, "\"launch plan\"") == "1.1" && query_find(mut s, "\"plan launch\"").is_empty()
+    // So does a word that may be the start of the next filter, until it matches something itself.
+    assert query_find(mut s, "from:maya launch ha") == "2.2 1.1" && s.quick.rows[s.cursor].item == .Message(0)
+    assert query_find(mut s, "from:maya zebra").is_empty()
+    // Half a filter changes nothing yet.
+    assert query_find(mut s, "launch from:") == query_find(mut s, "launch") && query_find(mut s, "launch from:maya before:2026-1") == "2.2 1.1"
+    assert s.work.is_empty() && s.pending.is_empty()
+    s.accounts.with_value_mut(0) { mut a => a.locked = true }
+    update(mut s, .Switch)
+    assert query_find(mut s, "is:dm").is_empty() && s.quick.known.away == s.quick.known.names.len()
+}
+
+test "a result in another account opens there only while the same account holds the slot" {
+    for stale in [false, true] {
+        let s = query_state()
+        assert query_find(mut s, "lunch") == "spaces/B/messages/1"
+        if stale { s.accounts.with_value_mut(0) { mut a => a.account = "google-two" } }
+        queue_do(mut s, .Choose)
+        if stale { assert s.host == "slack" && current(s) == "C1" && s.switching; continue }
+        assert s.host == "google" && s.account == "google-one" && current(s) == "spaces/B" && !s.switching
+        assert s.filter.is_empty() && s.quick.rows.is_empty() && s.accounts.contains("slack")
+        for r in s.work { assert r.verb == "history" && r.account == "google-one" }
+    }
+    let s = query_state()
+    update(mut s, .Switch)
+    update(mut s, .Filter("pryia"))
+    assert s.quick.rows[0].item is .Away(_)
+    queue_do(mut s, .Choose)
+    assert s.host == "google" && current(s) == "spaces/B"
+    // A write that is still being sent keeps this account open.
+    let busy = query_state()
+    busy.work.push(Request { helper: "", verb: "send", id: "C1", body: "x", account: busy.account.clone() })
+    let _ = query_find(mut busy, "lunch")
+    queue_do(mut busy, .Choose)
+    assert busy.host == "slack" && !busy.error.is_empty() && current(busy) == "C1"
+}
+
+test "is:unread and in: list conversations too, and other filters do not" {
+    let s = query_state()
+    update(mut s, .Switch)
+    update(mut s, .SwitchTab(.Conversations))
+    update(mut s, .Filter("is:unread"))
+    assert s.quick.rooms == [1u64] && s.quick.rows.len() == 2 && s.quick.rows[1].item is .Away(_)
+    update(mut s, .Filter("is:unread in:design-system"))
+    assert s.quick.rows.len() == 1 && s.quick.rows[0].item == .Room(1)
+    update(mut s, .Filter("is:unread from:maya "))
+    assert s.quick.rows.is_empty()
+}
+
+test "Tab completes and chains filters in the real field, and Return opens the result" {
+    let b = nav_bench(query_state(), 1100.0, 760.0)
+    command_open(mut b, "fr")
+    assert query_labels(b.s) == "from:" && switch_target(b.s) == .Some(0u64)
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.filter == "from:" && b.s.quick.tab == .All && b.scene.focused() == switch_focus()
+    editor_input(mut b, .Commit { text: "mya" })
+    assert query_labels(b.s) == "Maya Chen" && b.s.cursor == 0
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.filter == "from:\"Maya Chen\" " && field_selection(b.scene, switch_focus()) == .Some(ui.doc.Selection { anchor: 17, caret: 17 })
+    // The next key lands after the completion.
+    editor_input(mut b, .Commit { text: "in" })
+    editor_input(mut b, .Key { key: .Tab })
+    editor_input(mut b, .Commit { text: "#gnrl" })
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.filter == "from:\"Maya Chen\" in:general " && switch_target(b.s).is_none()
+    editor_input(mut b, .Commit { text: "hsa" })
+    editor_input(mut b, .Key { key: .Backspace })
+    editor_input(mut b, .Key { key: .Backspace })
+    editor_input(mut b, .Commit { text: "as:lnk" })
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.filter == "from:\"Maya Chen\" in:general has:link "
+    assert b.s.quick.messages.len() == 1 && b.s.quick.rows[b.s.cursor].item == .Message(0)
+    // One Undo takes back the completion and nothing else.
+    editor_input(mut b, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+    assert b.s.filter == "from:\"Maya Chen\" in:general has:lnk"
+    editor_input(mut b, .Key { key: .Tab })
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.quick.tab == .Conversations && b.s.filter.ends_with("has:link ")
+    editor_input(mut b, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+    assert b.s.quick.tab == .All
+    editor_input(mut b, .Key { key: .Enter })
+    assert !b.s.switching && current(b.s) == "C1" && b.s.switch_field.value.is_empty()
+}
+
+test "a completion in the middle keeps the rest of the query, with the caret after it" {
+    let b = nav_bench(query_state(), 820.0, 520.0)
+    command_open(mut b, "launch")
+    for _ in 0..6u64 { editor_input(mut b, .Key { key: .Left }) }
+    editor_input(mut b, .Commit { text: "from:jon" })
+    editor_input(mut b, .Commit { text: " " })
+    editor_input(mut b, .Key { key: .Left })
+    editor_input(mut b, .Key { key: .Backspace })
+    assert b.s.filter == "from:jo launch" && query_labels(b.s) == "Jon Bell"
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.filter == "from:\"Jon Bell\" launch"
+    assert field_selection(b.scene, switch_focus()) == .Some(ui.doc.Selection { anchor: 16, caret: 16 })
+    editor_input(mut b, .Commit { text: "is:th" })
+    assert b.s.filter == "from:\"Jon Bell\" is:thlaunch"
+}
+
+test "arrows choose a completion, Return takes it, and a click keeps typing in the field" {
+    let b = nav_bench(query_state(), 1100.0, 760.0)
+    command_open(mut b, "has:")
+    assert query_labels(b.s) == "file,link,image,reaction"
+    editor_input(mut b, .Key { key: .Down })
+    assert switch_target(b.s) == .Some(1u64)
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.switching && b.s.filter == "has:link "
+    editor_input(mut b, .Commit { text: "is:" })
+    nav_click(mut b, popover_id("switcher").child("results").child("rows").index(2).child("item"))
+    assert b.s.filter == "has:link is:thread " && b.scene.focused() == switch_focus()
+    editor_input(mut b, .Commit { text: "x" })
+    assert b.s.filter == "has:link is:thread x"
+}
+
+test "a bare word never lets a filter take Return from a conversation" {
+    let s = query_state()
+    s.rooms.push(Room { id: "C7", name: "infra" })
+    let b = nav_bench(move s, 1100.0, 760.0)
+    command_open(mut b, "in")
+    assert b.s.quick.rows[0].item == .Complete(0) && b.s.quick.rows[b.s.cursor].item == .Room(3)
+    editor_input(mut b, .Key { key: .Enter })
+    assert !b.s.switching && current(b.s) == "C7"
+    command_open(mut b, "infr")
+    assert b.s.quick.completions.is_empty()
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.quick.tab == .Conversations && b.s.filter == "infr"
+}
+
+test "actions match skipped letters and complete by name, and empty sections still cycle" {
+    let split: Vec<SwitchCommand> = [switch_command("Open Settings", "gearshape", .Settings), switch_command("Split right", "rectangle.split.2x1", .Focus), switch_command("Split down", "rectangle.split.1x2", .Focus)]
+    assert switch_matches(split, "sp r", true)[0] == 1 && switch_matches(split, "splt rgt", true)[0] == 1 && switch_matches(split, "spilt right", true)[0] == 1
+    assert switch_matches(split, "splt rgt").is_empty()
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    command_open(mut b, ">en foc")
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.filter == ">Enter focus mode" && b.s.quick.tab == .All && switch_target(b.s).is_none()
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.layout.focus && !b.s.switching
+    command_open(mut b, "")
+    for tab in [SwitchTab.Conversations, SwitchTab.Messages, SwitchTab.Actions, SwitchTab.All] {
+        editor_input(mut b, .Key { key: .Tab })
+        assert b.s.quick.tab == tab
+    }
+    editor_input(mut b, .Key { key: .Escape })
+    command_open(mut b, "@may")
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.filter == "@Maya Chen" && b.s.quick.rows.len() == 1
+    editor_input(mut b, .Key { key: .Enter })
+    assert current(b.s) == "M"
+}
+
+test "saved searches come back last used first, with keys or the pointer, and stay with their account" {
+    let b = nav_bench(query_state(), 1100.0, 760.0)
+    for text in ["has:file from:jon", "is:unread"] {
+        command_open(mut b, text)
+        editor_input(mut b, .Key { key: .Char { ch: 's' }, mods: ui.Mods { cmd: true } })
+        assert saved_find(b.s, text).is_some() && b.s.filter == text
+        editor_input(mut b, .Key { key: .Escape })
+    }
+    command_open(mut b, "")
+    let first = b.s.quick.rows.find_index(|row| row.item is .Saved(_)) ?? 99u64
+    assert b.s.quick.rows[first].item == .Saved(1) && b.s.quick.rows[first + 1].item == .Saved(0)
+    let rows = popover_id("switcher").child("results").child("rows")
+    nav_click(mut b, rows.index(first + 1).child("item"))
+    assert b.s.filter == "has:file from:jon" && b.s.storage.searches[1] == "has:file from:jon" && b.scene.focused() == switch_focus()
+    editor_input(mut b, .Commit { text: " x" })
+    assert b.s.filter == "has:file from:jon x"
+    editor_input(mut b, .Key { key: .Escape })
+    command_open(mut b, "")
+    assert b.s.quick.rows[first].item == .Saved(1)
+    b.s.storage.history.changed = false
+    nav_click(mut b, rows.index(first).child("item").child("Remove saved search"))
+    assert b.s.storage.searches == ["is:unread"] && b.s.storage.history.changed && b.s.switching && b.scene.focused() == switch_focus()
+    editor_input(mut b, .Commit { text: "is:unread" })
+    editor_input(mut b, .Key { key: .Char { ch: 's' }, mods: ui.Mods { cmd: true } })
+    assert b.s.storage.searches.is_empty()
+    let s = query_state()
+    saved_add(mut s, " secret ")
+    assert s.storage.searches == ["secret"] && s.storage.history.changed
+    switch_provider(mut s, "google")
+    assert s.storage.searches.is_empty() && saved_matches(s, "", 5).is_empty()
+    s.pending = ""
+    switch_provider(mut s, "slack")
+    assert saved_matches(s, "", 5) == [0u64]
+    let long = ""
+    for _ in 0..SAVED_BYTES + 1 { long.push("a") }
+    saved_add(mut s, long)
+    for i in 0..30u64 { saved_add(mut s, "q$i") }
+    assert s.storage.searches.len() == SAVED_KEPT && saved_find(s, "q29").is_some() && saved_find(s, "q9").is_none() && saved_find(s, long).is_none()
+}
+
+test "the star saves the current query even when a different saved search is highlighted" {
+    let b = nav_bench(query_state(), 1100.0, 760.0)
+    saved_add(mut b.s, "in:general has:link")
+    command_open(mut b, "in:general ")
+    let saved = b.s.quick.rows.find_index(|r| r.item is .Saved(_)) ?? std.u64.MAX
+    assert saved < b.s.quick.rows.len()
+    editor_action(mut b, .SwitchHover(saved))
+    nav_click(mut b, popover_id("switcher").child("search").child("Save search"))
+    assert b.s.storage.searches == ["in:general has:link", "in:general"]
+}
+
+test "an expired workspace is absent from people, room and message completions" {
+    let s = query_state()
+    s.accounts.with_value_mut(0) { mut a => a.expired = true }
+    assert query_find(mut s, "lunch").is_empty()
+    let names = query_names(s, true)
+    assert !names.people.contains("Priya Shah") && !names.names.contains("Priya Shah")
+}
+
+test "is unread uses per-message room and thread marks wherever the workspace is" {
+    let s = query_state()
+    s.rooms[0].unread = true
+    let book = InboxBook { account: s.account.clone() }
+    book.marks.insert("C1", 1_500_000)
+    book.marks.insert("C1/2.1", 2_200_000)
+    book.marks.insert("C2", 3_200_000)
+    inbox_put(mut s, "slack", move book)
+    let other = InboxBook { account: "google-one" }
+    other.marks.insert("spaces/B", inbox_moment("2026-12-30T09:30:00.000"))
+    inbox_put(mut s, "google", move other)
+    assert query_find(mut s, "is:unread") == "2.1"
+    assert query_find(mut s, "is:unread in:general") == "2.1"
+    assert query_find(mut s, "from:maya is:unread").is_empty()
+}
+
+test "message search understands the filters and sends Slack its own words" {
+    let s = query_state()
+    queue_do(mut s, .Switch)
+    queue_do(mut s, .Filter("from:\"Maya Chen\" has:link"))
+    queue_do(mut s, .Search(.Open))
+    assert s.search.hits.len() == 1 && s.search.hits[0].post.ts == "1.1" && s.work.is_empty()
+    assert query_wire(s, "from:maya in:general after:yesterday has:image is:mention plan") == "from:<@U1> in:general after:2026-12-29 has:file plan"
+    assert query_wire(s, " plain: \"two words\" ") == "plain: \"two words\"" && query_wire(s, "in:\"maya chen\" from:me") == "in:<@U1> from:me"
+    queue_do(mut s, .Search(.Choose))
+    assert s.work.len() == 1 && s.work[0].verb == "search" && s.work[0].body == "from:<@U1> has:link"
+    let t = query_state()
+    queue_do(mut t, .Search(.Open))
+    queue_do(mut t, .Search(.Edit("is:unread")))
+    assert !search_offers(t) && t.search.hits.len() == 3
+}
+
+test "a thousand rooms in each of two accounts complete to a handful of rows" {
+    let s = nav_many(997)
+    s.today = "2026-12-30"
+    s.accounts.insert("google", Account {
+        account: "g", locked: false, expired: false, active: 0, drafts: Map.new(), mentions: Mentions {}, failures: Map.new(), history: Map.new(), more: Map.new(), threads: Threads {}
+        rooms: [Room { id: "S$i", name: "space-$i" } for i in 0..1000u64]
+    })
+    let b = nav_bench(move s, 1100.0, 760.0)
+    command_open(mut b, "in:")
+    assert b.s.quick.completions.len() == QUERY_SHOWN && b.s.quick.known.names.len() == 2000
+    editor_input(mut b, .Commit { text: "spce-99" })
+    assert b.s.quick.completions[0].label == "space-99" && b.s.quick.completions[0].detail == "Google Chat · Space"
+    let nodes = b.scene.slab.v.decl.len()
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.s.filter == "in:space-99 " && b.scene.slab.v.decl.len() < nodes + 40
+}

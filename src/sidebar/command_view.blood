@@ -15,7 +15,7 @@ priv fn switch_prompt(tab: SwitchTab) -> str {
     match tab {
         .All => "Search conversations, messages or actions"
         .Conversations => "Find a conversation, #channel or @person"
-        .Messages => "Search messages by word, person or file"
+        .Messages => "Search messages, or try from: in: has:"
         .Actions => "Find an action"
     }
 }
@@ -39,12 +39,58 @@ priv fn switch_tabs(s: State, mut v: ui.View<Msg>, p: Palette) {
     }
 }
 
-priv fn switch_row(s: State, mut v: ui.View<Msg>, p: Palette, item: SwitchItem, selected: bool) {
+/// A small key name beside what it does.
+priv fn switch_cap(mut v: ui.View<Msg>, p: Palette, key: str) {
+    let cap = v.style(ui.Style { bg: .Some(ink(p.panel)), border: .Some(ink(p.border)), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(6.0, 2.0) })
+    v.row("cap$key", ui.Box { w: .Hug, style: cap }) { mut v => v.text_box("key", key, .Hug, .Hug, type_style(mut v, 11.0, p.label, true)) }
+}
+
+/// Where a result was said, with its account when there are several.
+priv fn switch_where(s: State, hit: SearchHit) -> str {
+    if hit.slot.is_empty() {
+        let here = search_where(s, hit.post)
+        return if s.accounts.len() > 0 { "${slot_label(s, active_slot(s))} · $here" } else { move here }
+    }
+    let label = slot_label(s, hit.slot)
+    let .Some(a) = s.accounts.get_view(hit.slot) else { return move label }
+    for room in a.rooms {
+        if room.id == hit.post.room {
+            let name = if room.dm || room.group || slot_host(hit.slot) == "google" { room.name.clone() } else { "#${room.name}" }
+            return "$label · $name"
+        }
+    }
+    move label
+}
+
+priv fn switch_line(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, detail: str, selected: bool, room: f32) {
+    let quiet = if selected { p.label } else { p.soft }
+    v.describe_label(if detail.is_empty() { label.clone() } else { "$label, $detail" })
+    v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
+        v.icon("symbol", symbol, ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec { tint: .Color(ink(if selected { p.label } else { p.muted })) })
+    }
+    let side = if detail.is_empty() { 0.0f32 } else { std.num.min(210.0f32, v.measure_text(detail, ui.Font.sized(12.0, ui.FACE_REGULAR))) }
+    v.text("name", fit_line(mut v, label, 14.0, false, SWITCH_WIDTH - 84.0 - side - room), type_style(mut v, 14.0, p.label, false))
+    v.space()
+    if !detail.is_empty() { v.text_box("detail", fit_line(mut v, detail, 12.0, false, 210.0), .Hug, .Hug, type_style(mut v, 12.0, quiet, false)) }
+}
+
+priv fn switch_row(s: State, mut v: ui.View<Msg>, p: Palette, item: SwitchItem, selected: bool, tab: bool) {
     let quiet = if selected { p.label } else { p.soft }
     let small = type_style(mut v, 12.0, quiet, false)
     let name = type_style(mut v, 14.0, p.label, false)
     let tone = ui.IconSpec { tint: .Color(ink(if selected { p.label } else { p.muted })) }
+    let key: f32 = if tab { 44.0 } else { 0.0 }
     match item {
+        .Complete(i) => {
+            let c = s.quick.completions[i]
+            switch_line(mut v, p, c.symbol, c.label, c.detail, selected, key)
+        }
+        .Away(i) => {
+            let place = s.quick.known.places[i]
+            let kind = match place.group { 0 => if place.host == "google" { "Space" } else { "Channel" }, 1 => "Group chat", _ => "Direct message" }
+            switch_line(mut v, p, match place.group { 0 => "number", 1 => "person.2", _ => "person" }, s.quick.known.names[i], "${slot_label(s, place.slot)} · $kind", selected, key)
+        }
+        .Saved(i) => if i < s.storage.searches.len() { switch_line(mut v, p, "star", s.storage.searches[i], "", selected, key + 34.0) }
         .Room(i) => {
             let room = s.rooms[i]
             let kind = room_kind(room, s.host)
@@ -54,7 +100,7 @@ priv fn switch_row(s: State, mut v: ui.View<Msg>, p: Palette, item: SwitchItem, 
                 else if room.dm { art_avatar(s, mut v, "avatar", room.user, room.name, 20.0, if selected { p.selected } else { p.bg }) }
                 else { v.text_box("mark", "#", .Hug, .Hug, type_style(mut v, 18.0, quiet, false)) }
             }
-            let width = SWITCH_WIDTH - 100.0 - v.measure_text(kind, ui.Font.sized(12.0, ui.FACE_REGULAR))
+            let width = SWITCH_WIDTH - 100.0 - key - v.measure_text(kind, ui.Font.sized(12.0, ui.FACE_REGULAR))
             v.text("name", fit_line(mut v, room.name, 14.0, false, width), name)
             v.space()
             v.text_box("kind", kind, .Hug, .Hug, small)
@@ -72,7 +118,7 @@ priv fn switch_row(s: State, mut v: ui.View<Msg>, p: Palette, item: SwitchItem, 
         }
         .Message(i) => {
             let hit = s.quick.messages[i]
-            let where = search_where(s, hit.post)
+            let where = switch_where(s, hit)
             let excerpt = "${hit.before}${hit.found}${hit.after}"
             v.describe_label("${hit.post.author}, $where. $excerpt")
             v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
@@ -96,15 +142,16 @@ priv fn switch_list(s: State, mut v: ui.View<Msg>, p: Palette) {
     if n == 0 {
         let label = match s.quick.tab {
             .Conversations => "No matching conversations"
-            .Messages => if s.filter.trim().is_empty() { "Type a word, name or file to find messages" } else { "No matches in loaded messages" }
+            .Messages => "No matches in loaded messages"
             .Actions => "No matching actions"
-            .All => "No results"
+            .All => if s.quick.commands.is_empty() || !s.filter.contains(":") { "No results" } else { "No matches in loaded messages" }
         }
         v.col("empty", ui.Box { h: .Fixed(SWITCH_VIEW), align: .Center, justify: .Center }) { mut v =>
             v.text_box("label", label, .Hug, .Hug, type_style(mut v, 14.0, p.soft, false))
         }
         return
     }
+    let target = switch_target(s)
     let first = switch_at(s.quick, s.switch_scroll)
     let end = switch_at(s.quick, s.switch_scroll + SWITCH_VIEW - 0.01) + 1
     let at = ui.ListAt { first, end, anchor: first, top: s.quick.rows[first].top - s.switch_scroll, sticky: .None, count: n }
@@ -118,13 +165,15 @@ priv fn switch_list(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.col_ix(i, ui.Box { h: .Fixed(switch_height(row)) }) { mut v =>
                     if row.heading {
                         v.row("group", ui.Box { h: .Fixed(SWITCH_HEADING), align: .Center, pad: inset }) { mut v =>
-                            v.text("title", switch_title(switch_section(row.item)), type_style(mut v, 12.0, p.soft, true))
+                            v.text("title", switch_heading(switch_section(row.item)), type_style(mut v, 12.0, p.soft, true))
                             v.describe_heading()
                         }
                     }
                     v.row("item", ui.Box { h: .Fill, style: if i == s.cursor { chosen } else { plain }, gap: 10.0, align: .Center }) { mut v =>
                         v.on_click(.SwitchPick { index: i, revision: s.quick.revision })
-                        switch_row(s, mut v, p, row.item, i == s.cursor)
+                        switch_row(s, mut v, p, row.item, i == s.cursor, target == .Some(i))
+                        if target == .Some(i) { switch_cap(mut v, p, "Tab") }
+                        if row.item is .Saved(_) { icon_button(mut v, p, "xmark", "Remove saved search", .SwitchForget { index: i, revision: s.quick.revision }, 22.0) }
                     }
                     v.on_input_masked(ui.InputMask.of(.Move)) { move _event => if i == s.cursor { .Pass } else { .Send(.SwitchHover(i)) } }
                 }
@@ -142,6 +191,9 @@ priv fn switch_list(s: State, mut v: ui.View<Msg>, p: Palette) {
 priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
     let tab = s.quick.tab
     let n = s.quick.rows.len()
+    let target = switch_target(s)
+    let kept = saved_find(s, s.filter).is_some()
+    let saved = s.cursor < n && s.quick.rows[s.cursor].item is .Saved(_)
     let muted = type_style(mut v, 12.0, p.soft, false)
     let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(0x090912).with_alpha(0.52)) })
     let panel = v.style(ui.Style {
@@ -159,16 +211,18 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.describe_dialog()
                 v.describe_label("Command palette")
                 v.key(.Escape, ui.Mods {}, .Switch)
-                v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Switch)
-                v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(.Open))
+                key_bind(s, mut v, .Palette, .Switch)
+                key_bind(s, mut v, .Find, .Search(.Open))
                 v.row("search", ui.Box { align: .Center, gap: 10.0, h: .Fixed(40.0), pad: ui.Insets { left: 10.0, right: 4.0 } }) { mut v =>
                     v.icon("glass", "magnifyingglass", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.soft)) })
-                    v.field("filter", switch_prompt(tab), s.filter, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move text| .Filter(move text))
+                    v.text_field("filter", switch_prompt(tab), s.switch_field, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move change| .SwitchEdit(move change))
                     v.on_key(.Down, ui.Mods {}, .Step(true))
                     v.on_key(.Up, ui.Mods {}, .Step(false))
                     v.on_key(.Enter, ui.Mods {}, .Choose)
-                    v.on_key(.Tab, ui.Mods {}, .SwitchTab(switch_cycle(tab, false)))
+                    v.on_key(.Tab, ui.Mods {}, if target is .Some(i) { .SwitchAccept { index: i, revision: s.quick.revision } } else { .SwitchTab(switch_cycle(tab, false)) })
+                    key_on(s, mut v, .SaveSearch, if saved { .SwitchForget { index: s.cursor, revision: s.quick.revision } } else { .SwitchSave })
                     v.on_key(.Tab, ui.Mods { shift: true }, .SwitchTab(switch_cycle(tab, true)))
+                    if switch_savable(s) { icon_button(mut v, p, if kept { "star.fill" } else { "star" }, if kept { "Remove saved search" } else { "Save search" }, .SwitchSave, 24.0) }
                     icon_button(mut v, p, "xmark", "Close command palette", .Switch, 24.0)
                 }
                 switch_tabs(s, mut v, p)
@@ -179,12 +233,25 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
                     v.text("count", if n == 0 { "0 results" } else { "${s.cursor + 1} of $n" }, muted)
                     v.describe_live_polite()
                     v.space()
+                    if n > 0 || target.is_some() {
+                        v.row("tab", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                            switch_cap(mut v, p, "Tab")
+                            v.text_box("does", if target.is_some() { "Complete" } else { switch_title(switch_cycle(tab, false)) }, .Hug, .Hug, muted)
+                        }
+                    }
+                    let save_key = key_label(s, .SaveSearch)
+                    if (saved || switch_savable(s)) && !save_key.is_empty() {
+                        v.row("save", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                            switch_cap(mut v, p, save_key)
+                            v.text_box("does", if saved || kept { "Remove" } else { "Save" }, .Hug, .Hug, muted)
+                        }
+                    }
                     if tab == .Actions { v.text("prefix", "Start with > to search actions", muted) }
                     else {
                         v.row("messages", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.panel)), pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v =>
                             v.on_click(.Search(.Open))
                             v.describe_label("Open message search")
-                            v.text_box("key", "Search messages  ⌘F", .Hug, .Hug, muted)
+                            v.text_box("key", "Search messages  ${key_label(s, .Find)}".trim(), .Hug, .Hug, muted)
                         }
                     }
                 }
