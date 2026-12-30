@@ -83,11 +83,16 @@ priv fn google_visible_thread(s: State) -> Option<u64> {
     if s.host != "google" || !s.live || s.locked || s.expired || !inbox_thread_shown(s) { .None } else { s.threads.selected }
 }
 
-/// The replies a thread shows that really arrived. A preview's don't count before they are confirmed.
-priv fn google_delivered(threads: Threads, i: u64) -> Vec<Post> {
-    let t = threads.items[i]
-    if threads.peeks.get_view(thread_draft_key(t)) is .Some(peek) { return [post.clone() for post in t.replies if !peek.added.contains(post.ts)] }
-    t.replies.clone()
+/// Which of the replies on screen are still previews. Borrow these few IDs instead of copying
+/// the entire thread for every reply that arrives.
+priv fn google_preview(threads: Threads, i: u64) -> Option<view ThreadPeek> {
+    if threads.peeks.is_empty() { return .None }
+    threads.peeks.get_view(thread_draft_key(threads.items[i]))
+}
+
+priv fn google_delivered(threads: Threads, i: u64, ts: str) -> bool {
+    if google_preview(threads, i) is .Some(peek) && peek.added.contains(ts) { return false }
+    threads.items[i].replies.find_index(|post| post.ts == ts).is_some()
 }
 
 /// Whether the thread was opened after it was last marked unread, so what arrives in it is read.
@@ -111,20 +116,25 @@ priv fn google_kept(book: InboxBook, room: str, root: str, held: bool) -> bool {
     false
 }
 
-/// Read the replies of a thread that are here, and no others that Google lists. Returns whether one
-/// of them was unread.
-priv fn google_read(mut book: InboxBook, room: str, root: str, replies: Vec<Post>) -> bool {
+/// Read the replies that actually arrived. Return whether any was unread and how many were shown.
+priv fn google_read(mut book: InboxBook, threads: Threads, i: u64) -> (bool, u64) {
+    let t = threads.items[i]
+    let preview = google_preview(threads, i)
+    // One read position for all the replies. As in `inbox_news`, an explicit flag wins.
+    let reached = inbox_reached(book, "google", t.room, t.id) ?? std.u64.MAX
+    let seen: u64 = 0
     let news = false
     let last: u64 = 0
-    for post in replies {
+    for post in t.replies {
+        if preview is .Some(peek) && peek.added.contains(post.ts) { continue }
+        seen += 1
         let at = inbox_at(post)
         last = std.num.max(last, at)
-        let key = if book.flags.is_empty() { "" } else { search_key_in(room, post) }
-        if !news && inbox_news(book, "google", room, root, post, at, key) { news = true }
-        if !key.is_empty() { let _ = book.flags.shift_remove(key) }
+        if !book.flags.is_empty() && book.flags.shift_remove(search_key_in(t.room, post)) is .Some(flag) { news = news || flag.unread }
+        else if !post.mine && at > reached { news = true }
     }
-    if last > 0 { inbox_advance(mut book, inbox_thread_key(room, root), last) }
-    news
+    if last > 0 { inbox_advance(mut book, inbox_thread_key(t.room, t.id), last) }
+    (news, seen)
 }
 
 /// Read what the open thread shows, and clear its dot once nothing in it is missing or unread.
@@ -133,10 +143,9 @@ priv fn google_deliver(mut s: State, i: u64) -> bool {
     let slot = active_slot(s)
     let room = s.threads.items[i].room.clone()
     let root = s.threads.items[i].id.clone()
-    let posts = google_delivered(s.threads, i)
-    let whole = s.threads.items[i].loaded || (!posts.is_empty() && posts.len() >= s.threads.items[i].count)
     let book = inbox_take(mut s, slot, inbox_account(s))
-    let news = google_read(mut book, room, root, posts)
+    let (news, seen) = google_read(mut book, s.threads, i)
+    let whole = s.threads.items[i].loaded || (seen > 0 && seen >= s.threads.items[i].count)
     let held = google_held(book, room, root)
     inbox_put(mut s, slot, move book, !news)
     if (news || whole) && !held && !inbox_thread_unread(s, slot, room, root) { google_quiet(mut s.threads, room, root) }
@@ -225,7 +234,11 @@ priv fn google_unread(mut s: State, slot: str, account: str, reply: Reply) -> bo
     let shown: Set<str> = Set.new()
     if active && !reply.googleUnread.is_empty() && google_visible_thread(s) is .Some(i) {
         let t = s.threads.items[i]
-        for post in google_delivered(s.threads, i) { let _ = shown.insert(search_key_in(t.room, post)) }
+        let preview = google_preview(s.threads, i)
+        for post in t.replies {
+            if preview is .Some(peek) && peek.added.contains(post.ts) { continue }
+            let _ = shown.insert(search_key_in(t.room, post))
+        }
     }
     let watched = if active && inbox_watching(s) { current(s) } else { "" }
     let book = inbox_take(mut s, slot, account)
