@@ -201,6 +201,14 @@ priv fn table_unlink(text: str) -> str {
     out
 }
 
+/// A returned header must still have the exact padding Splack sent. A long header can stick
+/// out of its column only when the column reached its limit.
+priv fn table_header_fits(line: str, cell: str, width: u64, align: TableAlign, limit: u64, old: bool = false) -> bool {
+    let w = table_width(cell, old)
+    if w > width && width < limit { return false }
+    line.starts_with(" ${table_padded(cell, w, width, align)} |")
+}
+
 /// Whether `text` has the exact shape `table_text` gives a table, so that other code stays code.
 /// Slack may have replaced an emoji by its name, so only the header has to line up.
 priv fn table_shaped(text: str, t: Table) -> bool {
@@ -214,12 +222,11 @@ priv fn table_shaped(text: str, t: Table) -> bool {
     for c in 0..marks.len() {
         if marks[c].len() < 3 || marks[c].contains(" ") { return false }
         let cell = t.rows[0][c]
-        let w = table_width(cell)
         let most = if c + 1 == marks.len() { TABLE_LAST } else { TABLE_LEAST }
-        if w > marks[c].len() { if marks[c].len() < most && !cell.contains(":") { return false } }
-        // Built again, a header with the same padding is the same text.
-        let whole = if w > marks[c].len() { " $cell |" } else { " ${table_padded(cell, w, marks[c].len(), t.aligns[c])} |" }
-        if !lines[0][at..lines[0].len()].starts_with(whole) && !cell.contains(":") { return false }
+        let rest = lines[0][at..lines[0].len()]
+        if !cell.contains(":") && !table_header_fits(rest, cell, marks[c].len(), t.aligns[c], most) {
+            if std.text.is_ascii(cell) || !table_header_fits(rest, cell, marks[c].len(), t.aligns[c], most, true) { return false }
+        }
         let next = lines[0].find_from(if cell.is_empty() { "|" } else { cell }, at) ?? lines[0].len()
         next = lines[0].find_from("|", next + cell.len()) ?? lines[0].len()
         at = std.num.min(next + 1, lines[0].len())
@@ -315,16 +322,35 @@ priv const TABLE_WIDE: [u32; 88] = [
     0xffe0, 0xffe6, 0x1f1e6, 0x1f1ff, 0x1f300, 0x1faff, 0x20000, 0x3fffd
 ]
 
+/// Only for reading tables sent before Splack measured full grapheme clusters. The older
+/// counter joined common accents and emoji, but counted e.g. Japanese voicing marks twice.
+priv fn table_old_end(text: str, one: u64, first: u32) -> u64 {
+    let end = one
+    let flag = first >= 0x1f1e6 && first <= 0x1f1ff
+    while end < text.len() && text.byte(end) >= 128 {
+        let next = end + 1
+        while !text.is_char_boundary(next) { next += 1 }
+        let c = rich_point(text, end, next)
+        if c == 0x200d && next < text.len() {
+            next += 1
+            while !text.is_char_boundary(next) { next += 1 }
+        } else if flag && c >= 0x1f1e6 && c <= 0x1f1ff { flag = false }
+        else if !(c >= 0x1f3fb && c <= 0x1f3ff) && c != 0xfe0f && c != 0x20e3 && !(c >= 0x300 && c <= 0x36f) { break }
+        end = next
+    }
+    end
+}
+
 /// Columns that `text` takes in a monospace font.
-priv fn table_width(text: str) -> u64 {
+priv fn table_width(text: str, old: bool = false) -> u64 {
     let w: u64 = 0
     let at: u64 = 0
     while at < text.len() {
         if text.byte(at) < 128 && (at + 1 == text.len() || text.byte(at + 1) < 128) { w += 1; at += 1; continue }
-        let next = rich_next(text, at)
         let one = at + 1
         while !text.is_char_boundary(one) { one += 1 }
         let c = rich_point(text, at, one)
+        let next = if old { table_old_end(text, one, c) } else { rich_next(text, at) }
         // A variation selector makes an emoji of a sign such as ⚠.
         if table_within(c, TABLE_WIDE) || (next > one && text[one..next].contains("\u{fe0f}")) { w += 2 }
         else if !table_within(c, TABLE_MARKS) { w += 1 }
@@ -749,7 +775,13 @@ priv fn table_word(s: State, mut v: ui.View<Msg>, mut w: TableWrap, runs: Vec<Ri
                     used += one
                     to = next
                 }
-                if to > from { table_put(mut w, runs, TablePart { run: p.run, from, to, gaps: 0, gap: 0.0, width: used, pad: p.pad, join: .Glued }) }
+                if to > from && used > room {
+                    // One joined character would overflow even on an empty line. Leave it intact
+                    // for copying and accessibility, with a single ellipsis in the grid.
+                    w.lines[w.lines.len() - 1].push(RichRun { kind: .Oversize, text: runs[p.run].text[from..to].clone() })
+                    w.x = width
+                    w.run = std.u64.MAX
+                } else if to > from { table_put(mut w, runs, TablePart { run: p.run, from, to, gaps: 0, gap: 0.0, width: used, pad: p.pad, join: .Glued }) }
                 if to < p.to { table_break(mut w) }
                 from = to
             }
