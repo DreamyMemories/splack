@@ -1,6 +1,6 @@
 # Google Chat
 
-The Mac app includes a helper for the official Google Chat API. Live Google Workspace checks covered sign-in, the conversation list, DMs, groups, spaces, thread replies, attachment and reaction metadata, and five pages of message history. Sending, editing, deletion, reaction changes and file transfers have only been tested with fixtures.
+The Mac app includes a helper for the official Google Chat API. Live Google Workspace checks covered sign-in, the conversation list, DMs, groups, spaces, thread replies, attachment and reaction metadata, a raster image preview and five pages of message history. Tests for unread search, inline thumbnails, SVG previews, uploads, saving originals and changes to messages or reactions used offline fixtures.
 
 ## Setup
 
@@ -31,7 +31,7 @@ Allow every permission on the consent screen. The read state permission is optio
 | `https://www.googleapis.com/auth/chat.spaces.readonly` | Sensitive | `list` |
 | `https://www.googleapis.com/auth/chat.memberships.readonly` | Sensitive | names of direct messages and group chats, and mentions |
 | `https://www.googleapis.com/auth/chat.messages` | Restricted | reading, sending, editing, deleting, reacting, `upload`, `share` and `download` |
-| `https://www.googleapis.com/auth/chat.users.readstate.readonly` | Sensitive | `unread` (optional) |
+| `https://www.googleapis.com/auth/chat.users.readstate.readonly` | Sensitive | Room read times and unread search (optional) |
 
 Google offers no narrower scope for editing and deleting than `chat.messages`. It includes reading, sending and reactions, so it replaces `chat.messages.readonly` and `chat.messages.create`. If you signed in with an older build, run `login` again.
 
