@@ -11,7 +11,7 @@
 - [ ] **Banner replies.** Confirm the visible banner and reply to a local test notification.
 - [ ] **Private links.** Check authenticated GitHub and Linear previews with test credentials.
 - [x] **Update verification.** Create the release signing key and pin its public key in Splack.
-- [ ] **First signed release.** [Sign the final ZIP and publish it with the update manifest](UPDATES.md#sign-each-release).
+- [x] **First signed release.** Published [Splack 0.2.0](https://github.com/DreamyMemories/splack/releases/tag/v0.2.0) with a signed update manifest and verified the public downloads.
 - [ ] **Distribution.** Sign with Developer ID and notarize the app.
 - [ ] **Agent access.** Check the [optional MCP prototype](../src/agent/AGENT.md) in each target client. The review window and account checks have offline coverage.
 - [ ] **Event watches.** Check delivery after a restart and replies in older threads. Keep ordinary tools available without event support.

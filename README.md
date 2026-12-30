@@ -11,9 +11,9 @@ Was a fun experiment to try out [Blood](https://github.com/anomalyco/blood). Ful
 
 The 40-second tour shows **Splack 0.1.0** in [Blood Red](docs/THEMES.md#blood-red) with fictional conversations. [Watch the MP4](https://raw.githubusercontent.com/DreamyMemories/splack/main/docs/media/splack.mp4) · [View a screenshot](docs/media/splack.png)
 
-**[Download Splack 0.1.0 (DMG)](https://github.com/DreamyMemories/splack/releases/download/v0.1.0/Splack-0.1.0-macos-arm64.dmg)** · [ZIP](https://github.com/DreamyMemories/splack/releases/download/v0.1.0/Splack-0.1.0-macos-arm64.zip) · [Release notes](https://github.com/DreamyMemories/splack/releases/tag/v0.1.0)
+**[Download Splack 0.2.0 (DMG)](https://github.com/DreamyMemories/splack/releases/download/v0.2.0/Splack-0.2.0-macos-arm64.dmg)** · [ZIP](https://github.com/DreamyMemories/splack/releases/download/v0.2.0/Splack-0.2.0-macos-arm64.zip) · [Release notes](https://github.com/DreamyMemories/splack/releases/tag/v0.2.0)
 
-Early preview for **Apple silicon · macOS 15 or later**. [DMG checksum](https://github.com/DreamyMemories/splack/releases/download/v0.1.0/Splack-0.1.0-macos-arm64.dmg.sha256) · [ZIP checksum](https://github.com/DreamyMemories/splack/releases/download/v0.1.0/Splack-0.1.0-macos-arm64.zip.sha256) · [Build from source](#build-from-source)
+Early preview for **Apple silicon · macOS 15 or later**. [DMG checksum](https://github.com/DreamyMemories/splack/releases/download/v0.2.0/Splack-0.2.0-macos-arm64.dmg.sha256) · [ZIP checksum](https://github.com/DreamyMemories/splack/releases/download/v0.2.0/Splack-0.2.0-macos-arm64.zip.sha256) · [Build from source](#build-from-source)
 
 ## Try it
 
