@@ -519,6 +519,98 @@ priv fn pick_width(window: ui.Window, scene: ui.Scene<Msg>, node: u32, len: u64)
     window.host_text().line(d.font[i], d.bytes, d.text_at[i], len.to_u32()).w
 }
 
+/// Where the characters of a text node are on its line. Right-to-left text runs the other way, so
+/// neighbours in the text can be apart.
+priv struct PickLine {
+    /// Where each character begins, in bytes from the start of the node, and the end of the last.
+    stops: Vec<u64> = [0]
+    /// The left and right edge of each.
+    cells: Vec<(f32, f32)> = []
+    /// Which of them read from right to left.
+    turns: Vec<bool> = []
+    /// The line itself begins at the right.
+    back: bool = false
+}
+
+/// Shape the node as a whole, like the frame does: letters join, kern and turn in context. A window
+/// without a host has none of that, and gets the width up to each character.
+priv fn pick_line(window: ui.Window, scene: ui.Scene<Msg>, node: u32) -> PickLine needs { ui.WindowHost } {
+    let d = scene.slab.v.decl
+    let i = node.to_u64()
+    let from = d.text_at[i].to_u64()
+    let text = std.bytes.to_str(d.bytes[from..from + d.text_len[i].to_u64()]) ?? ""
+    let l = PickLine {}
+    let at: u64 = 0
+    while at < text.len() { at = std.text.next_grapheme(text, at); l.stops.push(at) }
+    let n = l.stops.len() - 1
+    let x: Vec<f32> = []
+    let font = d.font[i]
+    let shaped = ui.host_field_offsets(window.host_handle(), std.bytes.of_str(text), font.effective_pt(), font.face.to_u64(), l.stops, mut x) == n + 1
+    if !shaped { x = [pick_width(window, scene, node, stop) for stop in l.stops] }
+    l.back = shaped && x[0] > x[n]
+    l.turns = if shaped { pick_turns(text, l.stops, l.back) } else { [false for _ in 0..n] }
+    let edges = x.clone()
+    edges.sort_by(|a, b| if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal })
+    for k in 0..n {
+        let turn = l.turns[k]
+        // Where the direction changes, `x` has the edge of the text around it. The other edge of the
+        // first or last character is its own, and the character ends at the next edge.
+        let first = if k == 0 { turn != l.back } else { turn != l.turns[k - 1] }
+        let last = k + 1 == n || turn != l.turns[k + 1]
+        if x[k] == x[k + 1] || (first && last) || (!first && !last) { l.cells.push((std.num.min(x[k], x[k + 1]), std.num.max(x[k], x[k + 1]))) }
+        else if turn == first { let left = if first { x[k + 1] } else { x[k] }; l.cells.push((left, pick_edge(edges, left, true))) }
+        else { let right = if first { x[k + 1] } else { x[k] }; l.cells.push((pick_edge(edges, right, false), right)) }
+    }
+    move l
+}
+
+/// The next edge to the right or left of `x`.
+priv fn pick_edge(edges: Vec<f32>, x: f32, right: bool) -> f32 {
+    let best = x
+    for e in edges {
+        if right && e > x { return e }
+        if !right && e < x { best = e }
+    }
+    best
+}
+
+/// Which characters read from right to left. Numbers never do. Blanks and signs go with the text on
+/// both sides of them, or else with the line.
+priv fn pick_turns(text: str, stops: Vec<u64>, back: bool) -> Vec<bool> {
+    let n = stops.len() - 1
+    // The classes of `ui.bidi_class`: 0 is left to right, 1 and 2 right to left, 3 and 4 numbers.
+    let kinds: Vec<u8> = []
+    for k in 0..n { kinds.push(ui.bidi_class(std.text.decode_char(text, stops[k]).c)) }
+    for k in 1..n { if k + 1 < n && kinds[k] == 7u8 && kinds[k - 1] == 3u8 && kinds[k + 1] == 3u8 { kinds[k] = 3u8 } }
+    let out: Vec<bool> = []
+    let side = back
+    let strong = back
+    let k: u64 = 0
+    while k < n {
+        let end = k
+        while end < n && kinds[end] > 4u8 { end += 1 }
+        let next = back
+        if end < n {
+            if kinds[end] < 3u8 { strong = kinds[end] != 0u8 }
+            next = strong || kinds[end] == 4u8
+        }
+        for _ in k..end { out.push(if side == next { side } else { back }) }
+        if end < n { out.push(kinds[end] == 1u8 || kinds[end] == 2u8) }
+        side = next
+        k = end + 1
+    }
+    move out
+}
+
+/// `at`, or the end of the character it is inside of. Markup can end between a letter and its accent.
+priv fn pick_whole(f: PickFlat, k: u64, at: u64) -> u64 {
+    let first = k
+    while first > 0 && f.segs[first - 1].line == f.segs[k].line { first -= 1 }
+    let i = f.segs[first].at
+    while i < at { i = std.text.next_grapheme(f.text, i) }
+    i
+}
+
 /// The place in the text nearest to a point: in the nearest line, and between two characters.
 priv fn pick_offset(window: ui.Window, scene: ui.Scene<Msg>, f: PickFlat, x: f32, y: f32) -> u64 needs { ui.WindowHost } {
     if f.segs.is_empty() { return 0 }
@@ -542,21 +634,19 @@ priv fn pick_offset(window: ui.Window, scene: ui.Scene<Msg>, f: PickFlat, x: f32
     let seg = f.segs[best]
     let run = rects[seg.node.to_u64()]
     let local = x - run.x
-    if local <= 0.0 { return seg.at }
-    if local >= run.w { return seg.at + seg.len }
-    if seg.image { return if local < run.w / 2.0 { seg.at } else { seg.at + seg.len } }
-    let stops: Vec<u64> = [0]
-    while stops[stops.len() - 1] < seg.len { stops.push(std.text.next_grapheme(f.text, seg.at + stops[stops.len() - 1]) - seg.at) }
-    let lo: u64 = 0
-    let hi = stops.len() - 1
-    let before: f32 = 0.0
-    let after = run.w
-    while lo + 1 < hi {
-        let mid = (lo + hi) / 2
-        let w = pick_width(window, scene, seg.node, stops[mid])
-        if w <= local { lo = mid; before = w } else { hi = mid; after = w }
+    if seg.image { return pick_whole(f, best, if local < run.w / 2.0 { seg.at } else { seg.at + seg.len }) }
+    let l = pick_line(window, scene, seg.node)
+    if local <= 0.0 || local >= run.w { return pick_whole(f, best, if (local <= 0.0) == l.back { seg.at + seg.len } else { seg.at }) }
+    let near: u64 = 0
+    let gap = std.f32.MAX
+    for k in 0..l.cells.len() {
+        let (left, right) = l.cells[k]
+        let off = if local < left { left - local } else if local >= right { local - right + 0.01 } else { 0.0 }
+        if off < gap { near = k; gap = off }
     }
-    seg.at + stops[if local - before < after - local { lo } else { hi }]
+    let (left, right) = l.cells[near]
+    let after = (local >= (left + right) / 2.0) != l.turns[near]
+    pick_whole(f, best, seg.at + l.stops[if after { near + 1 } else { near }])
 }
 
 /// The word or line around a place in the text.
@@ -596,6 +686,15 @@ priv fn pick_text(f: PickFlat, range: ui.doc.Selection) -> str {
 /// The same blue as Blood's own fields.
 priv fn pick_ink() -> ui.Color { ui.Color.srgb(88u8, 132u8, 255u8, 0.32) }
 
+/// Add a character to the bar it touches. The text goes on beside the last one, or turns.
+priv fn pick_join(mut bars: Vec<(f32, f32)>, cell: (f32, f32)) {
+    for i in 0..bars.len() {
+        let (left, right) = bars[i]
+        if cell.0 <= right + 0.01 && cell.1 >= left - 0.01 { bars[i] = (std.num.min(left, cell.0), std.num.max(right, cell.1)); return }
+    }
+    bars.push(cell)
+}
+
 /// Bars behind the selected text. Each belongs to the run it is behind, so a chip or code block
 /// cannot cover it, or to the line for the space between two runs.
 priv fn pick_marks(window: ui.Window, scene: ui.Scene<Msg>, f: PickFlat, range: ui.doc.Selection) -> Vec<ui.engine.PaintAt> needs { ui.WindowHost } {
@@ -610,9 +709,19 @@ priv fn pick_marks(window: ui.Window, scene: ui.Scene<Msg>, f: PickFlat, range: 
         let end = seg.at + seg.len
         if end <= lo || seg.at >= hi { continue }
         let run = rects[seg.node.to_u64()]
-        let from = if lo <= seg.at { 0.0 } else { pick_width(window, scene, seg.node, lo - seg.at) }
-        let to = if hi >= end { run.w } else { pick_width(window, scene, seg.node, hi - seg.at) }
-        if to > from { out.push(ui.engine.PaintAt { node: seg.node, mark: ui.PaintRect { at: ui.Rect.new(from, 0.0, to - from, run.h), fill } }) }
+        let bars: Vec<(f32, f32)> = []
+        if seg.image || (lo <= seg.at && hi >= end) { bars.push((0.0, run.w)) } else {
+            let l = pick_line(window, scene, seg.node)
+            for i in 0..l.cells.len() {
+                if seg.at + l.stops[i + 1] <= lo || seg.at + l.stops[i] >= hi { continue }
+                pick_join(mut bars, l.cells[i])
+            }
+        }
+        for (left, right) in bars {
+            let from = std.num.max(left, 0.0)
+            let to = std.num.min(right, run.w)
+            if to > from { out.push(ui.engine.PaintAt { node: seg.node, mark: ui.PaintRect { at: ui.Rect.new(from, 0.0, to - from, run.h), fill } }) }
+        }
         if k == 0 || seg.at <= lo { continue }
         let last = f.segs[k - 1]
         if last.line != seg.line || last.at + last.len <= lo || f.text[last.at + last.len..seg.at].contains("\t") { continue }
