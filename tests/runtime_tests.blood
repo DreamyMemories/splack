@@ -627,3 +627,38 @@ test "a late answer never replaces the profile of someone else" {
     queue_do(mut s, .Open(1))
     assert s.profile.is_none() && queue_serial(s, "profile", "U2") == 0
 }
+
+/// U1 is remembered, and U2 is open and still loading.
+priv fn queue_profiles() -> State {
+    let s = queue_live()
+    s.history.insert("C1", [Post { user: "U1", ..queue_post("1", "hi") }])
+    queue_do(mut s, .Profile("U1", ui.Id.none()))
+    queue_answer(mut s, "profile", "U1", Reply { profile: .Some(queue_profile("U1", "Ana Lima", "Designer")) })
+    queue_do(mut s, .Profile("U2", ui.Id.none()))
+    move s
+}
+
+test "losing access closes the profile, forgets the details and drops the request until it is back" {
+    for how in 0..4u64 {
+        let s = queue_profiles()
+        let late = queue_serial(s, "profile", "U2")
+        assert late != 0 && s.profile.is_some() && s.art.people.len() == 1
+        if how == 0 { receive(mut s, late, Reply { needsApproval: true }) }
+        else if how == 1 { receive(mut s, late, Reply { accountChanged: true, error: "account changed" }) }
+        else if how == 2 {
+            // Another read finds out first.
+            s.pending = "history"
+            capture_request(mut s)
+            queue_answer(mut s, "history", "C1", Reply { error: "token_revoked" })
+        } else { local_complete(mut s, LocalResult { host: "slack", account: s.account.clone(), previous: "", drafts: true, locked: true }, 0) }
+        assert (s.locked || s.expired) && s.profile.is_none() && s.art.people.is_empty() && queue_serial(s, "profile", "U2") == 0
+        receive(mut s, late, Reply { profile: .Some(queue_profile("U2", "Ben", "Editor")) })
+        queue_do(mut s, .Profile("U1", ui.Id.none()))
+        assert s.profile.is_none() && s.art.people.is_empty() && !waiting(s, "profile", "U1")
+        s.locked = false
+        s.expired = false
+        queue_do(mut s, .Profile("U1", ui.Id.none()))
+        let .Some(open) = s.profile else { assert false; return }
+        assert open.name == "Ana" && open.title.is_empty() && waiting(s, "profile", "U1")
+    }
+}
