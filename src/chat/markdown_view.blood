@@ -22,9 +22,10 @@ priv fn md_fit(mut v: ui.View<Msg>, mut names: RichNames, text: str, from: u64, 
     let w: f32 = 0.0
     let at = from
     while at < stop {
-        let next = if b[at] < 128 { at + 1 } else { rich_next(text, at) }
+        let ascii = rich_ascii(b, at)
+        let next = if ascii { at + 1 } else { rich_next(text, at) }
         if next > stop { return if at == from { next } else { at } }
-        let one = if b[at] < 128 { rich_advance_char(mut v, mut names, text, at, b[at].to_u64()) }
+        let one = if ascii { rich_advance_char(mut v, mut names, text, at, b[at].to_u64()) }
             else { rich_advance(mut v, mut names, text, at, next) }
         if w + one > room { return if at == from { next } else { at } }
         w += one
@@ -107,9 +108,9 @@ priv fn md_commit(mut flow: MdFlow, text: str, kind: RichKind, target: str, styl
     let last = flow.lines.len() - 1
     let n = flow.lines[last].len()
     let same = false
-    if n > 0 && flow.lit && kind == .Plain && target.is_empty() {
+    if n > 0 && flow.lit && (kind == .Plain || kind == .Link) {
         let prev = flow.lines[last][n - 1]
-        if prev.kind == .Plain && prev.target.is_empty() && prev.style == style { same = true }
+        same = prev.kind == kind && prev.target == target && prev.style == style
     }
     let gap = flow.gap
     flow.x += gap + width
@@ -195,6 +196,8 @@ priv fn md_flush(mut flow: MdFlow, mut p: MdPending, text: str, style: MdStyle) 
 }
 
 priv fn md_words(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, text: str, kind: RichKind, target: str, style: MdStyle) {
+    // Keep one clickable label per line, including the spaces, without joining adjacent links.
+    if kind == .Link { flow.lit = false }
     let font = md_font(s, flow.size, kind, style)
     let table = md_table_font(kind, style)
     let blank = if table {
@@ -283,22 +286,44 @@ priv fn md_plain_line(text: str) -> bool {
     true
 }
 
+/// Prefer a nearby space to breaking a name or number. Keep the space on the first line so
+/// the original text is still there. Long identifiers can still fill the available width.
+priv fn md_code_break(text: str, start: u64, fit: u64) -> u64 {
+    if fit >= text.len() || code_blank(text.byte(fit)) { return fit }
+    let at = fit
+    let least = start + (fit - start) / 2
+    while at > least {
+        if code_blank(text.byte(at - 1)) && rich_next(text, at - 1) == at { return at }
+        at -= 1
+    }
+    fit
+}
+
 /// Each code row keeps its literal spaces and receives a solid background.
 /// A soft wrap is only a view break. Copy still returns the original message.
-priv fn md_code_line(mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, text: str) {
+priv fn md_code_line(mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, mut code: CodeLexer, text: str) {
+    if flow.lines.len() == 1 { flow.reserve = 0.0 }
     let font = ui.Font.sized(std.num.max(11.0f32, flow.size - 1.0), ui.FACE_MONO)
     let start: u64 = 0
+    let token: (u64, CodeTone) = (0, .Plain)
     loop {
         let room = std.num.max(1.0f32, md_width(flow) - 18.0)
-        let end = if text.is_empty() { 0 } else { md_fit(mut v, mut names, text, start, font, room) }
-        flow.gap = 9.0
-        flow.spaces = 0
-        flow.lit = false
-        md_put(mut flow, RichRun { text: text[start..end].clone(), kind: .Code, style: MdStyle { block: true } }, room)
-        if end == text.len() || flow.lines.len() > flow.most { return }
+        let fit = if text.is_empty() { 0 } else { md_fit(mut v, mut names, text, start, font, room) }
+        let end = md_code_break(text, start, fit)
+        if code.lang == .Plain {
+            flow.gap = 9.0
+            flow.spaces = 0
+            flow.lit = false
+            md_put(mut flow, RichRun { text: text[start..end].clone(), kind: .Code, style: MdStyle { block: true } }, room)
+        } else {
+            let row = flow.lines.len() - 1
+            code_row(mut flow.lines[row], mut code, text, start, end, mut token, 9.0)
+        }
+        if end == text.len() || flow.lines.len() > flow.most { break }
         start = end
         md_wrap(mut flow)
     }
+    if code.lang != .Plain { code_newline(mut code, text) }
 }
 
 priv fn md_line(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, line: str) {
@@ -345,25 +370,34 @@ priv fn md_layout(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: str
     let start: u64 = 0
     let empty = false
     let opener: u64 = 0
+    let code = CodeLexer {}
     while start <= text.len() && flow.lines.len() <= most {
         let end = text.find_from("\n", start) ?? text.len()
         let line = text[start..end]
         let next = md_fence(line, open)
         if open != next {
-            if next.count > 0 { empty = true; opener = start }
-            else if empty { flow.indent = 0.0; md_wrap(mut flow); md_code_line(mut v, mut names, mut flow, "") }
+            if next.count > 0 {
+                empty = true
+                opener = start
+                let info = line[md_indent(line) + next.count..line.len()].trim()
+                code = CodeLexer { lang: if info.is_empty() { code_guess(text, end + 1) } else { code_lang(info) } }
+            } else {
+                if empty { flow.indent = 0.0; md_wrap(mut flow); md_code_line(mut v, mut names, mut flow, mut code, "") }
+                let last = flow.lines.len() - 1
+                flow.lines[last][0].style.block_end = true
+            }
             open = next
         } else {
             flow.indent = 0.0
             md_wrap(mut flow)
             if open.count > 0 {
                 empty = false
-                md_code_line(mut v, mut names, mut flow, line)
+                md_code_line(mut v, mut names, mut flow, mut code, line)
             } else { md_line(s, mut v, mut names, mut flow, line) }
         }
         start = end + 1
     }
-    if open.count > 0 && empty { md_wrap(mut flow); md_code_line(mut v, mut names, mut flow, text[opener..text.len()]) }
+    if open.count > 0 && empty { md_wrap(mut flow); md_code_line(mut v, mut names, mut flow, mut CodeLexer {}, text[opener..text.len()]) }
     move flow.lines
 }
 
@@ -371,10 +405,16 @@ priv fn md_block(lines: Vec<Vec<RichRun>>, i: u64) -> bool {
     i < lines.len() && !lines[i].is_empty() && lines[i][0].style.block
 }
 
-priv fn md_background(mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, i: u64, p: Palette) -> ui.StyleId {
-    if !md_block(lines, i) { return ui.StyleId.none() }
-    let top: f32 = if i == 0 || !md_block(lines, i - 1) { 5.0 } else { 0.0 }
-    let bottom: f32 = if !md_block(lines, i + 1) { 5.0 } else { 0.0 }
+/// Separate adjacent fences without inserting a blank line into the message.
+priv fn md_separate(lines: Vec<Vec<RichRun>>, i: u64) -> bool {
+    i > 0 && md_block(lines, i) && md_block(lines, i - 1) && lines[i - 1][0].style.block_end
+}
+
+priv const MD_BLOCK_GAP: f32 = 6.0
+
+priv fn md_background(mut v: ui.View<Msg>, pad: ui.Insets, p: Palette) -> ui.StyleId {
+    let top: f32 = if pad.top > 0.0 { 5.0 } else { 0.0 }
+    let bottom: f32 = if pad.bottom > 0.0 { 5.0 } else { 0.0 }
     v.style(ui.Style { bg: .Some(ink(p.panel)), radii: .Some(ui.CornerRadii.new(top, top, bottom, bottom)) })
 }
 
@@ -383,7 +423,8 @@ priv fn md_draw(s: State, mut v: ui.View<Msg>, run: RichRun, j: u64, p: Palette,
     let font = md_font(s, size, run.kind, run.style)
     let link = run.kind == .Link
     let code = run.kind == .Code
-    let color = if link { p.accent } else if code && !run.style.block { p.emphasis ?? rgb } else { rgb }
+    let color = if link { p.accent } else if code { if run.style.block { code_ink(p, run.style.tone) } else { p.inline_code } }
+        else if run.style.heading > 0 { p.heading } else { rgb }
     let style = v.style(ui.Style { font, color: .Some(ink(color)), hover_opacity: if link { .Some(0.75) } else { .None } })
     if code && !run.style.block {
         let chip = v.style(ui.Style { bg: .Some(ink(p.panel)), radius: 4.0, pad: ui.Insets.xy(3.0, 0.0) })
@@ -393,10 +434,11 @@ priv fn md_draw(s: State, mut v: ui.View<Msg>, run: RichRun, j: u64, p: Palette,
         v.stack("strike$j", ui.Box { w: .Fixed(w), h: .Fixed(rich_height(size)) }) { mut v =>
             v.col("text", ui.Box { h: .Fill, justify: .Center }) { mut v => rich_run(mut v, "words", run.text, style) }
             v.col("through", ui.Box { h: .Fill, justify: .Center }) { mut v =>
-                v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(rgb)) }) })
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(color)) }) })
             }
         }
-    } else { rich_run(mut v, "run$j", run.text, style) }
+    } else if link { v.text_box("run$j", run.text, .Hug, .Hug, style) }
+    else { rich_run(mut v, "run$j", run.text, style) }
     if link {
         v.on_click(.Link(run.target.clone()))
         v.describe_label("${run.text}, ${run.target}")

@@ -102,6 +102,7 @@ build_google_module() {
         -emit-module-path "$dir/google-mod/GoogleTestSupport.swiftmodule" \
         -module-name GoogleTestSupport -c -whole-module-optimization \
         "$dir/google-src/google_main.swift" src/helpers/google/sync.swift \
+        src/helpers/google/svg.swift src/helpers/google/thumbnails.swift \
         src/helpers/*.swift -o "$dir/google-mod/GoogleTestSupport.o"
 }
 
@@ -171,7 +172,7 @@ for suite in slack slack_feature slack_thumbnail shots state slot; do
     wait_for_slot
     launch "slack-$suite" run_slack_suite "$suite"
 done
-for suite in google state slot; do
+for suite in google google_thumbnail state slot; do
     wait_for_slot
     launch "google-$suite" run_google_suite "$suite"
 done

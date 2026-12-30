@@ -1,0 +1,193 @@
+namespace splack
+
+/// A press and release at a point, through the app's own handler, and the frame after it.
+priv fn person_press(mut b: NavBench, x: f32, y: f32) {
+    b.scene.input_with(mut b.s, .Move { x, y }, draw, on)
+    b.scene.input_with(mut b.s, .Down { x, y }, draw, on)
+    person_frame(mut b)
+    b.scene.input_with(mut b.s, .Up { x, y }, draw, on)
+    person_frame(mut b)
+}
+
+priv fn person_frame(mut b: NavBench) {
+    nav_frame(mut b)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+}
+
+priv fn person_click(mut b: NavBench, id: ui.Id) {
+    let r = nav_rect(b, id)
+    assert r.w > 0.0 && r.h > 0.0
+    // Near the start, because the open panel can cover the rest of a long name.
+    person_press(mut b, r.x + 4.0, r.y + r.h / 2.0)
+}
+
+priv fn person_photo(i: u64) -> ui.Id { feed_row(i).child("post").child("message").child("gutter").child("person") }
+priv fn person_name(i: u64) -> ui.Id { feed_content(i).child("meta").child("name") }
+
+priv fn person_shown(b: NavBench) -> str { if b.s.profile is .Some(p) { p.id.clone() } else { "" } }
+
+priv fn person_reads(b: NavBench) -> u64 {
+    let n: u64 = 0
+    for r in b.s.work { if r.verb == "profile" { n += 1 } }
+    n
+}
+
+/// The panel is beside `button` and has the keyboard.
+priv fn person_beside(b: NavBench, button: ui.Id) -> bool {
+    let r = nav_rect(b, button)
+    let panel = nav_rect(b, popover_id("profile"))
+    b.scene.focused() == profile_focus() && feed_near(panel.x, r.x) &&
+        (feed_near(panel.y, r.y + r.h + POPOVER_GAP) || feed_near(panel.y + panel.h, r.y - POPOVER_GAP))
+}
+
+priv fn person_bench() -> NavBench {
+    let b = nav_bench(feed(40), 1100.0, 760.0)
+    person_frame(mut b)
+    move b
+}
+
+test "a double click on a person opens the profile once and keeps its request" {
+    for button in [person_photo(36), person_name(36)] {
+        let b = person_bench()
+        person_click(mut b, button)
+        let read = queue_serial(b.s, "profile", "U0")
+        assert read != 0 && person_shown(b) == "U0"
+        for _ in 0..3u64 { person_click(mut b, button) }
+        assert person_shown(b) == "U0" && queue_serial(b.s, "profile", "U0") == read && person_reads(b) == 1 && person_beside(b, button)
+        // The answer can arrive between the two clicks.
+        receive(mut b.s, read, Reply { profile: .Some(queue_profile("U0", "Maya", "Designer")) })
+        person_frame(mut b)
+        person_click(mut b, button)
+        assert b.s.profile is .Some(p) && p.title == "Designer" && person_reads(b) == 0
+    }
+}
+
+test "a click on another person's photo or name switches the profile, loading or loaded" {
+    for loaded in [false, true] {
+        for button in [person_photo(33), person_name(33)] {
+            let b = person_bench()
+            person_click(mut b, person_photo(36))
+            let late = queue_serial(b.s, "profile", "U0")
+            if loaded {
+                receive(mut b.s, late, Reply { profile: .Some(queue_profile("U0", "Maya", "Designer")) })
+                person_frame(mut b)
+            }
+            person_click(mut b, button)
+            assert person_shown(b) == "U2" && person_reads(b) == 1 && person_beside(b, button)
+            let read = queue_serial(b.s, "profile", "U2")
+            // The first person's answer or error no longer matters.
+            receive(mut b.s, late, Reply { error: "late", profile: .Some(queue_profile("U0", "Maya", "Late")) })
+            assert person_shown(b) == "U2" && b.s.error.is_empty() && read != 0
+            receive(mut b.s, read, Reply { profile: .Some(queue_profile("U2", "Wil", "Marketing")) })
+            person_frame(mut b)
+            assert b.s.profile is .Some(p) && p.title == "Marketing" && person_beside(b, button)
+            // Escape still works after a press on the backdrop.
+            b.scene.input_with(mut b.s, .Key { key: .Escape }, draw, on)
+            person_frame(mut b)
+            assert b.s.profile.is_none() && b.scene.focused() == editor_focus(b.s)
+        }
+    }
+}
+
+test "other clicks outside a profile only close it" {
+    // A link, a file, a reaction and the empty space beside a message.
+    for id in [feed_content(37).child("body").index(0).child("link1"), feed_content(33).child("file0").child("open"), feed_content(35).child("reactions0").index(0), feed_content(38)] {
+        let b = nav_bench(feed(40), 1100.0, 1400.0)
+        person_frame(mut b)
+        let r = nav_rect(b, id)
+        assert r.w > 0.0 && r.h > 0.0
+        person_click(mut b, person_photo(24))
+        assert person_shown(b) == "U2"
+        let panel = nav_rect(b, popover_id("profile"))
+        let (x, y) = (r.x + r.w - 3.0, r.y + r.h / 2.0)
+        assert !panel.contains(x, y)
+        person_press(mut b, x, y)
+        assert b.s.profile.is_none() && b.s.work.is_empty() && b.s.pending.is_empty() && b.s.url.is_empty()
+        assert b.s.threads.selected.is_none() && b.scene.focused() == editor_focus(b.s)
+    }
+    // The secondary button closes it on a person too, and opens no message menu.
+    let b = person_bench()
+    person_click(mut b, person_photo(36))
+    let r = nav_rect(b, person_photo(33))
+    nav_right_click(mut b, r.x + 4.0, r.y + 4.0)
+    assert b.s.profile.is_none() && b.s.work.is_empty() && !actions_visible(b.s)
+    // The close button cancels the request.
+    person_click(mut b, person_photo(36))
+    person_click(mut b, profile_focus())
+    assert b.s.profile.is_none() && b.s.work.is_empty()
+}
+
+/// The conversation with a long thread open beside it.
+priv fn person_thread() -> NavBench {
+    let s = feed(40)
+    let root = Post { thread: "ts33", ..feed_post(33) }
+    let replies: Vec<Post> = []
+    for i in 0..30u64 { replies.push(Post { thread: "ts33", ts: "r$i", ..feed_post(i * 3) }) }
+    s.threads.items.push(Thread { room: "A", id: "ts33", root, replies, loaded: true, count: 30 })
+    s.threads.selected = .Some(0)
+    let b = nav_bench(s, 1400.0, 760.0)
+    person_frame(mut b)
+    move b
+}
+
+test "a profile switches between a thread and its conversation, but not to a hidden name" {
+    let b = person_thread()
+    let list = vim_list(b.s, .Replies)
+    let view = nav_rect(b, list)
+    person_click(mut b, person_photo(36))
+    assert person_shown(b) == "U0" && !b.s.profile_people.is_empty()
+    let hidden: u64 = 0
+    let next: Option<(ui.Id, str)> = .None
+    for row in pane_rows(b.s, b.scene, .Replies, list) {
+        let photo = list.index(row.at).child("avatar")
+        let .Some(r) = b.scene.rect_of(photo) else { continue }
+        let known = b.s.profile_people.find_index(|p| p.id == photo).is_some()
+        assert known == (r.bottom() > view.y && r.y < view.bottom())
+        if !known { hidden += 1 }
+        else if row.at > 0 && r.y > view.y && r.bottom() < view.bottom() && b.s.threads.items[0].replies[row.at - 1].user != "U0" { next = .Some((photo, b.s.threads.items[0].replies[row.at - 1].user.clone())) }
+    }
+    assert hidden > 0
+    let .Some((photo, user)) = next else { assert false; return }
+    person_click(mut b, photo)
+    assert person_shown(b) == user && person_reads(b) == 1 && b.s.profile_button == photo && b.scene.focused() == profile_focus()
+    person_click(mut b, person_name(33))
+    assert person_shown(b) == "U2" && person_reads(b) == 1 && person_beside(b, person_name(33))
+}
+
+test "a press inside the panel never reaches a person under it" {
+    let s = feed(0)
+    let posts: Vec<Post> = []
+    for i in 0..12u64 { posts.push(Post { user: "U${i % 2}", ts: "ts$i", ..queue_post("$i", "Hi") }) }
+    s.history.insert("A", move posts)
+    let b = nav_bench(s, 1100.0, 760.0)
+    person_frame(mut b)
+    person_click(mut b, person_name(4))
+    let panel = nav_rect(b, popover_id("profile"))
+    let covered = b.s.profile_people.find_index(|p| panel.contains(p.rect.x + 4.0, p.rect.y + p.rect.h / 2.0))
+    let .Some(at) = covered else { assert false; return }
+    let r = b.s.profile_people[at].rect
+    person_press(mut b, r.x + 4.0, r.y + r.h / 2.0)
+    assert person_shown(b) == "U0" && b.s.profile_button == person_name(4) && person_reads(b) == 1
+}
+
+test "a new profile first shows the name on the clicked message, and a known one its details" {
+    let b = person_thread()
+    let list = vim_list(b.s, .Replies)
+    // The same person has an older name on the thread's copy of the message.
+    b.s.threads.items[0].root.author = "Former name"
+    person_frame(mut b)
+    let (photo, name) = profile_ids(list, .Replies, 0)
+    for button in [person_photo(33), person_name(33)] {
+        person_click(mut b, button)
+        assert b.s.profile is .Some(p) && p.id == "U2" && p.name == feed_post(33).author
+        // Switching to the same person in the thread uses the name there, with the same request.
+        let read = queue_serial(b.s, "profile", "U2")
+        person_click(mut b, if button == person_photo(33) { photo } else { name })
+        assert b.s.profile is .Some(q) && q.id == "U2" && q.name == "Former name" && queue_serial(b.s, "profile", "U2") == read
+        b.scene.input_with(mut b.s, .Key { key: .Escape }, draw, on)
+        person_frame(mut b)
+    }
+    profile_receive(mut b.s, queue_profile("U2", "Known name", "Designer"))
+    person_click(mut b, name)
+    assert b.s.profile is .Some(p) && p.name == "Known name" && p.title == "Designer"
+}

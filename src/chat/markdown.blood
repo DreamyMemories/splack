@@ -107,6 +107,95 @@ priv fn md_ticks(text: str, minimum: u64) -> str {
     "`".repeat(n)
 }
 
+/// Lines to compare while looking for the code in one message. Beyond it, the text stays as it is.
+priv const MD_SEEK: u64 = 20000
+
+/// The text of a message as it is shown. Google takes the fences off code and puts four spaces
+/// before each line instead, also for an aligned table. Only what is drawn gets its fences back:
+/// edits, copies and requests keep using the post itself.
+priv fn md_display(post: Post) -> str {
+    if post.formatted.is_empty() { return post.text.clone() }
+    if !post.ts.starts_with("spaces/") { return post.formatted.clone() }
+    md_refence(post.formatted, post.text)
+}
+
+/// `text` with fences around its indented code. `raw` is the same message without formatting,
+/// and proves that the provider added the four spaces: they are missing there.
+priv fn md_refence(text: str, raw: str) -> str {
+    if !text.starts_with("    ") && !text.contains("\n    ") { return text.clone() }
+    let lines = text.split_views("\n")
+    let source = raw.split_views("\n")
+    let budget = MD_SEEK
+    let out = ""
+    let from: u64 = 0
+    let fence = MdFence {}
+    let blank = true
+    // Indented text after a list can belong to its last item. The two look the same.
+    let list = false
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { out.push("\n") }
+        if fence.count == 0 && blank && !list {
+            if md_unfenced(lines, i, source, from, mut budget) is .Some((end, next)) {
+                let code = ""
+                for k in i..end { code.push(if lines[k].len() > 4 { lines[k][4..lines[k].len()] } else { "" }); code.push("\n") }
+                let marks = md_ticks(code, 3)
+                out.push("$marks\n$code$marks")
+                from = next
+                i = end
+                blank = false
+                continue
+            }
+        }
+        let line = lines[i]
+        out.push(line)
+        let empty = md_indent(line) == line.len()
+        if fence.count == 0 && !empty {
+            let kind = md_prefix("$line ").kind
+            if kind == .Bullet || kind == .Number { list = true } else if blank && md_indent(line) == 0 { list = false }
+        }
+        fence = md_fence(line, fence)
+        blank = empty
+        i += 1
+    }
+    out
+}
+
+/// The end of the code that starts at `lines[at]`, and of the same lines without the four spaces
+/// in `source`, from `from` on. All of them have to be there, in one piece.
+priv fn md_unfenced(lines: Vec<view str>, at: u64, source: Vec<view str>, from: u64, mut budget: u64) -> Option<(u64, u64)> {
+    let first = lines[at]
+    if !first.starts_with("    ") || md_indent(first) == first.len() { return .None }
+    // Someone typed these spaces.
+    for k in from..source.len() {
+        if budget == 0 || source[k] == first { return .None }
+        budget -= 1
+    }
+    for start in from..source.len() {
+        let i = at
+        let k = start
+        let found: Option<(u64, u64)> = .None
+        while i < lines.len() {
+            if budget == 0 { return .None }
+            budget -= 1
+            let line = lines[i]
+            let there = k < source.len()
+            if md_indent(line) == line.len() {
+                // Between two blocks, and not in one.
+                if !there || md_indent(source[k]) != source[k].len() { break }
+            } else {
+                if !line.starts_with("    ") { break }
+                if !there || source[k] != line[4..line.len()] { found = .None; break }
+                found = .Some((i + 1, k + 1))
+            }
+            i += 1
+            k += 1
+        }
+        if found.is_some() { return found }
+    }
+    .None
+}
+
 @derive(Copy, Eq)
 priv struct MdStyle {
     bold: bool = false
@@ -114,8 +203,11 @@ priv struct MdStyle {
     strike: bool = false
     heading: u64 = 0
     block: bool = false
+    /// Last visual line before a closing fence, even when another block follows.
+    block_end: bool = false
     quote: bool = false
     rule: bool = false
+    tone: CodeTone = .Plain
 }
 
 /// Leave everyday chat on the existing fast path. In particular, underscore

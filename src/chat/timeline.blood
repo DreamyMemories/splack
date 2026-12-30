@@ -50,6 +50,8 @@ priv struct TimelineRow {
     lead: f32 = TIMELINE_PAD
     lines: Vec<Vec<RichRun>> = []
     long: bool = false
+    /// Height removed by Show less, including any wrapped table rows or code blocks.
+    extra: f32 = 0.0
     /// The editor is shown instead of the message.
     editing: bool = false
     opened: bool = false
@@ -62,6 +64,8 @@ priv struct TimelineRow {
 
 /// Lines shown of a long message.
 priv const TIMELINE_LINES: u64 = 12
+/// A few more lines can keep a small table together when its columns wrap.
+priv const TIMELINE_TABLE_LINES: u64 = 20
 priv const TIMELINE_TOP: f32 = 8.0
 priv const TIMELINE_BOTTOM: f32 = 10.0
 /// Added at the top while there are older messages to load.
@@ -187,7 +191,7 @@ priv fn timeline_under(heights: Vec<f32>, lo: u64, spot: TimelineSpot, up: f32) 
 
 @derive(Copy, Eq)
 priv enum RichKind {
-    Plain, Mention, Link, Image, Code
+    Plain, Mention, Link, Image, Code, Oversize
     /// The start of a cell. See `table_cell`.
     Table, TableHeader
 }
@@ -427,21 +431,7 @@ priv fn rich_next(text: str, at: u64) -> u64 {
     while !text.is_char_boundary(end) { end += 1 }
     // Most text is plain ASCII.
     if end >= text.len() || text.byte(end) < 128 { return end }
-    let first = rich_point(text, at, end)
-    let flag = first >= 0x1f1e6 && first <= 0x1f1ff
-    while end < text.len() && text.byte(end) >= 128 {
-        let next = end + 1
-        while !text.is_char_boundary(next) { next += 1 }
-        let c = rich_point(text, end, next)
-        if c == 0x200d && next < text.len() {
-            // A joiner also takes the character after it.
-            next += 1
-            while !text.is_char_boundary(next) { next += 1 }
-        } else if flag && c >= 0x1f1e6 && c <= 0x1f1ff { flag = false }
-        else if !(c >= 0x1f3fb && c <= 0x1f3ff) && c != 0xfe0f && c != 0x20e3 && !(c >= 0x300 && c <= 0x36f) { return end }
-        end = next
-    }
-    end
+    text.next_grapheme(at)
 }
 
 @inline
@@ -456,6 +446,12 @@ priv fn rich_font(mut names: RichNames, font: ui.Font) {
 priv fn rich_advance_char(mut v: ui.View<Msg>, mut names: RichNames, text: str, at: u64, c: u64) -> f32 {
     if names.ascii[c] < 0.0 { names.ascii[c] = v.measure_text(text[at..at + 1], names.font) }
     names.ascii[c]
+}
+
+/// A Latin letter can start a longer cluster: e.g. an accent or a keycap.
+@inline(always)
+priv fn rich_ascii(b: [u8], at: u64) -> bool {
+    b[at] < 128 && (at + 1 == b.len() || b[at + 1] < 128)
 }
 
 @inline(always)
@@ -473,7 +469,7 @@ priv fn rich_measure(mut v: ui.View<Msg>, mut names: RichNames, text: str, limit
     let at: u64 = 0
     let b: [u8] = text
     while at < text.len() && w <= limit {
-        let end = if b[at] < 128 { at + 1 } else { rich_next(text, at) }
+        let end = if rich_ascii(b, at) { at + 1 } else { rich_next(text, at) }
         w += rich_advance(mut v, mut names, text, at, end)
         at = end
     }
@@ -482,13 +478,43 @@ priv fn rich_measure(mut v: ui.View<Msg>, mut names: RichNames, text: str, limit
 
 priv fn rich_height(size: f32) -> f32 { (size * 1.43).round() }
 
+/// Keep code padding at the edges of the block. A heading already separated by an empty
+/// line needs less space than one directly against the next paragraph or table.
+priv fn rich_padding(lines: Vec<Vec<RichRun>>, i: u64, count: u64) -> ui.Insets {
+    if lines[i].is_empty() { return ui.Insets {} }
+    let style = lines[i][0].style
+    if style.block {
+        return ui.Insets {
+            top: if i == 0 || !md_block(lines, i - 1) || lines[i - 1][0].style.block_end { 7.0 } else { 0.0 }
+            bottom: if style.block_end || i + 1 == count || !md_block(lines, i + 1) { 7.0 } else { 0.0 }
+        }
+    }
+    if style.heading == 0 { return ui.Insets {} }
+    let after = i + 1 < count && !lines[i + 1].is_empty() && lines[i + 1][0].style.heading == 0
+    ui.Insets { top: 2.0, bottom: if after { 8.0 } else { 2.0 } }
+}
+
+/// The timeline and the composer preview reserve exactly the height that `rich_draw` uses.
+priv fn rich_body_height(lines: Vec<Vec<RichRun>>, size: f32, limit: u64 = std.u64.MAX) -> f32 {
+    let count = std.num.min(lines.len(), limit)
+    let ordinary = rich_height(size)
+    let height: f32 = 0.0
+    for i in 0..count {
+        if table_is(lines[i]) { height += table_height(lines[i], size); continue }
+        if md_separate(lines, i) { height += MD_BLOCK_GAP }
+        let pad = rich_padding(lines, i, count)
+        height += ordinary + pad.top + pad.bottom
+    }
+    height
+}
+
 /// Width of the picture of workspace emoji `name`, drawn to fit `side`.
 priv fn rich_image_width(s: State, name: str, side: f32) -> f32 {
     if s.art.images.get_view("emoji:$name") is .Some(picture) { picture.w * side / std.num.max(picture.w, picture.h) } else { side }
 }
 
 /// Wrap `text` to `width`, with `reserve` points less on the first line. Stops soon after `most`
-/// lines. Draw the lines with `rich_draw`; each is `rich_height(size)` high.
+/// lines. Measure the result with `rich_body_height` and draw it with `rich_draw`.
 priv fn rich_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: str, size: f32, width: f32, reserve: f32, most: u64) -> Vec<Vec<RichRun>> {
     let tables = table_find(text)
     if tables.is_empty() { return rich_prose(s, mut v, mut names, text, size, width, reserve, most) }
@@ -547,8 +573,9 @@ priv fn rich_prose(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
             let wb: [u8] = word
             let k: u64 = 0
             while k < word.len() && w <= width {
-                let next = if wb[k] < 128 { k + 1 } else { rich_next(word, k) }
-                let one = if wb[k] < 128 { rich_advance_char(mut v, mut names, word, k, wb[k].to_u64()) }
+                let ascii = rich_ascii(wb, k)
+                let next = if ascii { k + 1 } else { rich_next(word, k) }
+                let one = if ascii { rich_advance_char(mut v, mut names, word, k, wb[k].to_u64()) }
                     else { rich_advance(mut v, mut names, word, k, next) }
                 w += one
                 end += one
@@ -602,8 +629,9 @@ priv fn rich_prose(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
             let start: u64 = 0
             let pb: [u8] = piece.text
             while start < piece.text.len() {
-                let end = if pb[start] < 128 { start + 1 } else { rich_next(piece.text, start) }
-                let c = if pb[start] < 128 { rich_advance_char(mut v, mut names, piece.text, start, pb[start].to_u64()) }
+                let ascii = rich_ascii(pb, start)
+                let end = if ascii { start + 1 } else { rich_next(piece.text, start) }
+                let c = if ascii { rich_advance_char(mut v, mut names, piece.text, start, pb[start].to_u64()) }
                     else { rich_advance(mut v, mut names, piece.text, start, end) }
                 let full = if lines.len() == 1 { width - reserve } else { width }
                 if x > 0.0 && x + c > full {
@@ -693,9 +721,11 @@ priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRu
     let plain = message_style(s, mut v, size, rgb, false)
     v.col(key, ui.Box {}) { mut v =>
         for i in 0..lines.len() {
-            if !lines[i].is_empty() && lines[i][0].kind is .Table | .TableHeader { table_draw(s, mut v, i, lines[i], size, rgb, p); continue }
-            let back = md_background(mut v, lines, i, p)
-            v.row_ix(i, ui.Box { h: .Fixed(rich_height(size)), align: .Center, style: back }) { mut v =>
+            if table_is(lines[i]) { table_draw(s, mut v, i, lines[i], size, rgb, p); continue }
+            if md_separate(lines, i) { v.rect("gap$i", ui.Box { h: .Fixed(MD_BLOCK_GAP) }) }
+            let pad = rich_padding(lines, i, lines.len())
+            let back = if md_block(lines, i) { md_background(mut v, pad, p) } else { ui.StyleId.none() }
+            v.row_ix(i, ui.Box { h: .Fixed(rich_height(size) + pad.top + pad.bottom), pad, align: .Center, style: back }) { mut v =>
                 if !lines[i].is_empty() && lines[i][0].style.quote {
                     v.rect("quote", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.muted)) }) })
                 }
@@ -730,6 +760,10 @@ priv fn rich_piece(s: State, mut v: ui.View<Msg>, j: u64, run: RichRun, size: f3
             v.row("mention$j", ui.Box { w: .Hug, style: back }) { mut v => v.text_box("name", run.text, .Hug, .Hug, ping) }
         }
         .Image => if !art_emoji(s.art, mut v, "emoji$j", run.target, size + 4.0) { v.text_box("run$j", run.text, .Hug, .Hug, plain) }
+        .Oversize => {
+            v.text_box("cluster", "…", .Hug, .Hug, plain)
+            v.describe_label(run.text)
+        }
         .Table | .TableHeader => {}
     }
 }
@@ -804,6 +838,23 @@ priv fn timeline_day(date: str, year: str) -> str {
     if date.starts_with("$year-") { text } else { "$text $y" }
 }
 
+/// Two extra lines take as much room as the Show more button. At a table, look a little
+/// farther for its end so an extra wrap needn't cut the last row in half.
+priv fn timeline_excerpt(lines: Vec<Vec<RichRun>>) -> u64 {
+    if lines.len() <= TIMELINE_LINES + 2 { return lines.len() }
+    let end = TIMELINE_LINES
+    if !table_is(lines[end - 1]) { return end }
+    while end < lines.len() && end < TIMELINE_TABLE_LINES && table_is(lines[end]) { end += 1 }
+    if end == lines.len() || !table_is(lines[end]) {
+        return if lines.len() <= end + 2 { lines.len() } else { end }
+    }
+    // For a longer table stop at a row boundary, unless that row alone is very tall.
+    for i in TIMELINE_LINES..end + 1 {
+        if lines[i - 1][0].target.ends_with("_") { return i }
+    }
+    TIMELINE_LINES
+}
+
 /// Only parse cards when the text contains a supported provider address.
 priv fn timeline_cards(s: State, post: Post) -> Vec<CardLink> {
     let empty: Vec<CardLink> = []
@@ -829,6 +880,14 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
     if row.fresh { row.height += INBOX_LINE }
     row.editing = active && actions_editing(s, .Messages) == .Some(i)
     row.full = i == 0 || row.fresh || row.editing || post.edited || !timeline_joined(posts[i - 1], post)
+    if !row.editing {
+        row.opened = opened
+        let display = md_display(post)
+        let most = if opened { std.u64.MAX } else if display.contains("|") { TIMELINE_TABLE_LINES + 2 } else { TIMELINE_LINES + 2 }
+        row.lines = rich_lines(s, mut v, mut names, display, size, body, if row.full { 0.0 } else { TIMELINE_TOOLS }, most)
+        // Keep hover actions in the author row, clear of the entire grid or code panel.
+        if !row.lines.is_empty() && (table_is(row.lines[0]) || md_block(row.lines, 0)) { row.full = true }
+    }
     if row.full {
         row.lead += TIMELINE_LEAD
         row.height += TIMELINE_META
@@ -847,16 +906,15 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         return move row
     }
     row.height = row.head + TIMELINE_PAD
-    row.opened = opened
-    // Two lines more are shown at once: a button to see them would take as much space.
-    let display = if post.formatted.is_empty() { post.text } else { post.formatted }
-    row.lines = rich_lines(s, mut v, mut names, display, size, body, if row.full { 0.0 } else { TIMELINE_TOOLS }, if row.opened { std.u64.MAX } else { TIMELINE_LINES + 2 })
-    row.long = row.lines.len() > TIMELINE_LINES + 2
+    let shown = timeline_excerpt(row.lines)
+    row.long = row.lines.len() > shown
     if row.long {
-        if !row.opened { row.lines = row.lines.slice(0, TIMELINE_LINES) }
+        if !row.opened { row.lines = row.lines.slice(0, shown) }
         row.height += TIMELINE_MORE
     }
-    row.height += row.lines.len().to_f32() * rich_height(size)
+    let height = rich_body_height(row.lines, size)
+    if row.long && row.opened { row.extra = height - rich_body_height(row.lines, size, shown) }
+    row.height += height
     if active { row.cards = timeline_cards(s, post) }
     row.height += cards_height(row.cards.len())
     row.height += post.files.len().to_f32() * (TIMELINE_FILE + TIMELINE_GAP)
@@ -918,6 +976,10 @@ priv fn conversation(s: State, mut v: ui.View<Msg>, id: str, p: Palette, focus: 
         // Focus mode omits the lower frame.
         let height = pane_height(s, v.width(), v.height()) - TIMELINE_CHROME + (if focus { FRAME } else { 0.0 })
         timeline_list(s, mut v, id, posts, timeline_has_older(s, id), p, std.num.max(100.0f32, height))
+        return
+    }
+    if room_loading(s, id) {
+        v.col("timeline", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => wave_view(mut v, p, "Loading messages") }
         return
     }
     v.col("timeline", ui.Box { h: .Fill, pad: ui.Insets { top: 8.0 } }) { mut v =>
@@ -1112,7 +1174,7 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
     let small = type_style(mut v, 11.0, p.muted, false)
     let size = message_size(s)
     let active = reader == .Active
-    let person = active && s.host == "slack" && !post.user.is_empty()
+    let person = active && profile_opens(s, post.user)
     let selected = active && (actions_highlight(s, post, i, false) ||
         (!s.vim.key.is_empty() && s.vim.pane == .Messages && vim_post_key(post) == s.vim.key))
     v.stack_ix(i, ui.Box { h: .Fixed(row.height) }) { mut v =>
@@ -1161,10 +1223,9 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                     rich_draw(s, mut v, "body", row.lines, size, p.text, p)
                     if row.long {
                         // Opening keeps the top of the message still, and closing keeps its end.
-                        let extra = if row.opened { (row.lines.len() - TIMELINE_LINES).to_f32() * rich_height(size) } else { 0.0 }
                         v.row("more", ui.Box { h: .Fixed(TIMELINE_MORE), align: .Center }) { mut v =>
                             v.text_box("toggle", if row.opened { "Show less" } else { "Show more" }, .Hug, .Hug, type_style(mut v, 13.0, p.accent, true))
-                            if active { v.on_click(.Timeline(.Expand { at: i, lift: top - extra, head: row.head })) }
+                            if active { v.on_click(.Timeline(.Expand { at: i, lift: top - row.extra, head: row.head })) }
                         }
                     }
                     timeline_extras(s, mut v, p, post, i, row, width - TIMELINE_GUTTER, reader)
@@ -1229,9 +1290,16 @@ priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i
     if post.replies > 0 || post.broadcast {
         v.row("replies", ui.Box { pad: above }) { mut v =>
             let style = v.style(ui.Style { radius: 6.0, hover_opacity: .Some(0.75) })
-            v.row("open", ui.Box { w: .Hug, h: .Fixed(TIMELINE_REPLIES), align: .Center, style }) { mut v =>
+            let label = if post.broadcast { "View thread" } else { thread_replies(post.replies) }
+            // Another pane can show a different account, so only the active one looks its threads up.
+            let unread = active && thread_unread(s, current(s), post)
+            v.row("open", ui.Box { w: .Hug, h: .Fixed(TIMELINE_REPLIES), gap: 6.0, align: .Center, style }) { mut v =>
                 if active { v.on_click(.Thread(.Open(i))) }
-                v.text_box("count", if post.broadcast { "View thread" } else { thread_replies(post.replies) }, .Hug, .Hug, type_style(mut v, 12.0, p.accent, true))
+                if unread {
+                    v.describe_label("$label, unread")
+                    v.rect("fresh", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(ink(p.accent)), radius: 3.5 }) })
+                }
+                v.text_box("count", label, .Hug, .Hug, type_style(mut v, 12.0, p.accent, true))
             }
         }
     }

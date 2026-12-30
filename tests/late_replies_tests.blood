@@ -1,0 +1,150 @@
+namespace splack
+
+/// A slot whose first pass was at `epoch`.
+priv fn late_slot(s: State, epoch: str) -> SyncSlot {
+    let rec = SyncSlot { account: s.account.clone(), epoch: epoch.clone() }
+    rec.known.insert(TAILS_ROOM.clone(), true)
+    move rec
+}
+
+/// T1 open in a Google group with 10 and 11 loaded, and a second read of it running.
+priv fn late_open() -> State {
+    let s = tails_live()
+    s.sync.slots.insert("google", late_slot(s, "2026-12-29T09:32:30Z"))
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [10, 11]))
+    s.work = []
+    late_read(mut s)
+    move s
+}
+
+priv fn late_read(mut s: State, started: bool = true) {
+    s.threads.recheck = 0
+    thread_recheck(mut s)
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].verb == "replies"
+    s.work[0].started = started
+}
+
+/// A whole sync pass, as a worker returns it.
+priv fn late_sync(mut s: State, move posts: Vec<Post>, room: str = TAILS_ROOM) {
+    s.serial += 1
+    let serial = s.serial
+    s.work.push(Request { helper: "", verb: "sync", id: "", body: "", account: s.account.clone(), slot: "google", serial, background: true, started: true })
+    receive(mut s, serial, Reply { account: s.account.clone(), pages: [SyncPage { room: room.clone(), messages: move posts }] }, T0)
+}
+
+priv fn late_answer(mut s: State, move reply: Reply) { queue_answer(mut s, "replies", TAILS_ROOM, move reply) }
+
+test "a reply that sync brings during a read of its thread survives the older answer, until the next one" {
+    let s = late_open()
+    late_sync(mut s, [tails_post(33, "T1"), tails_post(34, "T1"), tails_post(35, "T2")])
+    assert tails_ids(s) == "10,11,33,34" && s.threads.items[0].count == 4 && s.work[0].landed.len() == 2
+    late_answer(mut s, tails_full("T1", [10, 11]))
+    assert tails_ids(s) == "10,11,33,34" && s.threads.items[0].count == 4 && s.threads.items[0].loaded
+    // It costs no request.
+    assert s.work.is_empty() && s.pending.is_empty()
+    // The next read started later, so what it leaves out was deleted.
+    late_read(mut s)
+    assert s.work[0].landed.is_empty()
+    late_answer(mut s, tails_full("T1", [10, 11, 34]))
+    assert tails_ids(s) == "10,11,34" && s.threads.items[0].count == 3
+}
+
+test "an answer decides about every reply up to its newest" {
+    let s = late_open()
+    late_sync(mut s, [tails_post(33, "T1"), tails_post(34, "T1"), tails_post(35, "T1")])
+    let page = tails_full("T1", [10, 34])
+    page.messages[2].text = "edited"
+    late_answer(mut s, move page)
+    assert tails_ids(s) == "10,34,35" && s.threads.items[0].replies[1].text == "edited"
+}
+
+test "a read that starts after sync brought a reply can remove it" {
+    let s = late_open()
+    s.work = []
+    late_read(mut s, false)
+    late_sync(mut s, [tails_post(33, "T1")])
+    assert tails_ids(s) == "10,11,33" && s.work[0].landed.is_empty()
+    s.work[0].started = true
+    // Bringing it once more doesn't make it new.
+    s.sync.slots.insert("google", late_slot(s, "2026-12-29T09:32:30Z"))
+    late_sync(mut s, [tails_post(33, "T1")])
+    assert s.work[0].landed.is_empty()
+    late_answer(mut s, tails_full("T1", [10, 11]))
+    assert tails_ids(s) == "10,11"
+}
+
+test "a failed read keeps what sync brought, and a partial one adds it" {
+    let s = late_open()
+    late_sync(mut s, [tails_post(33, "T1")])
+    late_answer(mut s, Reply { error: "offline" })
+    assert tails_ids(s) == "10,11,33" && s.threads.error == "offline"
+    s = late_open()
+    late_sync(mut s, [tails_post(33, "T1")])
+    let part = tails_full("T1", [11])
+    part.error = "offline"
+    late_answer(mut s, move part)
+    assert tails_ids(s) == "11,33"
+    // An answer with nothing in it is a thread that is gone.
+    s = late_open()
+    late_sync(mut s, [tails_post(33, "T1")])
+    late_answer(mut s, Reply {})
+    assert tails_ids(s) == ""
+}
+
+test "a preview alone is never added to an answer, but one that sync confirms is" {
+    for confirmed in [false, true] {
+        let s = peek_open()
+        s.sync.slots.insert("google", late_slot(s, "2026-12-29T09:31:30Z"))
+        s.work[0].started = true
+        if confirmed { late_sync(mut s, [tails_post(32, "T1")]) }
+        else { s.work[0].landed = ["$TAILS_ROOM/messages/32"] }
+        assert tails_ids(s) == "21,22,31,32"
+        late_answer(mut s, tails_full("T1", [21, 22]))
+        assert tails_ids(s) == (if confirmed { "21,22,32" } else { "21,22" }) && s.threads.peeks.is_empty()
+    }
+}
+
+test "only a running read of the same Google thread and account notes a reply" {
+    let page: Vec<SyncPage> = [SyncPage { room: TAILS_ROOM, messages: [tails_post(33, "T1")] }]
+    for change in 0..6u64 {
+        let s = late_open()
+        match change {
+            0 => s.work[0].account = SYNC_OTHER.clone()
+            1 => s.work[0].slot = "google:2"
+            2 => s.work[0].thread = "$TAILS_ROOM/threads/T2"
+            3 => s.work[0].id = "spaces/OTHER"
+            4 => s.host = "slack"
+            _ => {}
+        }
+        sync_landed(mut s, page)
+        assert s.work[0].landed.len() == (if change == 5 { 1u64 } else { 0u64 })
+    }
+}
+
+test "a full thread keeps its limit, and the reply stays in the inbox and is announced once" {
+    let s = late_open()
+    late_sync(mut s, [tails_post(33, "T1")])
+    let shown = late_items(s)
+    let queued = s.notify.queue.len()
+    assert shown == 1
+    let page = tails_full("T1", [])
+    for n in 0..REPLIES_KEPT {
+        let post = tails_post(10, "T1")
+        post.ts = "$TAILS_ROOM/messages/old$n"
+        page.messages.push(move post)
+    }
+    page.error = "thread truncated to the latest 200 messages"
+    late_answer(mut s, move page)
+    let t = s.threads.items[0].clone()
+    assert t.replies.len() == REPLIES_KEPT && t.replies[REPLIES_KEPT - 1].ts == "$TAILS_ROOM/messages/33" && t.loaded
+    assert late_items(s) == shown && s.notify.queue.len() == queued
+}
+
+/// How often the inbox has reply 33.
+priv fn late_items(s: State) -> u64 {
+    let n: u64 = 0
+    if s.inbox.books.get_view("google") is .Some(book) { for item in book.items { if item.post.ts == "$TAILS_ROOM/messages/33" { n += 1 } } }
+    n
+}

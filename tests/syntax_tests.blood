@@ -1,0 +1,228 @@
+namespace splack
+
+/// Every token of `source`, as it is read line by line.
+priv fn syntax_tokens(lang: CodeLang, source: str) -> Vec<(str, CodeTone)> {
+    let out: Vec<(str, CodeTone)> = []
+    let x = CodeLexer { lang }
+    for line in source.split("\n") {
+        let at: u64 = 0
+        while at < line.len() {
+            let (end, tone) = code_next(mut x, line, at)
+            assert end > at && end <= line.len() && line.is_char_boundary(end)
+            out.push((line[at..end].clone(), tone))
+            at = end
+        }
+        code_newline(mut x, line)
+        out.push(("\n", .Plain))
+    }
+    move out
+}
+
+/// The kind of the first token that is `part`, or else has it inside.
+priv fn syntax_tone(lang: CodeLang, source: str, part: str) -> Option<CodeTone> {
+    let tokens = syntax_tokens(lang, source)
+    for token in tokens { if token.0 == part { return .Some(token.1) } }
+    for token in tokens { if token.0.contains(part) { return .Some(token.1) } }
+    .None
+}
+
+priv fn syntax_check(lang: CodeLang, source: str, want: Vec<(str, CodeTone)>) needs { std.test.Asserts } {
+    for (part, tone) in want {
+        let found = syntax_tone(lang, source, part)
+        if found != .Some(tone) { std.test.assert_eq("$lang: $part", "$found", "${Option.Some(tone)}") }
+    }
+}
+
+test "the word after a fence names the language" {
+    for (info, lang) in [
+        ("ts", CodeLang.Script), ("TSX", .Script), ("js {1,3}", .Script), ("js{1}", .Script), ("typescript title=\"a.py\"", .Script), ("src/main.rs", .Rust)
+        ("{.python}", .Python), ("rust,ignore", .Rust), ("bash", .Shell), ("console", .Console), ("c++", .C), ("C#", .Java), ("golang", .Go), ("yml", .Yaml)
+        ("text", .Plain), ("", .Plain), ("mermaid", .Plain), ("文字", .Plain), (".", .Plain), ("a.", .Plain)
+    ] { assert code_lang(info) == lang }
+    assert code_lang("js".repeat(400)) == .Plain && code_lang("文".repeat(40)) == .Plain
+}
+
+test "a block without a language is only colored if its first line is clear" {
+    for (text, lang) in [
+        ("{\n  \"a\": 1\n}", CodeLang.Json), ("[{\"a\" : 1}]", .Json), ("diff --git a/x b/x\n", .Diff), ("@@ -1 +1 @@\n", .Diff)
+        ("#!/bin/sh\necho", .Shell), ("#!/usr/bin/env bash", .Shell), ("#!/usr/bin/env python3\n", .Python)
+        ("don't `do` that", .Plain), ("[1, 2]", .Plain), ("{ \"a\" }", .Plain), ("[\"a\": 1]", .Plain), ("{", .Plain), ("{ \"", .Plain), ("- a", .Plain), ("", .Plain)
+    ] { assert code_guess(text, 0) == lang }
+    assert code_guess("```", 9) == .Plain
+}
+
+test "each language colors its own words, strings and comments" {
+    syntax_check(.Script, "interface Entry { score?: number }", [("interface", .Keyword), ("Entry", .Type), ("score", .Property), ("number", .Type)])
+    syntax_check(.Yaml, "steps:\n  - run: |\n      npm ci\n    env:\n      NODE: test\n  - name: x", [("npm ci", .String), ("env", .Property), ("NODE", .Property), ("name", .Property)])
+    syntax_check(.Yaml, "- - a: >-\n      text\n    b: 1\n- |\n  x: y\nz: 1", [("text", .String), ("b", .Property), ("x: y", .String), ("z", .Property)])
+    syntax_check(.Script, "const x: Item = await load(`a $${b.c + \"}\"} d`, 0x1f) // it's", [
+        ("const", .Keyword), ("Item", .Type), ("load", .Function), ("a ", .String), ("$${", .Punctuation), ("c", .Property), ("d`", .String), ("0x1f", .Number), ("it's", .Comment)
+    ])
+    syntax_check(.Script, "return <Foo bar=\"x\" on={() => go(1)}>Don't</Foo>", [("Foo", .Type), ("bar", .Property), ("\"x\"", .String), ("go", .Function), ("1", .Number), ("t", .Plain)])
+    syntax_check(.Script, "const r = /[`'\"/]/g; const y = a / b", [("[`'", .String), ("y", .Plain), ("b", .Plain)])
+    syntax_check(.Python, "@app.get\nasync def run(n: int) -> None:\n    return f\"{n}\" # done", [("@app.get", .Keyword), ("def", .Keyword), ("run", .Function), ("int", .Type), ("None", .Number), ("f\"", .String), ("done", .Comment)])
+    syntax_check(.Json, "{\"key\" : \"v\", \"n\": -1.5e+3, \"ok\": true}", [("\"key\"", .Property), ("\"v\"", .String), ("1.5e+3", .Number), ("true", .Number)])
+    syntax_check(.Shell, "FOO=bar git commit -m \"it's $$(date +%s) ok\" | tee x # note", [("FOO", .Property), ("git", .Function), ("commit", .Plain), ("-m", .Symbol), ("it's", .String), ("date", .Function), ("ok\"", .String), ("tee", .Function), ("note", .Comment)])
+    syntax_check(.Console, "$$ git status\ndon't \"stop\n$$ ls", [("git", .Function), ("don't", .Plain), ("stop", .Plain), ("ls", .Function)])
+    syntax_check(.Swift, "@main struct App { let s = \"a \\(f(\"x\")) b\"; case .none }", [("@main", .Keyword), ("struct", .Keyword), ("App", .Type), ("f", .Function), ("\"x\"", .String), ("b\"", .String), ("none", .Property)])
+    syntax_check(.Blood, "priv fn go(x: u64) -> str { \"n $${if x > 1 { \"a\" } else { \"b\" }} z\" }", [("priv", .Keyword), ("go", .Function), ("u64", .Type), ("if", .Keyword), ("\"b\"", .String), (" z\"", .String)])
+    syntax_check(.Rust, "fn f<'a>(s: &'a str) -> char { println!(r#\"a\"b\"#); 'x' }", [("'a", .Type), ("str", .Type), ("println", .Function), ("r#\"a\"b\"#", .String), ("'x'", .String)])
+    syntax_check(.Go, "func (s *Server) Run() error { return fmt.Errorf(`a\\`, nil) }", [("func", .Keyword), ("Server", .Type), ("Run", .Function), ("error", .Type), ("Errorf", .Function), ("`a\\`", .String), ("nil", .Number)])
+    syntax_check(.C, "#include <stdio.h>\nstatic size_t n = 1'000; char c = '\\'';", [("#include", .Keyword), ("<stdio.h>", .String), ("static", .Keyword), ("size_t", .Type), ("1'000", .Number), ("'\\''", .String)])
+    syntax_check(.Java, "public final class A extends B { int n = MAX; }", [("class", .Keyword), ("A", .Type), ("int", .Type), ("MAX", .Number)])
+    syntax_check(.Css, ".card:hover { color: #fff; margin: 1.5em }", [("card", .Type), ("hover", .Function), ("color", .Property), ("#fff", .Number), ("1.5em", .Number)])
+    syntax_check(.Html, "<!-- a --><a href=\"/x\">It's</a><script>let a = 1 < 2</script><b>", [("a ", .Comment), ("href", .Property), ("/x", .String), ("It's", .Plain), ("let", .Keyword), ("2", .Number), ("b", .Keyword)])
+    syntax_check(.Sql, "SELECT count(*) FROM users WHERE name = 'O''Neil' -- all", [("SELECT", .Keyword), ("count", .Function), ("users", .Plain), ("'O'", .String), ("all", .Comment)])
+    syntax_check(.Yaml, "on: # note\n  - name: it's fine\n    run: |\n      echo \"a: b\n    n: [1, yes]", [("on", .Property), ("note", .Comment), ("name", .Property), ("it's fine", .String), ("echo", .String), ("1", .Number), ("yes", .Number)])
+    syntax_check(.Toml, "[a.b]\nkey-1 = \"x\" # y\nd = { v = true }", [("[a.b]", .Type), ("key-1", .Property), ("\"x\"", .String), ("# y", .Comment), ("v", .Property), ("true", .Number)])
+}
+
+test "a diff knows a removed line from the name of a file" {
+    let source = "--- a/x.sql\n+++ b/x.sql\n@@ -1,3 +1,2 @@ f\n--- old\n+new\n\n-- gone\n--- a/y"
+    syntax_check(.Diff, source, [("a/x", .Keyword), ("b/x", .Keyword), ("@@", .Function), ("old", .Removed), ("new", .Added), ("gone", .Removed), ("a/y", .Keyword)])
+    // Sizes from outside are never trusted.
+    let _ = syntax_tokens(.Diff, "@@ -99999999999999999999,99999999999999999999 +1 @@\n@@ -\n@@ -1,\n@@ -1 +")
+}
+
+test "strings and comments go on in the next line only where the language allows it" {
+    for (lang, open, close) in [
+        (CodeLang.Script, "/* a", "*/"), (.Script, "`a", "`"), (.Python, "\"\"\"a", "\"\"\""), (.Python, "x = '''", "'''"), (.Swift, "/* /* */", "*/"), (.Swift, "\"\"\"", "\"\"\"")
+        (.Rust, "/* /* */", "*/"), (.Rust, "r##\"a\"#", "\"##"), (.Go, "`a", "`"), (.C, "/* a", "*/"), (.C, "R\"x(a)\"", ")x\""), (.Java, "\"\"\"a", "\"\"\"")
+        (.Css, "/* a", "*/"), (.Html, "<!-- a", "-->"), (.Sql, "/* a", "*/"), (.Toml, "a = '''", "'''"), (.Shell, "echo 'a", "'"), (.Shell, "cat <<'EOF'", "EOF")
+    ] {
+        let tone = syntax_tone(lang, "$open\nif its 1 \"\n$close\n9", "its") ?? .Plain
+        if tone != .String && tone != .Comment { std.test.assert_eq("$lang $open", "$tone", "a string or comment") }
+        let last = syntax_tokens(lang, "$open\n$close\nzz")
+        for token in last { if token.0 == "zz" { assert token.1 != .String && token.1 != .Comment } }
+        assert last[last.len() - 2].0 == "zz"
+    }
+    for lang in [CodeLang.Script, .Python, .Json, .Swift, .Blood, .Go, .C, .Java, .Css, .Sql, .Toml] {
+        for open in ["don't", "\"a", "x = 'a", "\"a \\(b", "\"a $${b"] {
+            let after = syntax_tone(lang, "$open\nzz", "zz")
+            assert after != .Some(.String) && after != .Some(.Comment)
+        }
+    }
+}
+
+test "a script ends with its tag, also in an open string" {
+    let source = "<script>\nlet a = `x\n  </script>\n<p id=\"a\">`it's`</p>\n<style>\na { color: red }\n</style><i>x</i>"
+    syntax_check(.Html, source, [("let", .Keyword), ("id", .Property), ("`it's`", .Plain), ("color", .Property), ("i", .Keyword), ("x", .Plain)])
+    assert syntax_tokens(.Html, source).filter(|t| t.0 == "script" && t.1 == .Keyword).len() == 2
+    syntax_check(.Html, "<script>// note</script>\n<p class=\"a\">x</p>", [("class", .Property)])
+    syntax_check(.Html, "<style>/* a </style><p class=\"a\">x</p>", [("class", .Property)])
+    syntax_check(.Html, "<script>// </scripture>\nconst a = 1;</script>", [("const", .Keyword)])
+}
+
+test "reading code keeps every byte, for any text in any language" (seed: u64) {
+    let parts = [
+        "\"", "'", "`", "\"\"\"", "/*", "*/", "//", "#", "$${", "$$(", "\\(", "\\", "}", ")", "{", "(", "<", ">", "</", "<!--", "-->", "<script>", "</script>", "<<EOF", "EOF", "\n", "\n", " ", "  "
+        "a", "if", "fn ", "Type", "0x1", "1e", ".", "..", ":", ": ", "=", "-", "- ", "|", "@", "@@ -1,2 +3 @@", "é", "\u{301}", "👋🏽", "文", "\u{fe0f}", "r#\"", "R\"(", ",", ";", "[", "]", "!", "$$", "&", "+"
+    ]
+    let langs = [
+        CodeLang.Plain, .Script, .Python, .Json, .Shell, .Console, .Swift, .Blood, .Rust, .Go, .C, .Java, .Css, .Scss, .Html, .Sql, .Yaml, .Toml, .Diff
+    ]
+    let n = seed * 7919 + 17
+    for lang in langs {
+        for _ in 0..24u64 {
+            let text = ""
+            for _ in 0..40u64 { n = (n * 1103515245 + 12345) % 2147483648; text.push(parts[n / 65536 % parts.len()]) }
+            let out = ""
+            for token in syntax_tokens(lang, text) { out.push(token.0) }
+            assert out == "$text\n"
+        }
+    }
+}
+
+/// The text of a code line on the screen.
+priv fn syntax_text(line: Vec<RichRun>) -> str {
+    let out = ""
+    for run in line { assert run.kind == .Code && run.style.block; out.push(run.text) }
+    move out
+}
+
+priv fn syntax_layout(s: State, mut v: ui.View<Msg>) {
+    let names = RichNames {}
+    let source = "  const greeting = `Hello 👋🏽 $${name}, it's $${1 + 2} e\u{301}clairs 文字文字文字文字` /* a comment that is long */  \n\n\tnext(1)"
+    for (open, close) in [("```", "```"), ("````", "````"), ("~~~~", "~~~~~"), ("  ```", "```")] {
+        for width in [30.0f32, 90.0, 200.0, 2000.0] {
+            let plain = rich_lines(s, mut v, mut names, "$open\n$source\n```x\n$close\n**e**", 14.0, width, 20.0, std.u64.MAX)
+            let lines = rich_lines(s, mut v, mut names, "$open ts\n$source\n```x\n$close\n**e**", 14.0, width, 20.0, std.u64.MAX)
+            // Colors move no text, and formatting starts again after the block.
+            assert lines.len() == plain.len()
+            assert lines[lines.len() - 1][0].style == MdStyle { bold: true }
+            let whole = ""
+            for i in 0..lines.len() - 1 {
+                assert syntax_text(lines[i]) == syntax_text(plain[i]) && lines[i][0].space == plain[i][0].space
+                for j in 1..lines[i].len() { assert lines[i][j].space == 0.0 && !lines[i][j].text.is_empty() }
+                whole.push(syntax_text(lines[i]))
+            }
+            assert whole == "${source.replace("\n", "").replace("\t", "    ")}```x"
+        }
+    }
+    // The kind of a token stays the same where it wraps.
+    let lines = rich_lines(s, mut v, mut names, "```js\n\"${"word ".repeat(30)}\"\n```", 14.0, 120.0, 0.0, std.u64.MAX)
+    assert lines.len() > 3
+    for line in lines { assert line.len() == 1 && line[0].style.tone == .String }
+    // Lines of code that nobody sees are not read, and the runs in the others are limited.
+    let row = "a = 1, ".repeat(400)
+    let many = rich_lines(s, mut v, mut names, "```js\n${"$row\n".repeat(40)}```", 14.0, 3000.0, 0.0, std.u64.MAX)
+    let runs: u64 = 0
+    for line in many { assert line.len() <= CODE_ROW; runs += line.len() }
+    assert runs <= CODE_RUNS + many.len() + 1
+    let short = rich_lines(s, mut v, mut names, "```js\n${"$row\n".repeat(40)}```", 14.0, 3000.0, 0.0, 3)
+    assert short.len() == 4
+    // Without a known language, a line is one run.
+    for info in ["", "text", "mermaid"] {
+        let one = rich_lines(s, mut v, mut names, "```$info\nif (a) { return \"b\" }\n```", 14.0, 900.0, 0.0, 9)
+        assert one.len() == 1 && one[0].len() == 1 && one[0][0].style.tone == .Plain
+    }
+    // Two blocks share nothing. An open fence, as while typing, is colored too.
+    let two = rich_lines(s, mut v, mut names, "```js\n/* open\n```\n@You `x`\n```js\nlet", 14.0, 900.0, 0.0, 9)
+    assert two.len() == 3 && two[0][0].style.tone == .Comment && two[1][0].kind == .Mention && two[1][1].kind == .Code && !two[1][1].style.block
+    assert two[2][0].style.tone == .Keyword
+    v.text("done", "done", ui.StyleId.none())
+}
+
+test "colored code wraps like plain code and ends with its block" {
+    let scene = ui.Scene.open<Msg>(256, 200.0, 400.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(State {}, mut shell, ui.OutlineText {}, syntax_layout)
+    assert scene.rect_of(ui.key("done")).is_some()
+}
+
+test "code wraps before a short name or number without dropping spaces or splitting a grapheme" {
+    assert md_code_break("limit = 90;", 0, 9) == 8
+    assert md_code_break("when a score is missing", 0, 18) == 16
+    assert md_code_break("one veryLongFunctionName", 4, 14) == 14
+    assert md_code_break("one two", 0, 7) == 7
+    assert md_code_break("ab \u{301}cd", 0, 6) == 6
+}
+
+test "one long line of marks is read once" {
+    for lang in [CodeLang.Script, .Python, .Shell, .Swift, .Rust, .C, .Java, .Css, .Html, .Yaml, .Toml] {
+        for part in ["'\\", "\"\\", "/ ", ">/", "#\" ", "$${", "<", "a:", "{a,", "r#\"", "@\"\\", "<<a", "[", "/*"] {
+            let source = part.repeat(20_000)
+            let total: u64 = 0
+            for token in syntax_tokens(lang, source) { total += token.0.len() }
+            assert total == source.len() + 1
+        }
+    }
+}
+
+test "code without a language is guessed from a line that only one language has" {
+    for (line, lang) in [
+        ("const score = 95;", CodeLang.Script), ("// Total\n\nconst { a } = b", .Script), ("import { a } from 'b'", .Script), ("export type A = 1", .Script), ("function add(a, b) {", .Script)
+        ("type Entry = { name: string; score?: number }", .Script), ("type Entry = {\n  score: number\n}", .Script)
+        ("interface Entry { score?: number }", .Script), ("// Shape\ninterface Entry {\n  readonly name: string\n}", .Script)
+        ("interface Entry {", .Plain), ("interface Entry {\n  void report();\n}", .Plain), ("interface description here { name: string }", .Plain)
+        ("type of change = {", .Plain), ("type Name = string", .Plain)
+        ("def run(n):", .Python), ("async def run() -> None:", .Python), ("# Load\nfrom os.path import join", .Python), ("package main", .Go), ("func (s *Server) Run() {", .Go)
+        ("func run(n: Int) -> Int {", .Swift), ("import SwiftUI", .Swift), ("fn main() {", .Rust), ("let mut n = 1;", .Rust), ("fn a(&self) {", .Rust), ("priv fn go() {", .Blood)
+        ("#include <stdio.h>", .C), ("public class A {", .Java), ("SELECT a FROM b", .Sql), ("<!DOCTYPE html>", .Html), ("$$ git status", .Console)
+        // Two languages, or none.
+        ("let score = 95;", .Plain), ("const score = 95", .Plain), ("const int n = 95;", .Plain), ("const N: u8 = 95;", .Plain), ("func run() {", .Plain), ("fn go(x: u64) -> str {", .Plain)
+        ("def run(n)", .Plain), ("from here we import nothing", .Plain), ("import os", .Plain), ("export FOO=1", .Plain), ("function run() {", .Plain), ("$$ 5 each", .Plain)
+        ("select a from b", .Plain), ("Constant const score = 95;", .Plain), ("error: x\nconst score = 95;", .Plain), ("```\nconst score = 95;", .Plain), ("// only", .Plain)
+    ] { if code_guess("$line\n```", 0) != lang { std.test.assert_eq(line, "${code_guess("$line\n```", 0)}", "$lang") } }
+    assert code_guess("const a = \"${"x".repeat(9000)}\";", 0) == .Plain
+}

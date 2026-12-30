@@ -1,0 +1,240 @@
+namespace splack
+
+// Google lists a message request as a direct message with nobody in it.
+
+priv const ASKED: str = "spaces/R"
+
+priv fn asked_room() -> Room { Room { id: ASKED, name: "Direct message", dm: true, active: "2026-12-30T10:00:00.000" } }
+
+priv fn asked_post(name: str, clock: str = "10:00", author: str = "Zadie Quill", user: str = "users/21") -> Post {
+    Post { author: author.clone(), user: user.clone(), time: clock.clone(), date: "2026-12-30", text: "hello $name", ts: "$ASKED/messages/$name", thread: "$ASKED/threads/$name"
+        created: "2026-12-30T$clock:00.000", createTime: "2026-12-30T$clock:00Z" }
+}
+
+/// Google in front, or behind Slack, with a request it can't name.
+priv fn asked_state(away: bool = false) -> State {
+    let s = sync_two()
+    s.rooms.push(asked_room())
+    s.pending = ""
+    s.work = []
+    if away { switch_provider(mut s, "slack"); s.pending = ""; s.work = [] }
+    move s
+}
+
+priv fn asked_receive(mut s: State, move reply: Reply, verb: str = "sync", account: str = SYNC_OTHER) -> bool {
+    let r = Request { helper: "", verb: verb.clone(), id: "", body: "", account: account.clone(), slot: "google", background: true }
+    if reply.account.is_empty() { reply.account = account.clone() }
+    sync_receive(mut s, r, move reply, T0 + 90 * SYNC_SECOND)
+}
+
+priv fn asked_sync(mut s: State, move posts: Vec<Post>) -> bool {
+    asked_receive(mut s, Reply { pages: [SyncPage { room: ASKED, messages: move posts }] })
+}
+
+priv fn asked_find(s: State) -> Room {
+    let rooms = inbox_rooms(s, "google")
+    let .Some(i) = rooms.find_index(|r| r.id == ASKED) else { assert false; return asked_room() }
+    rooms[i].clone()
+}
+
+priv fn asked_after(room: Room, posts: Vec<Post>) -> Room {
+    let next = room.clone()
+    let _ = sender_apply(mut next, posts)
+    move next
+}
+
+test "the sender of a message request names it in the sidebar, the inbox and search, in front or behind" {
+    for away in [false, true] {
+        let s = asked_state(away)
+        assert people_find(mut s, .Conversations, "zadie") == ""
+        s.switching = false
+        let calls = s.work.len()
+        assert asked_sync(mut s, [asked_post("a")])
+        let room = asked_find(s)
+        assert room.name == "Zadie Quill" && room.user.is_empty() && room.unread
+        assert s.inbox.rows.len() == 1 && s.inbox.rows[0].author == "Zadie Quill" && s.inbox.sources.find_index(|x| x.places.find_index(|p| p.name == "Zadie Quill").is_some()).is_some()
+        assert people_find(mut s, .Conversations, "zadie") == (if away { "google=$ASKED" } else { ASKED.clone() })
+        // Nothing was asked, sent or accepted, and the person has no conversation as far as profiles know.
+        assert s.work.len() == calls && s.pending.is_empty() && !writes_pending(s) && profile_direct(s, "users/21").is_none()
+    }
+    let s = asked_state()
+    let _ = asked_sync(mut s, [asked_post("a")])
+    let b = nav_bench(move s, 1100.0, 760.0)
+    assert nav_text(b, nav_row_id(ASKED).child("pill").child("content").child("name")) == "Zadie Quill"
+}
+
+test "loaded history names a request, and so does what the last launch saved" {
+    let s = asked_state()
+    s.prefs = "/prefs/theme"
+    update(mut s, .Open(nav_find(s, ASKED) ?? 99))
+    capture_request(mut s)
+    queue_answer(mut s, "history", ASKED, Reply { messages: [asked_post("a"), asked_post("b", "10:05")] })
+    assert asked_find(s).name == "Zadie Quill" && asked_find(s).user.is_empty()
+    let files = storage_read(mut s)
+    let again = s.rooms.find_index(|r| r.id == ASKED) ?? 0
+    s.rooms[again] = asked_room()
+    let next = storage_reopen(s, files.clone())
+    assert asked_find(next).name == "Zadie Quill"
+    // Not for someone else.
+    s.account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert asked_find(storage_reopen(s, move files)).name == "Direct message"
+}
+
+test "a request that only the inbox saved is named after a relaunch" {
+    let s = asked_state()
+    s.prefs = "/prefs/theme"
+    let _ = asked_sync(mut s, [asked_post("a")])
+    assert !s.history.contains(ASKED)
+    let files = storage_read(mut s)
+    let at = nav_find(s, ASKED) ?? 0
+    s.rooms[at] = asked_room()
+    assert asked_find(storage_reopen(s, move files)).name == "Zadie Quill"
+}
+
+test "an unread search names a request that no page brings, but not from an item of another room or account" {
+    for away in [false, true] {
+        let s = asked_state(away)
+        let item = GoogleUnread { room: ASKED, post: asked_post("a") }
+        let wrong = item.clone()
+        wrong.post.room = "spaces/D"
+        let other = item.clone()
+        other.post.ts = "spaces/D/messages/a"
+        let _ = asked_receive(mut s, Reply { googleUnread: [wrong, other] })
+        assert asked_find(s).name == "Direct message"
+        let _ = asked_receive(mut s, Reply { account: SYNC_ME, googleUnread: [item.clone()] })
+        assert asked_find(s).name == "Direct message"
+        assert asked_receive(mut s, Reply { googleUnread: [item.clone()] })
+        assert asked_find(s).name == "Zadie Quill" && asked_find(s).user.is_empty()
+    }
+}
+
+test "the official name replaces the one from messages, from a full or partial list" {
+    for away in [false, true] {
+        for error in ["", "network error"] {
+            let s = asked_state(away)
+            let _ = asked_sync(mut s, [asked_post("a")])
+            // A list that still knows nobody keeps it.
+            let rooms: Vec<Room> = [Room { id: "spaces/A", name: "a" }, asked_room(), Room { id: "spaces/D", name: "Bea", dm: true }]
+            for named in [false, true] {
+                if named { rooms[1].name = "Zadie Q. Quill"; rooms[1].user = "users/21" }
+                let reply = Reply { account: SYNC_OTHER, rooms: rooms.clone(), error: error.clone() }
+                if away { let _ = asked_receive(mut s, move reply, "sync-list") }
+                else { s.roster = .Some(move reply); assert roster_apply(mut s) }
+                let room = asked_find(s)
+                assert room.name == (if named { "Zadie Q. Quill" } else { "Zadie Quill" }) && room.sender.is_empty() == named
+                assert room.user == (if named { "users/21" } else { "" })
+            }
+            // Messages never touch an official name.
+            let _ = asked_sync(mut s, [asked_post("b", "11:00", "Someone", "users/22")])
+            assert asked_find(s).name == "Zadie Q. Quill"
+        }
+    }
+}
+
+test "a list that contradicts the sender takes the name back" {
+    let old = asked_after(asked_room(), [asked_post("a")])
+    let known = Room { user: "users/99", ..asked_room() }
+    assert roster_merge(old, known, true).name == "Direct message"
+    assert roster_merge(old, Room { user: "users/21", ..asked_room() }, true).name == "Zadie Quill"
+    let group = Room { name: "Group chat", group: true, ..asked_room() }
+    assert roster_merge(old, group, true).name == "Group chat" && roster_merge(old, group, true).sender.is_empty()
+    // Google knows who it is but not the name, so only that person counts.
+    assert asked_after(known, [asked_post("a")]).name == "Direct message"
+    assert asked_after(known, [asked_post("a"), asked_post("b", "11:00", "Bo", "users/99")]).name == "Bo"
+}
+
+test "groups, spaces, rooms that are gone and named conversations keep their name" {
+    for room in [Room { group: true, name: "Group chat", ..asked_room() }, Room { dm: false, name: ASKED, ..asked_room() }, Room { gone: true, ..asked_room() }, Room { name: "Bea", ..asked_room() }] {
+        assert asked_after(room, [asked_post("a")]).name == room.name
+    }
+}
+
+test "your own, deleted, unknown and misplaced messages name nothing" {
+    let bad: Vec<Post> = []
+    for author in ["", "  ", "unknown", "Unknown user", "users/21", "21", "You", "Chat app", "Direct message", "two\nlines"] { bad.push(asked_post("a", "10:00", author)) }
+    for user in ["", "users/", "users/all", "users/app", "users/21x", "21", "U21"] { bad.push(asked_post("a", "10:00", "Zadie Quill", user)) }
+    for n in 0..6u64 {
+        let post = asked_post("a")
+        match n {
+            0 => post.mine = true
+            1 => post.notice = true
+            2 => post.text = ACTIONS_GONE.clone()
+            3 => post.room = "spaces/D"
+            4 => post.ts = "spaces/RR/messages/a"
+            _ => post.thread = "spaces/D/threads/a"
+        }
+        bad.push(move post)
+    }
+    for post in bad { assert asked_after(asked_room(), [post.clone()]).name == "Direct message" }
+}
+
+test "a second sender makes the name ambiguous for good, in one page or later" {
+    let (one, two) = (asked_post("a"), asked_post("b", "11:00", "Bo", "users/22"))
+    let mixed = asked_after(asked_room(), [one.clone(), two.clone()])
+    let later = asked_after(asked_after(asked_room(), [one.clone()]), [two.clone()])
+    for room in [mixed, later] {
+        assert room.name == "Direct message" && asked_after(room, [one.clone()]).name == "Direct message"
+        assert roster_merge(room, Room { name: "Zadie Quill", user: "users/21", ..asked_room() }, true).name == "Zadie Quill"
+    }
+    // Someone without a usable name counts too, and an ID can't be yours and theirs.
+    let blank = asked_post("c", "09:00", "unknown", "users/23")
+    assert asked_after(asked_after(asked_room(), [blank]), [one.clone()]).name == "Direct message"
+    let own = asked_post("d", "12:00", "Me", "users/21")
+    own.mine = true
+    assert asked_after(asked_room(), [one.clone(), own]).name == "Direct message"
+    // The same person with a newer name is still one person, and your own answers don't matter.
+    let mine = asked_post("e", "12:00", "Me", "users/9")
+    mine.mine = true
+    assert asked_after(asked_room(), [one, mine, asked_post("f", "13:00", "Zadie Vale")]).name == "Zadie Vale"
+}
+
+test "locked, expired or replaced accounts and Slack take no name from messages" {
+    for away in [false, true] {
+        for how in 0..3u64 {
+            let s = asked_state(away)
+            if away { let _ = s.accounts.modify("google", { mut a => if how == 0 { a.locked = true } else if how == 1 { a.expired = true } else { a.account = SYNC_ME.clone() } }) }
+            else if how == 0 { s.locked = true } else if how == 1 { s.expired = true } else { s.account = SYNC_ME.clone() }
+            let _ = asked_sync(mut s, [asked_post("a")])
+            assert asked_find(s).name == "Direct message"
+        }
+    }
+    let s = asked_state()
+    s.locked = true
+    cache_room(mut s, ASKED, [asked_post("a")])
+    assert asked_find(s).name == "Direct message"
+    s.locked = false
+    s.host = "slack"
+    cache_room(mut s, ASKED, [asked_post("a")])
+    assert s.rooms[nav_find(s, ASKED) ?? 0].name == "Direct message"
+}
+
+test "a new name moves the row only where names decide, never a pin or an order made by hand" {
+    for how in 0..3u64 {
+        let s = live_google()
+        s.rooms = [Room { id: "spaces/A", name: "Ana", dm: true }, asked_room(), Room { id: "spaces/M", name: "Mo", dm: true }]
+        s.nav.prefs.sorts.insert("direct", if how == 1 { "custom" } else { "name" })
+        let order: Vec<str> = ["spaces/M", ASKED.clone(), "spaces/A"]
+        if how == 1 { s.nav.prefs.order = order.clone() }
+        if how == 2 { s.nav.prefs.pins = order.clone() }
+        s.nav.built = .None
+        nav_reveal(mut s)
+        let before = recent_rows(s)
+        let _ = recent_pass(mut s, Reply { pages: [SyncPage { room: ASKED, messages: [asked_post("a")] }] }, "google")
+        nav_reveal(mut s)
+        assert asked_find(s).name == "Zadie Quill"
+        assert recent_rows(s) == (if how == 0 { "spaces/A spaces/M $ASKED" } else { before })
+        assert s.nav.prefs.order == (if how == 1 { order.clone() } else { [] }) && s.nav.prefs.pins == (if how == 2 { order.clone() } else { [] })
+    }
+}
+
+test "an open palette finds the new name on the next change" {
+    for away in [false, true] {
+        let s = asked_state(away)
+        access_open(mut s, 0, .Conversations, "zadi")
+        assert people_rows(s) == ""
+        let _ = asked_sync(mut s, [asked_post("a")])
+        assert people_rows(s) == ""
+        update(mut s, .Filter("zadie"))
+        assert people_rows(s) == (if away { "google=$ASKED" } else { ASKED.clone() })
+    }
+}

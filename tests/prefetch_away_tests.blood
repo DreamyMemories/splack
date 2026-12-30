@@ -1,0 +1,274 @@
+namespace splack
+
+priv const WARM_ROOM: str = "spaces/dmBea00004"
+
+/// Slack is open. `google:2` was open before, so its hidden rooms are known.
+priv fn warm_bench() -> NavBench {
+    let b = prefetch_google(2)
+    b.s.account = ROSTER_ME
+    b.s.nav_known = true
+    b.s.rooms[3].unread = true
+    switch_provider(mut b.s, "slack")
+    b.s.live = true
+    b.s.account = ARRIVAL_ACCOUNT
+    b.s.rooms = [Room { id: "C1", name: "one" }, Room { id: "C2", name: "two" }]
+    b.s.history.insert("C1", [queue_post("1", "Slack")])
+    b.s.pending = ""
+    nav_frame(mut b)
+    move b
+}
+
+priv fn warm_type(mut b: NavBench, text: str) {
+    if !b.s.switching { queue_do(mut b.s, .Switch) }
+    queue_do(mut b.s, .Filter(text.clone()))
+    for i in 0..b.s.quick.rows.len() { if b.s.quick.rows[i].item is .Away(_) { b.s.cursor = i; break } }
+}
+
+/// Rest on the result and return the request, if one was made.
+priv fn warm_rest(mut b: NavBench, now: u64) -> Option<Request> {
+    let due = prefetch_scan(mut b.s, b.scene, now, .Active)
+    if due > now { let _ = prefetch_scan(mut b.s, b.scene, due, .Active) }
+    for r in b.s.work { if r.prefetch { return .Some(r.clone()) } }
+    .None
+}
+
+test "a typed Google result in another account is read once, for that account, without touching either one's markers" {
+    let b = warm_bench()
+    warm_type(mut b, "Bea")
+    let start = b.now
+    assert prefetch_scan(mut b.s, b.scene, start, .Active) == start + PREFETCH_DWELL && b.s.work.is_empty()
+    let .Some(r) = warm_rest(mut b, start + PREFETCH_DWELL) else { assert false; return }
+    assert r.slot == "google:2" && r.account == ROSTER_ME && r.helper == "/helpers/google" && r.id == WARM_ROOM && r.background
+    assert std.text.join(helper_args(r), " ") == "--slot=google:2 --account=$ROSTER_ME history $WARM_ROOM"
+    assert b.s.prefetch.pace.starts.is_empty() && active_slot(b.s) == "slack"
+    receive(mut b.s, r.serial, prefetch_page(WARM_ROOM, "Warm", ""), start + PREFETCH_MINUTE)
+    let .Some(a) = b.s.accounts.get_view("google:2") else { assert false; return }
+    assert a.warmed.contains(WARM_ROOM) && a.pace.starts.len() == 1 && a.rooms[3].unread && a.rooms[3].seen.is_empty() && !a.history.contains(WARM_ROOM)
+    assert b.s.prefetch.pages.is_empty() && !b.s.history.contains(WARM_ROOM)
+    assert warm_rest(mut b, start + 2 * PREFETCH_MINUTE).is_none()
+    let _ = prefetch_scan(mut b.s, b.scene, start + 2 * PREFETCH_MINUTE, .Active)
+    queue_do(mut b.s, .Choose)
+    assert active_slot(b.s) == "google:2" && current(b.s) == WARM_ROOM && queue_text(b.s, WARM_ROOM) == "Warm;"
+    // Kept pages never stand in for a read.
+    assert waiting(b.s, "history", WARM_ROOM) && b.s.work.len() == 1 && !b.s.work[0].prefetch && b.s.rooms[3].unread
+    queue_answer(mut b.s, "history", WARM_ROOM, prefetch_page(WARM_ROOM, "Warm", ""))
+    assert !b.s.rooms[3].unread
+}
+
+test "a warmed Google result brings only its own thread previews when opened from another account" {
+    let b = warm_bench()
+    warm_type(mut b, "Bea")
+    let .Some(r) = warm_rest(mut b, b.now) else { assert false; return }
+    let root = tails_post(1, "T1", false, WARM_ROOM)
+    root.replies = 2
+    let page = Reply { messages: [root], googleReplies: [tails_post(2, "T1", true, WARM_ROOM), tails_post(3, "T1")] }
+    receive(mut b.s, r.serial, move page, b.now + PREFETCH_MINUTE)
+    assert b.s.threads.tails.is_empty() && !b.s.history.contains(WARM_ROOM)
+    queue_do(mut b.s, .Choose)
+    queue_do(mut b.s, .Thread(.Open(0)))
+    let .Some(i) = b.s.threads.selected else { assert false; return }
+    let shown = b.s.threads.items[i].replies
+    assert active_slot(b.s) == "google:2" && shown.len() == 1 && shown[0].ts == "$WARM_ROOM/messages/2"
+    assert waiting(b.s, "replies", WARM_ROOM)
+}
+
+test "opening the result during its read promotes that worker, also from a new tab and in the first slot" {
+    for way in 0..3u64 {
+        let b = warm_bench()
+        let slot = if way == 1 { "google" } else { "google:2" }
+        if way == 1 && b.s.accounts.remove("google:2") is .Some(a) { b.s.accounts.insert("google", move a) }
+        if way == 2 { tab_picker(mut b.s, false) }
+        warm_type(mut b, "Bea")
+        let .Some(r) = warm_rest(mut b, b.now) else { assert false; return }
+        assert r.slot == slot
+        b.s.work[0].started = true
+        queue_do(mut b.s, .Choose)
+        assert active_slot(b.s) == slot && current(b.s) == WARM_ROOM
+        assert b.s.work.len() == 1 && b.s.work[0].serial == r.serial && b.s.work[0].started && !b.s.work[0].prefetch && !b.s.work[0].background
+        assert b.s.work[0].slot == request_slot(b.s)
+        receive(mut b.s, r.serial, prefetch_page(WARM_ROOM, "Arrived", ""), b.now + PREFETCH_MINUTE)
+        assert queue_text(b.s, WARM_ROOM) == "Arrived;"
+    }
+}
+
+test "the same space in two Google accounts never shares a read" {
+    let b = warm_bench()
+    // The open account is Google's first slot and lists the same conversation.
+    b.s.host = "google"
+    b.s.rooms = [Room { id: "spaces/first", name: "First" }, Room { id: WARM_ROOM, name: "Other name" }]
+    b.s.history.insert("spaces/first", [])
+    b.s.generation += 1
+    nav_frame(mut b)
+    warm_type(mut b, "Bea")
+    let .Some(r) = warm_rest(mut b, b.now) else { assert false; return }
+    assert r.slot == "google:2" && r.account == ROSTER_ME
+    queue_do(mut b.s, .Close)
+    // Neither the periodic refresh nor the other account's list mistakes that read for its own.
+    assert !waiting(b.s, "history", WARM_ROOM)
+    let gone: Map<str, bool> = Map.new()
+    gone.insert(WARM_ROOM.clone(), true)
+    roster_forget(mut b.s, gone)
+    assert queue_serial(b.s, "history", WARM_ROOM) == r.serial
+    queue_do(mut b.s, .Open(1))
+    let own: u64 = 0
+    for job in b.s.work { if job.verb == "history" && !job.prefetch { own = job.serial; assert job.account == ARRIVAL_ACCOUNT && job.slot.is_empty() } }
+    assert own != 0 && own != r.serial
+    receive(mut b.s, r.serial, prefetch_page(WARM_ROOM, "Private to two", ""), b.now + PREFETCH_MINUTE)
+    assert queue_text(b.s, WARM_ROOM).is_empty() && b.s.prefetch.pages.is_empty()
+    receive(mut b.s, own, prefetch_page(WARM_ROOM, "Own", ""), b.now + PREFETCH_MINUTE)
+    assert queue_text(b.s, WARM_ROOM) == "Own;"
+}
+
+test "nothing is read for another account unless it is typed for, known, visible and within limits" {
+    for way in 0..14u64 {
+        let b = warm_bench()
+        let now = b.now
+        warm_type(mut b, if way == 1 { "" } else { "Bea" })
+        let _ = b.s.accounts.modify("google:2", { mut a =>
+            if way == 2 { a.hidden = .None }
+            if way == 3 { a.hidden = .Some([WARM_ROOM.clone()]) }
+            if way == 4 { a.locked = true }
+            if way == 5 { a.expired = true }
+            if way == 6 { a.rooms[3].gone = true }
+            if way == 7 { a.retry.limited = true }
+            if way == 8 { a.pace.resume = now + PREFETCH_MINUTE }
+            if way == 9 { a.pace.starts = [now, now, now, now, now, now] }
+            if way == 10 { a.account = ARRIVAL_ACCOUNT.clone() }
+            if way == 11 { a.history.insert(WARM_ROOM.clone(), []) }
+        })
+        if way == 12 { b.s.work.push(Request { helper: "/helpers/google", slot: "google:2", account: ROSTER_ME, verb: "sync", id: "", body: "", background: true }) }
+        if way == 13 { b.s.sync.slots.insert("google:2", SyncSlot { account: ROSTER_ME, limited: now + PREFETCH_MINUTE }) }
+        assert warm_rest(mut b, now).is_some() == (way == 0)
+    }
+    let b = warm_bench()
+    warm_type(mut b, "Bea")
+    for focus in [WindowFocus.Unknown, WindowFocus.Inactive] {
+        assert prefetch_scan(mut b.s, b.scene, b.now, focus) == 0 && prefetch_scan(mut b.s, b.scene, b.now + PREFETCH_MINUTE, focus) == 0
+    }
+    assert b.s.work.is_empty()
+}
+
+test "a late, refused or foreign answer never fills another account's cache" {
+    for way in 0..7u64 {
+        let b = warm_bench()
+        warm_type(mut b, "Bea")
+        let .Some(r) = warm_rest(mut b, b.now) else { assert false; return }
+        let reply = prefetch_page(WARM_ROOM, "Wrong", "")
+        match way {
+            0 => { let _ = b.s.accounts.modify("google:2", { mut a => a.account = ARRIVAL_ACCOUNT.clone() }) }
+            1 => reply.account = ARRIVAL_ACCOUNT.clone()
+            2 => reply = Reply { error: "Reconnect", needsApproval: true }
+            3 => reply = Reply { error: "rate limited by Google (messages.list); retry after 30s" }
+            5 => { let _ = b.s.accounts.modify("google:2", { mut a => a.rooms[3].gone = true }) }
+            6 => { let _ = b.s.accounts.modify("google:2", { mut a => a.hidden = .Some([WARM_ROOM.clone()]) }) }
+            _ => reply = Reply { error: "Google error (messages.list): NOT_FOUND" }
+        }
+        let at = b.now + PREFETCH_IDLE
+        receive(mut b.s, r.serial, move reply, at)
+        let .Some(a) = b.s.accounts.get_view("google:2") else { assert false; return }
+        assert a.warmed.is_empty() && a.locked == (way == 2) && a.retry.limited == (way == 3) && (a.pace.resume > at) == (way == 3 || way == 4)
+        assert b.s.live && !b.s.locked && !b.s.paused && b.s.error.is_empty() && b.s.prefetch.pace.resume == 0
+        // Resting on the result does not ask again, even after the pause.
+        if way == 4 { assert warm_rest(mut b, b.now + 3 * PREFETCH_MINUTE).is_none() }
+    }
+}
+
+test "opening a different account drops a read made for a result" {
+    let b = warm_bench()
+    warm_type(mut b, "Bea")
+    assert warm_rest(mut b, b.now).is_some()
+    switch_provider(mut b.s, "google")
+    assert b.s.work.find_index(|r| r.prefetch).is_none()
+}
+
+test "a result is asked for again after another one was selected or the results were closed" {
+    for way in 0..3u64 {
+        let b = warm_bench()
+        warm_type(mut b, "Bea")
+        let .Some(r) = warm_rest(mut b, b.now) else { assert false; return }
+        receive(mut b.s, r.serial, prefetch_page(WARM_ROOM, "Warm", ""), b.now)
+        // The page has expired, but nobody has moved.
+        let later = b.now + PREFETCH_GOOGLE_KEEP + PREFETCH_MINUTE
+        assert warm_rest(mut b, later).is_none()
+        if way == 1 { warm_type(mut b, "Zebra") }
+        if way == 2 { queue_do(mut b.s, .Close) }
+        let _ = prefetch_scan(mut b.s, b.scene, later, .Active)
+        warm_type(mut b, "Bea")
+        assert warm_rest(mut b, later).is_some() == (way > 0)
+    }
+}
+
+/// Reopen a Google account in the background, with what its worker found in the preference file.
+priv fn warm_resume(mut s: State) -> Option<Vec<str>> needs { std.sys.Fs } {
+    s.recent.insert("google:2", WARM_ROOM.clone())
+    s.book.items = [SavedAccount { slot: "google:2" }]
+    resume_workspaces(mut s, 10)
+    let .Some(i) = s.work.find_index(|r| r.verb == "resume-slot") else { assert false; return .None }
+    let r = s.work[i].clone()
+    assert std.text.join(helper_args(r), " ") == "--slot=google:2 list --resume" && r.id.is_empty() && r.body.is_empty() && r.wire.is_empty()
+    let reply = Reply { account: ROSTER_ME, rooms: [Room { id: "spaces/last", name: "Last" }, Room { id: WARM_ROOM, name: "Bea", dm: true }] }
+    let hidden = resume_hidden(r, reply)
+    let restored = Restored { drafts_revision: "empty", history_revision: "empty" }
+    let _ = receive_work(mut s, r.serial, WorkerResult { reply: move reply, restored: .Some(restored), hidden: hidden.clone() }, 20)
+    move hidden
+}
+
+test "an account reopened in the background warms its first result unless its hidden rooms are unknown" {
+    // No file, nothing hidden, this room hidden, damaged, too large, a folder and a link.
+    for way in 0..7u64 {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/prefs")?
+            let b = prefetch_bench()
+            let file = "/prefs/theme.google.$ROSTER_ME.rooms"
+            let text = match way {
+                1 => std.json.encode(RoomPrefs {})
+                2 => std.json.encode(RoomPrefs { hidden: [WARM_ROOM.clone()] })
+                3 => "{broken"
+                4 => "{}${std.text.repeat(" ", 524288)}"
+                6 => "{}"
+                _ => ""
+            }
+            if way == 5 { std.sys.Fs.make_dir_all(file)? }
+            else if way == 6 { std.sys.write_text("/prefs/other", text)?; std.sys.Fs.symlink("/prefs/other", file)? }
+            else if way > 0 { std.sys.write_text(file, text)? }
+            let hidden = warm_resume(mut b.s)
+            assert hidden.is_some() == (way < 3) && b.s.accounts.contains("google:2")
+            assert std.sys.Fs.exists(file)? == (way > 0)
+            if way > 0 && way < 5 { assert std.sys.Fs.read_text(file)? == text }
+            nav_frame(mut b)
+            warm_type(mut b, "Bea")
+            assert warm_rest(mut b, b.now).is_some() == (way < 2)
+        }
+    }
+}
+
+test "hidden rooms are only looked up for a confirmed Google account with conversations" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let r = Request { helper: "/helpers/google", verb: "resume-slot", slot: "google", id: "", body: "", nav: "/prefs/theme" }
+        let good = Reply { account: ROSTER_ME, rooms: [Room { id: WARM_ROOM, name: "Bea" }] }
+        assert resume_hidden(r, good).is_some()
+        assert resume_hidden(Request { nav: "", ..r.clone() }, good).is_none()
+        assert resume_hidden(Request { verb: "list", ..r.clone() }, good).is_none()
+        assert resume_hidden(r, Reply { rooms: [], ..good.clone() }).is_none()
+        assert resume_hidden(r, Reply { account: "../../etc", ..good.clone() }).is_none()
+        assert resume_hidden(r, Reply { accountChanged: true, ..good.clone() }).is_none()
+        assert resume_hidden(r, Reply { needsApproval: true, ..good.clone() }).is_none()
+    }
+}
+
+test "an account that was open with a damaged preference file keeps its hidden rooms unknown" {
+    for damaged in [false, true] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/prefs")?
+            let s = storage_live()
+            s.host = "google"
+            if damaged { std.sys.write_text(sidebar_file(s), "{broken")? }
+            sidebar_sync(mut s)
+            assert prefetch_held(s, T0, .Active) == damaged
+            switch_provider(mut s, "slack")
+            let .Some(a) = s.accounts.get_view("google") else { assert false; return }
+            assert a.hidden.is_none() == damaged
+        }
+    }
+}

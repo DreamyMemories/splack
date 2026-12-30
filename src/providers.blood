@@ -66,6 +66,10 @@ priv struct Account {
     threads: Threads
     storage: LocalStorage = LocalStorage {}
     pace: PrefetchPace = PrefetchPace {}
+    /// Pages nobody has opened yet. In memory only, like all speculation.
+    warmed: Map<str, Prefetched> = Map.new()
+    /// Rooms hidden from this account's list. Unknown if its preferences could not be read.
+    hidden: Option<Vec<str>> = .None
     /// Unsaved message edits, in memory only.
     edits: Vec<ActionChange> = []
 }
@@ -100,6 +104,8 @@ priv fn reset_demo(mut s: State) {
     next.art = std.mem.replace(mut s.art, ArtCache {})
     next.generation = s.generation + 1
     next.serial = s.serial
+    // The age of a warmed page is measured from here until the next frame.
+    next.prefetch.now = s.prefetch.now
     next.book = std.mem.replace(mut s.book, Accounts {})
     next.accounts = std.mem.take(mut s.accounts)
     next.recent = std.mem.take(mut s.recent)
@@ -164,6 +170,8 @@ priv fn park_account(mut s: State) -> Account {
         let n = threads.items[i].replies.len()
         if n > REPLIES_RESTING {
             threads.items[i].replies = threads.items[i].replies.slice(n - REPLIES_RESTING, n)
+            // A successful read had set both flags. A failed read still waits for a manual retry.
+            if threads.items[i].loaded { threads.items[i].asked = false }
             threads.items[i].loaded = false
         }
     }
@@ -178,12 +186,15 @@ priv fn park_account(mut s: State) -> Account {
         threads: move threads
         storage: move storage
         pace: std.mem.replace(mut s.prefetch.pace, PrefetchPace {})
+        warmed: prefetch_park(mut s)
+        hidden: if s.nav_known { .Some(s.nav.prefs.hidden.clone()) } else { .None }
         edits: std.mem.take(mut s.actions.kept)
     }
 }
 
 /// Open another slot, such as "google" or "slack:2". Each keeps its own drafts, history and place.
-priv fn switch_provider(mut s: State, slot: str) {
+/// `next` is the room the caller opens right after, so the one last open there isn't read.
+priv fn switch_provider(mut s: State, slot: str, next: str = "") {
     if !s.pending.is_empty() || slot_number(slot) == 0 { return }
     let from = active_slot(s)
     if slot == from { return }
@@ -195,21 +206,22 @@ priv fn switch_provider(mut s: State, slot: str) {
         local_queue(mut s, 0, true)
         remember_position(mut s)
         leave_context(mut s)
-        // Switching drops this account's reads. Resume the open thread when
-        // the account comes back; a failed read still waits for a manual retry.
-        if s.threads.selected is .Some(i) && thread_waiting(s, s.threads.items[i], "replies") {
-            s.threads.items[i].asked = false
+        // Switching drops this account's reads. Resume an open thread, also one
+        // in a pane, when it comes back; a failed read still waits for a manual retry.
+        for i in 0..s.threads.items.len() {
+            if s.threads.items[i].asked && thread_waiting(s, s.threads.items[i], "replies") { s.threads.items[i].asked = false }
         }
         if !s.rooms.is_empty() { s.recent.insert(from.clone(), current(s)) }
         let previous = park_account(mut s)
         s.accounts.insert(move from, move previous)
     }
+    let ahead = prefetch_adopt(mut s, slot)
     reset_demo(mut s)
     if slot == "demo" { inbox_enter(mut s); return }
     s.host = slot_host(slot)
     s.slot = slot_number(slot)
     if s.accounts.remove(slot) is .Some(account) {
-        let Account { rooms, active, drafts, history, threads, account: key, more, locked, expired, retry, mentions, failures, storage, pace, edits } = move account
+        let Account { rooms, active, drafts, history, threads, account: key, more, locked, expired, retry, mentions, failures, storage, pace, warmed, hidden: _, edits } = move account
         s.locked = locked
         s.expired = expired
         s.retry = retry
@@ -225,6 +237,8 @@ priv fn switch_provider(mut s: State, slot: str) {
         s.threads = move threads
         s.storage = move storage
         s.prefetch.pace = move pace
+        s.prefetch.pages = move warmed
+        if move ahead is .Some(job) { job.slot = request_slot(s); s.work.push(move job) }
         s.actions.kept = move edits
         s.live = true
         restore_position(mut s)
@@ -232,7 +246,8 @@ priv fn switch_provider(mut s: State, slot: str) {
         s.pending = if s.rooms.is_empty() { "list" } else { "history" }
         // A tab or pane switch is about to restore its own room. The account's
         // previous room may never be visible and must keep its unread marker.
-        if !(pane_index(s, s.panes.active) is .Some(i) && s.panes.items[i].waiting) { inbox_enter(mut s) }
+        let passing = !next.is_empty() && nav_find(s, next).is_some()
+        if !passing && !(pane_index(s, s.panes.active) is .Some(i) && s.panes.items[i].waiting) { inbox_enter(mut s) }
     } else {
         s.rooms = []
         s.mentions = Mentions {}
@@ -258,6 +273,8 @@ priv fn cache_room(mut s: State, room: str, move posts: Vec<Post>) {
         let _ = s.storage.positions.remove(oldest)
     }
     s.history.insert(room.clone(), move posts)
+    thread_adopt(mut s, room)
+    sender_loaded(mut s, room)
     inbox_scan(mut s, room)
 }
 

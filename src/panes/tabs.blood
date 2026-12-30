@@ -139,12 +139,32 @@ priv fn tab_hit(s: State, mut out: SwitchResults, source: u64, post: Post, room:
     switch_push(mut out, .Message(index))
 }
 
-/// Thread results lead to the parent. Surface the open thread first, then
-/// unread and recent discussions from this and the other connected accounts.
+/// The newest reply that still says something, for a thread whose first message is unknown.
+priv fn tab_reply(t: Thread) -> Option<u64> {
+    for j in 0..t.replies.len() {
+        let at = t.replies.len() - j - 1
+        let post = t.replies[at]
+        if !post.notice && post.text != ACTIONS_GONE { return .Some(at) }
+    }
+    .None
+}
+
+/// What to show for such a thread without a loaded reply: the newest one in the inbox of the same
+/// account, otherwise only a title.
+priv fn tab_excerpt(s: State, source: u64, t: Thread) -> Post {
+    let slot = if source == 0 { active_slot(s) } else { search_slot(s, source) }
+    if s.inbox.books.get_view(slot) is .Some(book) && book.account == search_identity(s, source) &&
+       inbox_last_reply(book, t) is .Some(i) { return book.items[i].post.clone() }
+    // A restored draft stands in with its own text, and "Draft" as the author.
+    let title = if t.root.text == "Unsent reply" { "Reply in a thread" } else { thread_title(t) }
+    Post { author: "", text: title, time: t.root.time.clone(), date: t.root.date.clone() }
+}
+
+/// Thread results lead to the parent, or show a reply while the parent is unknown. Surface the open
+/// thread first, then unread and recent discussions from this and the other connected accounts.
 priv fn tab_threads(s: State, mut out: SwitchResults, query: str) {
     let words = search_words(std.text.lower(query), false)
     for source in search_sources(s, true) {
-        if source == 0 && (s.locked || s.expired) { continue }
         let threads = search_threads(s, source)
         let rooms = search_roster(s, source)
         let places = search_places(s, source)
@@ -153,8 +173,11 @@ priv fn tab_threads(s: State, mut out: SwitchResults, query: str) {
             let t = threads[i]
             let .Some(room) = places.lookup(t.room) else { continue }
             if room >= rooms.len() { continue }
+            let unknown = thread_unknown(t)
+            let shown: Option<Post> = if unknown && !words.is_empty() && tab_reply(t).is_none() { .Some(tab_excerpt(s, source, t)) } else { .None }
             let missed = for word in words {
-                if search_has(t.root, word) || search_at(rooms[room].name, word).is_some() { continue }
+                if (!unknown && search_has(t.root, word)) || search_at(rooms[room].name, word).is_some() { continue }
+                if shown is .Some(post) && search_has(post, word) { continue }
                 if t.replies.find_index(|p| search_has(p, word)).is_none() { break true }
             } else { false }
             if !missed { hits.push(i) }
@@ -166,7 +189,9 @@ priv fn tab_threads(s: State, mut out: SwitchResults, query: str) {
         }
         for i in hits {
             let t = threads[i]
-            tab_hit(s, mut out, source, t.root, t.room, t.id, words)
+            if !thread_unknown(t) { tab_hit(s, mut out, source, t.root, t.room, t.id, words) }
+            else if tab_reply(t) is .Some(at) { tab_hit(s, mut out, source, t.replies[at], t.room, t.id, words) }
+            else { tab_hit(s, mut out, source, tab_excerpt(s, source, t), t.room, t.id, words) }
         }
         // A conversation also contains discussions you haven't joined or
         // followed. Those parents don't enter My threads until you open them.

@@ -13,6 +13,7 @@ final class Stub: URLProtocol {
         var body = Data()
         var headers: [String: String] = [:]
         var breaks = false  // the connection drops after the body
+        var timeout = false
     }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var recorded: [URLRequest] = []
@@ -31,6 +32,10 @@ final class Stub: URLProtocol {
         let answer = Self.lock.withLock { Self.recorded.append(request); return Self.handler(url) }
         guard let answer else {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
+        if answer.timeout {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
             return
         }
         let response = HTTPURLResponse(
@@ -288,6 +293,9 @@ await fails("no preview", 1, info: noThumbnails, image: unused)
 await fails("HTTP 403", 2) { _ in Stub.Answer(status: 403) }
 await fails("HTTP 302", 2) { _ in Stub.Answer(status: 302, headers: ["Location": "https://evil.example/a"]) }
 await fails("files:read", 2) { _ in Stub.Answer(body: Data("<html>".utf8), headers: ["Content-Type": "text/html"]) }
+await fails("HTTP 403", 2) { _ in Stub.Answer(status: 403, headers: ["Content-Length": "\(ThumbnailLimit.bytes + 1)"]) }
+await fails("files:read", 2) { _ in Stub.Answer(body: Data(count: ThumbnailLimit.bytes + 1), headers: ["Content-Type": "text/html"]) }
+await fails("timed out", 2) { _ in Stub.Answer(timeout: true) }
 await fails("cannot be shown", 2) { _ in Stub.Answer(body: Data("junk".utf8)) }
 await fails("too large", 2) { _ in Stub.Answer(body: Data(count: ThumbnailLimit.bytes + 1)) }
 await fails("too large", 2) { _ in Stub.Answer(headers: ["Content-Length": "\(ThumbnailLimit.bytes + 1)"]) }

@@ -1,0 +1,275 @@
+namespace splack
+
+// When conversations were last active, and the sidebar order that follows from it.
+
+/// Slack after its first pass, with a channel open. D1 to D4 are people and P1 is a group.
+priv fn recent_live() -> State {
+    let s = sync_ready()
+    for i in 1..5u64 { s.rooms.push(Room { id: "D$i", name: "Person $i", dm: true, user: "U$i" }) }
+    s.rooms.push(Room { id: "P1", name: "Trip", dm: true, group: true })
+    nav_reveal(mut s)
+    move s
+}
+
+/// The people in the rows as they were last built, without building them.
+priv fn recent_rows(s: State) -> str {
+    let ids: Vec<str> = []
+    for row in s.nav.rows { if row is .Room(i) && s.rooms[i].dm && !s.rooms[i].group { ids.push(s.rooms[i].id.clone()) } }
+    std.text.join(ids, " ")
+}
+
+/// Merge one pass the way the window does. Returns whether it asked for a frame by itself.
+priv fn recent_pass(mut s: State, move reply: Reply, slot: str = "slack") -> bool {
+    s.serial += 1
+    let account = sync_account(s, slot)
+    s.work.push(Request { helper: "", verb: "sync", id: "", body: "", slot: slot.clone(), account, serial: s.serial, background: true })
+    let drawn = receive_work(mut s, s.serial, WorkerResult { reply: move reply }, T0 + 60 * SYNC_SECOND)
+    nav_reveal(mut s)
+    drawn
+}
+
+priv fn recent_page(room: str, ts: str) -> SyncPage { SyncPage { room: room.clone(), messages: [sync_post(ts, "hello")] } }
+
+priv fn recent_hint(room: str, recent: u64) -> DMRecent { DMRecent { room: room.clone(), recent } }
+
+/// What the next pass would ask Slack for.
+priv fn recent_plan(s: State) -> str {
+    if s.sync.slots.get_view("slack") is .Some(rec) { std.json.encode(sync_plan(s, "slack", rec, T0)) } else { "" }
+}
+
+/// How far a row is from the top of the view.
+priv fn recent_top(s: State, id: str) -> f32 {
+    let i = nav_find(s, id) ?? 0
+    s.nav.tops[s.nav.spots[i]] - s.nav.offset
+}
+
+test "people are listed by their last message, unknown dates after them, and no other section moves" {
+    let s = recent_live()
+    s.nav.prefs = RoomPrefs { order: ["D4", "D2", "C3"], pins: ["D3"], hidden: ["D1"] }
+    s.nav.prefs.sorts.insert("direct", "recent")
+    s.rooms.push(Room { id: "D5", name: "Five", dm: true, recent: 200 })
+    s.rooms.push(Room { id: "D6", name: "Six", dm: true, recent: 900 })
+    s.rooms.push(Room { id: "D7", name: "Seven", dm: true, recent: 200 })
+    s.rooms.push(Room { id: "P2", name: "Second trip", group: true, recent: 800 })
+    s.rooms[1].recent = 700
+    s.rooms[5].recent = 1000
+    assert nav_order(s, .Direct) == "D6 D5 D7 D2 D4"
+    assert nav_order(s, .Pinned) == "D3" && nav_order(s, .Hidden) == "D1"
+    assert nav_order(s, .Channels) == "C3 C1 C2" && nav_order(s, .Groups) == "P1 P2"
+    // An order from before people could choose is kept, and activity no longer moves anyone.
+    s.nav.prefs.sorts = Map.new()
+    assert nav_order(s, .Direct) == "D4 D2 D5 D6 D7"
+}
+
+test "a Google message moves its conversation up, wherever it was written" {
+    let s = queue_live()
+    s.host = "google"
+    s.rooms = [Room { id: "spaces/S", name: "Lab", active: "2026-01-02T12:00:00.000" }, Room { id: "spaces/A", name: "Ana", dm: true, active: "2026-01-02T09:00:00.000" }
+        Room { id: "spaces/B", name: "Bo", dm: true, active: "2026-01-02T10:00:00.000" }, Room { id: "spaces/C", name: "Cy", dm: true }]
+    s.sync.slots.insert("google", SyncSlot { account: s.account.clone(), epoch: "2026-01-01T00:00:00Z" })
+    nav_reveal(mut s)
+    assert recent_rows(s) == "spaces/B spaces/A spaces/C"
+    // A thread reply that no page shows. Google's own time for the conversation covers it.
+    let _ = recent_pass(mut s, Reply { pages: [SyncPage { room: "spaces/C", active: "2026-01-02T10:30:00.25Z" }] }, "google")
+    assert recent_rows(s) == "spaces/C spaces/B spaces/A" && !s.rooms[3].unread && s.rooms[3].active.is_empty()
+    queue_do(mut s, .Open(1))
+    nav_reveal(mut s)
+    assert recent_rows(s) == "spaces/C spaces/B spaces/A" && current(s) == "spaces/A"
+    queue_answer(mut s, "history", "spaces/A", Reply { active: "2026-01-02T11:00:00.000" })
+    nav_reveal(mut s)
+    assert recent_rows(s) == "spaces/A spaces/C spaces/B" && s.active == 1
+    // A list that was asked for earlier, or lacks a time, takes nothing back.
+    let reply = Reply { account: ROSTER_ME, rooms: s.rooms.clone() }
+    for i in 0..reply.rooms.len() { reply.rooms[i].recent = 0; reply.rooms[i].active = "" }
+    reply.rooms[2].active = "2026-01-02T10:45:00.000"
+    s.roster = .Some(move reply)
+    assert roster_apply(mut s) && recent_rows(s) == "spaces/A spaces/B spaces/C"
+}
+
+test "a Slack pass moves people up for messages from either side, but not for notices" {
+    let s = recent_live()
+    let mine = sync_post("300.5", "sent from my phone")
+    mine.mine = true
+    assert recent_pass(mut s, Reply { pages: [recent_page("D2", "200.0"), SyncPage { room: "D3", messages: [mine] }] })
+    assert recent_rows(s) == "D3 D2 D1 D4" && !s.rooms[5].unread && s.rooms[4].unread
+    let joined = sync_post("900.0", "changed the topic")
+    joined.notice = true
+    let _ = recent_pass(mut s, Reply { pages: [SyncPage { room: "D4", messages: [joined] }, SyncPage { room: "D1", thread: "150.0", messages: [sync_post("400.0", "a reply", "150.0")] }] })
+    assert recent_rows(s) == "D1 D3 D2 D4" && s.rooms[3].recent == 400_000_000
+    // Channels and groups are dated as well, without moving.
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("C3", "500.0"), recent_page("P1", "501.0")] })
+    assert s.rooms[2].recent == 500_000_000 && s.rooms[7].recent == 501_000_000 && nav_order(s, .Channels) == "C1 C2 C3"
+}
+
+test "Slack's dates of direct messages order them and do nothing else" {
+    let s = recent_live()
+    let before = recent_plan(s)
+    let built = s.nav.arranged
+    let drawn = recent_pass(mut s, Reply { dmRecent: [recent_hint("D4", 50), recent_hint("D2", 90), recent_hint("P1", 70), recent_hint("C2", 70), recent_hint("GONE", 70)] })
+    assert !drawn && s.nav.arranged == built + 1 && recent_rows(s) == "D2 D4 D1 D3"
+    assert s.rooms[1].recent == 0 && s.rooms[7].recent == 0 && s.rooms.len() == 8
+    assert s.rooms.find_index(|r| r.unread).is_none() && s.inbox.rows.is_empty() && inbox_badge(s) == 0 && s.notify.queue.is_empty()
+    assert recent_plan(s) == before
+    // The same or older dates, and newer ones that leave the order alone, draw nothing.
+    built = s.nav.arranged
+    assert !recent_pass(mut s, Reply { dmRecent: [recent_hint("D4", 50), recent_hint("D2", 10)] }) && s.nav.arranged == built && s.rooms[4].recent == 90
+    assert !recent_pass(mut s, Reply { dmRecent: [recent_hint("D2", 95)] }) && s.nav.arranged == built && s.rooms[4].recent == 95
+    // Neither another account's answer nor one from Google counts.
+    let _ = recent_pass(mut s, Reply { account: SYNC_OTHER, dmRecent: [recent_hint("D1", 500)] })
+    assert s.rooms[3].recent == 0
+    let g = sync_two()
+    let _ = recent_pass(mut g, Reply { account: SYNC_OTHER, dmRecent: [recent_hint("spaces/D", 500)] }, "google")
+    assert g.rooms[1].recent == 0
+}
+
+test "an account in the background is in order when it opens" {
+    let s = recent_live()
+    switch_provider(mut s, "google")
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account: SYNC_OTHER, rooms: [Room { id: "spaces/A", name: "a" }] })
+    let moves = s.moves
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("D3", "300.0")], dmRecent: [DMRecent { room: "D4", recent: 400_000_000 }] })
+    // A reply from a notification, to someone whose messages aren't loaded.
+    s.work.push(Request { helper: "", verb: "inline-send", id: "D2", body: "yes", slot: "slack", account: SYNC_ME, serial: 9000 })
+    receive(mut s, 9000, Reply { sent: .Some(Receipt { room: "D2", ts: "500.0", thread: "500.0", user: "U0", date: "", time: "" }) })
+    assert s.moves == moves && (if s.accounts.get_view("slack") is .Some(a) { a.storage.history.changed } else { false })
+    s.work = []
+    switch_provider(mut s, "slack")
+    nav_reveal(mut s)
+    assert recent_rows(s) == "D2 D4 D3 D1" && current(s) == "C1"
+}
+
+test "confirmed messages and loaded pages move people up, reading and writing do not" {
+    let s = recent_live()
+    for i in 3..7u64 { s.rooms[i].recent = (10 - i) * 1_000_000 }
+    nav_reveal(mut s)
+    assert recent_rows(s) == "D1 D2 D3 D4"
+    s.moves.recent += 1
+    let moves = s.moves.recent
+    queue_do(mut s, .Open(6))
+    queue_do(mut s, .Edit("draft"))
+    inbox_mark_room(mut s, "D3", true)
+    inbox_mark_room(mut s, "D3", false)
+    nav_reveal(mut s)
+    assert s.moves.recent == moves && recent_rows(s) == "D1 D2 D3 D4"
+    queue_do(mut s, .Send)
+    queue_do(mut s, .Open(0))
+    // Sent from D4, which was never loaded and is closed again.
+    assert !s.history.contains("D4") && s.moves.recent == moves
+    queue_answer(mut s, "send", "D4", Reply { sent: .Some(Receipt { room: "D4", ts: "200.0", thread: "200.0", user: "U0", date: "", time: "" }) })
+    nav_reveal(mut s)
+    assert recent_rows(s) == "D4 D1 D2 D3" && current(s) == "C1"
+    history_page(mut s, "D3", [queue_post("150.0", "older"), queue_post("210.0", "newer")], false)
+    let _ = thread_add(mut s, Thread { id: "150.0", room: "D2", root: queue_post("150.0", "root"), replies: [sync_post("220.0", "reply", "150.0")] })
+    inbox_scan_thread(mut s, 0)
+    nav_reveal(mut s)
+    assert recent_rows(s) == "D2 D3 D4 D1"
+    // Pages of other conversations push D3 out, and an old page around a search result comes in.
+    for i in 0..SAVED_ROOMS + 1 { cache_room(mut s, "X$i", []) }
+    assert !s.history.contains("D3")
+    history_page(mut s, "D3", [queue_post("20.0", "long ago")], false)
+    nav_reveal(mut s)
+    assert recent_rows(s) == "D2 D3 D4 D1"
+}
+
+test "the dates come back from the encrypted history, also from one written before they were kept" {
+    let s = storage_live()
+    for i in 1..4u64 { s.rooms.push(Room { id: "D$i", name: "Person $i", dm: true }) }
+    s.rooms[5].recent = 900_000_000
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[4].clone(), "", inbox_post_at("300.000001", "hello"))
+    recent_note(mut s, "slack", "D2", 800_000_000)
+    let book = local_history(s)
+    let next = queue_live()
+    next.rooms = [Room { id: "D1", name: "1", dm: true }, Room { id: "D2", name: "2", dm: true, recent: 850_000_000 }, Room { id: "D3", name: "3", dm: true }]
+    let old = queue_live()
+    old.rooms = next.rooms.clone()
+    old.rooms[1].recent = 0
+    let allowed: Set<str> = Set.new()
+    for room in next.rooms { let _ = allowed.insert(room.id.clone()) }
+    let saved = std.json.decode<SavedHistory>(local_history_json(move book))?
+    inbox_restore(mut next, saved.activity.clone(), allowed)
+    assert nav_order(next, .Direct) == "D3 D2 D1" && next.rooms[1].recent == 850_000_000 && next.rooms[0].recent == 0
+    saved.activity.recent = []
+    inbox_restore(mut old, move saved.activity, allowed)
+    assert nav_order(old, .Direct) == "D2 D1 D3" && old.rooms[1].recent == 300_000_001
+}
+
+test "nothing moves under a press, a drag or an open menu, and then it does" {
+    let hello = Reply { pages: [recent_page("D4", "300.0")] }
+    for kind in 0..3u64 {
+        let b = nav_bench(recent_live(), 1100.0, 760.0)
+        let (x, y) = nav_middle(b, "D1")
+        match kind {
+            0 => nav_drag(mut b, "D1", 20.0)
+            1 => nav_right_click(mut b, x, y)
+            _ => b.s.nav.pressed = true
+        }
+        let _ = recent_pass(mut b.s, hello.clone())
+        nav_frame(mut b)
+        assert recent_rows(b.s) == "D1 D2 D3 D4" && b.s.rooms[6].recent == 300_000_000
+        match kind {
+            0 => nav_input(mut b, .Key { key: .Escape })
+            1 => { nav_input(mut b, .Key { key: .Escape }); assert b.scene.focused() == nav_row_id("D1") }
+            _ => b.s.nav.pressed = false
+        }
+        nav_reveal(mut b.s)
+        nav_frame(mut b)
+        assert recent_rows(b.s) == "D4 D1 D2 D3" && nav_middle(b, "D4").1 == y && current(b.s) == "C1"
+    }
+}
+
+test "the keyboard and the open conversation follow the person, not the place" {
+    let b = nav_bench(recent_live(), 1100.0, 760.0)
+    update(mut b.s, .Open(5))
+    b.s.pending = ""
+    nav_frame(mut b)
+    nav_input(mut b, .Focus { id: nav_row_id("D3") })
+    let _ = recent_pass(mut b.s, Reply { pages: [recent_page("D3", "300.0")] })
+    nav_frame(mut b)
+    assert recent_rows(b.s) == "D3 D1 D2 D4" && current(b.s) == "D3" && b.scene.focused() == nav_row_id("D3")
+    nav_input(mut b, .Key { key: .Down })
+    assert b.scene.focused() == nav_row_id("D1")
+    nav_input(mut b, .Key { key: .Enter })
+    assert current(b.s) == "D1" && recent_rows(b.s) == "D3 D1 D2 D4"
+}
+
+test "a scrolled list stays where it is while people move past it" {
+    let s = recent_live()
+    for i in 5..60u64 { s.rooms.push(Room { id: "D$i", name: "Person $i", dm: true }) }
+    room_nav_update(mut s, .Scroll { dy: 0.0, view: 400.0 })
+    let .Some(at) = nav_find(s, "D20") else { assert false; return }
+    s.nav.offset = s.nav.tops[s.nav.spots[at]] + 10.0
+    // From below, from above, and the very row at the top.
+    for (k, id) in [(1u64, "D50"), (2u64, "D2"), (3u64, "D20")] {
+        let _ = recent_pass(mut s, Reply { pages: [recent_page(id, "${300 + k}.0")] })
+        assert recent_top(s, "D21") == 22.0 && recent_rows(s).starts_with("$id ")
+    }
+    let reply = Reply { account: s.account.clone(), rooms: s.rooms.clone() }
+    let .Some(top) = nav_find(s, "D21") else { assert false; return }
+    reply.rooms[top].recent = 900_000_000
+    s.nav.offset += 22.0
+    let before = recent_top(s, "D22")
+    s.roster = .Some(move reply)
+    assert roster_apply(mut s) && recent_rows(s).starts_with("D21 ") && recent_top(s, "D22") == before
+}
+
+test "every change of an unread state is counted once, for sections ordered by it" {
+    let s = recent_live()
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("D2", "200.0")] })
+    assert s.rooms[4].unread && s.moves.unread > 0
+    let n = s.moves.unread
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("D2", "201.0")] })
+    assert s.moves.unread == n
+    queue_do(mut s, .Open(4))
+    assert !s.rooms[4].unread && s.moves.unread == n + 1
+    inbox_mark_room(mut s, "D2", true)
+    assert s.rooms[4].unread && s.moves.unread == n + 2
+    inbox_mark_room(mut s, "D2", false)
+    assert !s.rooms[4].unread && s.moves.unread == n + 3
+    // No section is ordered by it here, so nothing is built again.
+    nav_reveal(mut s)
+    let built = s.nav.arranged
+    room_unread(mut s, 6, true)
+    nav_reveal(mut s)
+    assert s.nav.arranged == built && s.moves.unread == n + 4
+}

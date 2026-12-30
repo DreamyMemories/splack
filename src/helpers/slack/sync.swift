@@ -37,7 +37,7 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
                 let name = group ? groupName(firstNonEmpty(conversation.name) ?? conversation.id)
                     : conversation.user.map { names.byID[$0] ?? $0 } ?? conversation.id
                 return Room(id: conversation.id, name: clean(name, limit: Limit.nameCharacters), dm: true,
-                            group: group, user: conversation.user ?? "")
+                            group: group, user: conversation.user ?? "", recent: conversation.recent)
             }
             for room in new {
                 rooms.insert(SyncRequest.Room(id: room.id, after: plan.epoch, active: ""), at: 0)
@@ -50,12 +50,16 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
     }
 
     // Search is a legacy method with an index that lags, and people can filter it. So a result is never
-    // shown; it only says which conversation to read now rather than when its turn comes.
+    // shown; it only says which conversation to read now rather than when its turn comes, and when a
+    // direct message was last active.
+    var recent: [String: UInt64] = [:]
     if plan.hints {
         do {
             let known = Dictionary(plan.threads.map { ("\($0.room)/\($0.id)", $0.after) }) { first, _ in first }
             var reads = 0
-            for hit in try await hints(for: user, client: client) where reads < SyncLimit.hintReads {
+            let hits = try await hints(for: user, client: client)
+            recent = newestDirect(hits, in: Set(plan.rooms.map(\.id)))
+            for hit in hits where !hit.mine && reads < SyncLimit.hintReads {
                 guard let start = after[hit.room], isEarlier(plan.epoch, hit.ts) else { continue }
                 if let thread = hit.thread, thread != hit.ts {
                     let from = known["\(hit.room)/\(thread)"] ?? plan.epoch
@@ -116,6 +120,12 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
         }
     }
 
+    for item in pages where item.page.gone && item.page.thread.isEmpty { recent[item.page.room] = nil }
+    if !recent.isEmpty {
+        output.dmRecent = recent.map { DMRecent(room: $0.key, recent: $0.value) }
+            .sorted { ($1.recent, $0.room) < ($0.recent, $1.room) }
+    }
+
     // Names are looked up once for all pages. A missing name must not look like a failed read.
     let shown = await present(pages.flatMap(\.messages), error: "", identity: identity, client: client, cache: cache)
     var next = 0
@@ -149,19 +159,31 @@ private func newConversations(known: Set<String>, client: Client) async throws -
     return Array(new.prefix(SyncLimit.newRooms))
 }
 
-private struct Hint { var room: String; var ts: String; var thread: String? }
+private struct Hint { var room: String; var ts: String; var thread: String?; var mine: Bool }
 
-/// Recent messages that mention you or were sent to you, newest first.
+/// The newest message search found in each one-to-one conversation the app already lists. Your own count
+/// too, and so do replies, each at its own time rather than its thread's.
+private func newestDirect(_ hits: [Hint], in known: Set<String>) -> [String: UInt64] {
+    var newest: [String: UInt64] = [:]
+    for hit in hits where hit.room.hasPrefix("D") && known.contains(hit.room) {
+        guard let time = microseconds(hit.ts) else { continue }
+        newest[hit.room] = max(time, newest[hit.room] ?? 0)
+    }
+    return newest
+}
+
+/// Recent messages that mention you or were sent to you, newest first for each search.
 private func hints(for user: String, client: Client) async throws -> [Hint] {
     var found: [Hint] = []
     for query in ["<@\(user)>", "to:me"] {
         let reply: SearchReply = try await client.postForm("search.messages", [
             "query": query, "count": String(SyncLimit.hints), "sort": "timestamp", "sort_dir": "desc",
         ])
-        for match in reply.messages.matches where match.message.user != user {
+        for match in reply.messages.matches {
             guard let room = match.channel?.id, isSlackID(room, kinds: "CDG"),
                   let ts = match.message.ts, isTimestamp(ts) else { continue }
-            found.append(Hint(room: room, ts: ts, thread: match.message.thread_ts ?? threadInLink(match.permalink)))
+            found.append(Hint(room: room, ts: ts, thread: match.message.thread_ts ?? threadInLink(match.permalink),
+                              mine: match.message.user == user))
         }
     }
     return found

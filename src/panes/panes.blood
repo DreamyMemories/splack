@@ -18,6 +18,7 @@ priv struct Pane {
     /// Give the thread the full pane, even on a wide display.
     solo: bool = false
     from_inbox: bool = false
+    nearby: bool = false
     timeline: Timeline = Timeline {}
     /// Keep the same reply on screen across focus changes, hiding and rewrapping.
     viewport: ThreadWindow = ThreadWindow {}
@@ -130,7 +131,9 @@ priv fn pane_rooms(s: State, vw: f32) -> f32 {
 
 priv fn pane_rooms_most(s: State, vw: f32) -> f32 {
     let rail: f32 = if s.layout.expanded { RAIL_WIDTH + 1.0 } else { 0.0 }
-    let least = if s.panes.zoom { 348.0f32 } else { tree_min(s.panes.nodes, 0).w }
+    let least: f32 = if s.panes.zoom || tabbed(s) { 348.0 } else { tree_min(s.panes.nodes, 0).w }
+    // Every tab leaves room for the widest split, so choosing one never moves the tabs.
+    for at in 0..s.panes.tabs.len() { least = std.num.max(least, tree_min(tab_nodes(s.panes, at), 0).w) }
     std.num.clamp(vw - rail - FRAME - least, ROOMS_MIN, ROOMS_MAX)
 }
 
@@ -273,7 +276,7 @@ priv fn pane_park(mut s: State) {
     s.timeline.hover = .None
     let pane = Pane {
         id: s.panes.active, slot: active_slot(s), account: s.account.clone(), room: current(s)
-        inbox: s.threads.inbox, solo: s.panes.solo, from_inbox: s.threads.from_inbox, editor: s.editor
+        inbox: s.threads.inbox, solo: s.panes.solo, from_inbox: s.threads.from_inbox, nearby: s.threads.nearby, editor: s.editor
         timeline: std.mem.replace(mut s.timeline, Timeline {})
         viewport: std.mem.replace(mut s.viewport, ThreadWindow {})
         composer: std.mem.replace(mut s.composer, Composer {}), lane: s.panes.items[i].lane
@@ -291,9 +294,11 @@ priv fn pane_park(mut s: State) {
     s.panes.items[i] = move pane
     s.panes.solo = false
     s.broadcast = ""
+    thread_dismiss_error(mut s)
     s.threads.selected = .None
     s.threads.inbox = false
     s.threads.from_inbox = false
+    s.threads.nearby = false
     s.threads.reveal = .None
 }
 
@@ -317,12 +322,11 @@ priv fn pane_unpark(mut s: State, id: u64) {
     s.threads.reveal = .None
     s.threads.inbox = pane.inbox
     s.threads.from_inbox = pane.from_inbox
+    s.threads.nearby = pane.nearby
     s.threads.selected = if pane.thread.is_empty() { .None } else { pane_thread(mut s, pane.room, pane.thread) }
     s.panes.solo = pane.solo && thread_open(s)
     s.viewport = ThreadWindow {}
     if s.threads.selected is .Some(at) {
-        s.threads.items[at].ping = false
-        s.threads.items[at].fresh = false
         if pane.viewport.list == vim_list(s, .Replies) {
             s.viewport = move pane.viewport
             s.viewport.partial = true
@@ -330,14 +334,17 @@ priv fn pane_unpark(mut s: State, id: u64) {
     }
     history_resume(mut s)
     let latest = s.rooms[room].active.clone()
-    if !s.panes.solo { roster_seen(mut s, room, latest) }
+    roster_opened(mut s, room, latest)
     inbox_enter(mut s)
-    if s.threads.selected is .Some(at) { inbox_scan_thread(mut s, at) }
+    if s.threads.selected is .Some(at) { thread_enter(mut s, at) }
     // A page that is already here is refreshed by the next sync, so moving between panes
     // costs no requests.
     if s.live && s.pending.is_empty() && !s.history.contains(pane.room) && !prefetch_open(mut s, false) {
         s.pending = "history"
         capture_request(mut s)
+    } else if s.pending == "history" && !s.history.contains(pane.room) {
+        // The account just changed and its read is queued. A warmed page can show until then.
+        let _ = prefetch_open(mut s, false)
     }
     thread_absorb(mut s, true)
     thread_load(mut s)
@@ -354,7 +361,7 @@ priv fn pane_thread(mut s: State, room: str, id: str) -> Option<u64> {
         return .Some(thread_add(mut s, move t))
     }
     if !s.live { return .None }
-    let root = Post { author: "", time: "", text: "Loading original message…", ts: id.clone(), thread: id.clone() }
+    let root = thread_stand_in(s.host, id)
     .Some(thread_add(mut s, Thread { id: id.clone(), room: room.clone(), root: move root }))
 }
 
@@ -453,6 +460,7 @@ priv fn pane_drop_item(mut s: State, id: u64) {
         s.history.insert(gone.room.clone(), move latest)
         s.more.insert(gone.room.clone(), true)
     }
+    thread_peeks_settle(mut s)
     lane_hush(mut s, gone)
     lane_fold(mut s, gone.lane)
     if s.panes.items.len() > 1 { lane_release(mut s, gone); return }
@@ -606,10 +614,13 @@ priv fn pane_arrive(mut s: State) {
         s.panes.solo = false
         return
     }
-    if s.panes.items[i].inbox { thread_update(mut s, .Inbox) }
+    if s.panes.items[i].inbox { thread_update(mut s, if s.panes.items[i].nearby { .Nearby } else { .Inbox }) }
     else if !thread.is_empty() && thread_arg(s) != thread && pane_thread(mut s, room, thread) is .Some(at) { thread_select(mut s, at) }
     s.panes.solo = s.panes.items[i].solo && thread_open(s)
-    if s.threads.selected.is_some() { s.threads.from_inbox = s.panes.items[i].from_inbox }
+    if s.threads.selected.is_some() {
+        s.threads.from_inbox = s.panes.items[i].from_inbox
+        s.threads.nearby = s.panes.items[i].nearby
+    }
 }
 
 priv fn pane_scroll(mut s: State, id: u64, at: u64, lift: f32, head: Option<f32>, view: f32) {

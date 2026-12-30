@@ -1,0 +1,176 @@
+namespace splack
+
+/// Google returns thread replies together with the room's messages. The newest few are kept, in
+/// memory only, so a thread can open with them while its own read is on the way. They stay out of
+/// `Thread.replies` until the thread is on screen, so they can't count, notify or mark anything.
+priv const TAIL_REPLIES: u64 = 4
+priv const TAIL_POSTS: u64 = 24
+
+/// What a preview changed in an open thread, to undo it when the read never arrives.
+priv struct ThreadPeek {
+    /// IDs of the replies that came from the preview.
+    added: Vec<str> = []
+    /// Older replies it took the place of, because some between them are missing.
+    rest: Vec<Post> = []
+}
+
+/// The replies in a room's answer that can be shown: only of this room, and of messages in the same page.
+priv fn tails_checked(host: str, room: str, posts: Vec<Post>, replies: Vec<Post>) -> Vec<Post> {
+    let kept: Vec<Post> = []
+    if host != "google" || replies.is_empty() || replies.len() > TAIL_POSTS { return move kept }
+    let parents: Set<str> = Set.new()
+    for post in posts { if !post.reply && !post.thread.is_empty() { let _ = parents.insert(post.thread.clone()) } }
+    let seen: Set<str> = Set.new()
+    for post in replies {
+        if !post.reply || post.created.is_empty() || !parents.contains(post.thread) ||
+           !tail_child(post.ts, "$room/messages/") || !tail_child(post.thread, "$room/threads/") || !seen.insert(post.ts.clone()) { continue }
+        let count: u64 = 0
+        let sorted = true
+        for old in kept { if old.thread == post.thread { count += 1; if post_order(old, post) is .Greater { sorted = false } } }
+        if sorted && count < TAIL_REPLIES { kept.push(post.clone()) }
+    }
+    move kept
+}
+
+priv fn tail_child(id: str, prefix: str) -> bool {
+    id.len() > prefix.len() && id.starts_with(prefix) && !id[prefix.len()..id.len()].contains("/")
+}
+
+/// Remember what the latest page of a room brought. Nothing older survives it.
+priv fn tails_keep(mut s: State, room: str, move replies: Vec<Post>) {
+    let _ = s.threads.tails.shift_remove(room)
+    if replies.is_empty() { return }
+    if s.threads.tails.len() >= SAVED_ROOMS { let _ = s.threads.tails.shift_remove(s.threads.tails.keys_view()[0].clone()) }
+    s.threads.tails.insert(room.clone(), move replies)
+}
+
+/// Forget one thread's, after a change to it or a read of all of it.
+priv fn tail_drop(mut s: State, room: str, id: str) {
+    let .Some(posts) = s.threads.tails.shift_remove(room) else { return }
+    posts.retain { post => post.thread != id }
+    if !posts.is_empty() { s.threads.tails.insert(room.clone(), move posts) }
+}
+
+/// A higher count alone needn't mean news. The newest replies may be yours from another device,
+/// or replies you already saw before an older page lowered the count. Check the entire increase.
+priv fn tail_known(threads: Threads, i: u64, increase: u64) -> bool {
+    if increase > TAIL_REPLIES { return false }
+    let t = threads.items[i]
+    let .Some(posts) = threads.tails.get_view(t.room) else { return false }
+    let known: u64 = 0
+    for j in 0..posts.len() {
+        let post = posts[posts.len() - 1 - j]
+        if post.thread != t.id { continue }
+        if !post.mine && !thread_real(threads, i, post.ts) { return false }
+        known += 1
+        if known == increase { return true }
+    }
+    false
+}
+
+/// Whether some of these replies are only a preview, so they are not to be counted or saved.
+priv fn thread_peeked(threads: Threads, t: Thread) -> bool {
+    !threads.peeks.is_empty() && threads.peeks.contains(thread_draft_key(t))
+}
+
+/// Show the kept replies in a thread that was just opened. Replies already there are never replaced
+/// by older ones, and the thread still loads as usual.
+priv fn thread_peek(mut s: State, i: u64) {
+    if !s.live || s.host != "google" || s.locked || s.expired { return }
+    let t = s.threads.items[i]
+    let key = thread_draft_key(t)
+    if t.loaded || s.threads.peeks.contains(key) { return }
+    let tail: Vec<Post> = []
+    if s.threads.tails.get_view(t.room) is .Some(posts) {
+        for post in posts { if post.thread == t.id && post.ts != t.root.ts { tail.push(post.clone()) } }
+    }
+    if tail.is_empty() { return }
+    let peek = ThreadPeek {}
+    let shown: Vec<Post> = []
+    if t.replies.is_empty() {
+        for post in tail { peek.added.push(post.ts.clone()) }
+        shown = move tail
+    } else {
+        let last = t.replies[t.replies.len() - 1].clone()
+        let meets = t.replies.find_index(|old| tail.find_index(|post| post.ts == old.ts).is_some()).is_some()
+        if meets {
+            // The kept replies follow one another, so they can continue the known ones at both ends.
+            let first = tail.find_index(|post| post.ts == t.replies[0].ts) ?? 0
+            for at in 0..first { peek.added.push(tail[at].ts.clone()); shown.push(tail[at].clone()) }
+            for old in t.replies { shown.push(old.clone()) }
+            for post in tail {
+                if !(post_order(post, last) is .Greater) || t.replies.find_index(|old| old.ts == post.ts).is_some() { continue }
+                peek.added.push(post.ts.clone())
+                shown.push(post.clone())
+            }
+            if peek.added.is_empty() { return }
+        } else {
+            if !(post_order(tail[0], last) is .Greater) { return }
+            for post in tail { peek.added.push(post.ts.clone()) }
+            peek.rest = t.replies.clone()
+            shown = move tail
+        }
+    }
+    s.threads.items[i].replies = move shown
+    // Normally there is one per open thread.
+    if s.threads.peeks.len() >= SAVED_ROOMS { let _ = s.threads.peeks.shift_remove(s.threads.peeks.keys_view()[0].clone()) }
+    s.threads.peeks.insert(move key, move peek)
+}
+
+/// Take the preview out of a thread, leaving what was there and what arrived since.
+priv fn thread_unpeek(threads: Threads, t: Thread) -> Option<Vec<Post>> {
+    let .Some(peek) = threads.peeks.get_view(thread_draft_key(t)) else { return .None }
+    let left: Vec<Post> = []
+    if t.count > 0 { for post in peek.rest { left.push(post.clone()) } }
+    for post in t.replies { if !peek.added.contains(post.ts) { left.push(post.clone()) } }
+    if !peek.rest.is_empty() { tail_order(mut left) }
+    if left.len() > REPLIES_KEPT { left = left.slice(left.len() - REPLIES_KEPT, left.len()) }
+    .Some(move left)
+}
+
+/// Take the previews out of threads that are no longer on screen, for example after their pane closed.
+priv fn thread_peeks_settle(mut s: State) {
+    if s.threads.peeks.is_empty() { return }
+    let shown: Vec<str> = []
+    for i in 0..s.threads.items.len() {
+        if !thread_peeked(s.threads, s.threads.items[i]) { continue }
+        if s.threads.selected == .Some(i) || pane_shows(s, s.threads.items[i].room, s.threads.items[i].id) { shown.push(thread_draft_key(s.threads.items[i])) }
+        else if thread_unpeek(s.threads, s.threads.items[i]) is .Some(left) { s.threads.items[i].replies = move left }
+    }
+    for key in s.threads.peeks.keys_view().to_vec() { if !shown.contains(key) { let _ = s.threads.peeks.shift_remove(key) } }
+}
+
+/// Whether sync brought a reply that is already known, but hidden behind the preview.
+priv fn tail_behind(mut threads: Threads, i: u64, post: Post) -> bool {
+    if threads.peeks.is_empty() { return false }
+    let key = thread_draft_key(threads.items[i])
+    let known = false
+    let _ = threads.peeks.modify(key, { mut peek =>
+        if peek.rest.find_index(|old| old.ts == post.ts) is .Some(j) { peek.rest[j] = post.clone(); known = true }
+    })
+    known
+}
+
+/// A reply confirmed by sync or a send receipt is no longer only a preview.
+priv fn tail_confirm(mut threads: Threads, i: u64, posts: Vec<Post>) {
+    if !thread_peeked(threads, threads.items[i]) { return }
+    let key = thread_draft_key(threads.items[i])
+    let .Some(peek) = threads.peeks.shift_remove(key) else { return }
+    peek.added.retain { ts => posts.find_index(|post| post.ts == ts).is_none() }
+    if !peek.added.is_empty() || !peek.rest.is_empty() { threads.peeks.insert(move key, move peek) }
+    tail_order(mut threads.items[i].replies)
+}
+
+/// A late sync can include replies from before a preview, even before the replies the preview hid.
+priv fn tail_order(mut posts: Vec<Post>) {
+    let sorted = for j in 1..posts.len() { if post_order(posts[j - 1], posts[j]) is .Greater { break false } } else { true }
+    if sorted { return }
+    let old = std.mem.take(mut posts)
+    let order: Vec<u64> = []
+    for j in 0..old.len() { order.push(j) }
+    order.sort_by { a, b =>
+        let by = post_order(old[a], old[b])
+        if by is .Equal { a.cmp(b) } else { by }
+    }
+    for j in order { posts.push(old[j].clone()) }
+}

@@ -41,13 +41,23 @@ open -n Splack.app --args --demo --blood-red
 | `accent` | `primary` | `hue.interactive.400` |
 | `border` | `border` | `border.base` |
 | `green` | `success` | `text.feedback.success.base` |
+| `heading` | `markdownHeading` | `markdown.heading` |
+| `inline_code` | `markdownCode` | `markdown.code` |
+| `syntax.plain` | `markdownCodeBlock` | `markdown.codeBlock` |
+| `syntax.added`, `syntax.removed` | `diffAdded`, `diffRemoved` | `diff.text.added`, `diff.text.removed` |
+
+Markdown headings and table headers share `heading`. Fenced code uses the theme’s syntax
+colors for comments, keywords, functions, strings, numbers, types, operators, variables and
+punctuation. For example, `syntaxKeyword` in the first format and `syntax.keyword` in the
+second both supply the keyword color. Splack adjusts the syntax, heading and inline code
+colors for at least 4.5:1 contrast on the page, sidebar and panel.
 
 Some values differ from the source:
 
 - The four Catppuccin flavours use [Mauve](https://catppuccin.com/palette/) (`secondary`) for
   buttons, links, carets and selection tints. Mocha uses `#cba6f7`, Macchiato `#c6a0f6`,
   Frappé `#ca9ee6` and Latte `#8839ef`.
-- Catppuccin’s Peach (`markdownStrong`) highlights mentions, code and counts. On Latte,
+- Catppuccin’s Peach (`markdownStrong`) highlights mentions and counts. On Latte,
   Peach is darkened to keep small text at 4.5:1 contrast against the light panels.
 - Sender names use eight colours from each Catppuccin palette: Peach, Sky, Pink, Teal,
   Yellow, Mauve, Green and Lavender. A user ID selects the same colour in conversations

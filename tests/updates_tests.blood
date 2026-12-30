@@ -300,3 +300,103 @@ test "only the release page of a real version is opened" {
     assert s.url == "https://github.com/DreamyMemories/splack/releases"
     assert !(std.json.decode<UpdatePrefs>(r#"{"automatic":false}"#)?).automatic
 }
+
+/// The Version page with the keyboard on Check for updates, reached with Tab.
+priv fn check_bench(width: f32, height: f32, automatic: bool = true) -> NavBench {
+    let s = update_live()
+    s.updates.reply = UpdateReply { current: "0.2.0" }
+    s.updates.prefs.automatic = automatic
+    let b = nav_bench(move s, width, height)
+    editor_action(mut b, .Updates(.Version))
+    for _ in 0..12u64 {
+        if b.scene.focused() == check_id("Check for updates") { break }
+        editor_input(mut b, .Key { key: .Tab })
+    }
+    assert b.scene.focused() == check_id("Check for updates") && b.scene.focus_visible()
+    move b
+}
+
+priv fn check_id(name: str) -> ui.Id { update_id("status").child("actions").child(name) }
+
+/// The helper's answer to the command that is waiting, and the frames after it.
+priv fn check_answer(mut b: NavBench, verb: str, move reply: UpdateReply) {
+    assert std.mem.take(mut b.s.updates.queued) == verb
+    update_receive(mut b.s, verb, move reply, 7)
+    nav_frame(mut b)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+}
+
+test "a check from the keyboard returns it to Retry, then to Check for updates" {
+    for (width, height) in [(1100.0f32, 760.0f32), (820.0, 520.0), (546.6875, 346.6875)] {
+        for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] {
+            let b = check_bench(width, height)
+            for (reply, name) in [(UpdateReply { current: "0.2.0", error: "offline" }, "Retry"), (UpdateReply { current: "0.2.0", latest: true }, "Check for updates")] {
+                map_key(mut b, key)
+                assert b.s.updates.phase == .Checking && b.scene.focused().is_none()
+                check_answer(mut b, "check", reply.clone())
+                assert b.scene.focused() == check_id(name) && b.scene.focus_visible()
+                // The key may still be held from before.
+                for held in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] { map_key(mut b, held, ui.engine.MOD_REPEAT) }
+                assert b.s.updates.phase == .Idle && b.s.updates.queued.is_empty() && b.scene.focused() == check_id(name)
+            }
+            assert b.s.updates.prefs.automatic && update_summary(b.s).current
+        }
+    }
+}
+
+test "a check leaves the keyboard alone once the user has moved on" {
+    let offline = UpdateReply { current: "0.2.0", error: "offline" }
+    let b = check_bench(820.0, 520.0)
+    editor_input(mut b, .Key { key: .Enter })
+    editor_input(mut b, .Key { key: .Tab })
+    let next = b.scene.focused()
+    assert !next.is_none()
+    check_answer(mut b, "check", offline.clone())
+    assert b.scene.rect_of(check_id("Retry")).is_some() && b.scene.focused() == next
+    // Leaving the page counts, even when it is open again before the answer.
+    let c = check_bench(820.0, 520.0)
+    editor_input(mut c, .Key { key: .Enter })
+    editor_input(mut c, .Key { key: .Escape })
+    assert !c.s.settings
+    editor_action(mut c, .Updates(.Version))
+    let place = c.scene.focused()
+    check_answer(mut c, "check", offline.clone())
+    assert c.scene.focused() == place && place != check_id("Retry")
+}
+
+test "clicks and background checks never move the keyboard to a check button" {
+    let offline = UpdateReply { current: "0.2.0", error: "offline" }
+    let b = check_bench(820.0, 520.0)
+    nav_click(mut b, check_id("Check for updates"))
+    assert b.s.updates.phase == .Checking
+    check_answer(mut b, "check", offline.clone())
+    assert b.scene.rect_of(check_id("Retry")).is_some() && b.scene.focused().is_none()
+    let c = check_bench(820.0, 520.0)
+    editor_input(mut c, .Focus { id: settings_item_id(.Version) })
+    c.s.updates.queued = "automatic"
+    check_answer(mut c, "automatic", offline.clone())
+    assert c.scene.rect_of(check_id("Retry")).is_some() && c.scene.focused() == settings_item_id(.Version)
+}
+
+test "a check that finds an update never puts the keyboard on installing or downloading it" {
+    let found = UpdateReply { current: "0.2.0", version: "0.3.0" }
+    let ready = UpdateReply { current: "0.2.0", version: "0.3.0", ready: true, sha256: "a".repeat(64) }
+    let b = check_bench(820.0, 520.0)
+    editor_input(mut b, .Key { key: .Enter })
+    check_answer(mut b, "check", found.clone())
+    assert b.s.updates.phase == .Downloading
+    check_answer(mut b, "download", move ready)
+    assert b.scene.rect_of(check_id("Install & Restart")).is_some() && b.scene.focused().is_none()
+    map_key(mut b, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+    assert b.s.updates.phase == .Idle && b.s.updates.queued.is_empty()
+    // The download that followed the check failed, so there is a button to check again.
+    let c = check_bench(820.0, 520.0)
+    editor_input(mut c, .Key { key: .Enter })
+    check_answer(mut c, "check", found.clone())
+    check_answer(mut c, "download", UpdateReply { current: "0.2.0", version: "0.3.0", error: "offline" })
+    assert c.scene.focused() == check_id("Check again")
+    let d = check_bench(820.0, 520.0, false)
+    editor_input(mut d, .Key { key: .Enter })
+    check_answer(mut d, "check", move found)
+    assert d.scene.rect_of(check_id("Download")).is_some() && d.scene.focused().is_none() && !d.s.updates.prefs.automatic
+}

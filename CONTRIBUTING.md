@@ -16,3 +16,9 @@ Keep credentials, personal details and screenshots of real conversations out of 
 4. Merge any release docs committed only to `main` back into `dev`.
 
 Pushing a commit or tag never builds or publishes a release.
+
+### Writing release notes
+
+Start the GitHub release with “Since **vX.Y.Z**” and a few **Highlights**. Give each highlight a short bold title and one sentence about what changed for the person using Splack. Group the remaining bullets by area, such as **Navigation & search**, **Sidebar**, **Google Chat** and **UI & quality**. Split longer sections into **Improvements** and **Bug fixes**.
+
+Use the names people see in the app. Link the relevant pull requests and thank contributors beside their changes. Include **Upgrade notes** near the top when people need to take action. Keep the changelog on the tagged release and link to it from the README.

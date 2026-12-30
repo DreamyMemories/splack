@@ -86,7 +86,10 @@ On a real connection, the Slack helper took 0.712 s to list conversations and 0.
 ```sh
 blood build splack.bench.prefetch.main -o .build/splack-prefetch
 .build/splack-prefetch --iters 100
+.build/splack-prefetch --google --iters 100
 ```
+
+The development branch adds `--google` to run the same checks with a fictional second Google Chat account. The 0.2.0 table above uses the Slack cases.
 
 ## Navigating large workspaces
 

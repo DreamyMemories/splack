@@ -2,7 +2,12 @@ namespace splack
 
 /// Speculative pages stay out of search, unread state and saved history until
 /// the user opens the room. They never evict a conversation the user visited.
-priv struct Prefetched { posts: Vec<Post>, more: bool, active: str, at: u64 }
+priv struct Prefetched {
+    posts: Vec<Post>, more: bool, active: str, at: u64
+    tails: Vec<Post> = []
+    /// Kept while another account was open, so it paints but never stands in for a read.
+    parked: bool = false
+}
 priv struct PrefetchPace { starts: Vec<u64> = [], resume: u64 = 0 }
 /// Why a page is wanted: the app is idle, a room is pointed at, or its row is being pressed.
 @derive(Copy, Eq)
@@ -15,6 +20,11 @@ priv struct Prefetch {
     due: u64 = 0
     now: u64 = 0
     automatic: u64 = 0
+    /// The result in another account that was asked for last. Asked again only after
+    /// another result was selected or the results were closed.
+    asked: str = ""
+    /// Google rooms whose own page can't be read, oldest first. Only a press or a click asks again.
+    refused: Vec<str> = []
     /// What `due` was set for. Another cause starts the wait again.
     cause: PrefetchCause = .Idle
     /// Where the pointer last came to rest, and the visible keyboard focus.
@@ -29,6 +39,11 @@ priv const PREFETCH_DWELL: u64 = 90_000_000
 priv const PREFETCH_IDLE: u64 = 650_000_000
 priv const PREFETCH_MINUTE: u64 = 60_000_000_000
 priv const PREFETCH_PAGES: u64 = 3
+/// Google says which conversations are active, so its guesses are better and worth keeping longer.
+/// The rate stays the same: two idle reads a minute, and six of any kind.
+priv const PREFETCH_GOOGLE_PAGES: u64 = 6
+priv const PREFETCH_GOOGLE_IDLE: u64 = 4
+priv const PREFETCH_GOOGLE_KEEP: u64 = 15 * PREFETCH_MINUTE
 /// How long a page can stand in for the read a click would make.
 priv const PREFETCH_FRESH: u64 = 10_000_000_000
 /// A pointer that moves farther than this is still on its way somewhere.
@@ -66,17 +81,88 @@ priv fn prefetch_intent(s: State, scene: ui.Scene<Msg>) -> str {
     prefetch_row(scene, if s.prefetch.keys { scene.hovered() } else { s.prefetch.focus })
 }
 
-priv fn prefetch_missing(s: State, id: str) -> bool {
-    !id.is_empty() && !s.rooms.is_empty() && id != s.rooms[s.active].id && !s.history.contains(id) &&
-        !s.prefetch.pages.contains(id) && !s.nav.prefs.hidden.contains(id)
+priv fn prefetch_pages(host: str) -> u64 { if host == "google" { PREFETCH_GOOGLE_PAGES } else { PREFETCH_PAGES } }
+
+/// How long a page may be painted. Past `PREFETCH_FRESH` it is always read again in place.
+priv fn prefetch_keep(host: str) -> u64 { if host == "google" { PREFETCH_GOOGLE_KEEP } else { PREFETCH_MINUTE * 2 } }
+
+/// Not open, and neither visited nor warmed.
+priv fn prefetch_absent(s: State, id: str) -> bool {
+    !id.is_empty() && !s.rooms.is_empty() && id != s.rooms[s.active].id && !s.history.contains(id) && !s.prefetch.pages.contains(id)
 }
 
-/// Once the open room has loaded, spend at most two reads on visible
-/// conversations: drafts, pins, unread rooms, then the nearest direct
-/// messages. A quiet channel waits until someone points at it.
+priv fn prefetch_missing(s: State, id: str) -> bool {
+    prefetch_absent(s, id) && !s.nav.prefs.hidden.contains(id) && !(nav_find(s, id) is .Some(i) && s.rooms[i].gone)
+}
+
+/// Whether room `a` was active after room `b`. Equal times go by place in the list.
+priv fn prefetch_newer(rooms: Vec<Room>, a: u64, b: u64) -> bool {
+    rooms[a].active > rooms[b].active || (a < b && rooms[a].active == rooms[b].active)
+}
+
+/// Keep the places of the `most` recently active rooms, newest first.
+priv fn prefetch_rank(rooms: Vec<Room>, mut top: Vec<u64>, i: u64, most: u64) {
+    if top.len() >= most {
+        if !prefetch_newer(rooms, i, top[top.len() - 1]) { return }
+        top.truncate(most - 1)
+    }
+    top.push(i)
+    let at = top.len() - 1
+    while at > 0 && prefetch_newer(rooms, i, top[at - 1]) { top[at] = top[at - 1]; at -= 1 }
+    top[at] = i
+}
+
+/// Google lists when each conversation was last active, so guess from that wherever the row is:
+/// drafts, pins, then the most recently active, unread ones first. People and spaces are equals, and
+/// group chats come after both. Only as many recent rooms count as history can hold, so a long list
+/// of old spaces is never read through. Group chats have their own few places and take none of those.
+///
+/// This runs on every wake. The sidebar has already sorted the rooms into sections, so the saved
+/// lists of pinned and hidden rooms are not searched again for each room.
+priv fn prefetch_recent(s: State) -> str {
+    if s.nav.built is .Some(built) && built.generation == s.generation && built.rooms == s.rooms.len() && !s.nav.sections.is_empty() {
+        return prefetch_choose(s, s.nav.sections)
+    }
+    prefetch_choose(s, nav_arrange(s, s.nav.prefs))
+}
+
+priv fn prefetch_choose(s: State, sections: Vec<Vec<u64>>) -> str {
+    let recent: Vec<u64> = []
+    let groups: Vec<u64> = []
+    let best = NAV_NONE
+    let drafted = false
+    for section in [RoomSection.Pinned, RoomSection.Channels, RoomSection.Groups, RoomSection.Direct] {
+        for i in sections[nav_index(section)] {
+            let room = s.rooms[i]
+            if room.gone { continue }
+            let draft = s.drafts.contains(room.id)
+            if (draft || (!drafted && section == .Pinned)) && (best == NAV_NONE || (draft && !drafted) || prefetch_newer(s.rooms, i, best)) &&
+               !s.prefetch.refused.contains(room.id) && prefetch_absent(s, room.id) { best = i; drafted = draft }
+            // The helper pads these times, so they compare as text.
+            if room.active.is_empty() { continue }
+            if room.group { prefetch_rank(s.rooms, mut groups, i, SAVED_ROOMS / 4) } else { prefetch_rank(s.rooms, mut recent, i, SAVED_ROOMS) }
+        }
+    }
+    if best != NAV_NONE { return s.rooms[best].id.clone() }
+    for i in groups { recent.push(i) }
+    for i in recent {
+        let room = s.rooms[i]
+        if s.prefetch.refused.contains(room.id) || !prefetch_absent(s, room.id) { continue }
+        if room.unread { return room.id.clone() }
+        if best == NAV_NONE { best = i }
+    }
+    if best == NAV_NONE { "" } else { s.rooms[best].id.clone() }
+}
+
+/// Once the open room has loaded, spend a few reads on likely conversations.
+/// Slack doesn't say which are active, so these are visible ones: drafts, pins,
+/// unread rooms, then the nearest direct messages. A quiet channel waits until
+/// someone points at it.
 priv fn prefetch_nearby(s: State, scene: ui.Scene<Msg>) -> str {
-    if s.switching || s.prefetch.automatic >= 2 || s.prefetch.pace.starts.len() >= 2 ||
-       s.prefetch.pages.len() >= PREFETCH_PAGES || !s.history.contains(s.rooms[s.active].id) { return "" }
+    let google = s.host == "google"
+    if s.switching || s.prefetch.automatic >= (if google { PREFETCH_GOOGLE_IDLE } else { 2u64 }) || s.prefetch.pace.starts.len() >= 2 ||
+       s.prefetch.pages.len() >= prefetch_pages(s.host) || !s.history.contains(s.rooms[s.active].id) { return "" }
+    if google { return prefetch_recent(s) }
     // The rows hold places in the room list, so they must be from this one.
     let .Some(built) = s.nav.built else { return "" }
     if built.generation != s.generation || built.rooms != s.rooms.len() || s.active >= s.nav.spots.len() { return "" }
@@ -106,7 +192,7 @@ priv fn prefetch_nearby(s: State, scene: ui.Scene<Msg>) -> str {
 /// provider's quota has to be dealt with first.
 priv fn prefetch_held(s: State, now: u64, focus: WindowFocus) -> bool {
     let dragging = if s.nav.drag is .Some(drag) { drag.live } else { false }
-    !s.live || s.rooms.is_empty() || !local_account(s.account) || s.locked || s.expired || s.paused ||
+    !s.live || s.rooms.is_empty() || !local_account(s.account) || s.locked || s.expired || s.paused || (!s.nav_file.is_empty() && !s.nav_known) ||
         s.retry.limited || focus == .Inactive || s.settings || setup_visible(s) || s.account_menu || s.search.open || viewer_open(s) ||
         s.profile.is_some() || emoji_open(s) || format_open(s) || actions_visible(s) || dragging || pane_dragging(s) || s.panel_drag.is_some() || s.nav.menu.is_some() ||
         changing_account(s) || writes_pending(s) || !s.pending.is_empty() || !s.context.is_empty() || s.prefetch.pace.resume > now
@@ -135,7 +221,7 @@ priv fn prefetch_scan(mut s: State, scene: ui.Scene<Msg>, now: u64, focus: Windo
     s.prefetch.now = now
     while !s.prefetch.pages.is_empty() {
         let first = s.prefetch.pages.keys_view()[0].clone()
-        if s.prefetch.pages.get_view(first) is .Some(page) && page.at + PREFETCH_MINUTE * 2 > now { break }
+        if s.prefetch.pages.get_view(first) is .Some(page) && page.at + prefetch_keep(s.host) > now { break }
         let _ = s.prefetch.pages.shift_remove(first)
     }
     let wake = prefetch_next(mut s, scene, now, focus)
@@ -152,15 +238,18 @@ priv fn prefetch_scan(mut s: State, scene: ui.Scene<Msg>, now: u64, focus: Windo
 /// slot is taken, so the read starts as soon as the slot is free.
 priv fn prefetch_next(mut s: State, scene: ui.Scene<Msg>, now: u64, focus: WindowFocus) -> u64 {
     let moved = prefetch_follow(mut s, scene)
+    let spot = prefetch_spot(s)
+    if !s.prefetch.asked.is_empty() && !(spot is .Some(place) && prefetch_mark(place) == s.prefetch.asked) { s.prefetch.asked = "" }
     if prefetch_held(s, now, focus) {
         s.prefetch.target = ""
         return 0
     }
     s.prefetch.pace.starts.retain { at => at + PREFETCH_MINUTE > now }
     let press = scene.pressed()
+    if press.is_none() && focus == .Active && spot is .Some(place) && prefetch_away(s, place, now) { return prefetch_visit(mut s, place, moved, now) }
     let cause = if press.is_none() { PrefetchCause.Intent } else { PrefetchCause.Press }
     let id = if press.is_none() { prefetch_intent(s, scene) } else { prefetch_row(scene, press) }
-    if !prefetch_missing(s, id) {
+    if !prefetch_missing(s, id) || (press.is_none() && s.prefetch.refused.contains(id)) {
         // The pointer often stays on the room it just opened.
         id = if press.is_none() && focus == .Active { prefetch_nearby(s, scene) } else { "" }
         cause = .Idle
@@ -195,15 +284,130 @@ priv fn prefetch_next(mut s: State, scene: ui.Scene<Msg>, now: u64, focus: Windo
     0
 }
 
+/// A guess for another account, which can list a room with the same ID.
+priv fn prefetch_foreign(account: str, r: Request) -> bool { r.prefetch && r.account != account }
+
+/// The highlighted ⌘K result, if someone typed for it and it is in another account.
+priv fn prefetch_spot(s: State) -> Option<QueryPlace> {
+    if !s.switching || s.filter.trim().is_empty() || s.quick.generation != s.generation || s.cursor >= s.quick.rows.len() { return .None }
+    let .Away(i) = s.quick.rows[s.cursor].item else { return .None }
+    .Some(s.quick.known.places[i].clone())
+}
+
+priv fn prefetch_mark(place: QueryPlace) -> str { "${place.slot}\n${place.account}\n${place.room}" }
+
+/// Whether a result is a Google conversation whose page is not here yet. Everything is looked up again
+/// in its account: the results are a snapshot.
+priv fn prefetch_away(s: State, place: QueryPlace, now: u64) -> bool {
+    if place.host != "google" || place.account.is_empty() || place.slot == active_slot(s) || sync_account(s, place.slot) != place.account { return false }
+    let .Some(a) = s.accounts.get_view(place.slot) else { return false }
+    let .Some(hidden) = a.hidden else { return false }
+    if hidden.contains(place.room) || a.history.contains(place.room) || local_unavailable(a.storage) { return false }
+    if a.warmed.get_view(place.room) is .Some(page) && page.at + PREFETCH_GOOGLE_KEEP > now { return false }
+    let .Some(at) = a.rooms.find_index(|room| room.id == place.room) else { return false }
+    !a.rooms[at].gone
+}
+
+/// Read one page for a result in another account, within that account's own limits.
+priv fn prefetch_visit(mut s: State, place: QueryPlace, moved: bool, now: u64) -> u64 {
+    let key = prefetch_mark(place)
+    if s.prefetch.asked == key { return 0 }
+    if moved || s.prefetch.target != key || s.prefetch.cause != .Intent {
+        s.prefetch.target = key.clone()
+        s.prefetch.cause = .Intent
+        s.prefetch.due = now + PREFETCH_DWELL
+    }
+    if !prefetch_slot(s, place.room, .Intent) || s.work.find_index(|r| r.slot == place.slot).is_some() { return 0 }
+    if s.sync.slots.get_view(place.slot) is .Some(rec) && (rec.limited > now || rec.failures > 0) { return 0 }
+    let ready = s.prefetch.due
+    if s.accounts.get_view(place.slot) is .Some(a) {
+        if a.retry.limited || a.pace.resume > now { return 0 }
+        let starts: Vec<u64> = [at for at in a.pace.starts if at + PREFETCH_MINUTE > now]
+        if starts.len() >= 6 { return 0 }
+        if !starts.is_empty() { ready = std.num.max(ready, starts[starts.len() - 1] + 500_000_000) }
+    }
+    if ready > now { return ready }
+    s.prefetch.target = ""
+    s.prefetch.asked = move key
+    let _ = s.accounts.modify(place.slot, { mut a =>
+        a.pace.starts.retain { at => at + PREFETCH_MINUTE > now }
+        a.pace.starts.push(now)
+    })
+    s.serial += 1
+    // Always the full slot, even for the first one: an empty slot would mean the open account.
+    s.work.push(Request { slot: place.slot.clone(), helper: workspace_helper(s, place.slot), account: place.account.clone(), verb: "history", id: place.room.clone(),
+        body: "", serial: s.serial, background: true, prefetch: true })
+    0
+}
+
+/// Take a read for the account that is about to open out of the queue, so that it survives the switch.
+priv fn prefetch_adopt(mut s: State, slot: str) -> Option<Request> {
+    let account = sync_account(s, slot)
+    if account.is_empty() || slot == active_slot(s) { return .None }
+    let .Some(i) = s.work.find_index(|r| r.prefetch && r.slot == slot && r.account == account) else { return .None }
+    s.work.try_remove(i)
+}
+
+/// Keep a page with the account it was read for. Its rooms and unread states stay as they are.
+/// Returns whether to draw a new frame.
+priv fn prefetch_away_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> bool {
+    if r.account.is_empty() || sync_account(s, r.slot) != r.account || (!reply.account.is_empty() && reply.account != r.account) { return false }
+    if reply.needsApproval || reply.accountChanged || signed_out(reply.error) {
+        sync_stop(mut s, r.slot, reply.needsApproval)
+        inbox_index(mut s)
+        return true
+    }
+    let _ = s.accounts.modify(r.slot, { mut a =>
+        if !reply.error.is_empty() || reply.messages.len() > 40 {
+            let limited = reply.error.starts_with("rate limited")
+            if limited { a.retry = history_retry(reply.error, a.retry) }
+            a.pace.resume = std.num.max(a.pace.resume, now + (if limited { 5u64 } else { 1u64 }) * PREFETCH_MINUTE)
+        } else if !a.history.contains(r.id) && a.hidden is .Some(hidden) && !hidden.contains(r.id) && a.rooms.find_index(|room| room.id == r.id && !room.gone).is_some() {
+            let _ = a.warmed.shift_remove(r.id)
+            if a.warmed.len() >= PREFETCH_GOOGLE_PAGES { let _ = a.warmed.shift_remove(a.warmed.keys_view()[0].clone()) }
+            let tails = tails_checked(slot_host(r.slot), r.id, reply.messages, reply.googleReplies)
+            a.warmed.insert(r.id.clone(), Prefetched { tails: move tails, posts: std.mem.take(mut reply.messages), more: reply.hasMore, active: reply.active.clone(), at: now, parked: true })
+        }
+    })
+    false
+}
+
+/// Errors of the Google helper that are about one conversation: only replies in its latest messages,
+/// or no access. An error with a further reason can be about the whole account.
+priv fn prefetch_refuses(host: str, error: str) -> bool {
+    host == "google" && (error == HISTORY_REPLIES ||
+        error == "Google error (messages.list): NOT_FOUND" || error == "Google error (messages.list): PERMISSION_DENIED")
+}
+
+/// Take the warmed pages along with an account that is put aside. Slack's are short-lived and stay behind.
+priv fn prefetch_park(mut s: State) -> Map<str, Prefetched> {
+    let pages: Map<str, Prefetched> = Map.new()
+    if s.host != "google" { return move pages }
+    let from = std.mem.take(mut s.prefetch.pages)
+    while !from.is_empty() {
+        let id = from.keys_view()[0].clone()
+        if from.shift_remove(id) is .Some(page) { page.parked = true; pages.insert(move id, move page) }
+    }
+    move pages
+}
+
 priv fn prefetch_receive(mut s: State, id: str, move reply: Reply, now: u64) {
+    if prefetch_refuses(s.host, reply.error) && reply.messages.is_empty() {
+        // The other conversations are fine, so they need not wait.
+        if s.prefetch.refused.contains(id) { return }
+        if s.prefetch.refused.len() >= SAVED_ROOMS { let _ = s.prefetch.refused.try_remove(0) }
+        s.prefetch.refused.push(id.clone())
+        return
+    }
     if !reply.error.is_empty() || reply.messages.len() > 40 {
         s.prefetch.pace.resume = std.num.max(s.prefetch.pace.resume, now + PREFETCH_MINUTE)
         return
     }
     if !s.live || s.expired || s.locked || !prefetch_missing(s, id) || nav_find(s, id).is_none() { return }
     let pages = std.mem.take(mut s.prefetch.pages)
-    if pages.len() >= PREFETCH_PAGES { let _ = pages.shift_remove(pages.keys_view()[0].clone()) }
-    pages.insert(id.clone(), Prefetched { posts: move reply.messages, more: reply.hasMore, active: move reply.active, at: now })
+    if pages.len() >= prefetch_pages(s.host) { let _ = pages.shift_remove(pages.keys_view()[0].clone()) }
+    let tails = tails_checked(s.host, id, reply.messages, reply.googleReplies)
+    pages.insert(id.clone(), Prefetched { tails: move tails, posts: move reply.messages, more: reply.hasMore, active: move reply.active, at: now })
     s.prefetch.pages = move pages
 }
 
@@ -217,11 +421,15 @@ priv fn prefetch_open(mut s: State, absorb: bool = true) -> bool {
     if s.prefetch.pages.is_empty() || !s.live || s.locked || s.expired { return false }
     let id = current(s)
     let .Some(page) = s.prefetch.pages.shift_remove(id) else { return false }
-    if s.history.contains(id) || page.at + PREFETCH_MINUTE * 2 <= s.prefetch.now { return false }
-    let fresh = page.at + PREFETCH_FRESH > s.prefetch.now && page.active >= s.rooms[s.active].active
+    if s.history.contains(id) || s.rooms[s.active].gone || page.at + prefetch_keep(s.host) <= s.prefetch.now { return false }
+    let fresh = !page.parked && page.at + PREFETCH_FRESH > s.prefetch.now && page.active >= s.rooms[s.active].active
+    // It may be older than what made the conversation unread. Then only the regular read clears that.
+    if s.inbox.visit.room == id { s.inbox.visit.loaded = inbox_moment(page.active) }
+    tails_keep(mut s, id, move page.tails)
     history_page(mut s, id, move page.posts, page.more)
-    if !s.panes.solo { roster_seen(mut s, s.active, page.active) }
+    recent_note(mut s, active_slot(s), id, inbox_moment(page.active))
+    roster_opened(mut s, s.active, page.active)
     if absorb { thread_absorb(mut s, true) }
     s.error = ""
-    fresh
+    fresh && google_shown(s, s.active)
 }

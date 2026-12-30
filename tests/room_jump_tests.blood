@@ -1,0 +1,90 @@
+namespace splack
+
+priv const RJ: str = "D9"
+
+/// Slack on another conversation, with a followed thread in a direct message that isn't open.
+priv fn rj_state(width: f32, cached: bool) -> State {
+    let s = sync_ready()
+    s.panes.window = ui.Size { w: width, h: 800.0 }
+    s.rooms.push(Room { id: RJ, name: "Bea", dm: true })
+    let root = Post { replies: 1, ..sync_post("80.0", "root") }
+    let _ = thread_add(mut s, Thread { id: "80.0", room: RJ, root: root.clone(), count: 1, following: true })
+    if cached {
+        let new = sync_post("82.0", "new")
+        inbox_arrived(mut s, "slack", SYNC_ME, s.rooms[3].clone(), "", new)
+        s.history.insert(RJ.clone(), [root, sync_post("81.0", "earlier"), new])
+        assert s.rooms[3].unread && inbox_badge(s) == 1
+    }
+    move s
+}
+
+priv fn rj_page() -> Reply { Reply { messages: [sync_post("80.0", "root"), sync_post("81.0", "earlier"), sync_post("82.0", "last")] } }
+
+/// Follow the thread from My threads, as a click there does.
+priv fn rj_jump(mut s: State, room: str, root: str) {
+    queue_do(mut s, .Thread(.Inbox))
+    let at = thread_find(s, room, root) ?? s.threads.items.len()
+    queue_do(mut s, .Thread(.Jump(at)))
+    assert current(s) == room && thread_arg(s) == root
+}
+
+test "jumping into a Slack conversation that never loaded doesn't make its old messages unread" {
+    let s = rj_state(1280.0, false)
+    search_go(mut s, Post { room: RJ, ..sync_post("81.0", "earlier") }, false)
+    capture_request(mut s)
+    let .Some(i) = s.work.find_index(|r| r.verb == "around" && r.id == RJ) else { assert false; return }
+    assert s.work[i].argument == "--around=81.0" && !waiting(s, "history", RJ)
+    queue_answer(mut s, "around", RJ, rj_page())
+    assert !s.rooms[3].unread && inbox_badge(s) == 0
+    queue_do(mut s, .Open(0))
+    assert !s.rooms[3].unread && inbox_badge(s) == 0
+
+    // The first page arrives behind Settings, so nothing on screen can read it.
+    for width in [1280.0f32, 620.0] {
+        let s = rj_state(width, false)
+        rj_jump(mut s, RJ, "80.0")
+        assert waiting(s, "history", RJ) && main_covered(s) == (width == 620.0)
+        if main_covered(s) { queue_do(mut s, .Thread(.Close)) }
+        queue_do(mut s, .Settings)
+        queue_answer(mut s, "history", RJ, rj_page())
+        assert !s.rooms[3].unread && inbox_badge(s) == 0
+    }
+}
+
+test "a jump from My threads reads the conversation beside the thread, but not one behind it" {
+    for width in [1280.0f32, 620.0] { for google in [false, true] {
+        let s = if google { rd_state() } else { rj_state(width, true) }
+        let room = if google { RD } else { RJ }
+        let root = if google { RR_THREAD } else { "80.0" }
+        let at = nav_find(s, room) ?? 0
+        if google {
+            s.panes.window = ui.Size { w: width, h: 800.0 }
+            let parent = Post { replies: 1, ..rd_post("09:00:00") }
+            let _ = thread_add(mut s, Thread { id: root.clone(), room: room.clone(), root: parent.clone(), count: 1, following: true })
+            s.history.insert(room.clone(), [parent, rd_post("12:00:00")])
+        }
+        rj_jump(mut s, room, root)
+        let narrow = width == 620.0
+        assert waiting(s, "history", room) && s.timeline.held && main_covered(s) == narrow
+        assert s.rooms[at].unread == narrow && inbox_badge(s) == (if narrow { 1u64 } else { 0u64 })
+        queue_do(mut s, .Thread(.Close))
+        queue_do(mut s, .Timeline(.Latest))
+        assert !s.rooms[at].unread && inbox_badge(s) == 0
+    } }
+}
+
+test "a search reads a conversation left scrolled up, but a jump inside it doesn't" {
+    let s = rj_state(1280.0, true)
+    queue_do(mut s, .Open(3))
+    queue_do(mut s, .Timeline(.Show(0)))
+    // Something new arrives below, and a thread of the same conversation opens.
+    inbox_arrived(mut s, "slack", SYNC_ME, s.rooms[3].clone(), "", sync_post("90.0", "below"))
+    rj_jump(mut s, RJ, "80.0")
+    assert s.timeline.held && s.rooms[3].unread && inbox_badge(s) == 1
+    queue_do(mut s, .Open(0))
+    s.work = []
+    search_go(mut s, Post { room: RJ, ..sync_post("90.0", "below") }, false)
+    capture_request(mut s)
+    assert waiting(s, "around", RJ) && !waiting(s, "history", RJ)
+    assert !s.rooms[3].unread && inbox_badge(s) == 0
+}

@@ -1,0 +1,104 @@
+namespace splack
+
+// Google lists a direct message before it says who is in it, for example while a message request
+// waits. What the other person wrote can name it until then. `Room.sender` only remembers whose name
+// that is: it is no membership, so `Room.user` and everything that relies on it stay as they are.
+
+/// `Room.sender` once several people wrote. None of them names the conversation then.
+priv const SENDER_MIXED: str = "*"
+
+/// Use the same color for the sender's initials in a request and in the conversation. Only
+/// the official user ID can be used for membership or starting a direct message.
+priv fn room_avatar(s: State, mut v: ui.View<Msg>, room: Room, size: f32, background: u32) {
+    if room.user.is_empty() && !room.sender.is_empty() && room.sender != SENDER_MIXED {
+        art_face(s.art, mut v, "avatar", room.sender, room.name, size)
+    } else { art_avatar(s, mut v, "avatar", room.user, room.name, size, background) }
+}
+
+/// Whether messages may name this conversation. The caller knows that it is Google's.
+priv fn sender_wanted(room: Room) -> bool {
+    room.dm && !room.group && !room.gone && room.sender != SENDER_MIXED && (!room.sender.is_empty() || roster_unnamed(room))
+}
+
+/// Whether the message was written here by one person, as far as it says itself.
+priv fn sender_counts(room: Room, post: Post) -> bool {
+    !post.notice && post.text != ACTIONS_GONE && mention_id("google", post.user) && post.ts.starts_with("${room.id}/messages/") &&
+        (post.room.is_empty() || post.room == room.id) && (post.thread.is_empty() || post.thread.starts_with("${room.id}/threads/"))
+}
+
+/// The helper writes an ID or a general word where it knows no name.
+priv fn sender_name(post: Post) -> str {
+    let name = post.author.trim()
+    if name.is_empty() || name.contains("\n") || name.starts_with("users/") || name.starts_with("spaces/") || mention_id("google", "users/$name") { return "" }
+    match std.text.lower(name) {
+        "unknown" | "unknown user" | "deleted user" | "you" | "chat app" | "direct message" | "group chat" => ""
+        _ => name.clone()
+    }
+}
+
+/// Name a conversation after the only other person who wrote in `posts`, oldest first, and before.
+/// Returns whether its name changed.
+priv fn sender_apply(mut room: Room, posts: Vec<Post>) -> bool {
+    if !sender_wanted(room) { return false }
+    let user = room.sender.clone()
+    let name = ""
+    let me = ""
+    let mixed = for post in posts {
+        if !sender_counts(room, post) { continue }
+        if post.mine { me = post.user.clone(); continue }
+        // Google may know who it is without a name. Then nobody else counts.
+        if !room.user.is_empty() && post.user != room.user { continue }
+        if user.is_empty() { user = post.user.clone() } else if user != post.user { break true }
+        let found = sender_name(post)
+        if !found.is_empty() { name = move found }
+    } else { false }
+    if user.is_empty() { return false }
+    if mixed || user == me { room.sender = SENDER_MIXED.clone(); name = "Direct message" }
+    else { room.sender = move user }
+    if name.is_empty() || name == room.name { return false }
+    room.name = move name
+    // The list has it where its general name belongs.
+    room.late = true
+    true
+}
+
+/// The same for messages of several conversations, newest first.
+priv fn sender_unread(mut rooms: Vec<Room>, list: Vec<GoogleUnread>) -> bool {
+    if list.is_empty() { return false }
+    let places: Map<str, u64> = Map.new()
+    for i in 0..rooms.len() { if sender_wanted(rooms[i]) { places.insert(rooms[i].id.clone(), i) } }
+    if places.is_empty() { return false }
+    let changed = false
+    for n in 0..list.len() {
+        let item = list[list.len() - 1 - n]
+        if !google_usable(item) { continue }
+        if places.get_cloned(item.room) is .Some(i) && sender_apply(mut rooms[i], [item.post.clone()]) { changed = true }
+    }
+    changed
+}
+
+/// A name of the open account changed: its order and the names an open palette matches are old.
+priv fn sender_moved(mut s: State) {
+    s.moves.names += 1
+    s.quick.names.clear()
+}
+
+/// Look at the loaded history of a conversation in the open account.
+priv fn sender_loaded(mut s: State, id: str) {
+    if s.host != "google" || !s.live || s.locked || s.expired { return }
+    let .Some(i) = nav_find(s, id) else { return }
+    if !sender_wanted(s.rooms[i]) { return }
+    let posts = s.history.lookup(id) ?? []
+    if sender_apply(mut s.rooms[i], posts) { sender_moved(mut s) }
+}
+
+/// Look at what an earlier launch saved for this account.
+priv fn sender_restore(mut s: State) {
+    if s.host != "google" { return }
+    let list: Vec<GoogleUnread> = []
+    if s.inbox.books.get_view(active_slot(s)) is .Some(book) && book.account == s.account {
+        for item in book.items { list.push(GoogleUnread { room: item.room.clone(), post: item.post.clone() }) }
+    }
+    if sender_unread(mut s.rooms, list) { sender_moved(mut s) }
+    for id in s.history.keys_view().to_vec() { sender_loaded(mut s, id) }
+}

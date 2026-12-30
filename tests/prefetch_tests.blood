@@ -312,3 +312,231 @@ test "a page can be opened without moving the threads its caller points into" {
         assert (s.threads.items.len() > known) == absorb
     }
 }
+
+/// A Google account the way its helper lists it: spaces by name, then people, with padded times.
+priv fn prefetch_google(slot: u64 = 1) -> NavBench {
+    let s = storage_live()
+    s.host = "google"
+    s.slot = slot
+    s.rooms = [
+        Room { id: "spaces/AAAAhere001", name: "Announcements", active: "2026-12-30T09:00:00.000" }
+        Room { id: "spaces/AAAAold0002", name: "Archive", active: "2025-03-02T08:00:00.120" }
+        Room { id: "spaces/AAAAzed0003", name: "Zebra launch", active: "2026-12-30T10:11:12.345" }
+        Room { id: "spaces/dmBea00004", name: "Bea", dm: true, user: "users/11", active: "2026-12-30T10:11:12.340" }
+    ]
+    s.history.insert("spaces/AAAAhere001", [queue_post("spaces/AAAAhere001/messages/a", "Current page")])
+    nav_reveal(mut s)
+    nav_bench(move s, 1100.0, 760.0)
+}
+
+priv fn prefetch_page(room: str, text: str, active: str) -> Reply {
+    let post = queue_post("$room/messages/m", text)
+    post.thread = "$room/threads/t"
+    Reply { messages: [move post], active: active.clone() }
+}
+
+test "Google warms its most recently active space or person, wherever the row is" {
+    let b = prefetch_google(2)
+    b.s.prefs = ""
+    let recent = b.s.rooms.slice(1, 4)
+    b.s.rooms.truncate(1)
+    for i in 0..60u64 { b.s.rooms.push(Room { id: "spaces/quiet$i", name: "Quiet $i", active: "2024-01-01T00:00:00.000" }) }
+    for room in recent { b.s.rooms.push(room.clone()) }
+    b.s.generation += 1
+    nav_reveal(mut b.s)
+    nav_frame(mut b)
+    let before = nav_order(b.s, .Channels)
+    assert !nav_drawn(b, "spaces/AAAAzed0003")
+    assert prefetch_rest(mut b, b.now) == "spaces/AAAAzed0003"
+    let req = b.s.work[0].clone()
+    assert req.helper == "/helpers/google" && req.slot == "google:2" && req.account == b.s.account && req.verb == "history" && req.background
+    receive(mut b.s, req.serial, prefetch_page(req.id, "Launch", "2026-12-30T10:11:12.345"), b.now + PREFETCH_IDLE)
+    assert prefetch_rest(mut b, b.now + 3_000_000_000) == "spaces/dmBea00004"
+    receive(mut b.s, b.s.serial, prefetch_page("spaces/dmBea00004", "Hi", "2026-12-30T10:11:12.340"), b.now + 4_000_000_000)
+    // The third guess waits for the minute to pass.
+    assert prefetch_rest(mut b, b.now + 10_000_000_000) == ""
+    assert nav_order(b.s, .Channels) == before && b.s.rooms.find_index(|room| !room.seen.is_empty()).is_none()
+    // Ten minutes later the page still paints, and is read again in place.
+    let _ = prefetch_scan(mut b.s, b.scene, b.now + 10 * PREFETCH_MINUTE, .Inactive)
+    let at = nav_find(b.s, "spaces/AAAAzed0003") ?? 0
+    queue_do(mut b.s, .Open(at))
+    assert queue_text(b.s, "spaces/AAAAzed0003") == "Launch;" && waiting(b.s, "history", "spaces/AAAAzed0003")
+    assert activity(b.s, "spaces/AAAAzed0003").is_empty()
+    queue_answer(mut b.s, "history", "spaces/AAAAzed0003", prefetch_page("spaces/AAAAzed0003", "Edited", "2026-12-30T10:11:12.345"))
+    assert queue_text(b.s, "spaces/AAAAzed0003") == "Edited;"
+}
+
+test "Google idle guesses pass over hidden, gone, long quiet and visited rooms, and stop at four" {
+    let b = prefetch_google()
+    b.s.nav.prefs.hidden.push("spaces/AAAAzed0003")
+    b.s.rooms[3].gone = true
+    // Unread, but thirteen conversations have been active since.
+    b.s.rooms[1].unread = true
+    for i in 10..23u64 { b.s.rooms.push(Room { id: "spaces/busy$i", name: "Busy $i", active: "2026-12-29T00:00:$i.000" }) }
+    let asked: Vec<str> = []
+    for i in 0..12u64 {
+        let now = b.now + i * PREFETCH_MINUTE
+        let id = prefetch_rest(mut b, now)
+        if id.is_empty() { continue }
+        asked.push(id.clone())
+        receive(mut b.s, b.s.serial, prefetch_page(id, "Warm", ""), now + PREFETCH_IDLE)
+    }
+    assert std.text.join(asked, " ") == "spaces/busy22 spaces/busy21 spaces/busy20 spaces/busy19"
+}
+
+test "Google group chats wait for people and spaces, unless one is unread, pinned, drafted or pointed at" {
+    for (way, first) in [(0u64, "spaces/AAAAzed0003"), (1u64, "spaces/group15"), (2u64, "spaces/group10"), (3u64, "spaces/group10"), (4u64, "spaces/AAAAzed0003"), (5u64, "spaces/group15")] {
+        let b = prefetch_google()
+        // More of them than there are places, all newer than anything else.
+        for i in 10..26u64 { b.s.rooms.push(Room { id: "spaces/group$i", name: "Ana, Bo +$i", dm: true, group: true, active: "2026-12-31T00:00:${if i == 15 { 59u64 } else { i }}.000" }) }
+        let group = nav_find(b.s, "spaces/group15") ?? 0
+        if way == 1 || way == 4 { b.s.rooms[group].unread = true }
+        if way == 2 { b.s.nav.prefs.pins.push("spaces/group10") }
+        if way == 3 { b.s.drafts.insert("spaces/group10", "unsent") }
+        if way == 4 { b.s.rooms[2].unread = true }
+        b.s.generation += 1
+        nav_reveal(mut b.s)
+        nav_frame(mut b)
+        if way == 5 { prefetch_point(mut b, "spaces/group15") }
+        assert prefetch_rest(mut b, b.now) == first
+    }
+    // A person and a space are ordered by time alone, and a group chat gets its turn after them.
+    let b = prefetch_google()
+    b.s.rooms.push(Room { id: "spaces/group1", name: "Ana, Bo", dm: true, group: true, active: "2026-12-31T00:00:00.000" })
+    b.s.rooms[3].active = "2026-12-30T10:11:12.346"
+    for next in ["spaces/dmBea00004", "spaces/AAAAzed0003", "spaces/AAAAold0002", "spaces/group1"] {
+        b.now += PREFETCH_MINUTE
+        let now = b.now
+        assert prefetch_rest(mut b, now) == next
+        receive(mut b.s, b.s.serial, prefetch_page(next, "Warm", ""), now + PREFETCH_IDLE)
+    }
+}
+
+test "every recent Google room already here leaves nothing to guess" {
+    let b = prefetch_google()
+    for i in 10..22u64 {
+        b.s.rooms.push(Room { id: "spaces/busy$i", name: "Busy $i", active: "2026-12-31T00:00:$i.000" })
+        b.s.history.insert("spaces/busy$i", [])
+    }
+    assert prefetch_rest(mut b, b.now) == ""
+}
+
+test "one unreadable Google room does not hold up the others, but a quota does" {
+    for error in ["only thread replies in the latest messages", "Google error (messages.list): PERMISSION_DENIED",
+        "Google error (messages.list): PERMISSION_DENIED SERVICE_DISABLED; enable the Google Chat API in your Google Cloud project",
+        "rate limited by Google (messages.list); retry after 30s"] {
+        let b = prefetch_google()
+        assert prefetch_rest(mut b, b.now) == "spaces/AAAAzed0003"
+        receive(mut b.s, b.s.serial, Reply { error: error.clone() }, b.now + PREFETCH_IDLE)
+        let one = !error.contains("SERVICE") && !error.starts_with("rate")
+        assert b.s.error.is_empty() && b.s.prefetch.pages.is_empty()
+        assert prefetch_rest(mut b, b.now + 5_000_000_000) == (if one { "spaces/dmBea00004" } else { "" })
+        assert b.s.retry.limited == error.starts_with("rate")
+    }
+}
+
+test "a warmed Google page waits for its own account and is always read again" {
+    let b = prefetch_google(2)
+    assert prefetch_rest(mut b, b.now) == "spaces/AAAAzed0003"
+    let at = b.now + PREFETCH_IDLE
+    receive(mut b.s, b.s.serial, prefetch_page("spaces/AAAAzed0003", "Private to two", "2026-12-30T10:11:12.345"), at)
+    let _ = prefetch_scan(mut b.s, b.scene, at, .Active)
+    switch_provider(mut b.s, "google")
+    capture_request(mut b.s)
+    assert b.s.prefetch.pages.is_empty() && !b.s.live
+    // The first account can be in the same space. It must load its own page.
+    receive(mut b.s, b.s.serial, Reply { account: ROSTER_ME, rooms: [Room { id: "spaces/AAAAfirst01", name: "First" }, Room { id: "spaces/AAAAzed0003", name: "Zebra launch" }] })
+    queue_do(mut b.s, .Open(1))
+    assert b.s.live && active_slot(b.s) == "google" && queue_text(b.s, "spaces/AAAAzed0003").is_empty()
+    assert !storage_read(mut b.s).savedHistory.contains("Private to two")
+    b.s.pending = ""
+    switch_provider(mut b.s, "google:2")
+    capture_request(mut b.s)
+    assert b.s.prefetch.pages.contains("spaces/AAAAzed0003") && b.s.prefetch.now == at
+    assert b.s.prefetch.pace.starts.len() == 1 && queue_text(b.s, "spaces/AAAAhere001") == "Current page;"
+    queue_do(mut b.s, .Open(2))
+    assert queue_text(b.s, "spaces/AAAAzed0003") == "Private to two;" && waiting(b.s, "history", "spaces/AAAAzed0003")
+    for r in b.s.work { if r.verb == "history" { assert r.slot == "google:2" && r.helper == "/helpers/google" } }
+}
+
+test "a page kept with its account is not shown after access ended or its time ran out" {
+    for way in 0..3u64 {
+        let b = prefetch_google()
+        assert prefetch_rest(mut b, b.now) == "spaces/AAAAzed0003"
+        receive(mut b.s, b.s.serial, prefetch_page("spaces/AAAAzed0003", "Warm", ""), b.now)
+        let _ = prefetch_scan(mut b.s, b.scene, b.now, .Active)
+        switch_provider(mut b.s, "slack")
+        b.s.pending = ""
+        if way == 0 { let _ = b.s.accounts.modify("google", { mut a => a.rooms[2].gone = true }) }
+        if way == 1 { let _ = b.s.accounts.modify("google", { mut a => a.expired = true }) }
+        if way == 2 { let _ = prefetch_scan(mut b.s, b.scene, b.now + PREFETCH_GOOGLE_KEEP, .Active) }
+        switch_provider(mut b.s, "google")
+        queue_do(mut b.s, .Open(2))
+        assert current(b.s) == "spaces/AAAAzed0003" && queue_text(b.s, "spaces/AAAAzed0003").is_empty()
+    }
+}
+
+test "a pointer resting on an unreadable Google room asks for it once" {
+    let b = prefetch_google()
+    b.s.rooms.truncate(3)
+    b.s.generation += 1
+    nav_reveal(mut b.s)
+    nav_frame(mut b)
+    prefetch_point(mut b, "spaces/AAAAzed0003")
+    assert prefetch_rest(mut b, b.now) == "spaces/AAAAzed0003"
+    receive(mut b.s, b.s.serial, Reply { error: "Google error (messages.list): NOT_FOUND" }, b.now + PREFETCH_DWELL)
+    assert prefetch_rest(mut b, b.now + 2 * PREFETCH_MINUTE) == "spaces/AAAAold0002"
+    b.s.work.clear()
+    queue_do(mut b.s, .Open(2))
+    assert waiting(b.s, "history", "spaces/AAAAzed0003")
+}
+
+test "a tab in another Google account paints its warmed page while that account's read runs" {
+    let b = prefetch_google(2)
+    let room = "spaces/AAAAzed0003"
+    prefetch_receive(mut b.s, room, prefetch_page(room, "Warm tab", "2026-12-30T10:11:12.345"), b.now)
+    b.s.prefetch.now = b.now
+    let account = b.s.account.clone()
+    switch_provider(mut b.s, "slack")
+    b.s.live = true
+    b.s.account = ROSTER_ME
+    b.s.rooms = [Room { id: "C1", name: "one" }]
+    b.s.history.insert("C1", [queue_post("1", "Slack")])
+    b.s.pending = ""
+    tab_open(mut b.s, TabTarget { slot: "google:2", account, room: room.clone() })
+    capture_request(mut b.s)
+    assert active_slot(b.s) == "google:2" && current(b.s) == room && queue_text(b.s, room) == "Warm tab;"
+    assert waiting(b.s, "history", room) && !waiting(b.s, "history", "spaces/AAAAhere001")
+}
+
+test "pinning or hiding a Google room changes the next guess at once" {
+    let b = prefetch_google()
+    b.s.rooms.push(Room { id: "spaces/AAAAnew0005", name: "Newer", active: "2026-12-30T11:00:00.000" })
+    nav_reveal(mut b.s)
+    let rooms = b.s.rooms.len()
+    assert b.s.nav.built.is_some() && prefetch_recent(b.s) == "spaces/AAAAnew0005"
+    queue_do(mut b.s, .Nav(.Hide("spaces/AAAAnew0005")))
+    assert prefetch_recent(b.s) == "spaces/AAAAzed0003"
+    queue_do(mut b.s, .Nav(.Pin("spaces/AAAAold0002")))
+    assert prefetch_recent(b.s) == "spaces/AAAAold0002"
+    queue_do(mut b.s, .Nav(.Hide("spaces/AAAAold0002")))
+    assert prefetch_recent(b.s) == "spaces/AAAAzed0003"
+    queue_do(mut b.s, .Nav(.Hide("spaces/AAAAnew0005")))
+    assert prefetch_recent(b.s) == "spaces/AAAAnew0005" && b.s.rooms.len() == rooms
+}
+
+test "a Google room that left the list and came back can be warmed again" {
+    let b = prefetch_google()
+    assert prefetch_rest(mut b, b.now) == "spaces/AAAAzed0003"
+    receive(mut b.s, b.s.serial, Reply { error: "Google error (messages.list): PERMISSION_DENIED" }, b.now + PREFETCH_IDLE)
+    let all = b.s.rooms.clone()
+    let left = all.clone()
+    let _ = left.try_remove(2)
+    // Still listed, so it stays refused.
+    roster_receive(mut b.s, Reply { account: b.s.account.clone(), rooms: all.clone() })
+    assert b.s.roster.is_none() && prefetch_recent(b.s) == "spaces/dmBea00004"
+    roster_receive(mut b.s, Reply { account: b.s.account.clone(), rooms: move left })
+    assert nav_find(b.s, "spaces/AAAAzed0003").is_none() && prefetch_recent(b.s) == "spaces/dmBea00004"
+    roster_receive(mut b.s, Reply { account: b.s.account.clone(), rooms: move all })
+    assert prefetch_recent(b.s) == "spaces/AAAAzed0003"
+}

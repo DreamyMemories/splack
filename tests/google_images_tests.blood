@@ -1,0 +1,315 @@
+namespace splack
+
+priv const GI_ROOM: str = "spaces/ONE"
+
+priv fn gi_id(n: str) -> str { "spaces/ONE/messages/$n.$n/attachments/AATT-$n=" }
+priv fn gi_file(n: str) -> FileInfo { FileInfo { id: gi_id(n), name: "logo-$n.svg", image: true } }
+
+priv fn gi_long(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push("x") }
+    move out
+}
+
+priv fn gi_post(n: str, move files: Vec<FileInfo>) -> Post {
+    Post { author: "Ava", user: "users/11", time: "09:00", text: "See :party_cat: $n", ts: "spaces/ONE/messages/$n.$n", thread: "spaces/ONE/threads/$n", files: move files }
+}
+
+priv fn gi_live(move posts: Vec<Post>) -> State {
+    let s = queue_live()
+    s.host = "google"
+    s.slot = 3
+    s.rooms = [Room { id: GI_ROOM.clone(), name: "One" }, Room { id: "spaces/TWO", name: "Two" }]
+    s.history.insert(GI_ROOM.clone(), move posts)
+    move s
+}
+
+priv fn gi_scan(mut b: NavBench, now: u64) {
+    nav_frame(mut b)
+    b.s.art.scan = true
+    art_scan(mut b.s, b.scene, now, true)
+}
+
+/// Every request, as the helper gets it.
+priv fn gi_asked(s: State) -> Vec<str> { ["${r.helper} ${std.text.join(helper_args(r), " ")}" for r in s.work] }
+
+test "a visible Google picture asks the right helper, slot and account for one display thumbnail" {
+    let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
+    gi_scan(mut b, LOOK)
+    // One request: no tiny version, faces, custom emoji or presence.
+    assert gi_asked(b.s) == ["/helpers/google --slot=google:3 --account=${b.s.account} thumbnail ${gi_id("a")} display"]
+    assert b.s.work[0].background && b.s.work[0].body.is_empty() && !writes_pending(b.s)
+    gi_scan(mut b, LOOK_LATER)
+    assert b.s.work.len() == 1
+    receive(mut b.s, b.s.serial, Reply {}, LOOK, .Some(look_picture()))
+    assert b.s.art.previews.queue.len() == 1 && b.s.art.previews.queue[0].sharp && b.s.art.previews.queue[0].file == gi_id("a")
+    // Once it is loaded, nothing asks again.
+    b.s.art.previews.queue = []
+    look_put(mut b.s, gi_id("a"), true)
+    gi_scan(mut b, LOOK_LATER * 2)
+    assert b.s.work.is_empty() && b.s.pending.is_empty() && b.s.shots.trays.is_empty()
+}
+
+test "names, foreign ids and unchecked types never load by themselves" {
+    let old = FileInfo { id: gi_id("a"), name: "logo.svg" }
+    let files: Vec<FileInfo> = [old.clone(), FileInfo { id: gi_id("b"), name: "photo.png" }]
+    for id in ["F1", "spaces/ONE/messages/a", "spaces/ONE/messages/a/attachments/", "spaces/ONE/messages/a/attachments/x/y",
+               "spaces/../messages/a/attachments/x", "spaces/ONE/messages/a/attachments/x y", "rooms/ONE/messages/a/attachments/x"] {
+        files.push(FileInfo { id: id.clone(), name: "x.png", image: true })
+    }
+    for file in files { assert preview_size(file, 500.0).is_none() }
+    let b = nav_bench(gi_live([gi_post("a", move files)]), 1100.0, 900.0)
+    gi_scan(mut b, LOOK)
+    assert b.s.work.is_empty() && !b.s.art.scan && b.s.art.wake == 0
+    // An older entry still opens the viewer, which checks the type first. Slack has no SVG preview.
+    assert file_picture(old) && !file_picture(FileInfo { id: "F1", name: "logo.svg" })
+    assert !file_picture(FileInfo { id: gi_id("c"), name: "notes.pdf" })
+    nav_click(mut b, feed_content(0).child("file0").child("open"))
+    assert viewer_open(b.s) && !waiting(b.s, "download", "") && shot_request_of(b.s, "preview").ends_with("preview ${old.id}")
+}
+
+test "ordinary Google files still download" {
+    let b = nav_bench(gi_live([gi_post("a", [FileInfo { id: gi_id("a"), name: "notes.pdf" }])]), 1100.0, 760.0)
+    nav_click(mut b, feed_content(0).child("file0").child("open"))
+    capture_request(mut b.s)
+    assert !viewer_open(b.s) && shot_request_of(b.s, "download").ends_with("download ${gi_id("a")}")
+}
+
+test "the picture box fits narrow lists and does not move anything when the picture arrives" {
+    for width in [90.0f32, 220.0f32, 300.0f32, 900.0f32] {
+        let .Some(size) = preview_size(gi_file("a"), width) else { assert false; return }
+        assert size.w <= width && size.w <= 300.0 && size.h <= 175.0 && feed_near(size.w * 7.0, size.h * 12.0)
+    }
+    for (w, h) in [(720.0f32, 90.0f32), (60.0f32, 540.0f32), (24.0f32, 24.0f32)] {
+        let b = nav_bench(gi_live([gi_post("a", [gi_file("a")]), gi_post("b", [])]), 820.0, 520.0)
+        let tile = feed_content(0).child("file0").child("preview")
+        let box = nav_rect(b, tile)
+        let next = nav_rect(b, feed_row(1))
+        b.s.art.previews.images.insert(gi_id("a"), Preview { id: ui.ImageId.none(), w, h, sharp: true })
+        nav_frame(mut b)
+        let picture = nav_rect(b, tile.child("picture"))
+        assert box.w > 0.0 && nav_rect(b, tile) == box && nav_rect(b, feed_row(1)) == next
+        // Whole, undistorted, centered and never enlarged.
+        assert picture.w <= std.num.min(box.w, w) + 0.6 && picture.h <= std.num.min(box.h, h) + 0.6
+        assert std.f32.abs(picture.w / picture.h - w / h) < 0.05 * w / h
+        assert feed_near(picture.x + picture.w / 2.0, box.x + box.w / 2.0) && feed_near(picture.y + picture.h / 2.0, box.y + box.h / 2.0)
+    }
+}
+
+test "only pictures on screen load, and scrolling away forgets those that have not started" {
+    let posts: Vec<Post> = []
+    for i in 0..30u64 { posts.push(gi_post("m$i", [gi_file("m$i")])) }
+    let b = nav_bench(gi_live(move posts), 1100.0, 760.0)
+    nav_frame(mut b)
+    let needs = preview_google_visible(b.s, b.scene)
+    assert !needs.is_empty() && needs.len() < 6 && needs.find_index(|n| !n.visible || !n.direct).is_none()
+    assert needs.find_index(|n| n.file == gi_id("m29")).is_some() && needs.find_index(|n| n.file == gi_id("m0")).is_none()
+    gi_scan(mut b, LOOK)
+    assert b.s.work.len() == 2
+    for r in b.s.work { assert needs.find_index(|n| n.file == r.id).is_some() }
+    // A room without pictures drops the old room's requests and asks for no wakeup.
+    b.s.work[0].started = true
+    b.s.history.insert("spaces/TWO", [gi_post("z", [])])
+    b.s.active = 1
+    gi_scan(mut b, LOOK_LATER)
+    assert b.s.work.is_empty() && !b.s.art.scan && b.s.art.wake == 0
+}
+
+test "leaving a room cancels its pictures at once, between scans" {
+    let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
+    b.s.history.insert("spaces/TWO", [gi_post("z", [])])
+    gi_scan(mut b, LOOK)
+    assert b.s.work.len() == 1 && b.s.art.next_scan > LOOK + 1
+    // Frames in the same room keep it, whether or not a scan is due.
+    for due in [false, true] { b.s.art.scan = due; art_scan(mut b.s, b.scene, LOOK + 1, true); assert b.s.work.len() == 1 }
+    b.s.active = 1
+    b.s.art.scan = false
+    art_scan(mut b.s, b.scene, LOOK + 1, true)
+    assert b.s.work.is_empty()
+}
+
+test "a room the account no longer lists neither loads nor keeps loading" {
+    let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
+    gi_scan(mut b, LOOK)
+    b.s.work[0].started = true
+    b.s.rooms[0].gone = true
+    gi_scan(mut b, LOOK + 1)
+    assert b.s.work.is_empty()
+    gi_scan(mut b, LOOK_LATER)
+    assert b.s.work.is_empty() && nav_rect(b, feed_content(0).child("file0").child("preview")).w > 0.0
+}
+
+test "only uploads of the message itself load, even beside a well-formed ID from another" {
+    let other = FileInfo { id: "spaces/TWO/messages/a.a/attachments/X", name: "x.png", image: true }
+    // The same room, and a message whose name merely starts the same.
+    let files: Vec<FileInfo> = [gi_file("b"), other, FileInfo { id: "spaces/ONE/messages/a.ab/attachments/X", name: "y.png", image: true }]
+    for file in files { assert google_file(file.id) }
+    files.push(gi_file("a"))
+    let b = nav_bench(gi_live([gi_post("a", move files)]), 1100.0, 1400.0)
+    gi_scan(mut b, LOOK)
+    for j in 0..4u64 { assert nav_rect(b, feed_content(0).child("file$j").child("preview")).y > 0.0 }
+    assert look_asked(b.s) == "display:${gi_id("a")};"
+}
+
+test "Google file IDs follow the helper's exact lengths and characters" {
+    for (room, message, file, good) in [(128u64, 256u64, 1024u64, true), (1u64, 1u64, 1u64, true), (129u64, 1u64, 1u64, false),
+        (1u64, 257u64, 1u64, false), (1u64, 1u64, 1025u64, false), (0u64, 1u64, 1u64, false), (1u64, 0u64, 1u64, false), (1u64, 1u64, 0u64, false)] {
+        assert google_file("spaces/${gi_long(room)}/messages/${gi_long(message)}/attachments/${gi_long(file)}") == good
+    }
+    for id in ["spaces/A-_9/messages/a.b.c/attachments/!~+=:.", "spaces/A/messages/-a./attachments/x"] { assert google_file(id) }
+    for id in ["spaces/A/messages/.a/attachments/x", "spaces/A.B/messages/a/attachments/x", "spaces/A/messages/a/attachments/é",
+               "spaces/é/messages/a/attachments/x", "spaces/A/messages/a/attachments/x\n", "xspaces/A/messages/a/attachments/x"] { assert !google_file(id) }
+}
+
+test "a thread loads its pictures and opens them from the thread" {
+    let root = gi_post("a", [])
+    let reply = gi_post("b", [gi_file("b")])
+    reply.thread = root.thread.clone()
+    let s = gi_live([root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", GI_ROOM, Reply { messages: [move root, move reply] })
+    s.work = []
+    let b = nav_bench(move s, 1100.0, 760.0)
+    gi_scan(mut b, LOOK)
+    assert gi_asked(b.s) == ["/helpers/google --slot=google:3 --account=${b.s.account} thumbnail ${gi_id("b")} display"]
+    b.s.work = []
+    look_put(mut b.s, gi_id("b"), true)
+    let .Some(i) = b.s.threads.selected else { assert false; return }
+    let list = pane_scope(b.s).child("thread").child("feed${thread_draft_key(b.s.threads.items[i])}")
+    let tile = list.index(1).child("content").child("file0").child("preview")
+    assert nav_rect(b, tile).w <= nav_rect(b, list).w
+    nav_click(mut b, tile)
+    // The inline picture shows at once while the larger one loads.
+    assert b.s.art.previews.viewer is .Some(view) && view.target.reply && viewer_picture(b.s.art.previews, view).is_some()
+    assert nav_rect(b, ui.key("window").child("viewer").child("canvas").child("picture")).w > 0.0
+    assert gi_asked(b.s) == ["/helpers/google --slot=google:3 --account=${b.s.account} preview ${gi_id("b")}"]
+}
+
+test "a picture that cannot load keeps its box, says so, backs off and still opens" {
+    let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
+    let tile = feed_content(0).child("file0").child("preview")
+    let box = nav_rect(b, tile)
+    gi_scan(mut b, LOOK)
+    look_answer(mut b.s, gi_id("a"), "this image is too large to preview", LOOK)
+    gi_scan(mut b, LOOK + PREVIEW_RETRY - 1)
+    assert b.s.work.is_empty() && b.s.error.is_empty() && !b.s.expired
+    assert nav_rect(b, tile) == box && nav_rect(b, tile.child("failed")).w > 0.0
+    gi_scan(mut b, LOOK + PREVIEW_RETRY + 1_000_000_000)
+    assert look_asked(b.s) == "display:${gi_id("a")};"
+    b.s.work = []
+    nav_click(mut b, tile)
+    assert viewer_open(b.s) && waiting(b.s, "preview", gi_id("a")) && !waiting(b.s, "download", "")
+}
+
+test "a Google image that needs a click never retries on its own and can still be opened" {
+    let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
+    gi_scan(mut b, LOOK)
+    look_answer(mut b.s, gi_id("a"), "Open this image to preview it.", LOOK)
+    for now in [LOOK_LATER, LOOK_LATER * 2] { gi_scan(mut b, now) }
+    assert b.s.work.is_empty() && b.s.art.previews.retry.is_empty() && b.s.art.previews.manual.contains(gi_id("a"))
+    nav_click(mut b, feed_content(0).child("file0").child("preview"))
+    assert viewer_open(b.s) && waiting(b.s, "preview", gi_id("a")) && !waiting(b.s, "download", "")
+    viewer_close(mut b.s)
+    art_clear(mut b.s.art)
+    gi_scan(mut b, LOOK_LATER * 3)
+    assert look_asked(b.s) == "display:${gi_id("a")};"
+}
+
+test "one account's rate limit waits without holding back another, even after switching" {
+    let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
+    b.s.art.previews.limited.insert("slack-account", std.u64.MAX)
+    gi_scan(mut b, LOOK)
+    assert b.s.work.len() == 1
+    look_answer(mut b.s, gi_id("a"), "rate limited by Google (media.download); retry after 30s", LOOK)
+    gi_scan(mut b, LOOK + 30_000_000_000)
+    assert b.s.work.is_empty()
+    art_clear(mut b.s.art)
+    gi_scan(mut b, LOOK + 30_000_000_000)
+    assert b.s.work.is_empty()
+    gi_scan(mut b, LOOK + 2 * SYNC_INTERVAL)
+    assert b.s.work.len() == 1
+    // Refused message reads hold pictures back too.
+    b.s.work = []
+    b.s.retry.limited = true
+    gi_scan(mut b, LOOK_LATER)
+    assert b.s.work.is_empty()
+}
+
+test "locked, expired, covered and switched accounts neither load nor show Google pictures" {
+    for case in 0..5u64 {
+        let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
+        gi_scan(mut b, LOOK)
+        assert b.s.work.len() == 1
+        let late = b.s.serial
+        b.s.work[0].started = case < 3
+        match case {
+            0 => b.s.locked = true, 1 => b.s.expired = true, 2 => b.s.setup.page = .Google
+            3 => b.s.settings = true, _ => switch_provider(mut b.s, "google:4")
+        }
+        b.s.art.scan = true
+        art_scan(mut b.s, b.scene, LOOK_LATER, true)
+        assert !waiting(b.s, "thumbnail", "") && !b.s.art.scan
+        receive(mut b.s, late, Reply {}, LOOK_LATER, .Some(look_picture()))
+        assert b.s.art.previews.queue.is_empty() && b.s.art.previews.images.len() == 0
+    }
+}
+
+test "an inactive pane shows its own account's pictures but never another account's" {
+    for foreign in [false, true] {
+        let s = pane_live()
+        s.pending = ""
+        if !foreign { switch_provider(mut s, "google"); s.pending = "" }
+        let b = nav_bench(move s, 1440.0, 900.0)
+        editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+        editor_action(mut b, .Pane(.Split { down: false }))
+        let .Some(at) = b.s.panes.items.find_index(|p| p.id != b.s.panes.active) else { assert false; return }
+        let pane = b.s.panes.items[at].id
+        if foreign {
+            // The other pane belongs to Google, while Slack is active.
+            b.s.panes.items[at].slot = "google"
+            b.s.panes.items[at].account = "google-key"
+        }
+        b.s.panes.items[at].room = "B"
+        let post = gi_post("a", [gi_file("a")])
+        if foreign {
+            if b.s.accounts.remove("google") is .Some(held) { held.history.insert("B", [move post]); b.s.accounts.insert("google", move held) }
+        } else { b.s.history.insert("B", [move post]) }
+        b.s.work = []
+        gi_scan(mut b, LOOK)
+        let row = pane_body(pane).child("main").child("timeline").child("feed").child("rows").index(0)
+        let tile = row.child("post").child("message").child("content").child("file0").child("preview")
+        assert nav_rect(b, tile).w > 0.0
+        assert waiting(b.s, "thumbnail", gi_id("a")) == !foreign
+        look_put(mut b.s, gi_id("a"), true)
+        nav_frame(mut b)
+        assert (nav_rect(b, tile.child("picture")).w > 0.0) == !foreign
+    }
+}
+
+test "a cached picture disappears with access, before its texture is released, and is not asked for again" {
+    for locked in [true, false] {
+        let b = nav_bench(gi_live([gi_post("a", [gi_file("a")]), gi_post("b", [gi_file("b")])]), 1100.0, 900.0)
+        let texture = ui.ImageId { raw: 77 }
+        b.s.art.previews.images.insert(gi_id("a"), Preview { id: texture, w: 40.0, h: 40.0, sharp: true })
+        b.s.art.previews.limited.insert(b.s.account.clone(), LOOK_LATER * 3)
+        let tile = feed_content(0).child("file0").child("preview")
+        nav_click(mut b, tile)
+        let canvas = ui.key("window").child("viewer").child("canvas")
+        assert nav_rect(b, canvas.child("picture")).w > 0.0
+        // The answer that ends access also closes the viewer.
+        queue_answer(mut b.s, "preview", gi_id("a"), if locked { Reply { needsApproval: true } } else { Reply { accountChanged: true } })
+        assert b.s.locked == locked && b.s.expired != locked
+        nav_frame(mut b)
+        assert !viewer_open(b.s) && nav_rect(b, canvas).w == 0.0
+        assert nav_rect(b, tile).w > 0.0 && nav_rect(b, tile.child("picture")).w == 0.0
+        b.s.art.previews.queue.push(PreviewUpload { file: gi_id("b"), sharp: true, image: look_picture() })
+        for now in [LOOK, LOOK_LATER, LOOK_LATER * 2] {
+            gi_scan(mut b, now)
+            assert b.s.work.is_empty() && b.s.art.previews.images.len() == 0 && b.s.art.previews.queue.is_empty()
+            assert b.s.art.stale == [texture] && b.s.art.previews.limited.contains(b.s.account)
+        }
+        b.s.pending = ""
+        nav_click(mut b, feed_content(1))
+        assert !viewer_open(b.s) && b.s.work.is_empty()
+    }
+}

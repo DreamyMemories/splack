@@ -1,0 +1,139 @@
+namespace splack
+
+// The chosen order of a section while messages, lists and accounts come and go.
+
+priv fn live_google() -> State {
+    let s = queue_live()
+    s.host = "google"
+    s.rooms = [Room { id: "spaces/S", name: "Lab" }, Room { id: "spaces/A", name: "Ana", dm: true, active: "2026-01-02T09:00:00.000" }
+        Room { id: "spaces/B", name: "Bo", dm: true, active: "2026-01-02T10:00:00.000" }]
+    s.sync.slots.insert("google", SyncSlot { account: s.account.clone(), epoch: "2026-01-01T00:00:00Z" })
+    nav_reveal(mut s)
+    move s
+}
+
+priv fn live_post(id: str, created: str) -> Post {
+    Post { author: "Ana", time: "11:00", text: "hello", ts: id.clone(), thread: "$id-thread", created: created.clone(), createTime: "${created}Z" }
+}
+
+test "a top-level Google message reorders the rows, though it moves the room's own time first" {
+    let s = live_google()
+    assert recent_rows(s) == "spaces/B spaces/A"
+    let moves = s.moves.recent
+    let _ = recent_pass(mut s, Reply { pages: [SyncPage { room: "spaces/A", active: "2026-01-02T11:00:00Z", messages: [live_post("m1", "2026-01-02T11:00:00.000")] }] }, "google")
+    assert s.rooms[1].active == "2026-01-02T11:00:00.000" && s.moves.recent == moves + 1
+    assert recent_rows(s) == "spaces/A spaces/B" && s.storage.history.changed
+    // The same pass again is no news.
+    let built = s.nav.arranged
+    let _ = recent_pass(mut s, Reply { pages: [SyncPage { room: "spaces/A", active: "2026-01-02T11:00:00Z" }] }, "google")
+    assert s.moves.recent == moves + 1 && s.nav.arranged == built
+}
+
+test "an older Google list takes no date back, also for a room dated only by a list" {
+    let s = live_google()
+    let reply = Reply { account: s.account.clone(), rooms: s.rooms.clone() }
+    reply.rooms[2].active = "2026-01-02T08:00:00.000"
+    s.roster = .Some(move reply)
+    assert roster_apply(mut s) && recent_rows(s) == "spaces/B spaces/A"
+    assert room_recent(s.rooms[2]) == inbox_moment("2026-01-02T10:00:00.000")
+}
+
+test "unread first follows activity and marks without any section by recency" {
+    let s = recent_live()
+    s.nav.prefs.sorts.insert("direct", "unread")
+    s.nav.built = .None
+    nav_reveal(mut s)
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("D2", "200.0"), recent_page("D3", "300.0")] })
+    assert recent_rows(s) == "D3 D2 D1 D4"
+    // Both are unread already, so only the date changes.
+    let unread = s.moves.unread
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("D2", "400.0")] })
+    assert s.moves.unread == unread && recent_rows(s) == "D2 D3 D1 D4"
+    let _ = recent_pass(mut s, Reply { dmRecent: [recent_hint("D4", 5)] })
+    assert recent_rows(s) == "D2 D3 D4 D1"
+    inbox_mark_room(mut s, "D2", false)
+    nav_reveal(mut s)
+    assert recent_rows(s) == "D3 D2 D4 D1"
+    inbox_mark_room(mut s, "D1", true)
+    nav_reveal(mut s)
+    assert recent_rows(s) == "D3 D1 D2 D4"
+}
+
+test "activity builds nothing again while every section is by name or by hand" {
+    let s = recent_live()
+    s.nav.prefs.sorts.insert("direct", "name")
+    s.nav.prefs.sorts.insert("groups", "custom")
+    s.nav.built = .None
+    nav_reveal(mut s)
+    let built = s.nav.arranged
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("D4", "300.0"), recent_page("C2", "301.0")] })
+    assert s.nav.arranged == built && recent_rows(s) == "D1 D2 D3 D4" && s.moves.recent > 0
+}
+
+test "a new conversation goes to its place by name until a full list settles it" {
+    let s = recent_live()
+    for i in 0..3u64 { s.rooms[i].name = ["alpha", "Proj 2", "zeta"][i].clone() }
+    s.nav.prefs.sorts.insert("direct", "name")
+    s.nav.built = .None
+    nav_reveal(mut s)
+    let _ = recent_pass(mut s, Reply { rooms: [Room { id: "C9", name: "proj 10" }, Room { id: "C8", name: "Beta" }, Room { id: "C7", name: "zoo" }, Room { id: "D9", name: "person 01", dm: true }] })
+    // Nothing already listed changed its place in the list.
+    assert s.rooms[0].id == "C1" && s.rooms[2].id == "C3" && s.rooms[8].id == "C9" && current(s) == "C1"
+    assert nav_order(s, .Channels) == "C1 C8 C2 C9 C3 C7" && nav_order(s, .Direct) == "D1 D9 D2 D3 D4"
+    // Part of a list moves nothing either. A full one is in Finder order, which then decides.
+    s.roster = .Some(Reply { account: s.account.clone(), error: "offline", rooms: [Room { id: "C8", name: "Beta" }, Room { id: "C6", name: "gamma" }] })
+    assert roster_apply(mut s) && nav_order(s, .Channels) == "C1 C8 C6 C2 C9 C3 C7"
+    let rooms: Vec<Room> = []
+    for id in ["C8", "C1", "C9", "C2", "C3", "C6", "C7"] { rooms.push(Room { id: id.clone(), name: "name of $id" }) }
+    s.roster = .Some(Reply { account: s.account.clone(), rooms })
+    assert roster_apply(mut s) && nav_order(s, .Channels) == "C8 C1 C9 C2 C3 C6 C7"
+    assert s.rooms.find_index(|r| r.late).is_none()
+}
+
+test "a new conversation in a background account is in its place when that account opens" {
+    let s = recent_live()
+    for i in 0..3u64 { s.rooms[i].name = ["alpha", "mid", "zeta"][i].clone() }
+    switch_provider(mut s, "google")
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account: SYNC_OTHER, rooms: [Room { id: "spaces/A", name: "a" }] })
+    let _ = recent_pass(mut s, Reply { rooms: [Room { id: "C9", name: "beta" }] })
+    let listed = Reply { account: SYNC_ME, rooms: [Room { id: "C1", name: "alpha" }, Room { id: "C9", name: "beta" }, Room { id: "C2", name: "mid" }, Room { id: "C3", name: "zeta" }] }
+    let _ = s.accounts.modify("slack", { mut a => sync_list(mut a, listed) })
+    s.work = []
+    switch_provider(mut s, "slack")
+    nav_reveal(mut s)
+    assert nav_order(s, .Channels) == "C1 C9 C2 C3" && s.rooms[8].id == "C9"
+}
+
+test "a new conversation does not scroll the list, and one in the server's old order stays by hand" {
+    let s = recent_live()
+    for i in 5..60u64 { s.rooms.push(Room { id: "D$i", name: "Person $i", dm: true }) }
+    s.nav.prefs.order = ["P9"]
+    room_nav_update(mut s, .Scroll { dy: 0.0, view: 400.0 })
+    let .Some(at) = nav_find(s, "D20") else { assert false; return }
+    s.nav.offset = s.nav.tops[s.nav.spots[at]] + 10.0
+    let _ = recent_pass(mut s, Reply { rooms: [Room { id: "D99", name: "New", dm: true }], dmRecent: [recent_hint("D99", 700)] })
+    assert recent_top(s, "D21") == 22.0 && recent_rows(s).starts_with("D99 ")
+    assert nav_sort(s.nav.prefs, .Groups) == .Name
+    let _ = recent_pass(mut s, Reply { rooms: [Room { id: "P9", name: "Arranged once", dm: true, group: true }] })
+    assert nav_sort(s.nav.prefs, .Groups) == .Custom && nav_order(s, .Groups) == "P9 P1" && recent_top(s, "D21") == 22.0
+}
+
+test "a keyboard move keeps the order on screen, and activity then leaves only that section alone" {
+    let s = recent_live()
+    s.nav.prefs.sorts.insert("channels", "recent")
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("D3", "300.0"), recent_page("D2", "200.0")] })
+    assert recent_rows(s) == "D3 D2 D1 D4"
+    room_nav_update(mut s, .Move { room: "D4", down: false, view: 600.0 })
+    assert recent_rows(s) == "D3 D2 D4 D1" && nav_sort(s.nav.prefs, .Direct) == .Custom && nav_sort(s.nav.prefs, .Channels) == .Recent
+    let _ = recent_pass(mut s, Reply { pages: [recent_page("D1", "500.0"), recent_page("C3", "501.0")] })
+    assert recent_rows(s) == "D3 D2 D4 D1" && nav_order(s, .Channels) == "C3 C1 C2"
+}
+
+test "names compare close to Finder order" {
+    let names = ["", "-ops", "2 fast", "10 slow", "Alpha", "alpha 2", "Alpha 010", "beta", "Émile"]
+    for i in 1..names.len() {
+        assert nav_name_cmp(names[i - 1], names[i]) == .Less && nav_name_cmp(names[i], names[i - 1]) == .Greater
+    }
+    assert nav_name_cmp("Room 7", "room 07") == .Equal
+}

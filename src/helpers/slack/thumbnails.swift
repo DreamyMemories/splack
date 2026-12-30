@@ -201,23 +201,19 @@ private func fetchImage(_ url: URL, maxBytes: Int, token: String) async throws -
     let loader = BoundedHTTP(configuration: transferConfiguration(idle: 10, total: 20))
     var request = URLRequest(url: url)
     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    let data: Data
-    let response: URLResponse
-    do {
-        (data, response) = try await loader.data(for: request, limit: maxBytes)
-    } catch BoundedHTTP.Failure.tooLarge {
-        throw SlackError.tooLarge(method: method)
-    } catch let error as SlackError {
-        throw error
-    } catch {
-        throw SlackError.network(method: method, reason: "transfer failed")
+    let (data, response) = try await transfer(method) { () async throws -> (Data?, URLResponse) in
+        do {
+            let (body, response) = try await loader.data(for: request, limit: maxBytes)
+            return (body, response)
+        } catch BoundedHTTP.Failure.tooLarge(let response?) {
+            return (nil, response)
+        }
     }
-    guard let response = response as? HTTPURLResponse else { throw SlackError.badResponse(method: method) }
-    guard response.statusCode == 200 else { throw SlackError.http(method: method, status: response.statusCode) }
     // Without access, Slack can answer 200 with a sign-in page.
     guard response.mimeType != "text/html" else {
         throw SlackError.usage("Slack sent a web page instead of the preview; check that files:read is granted")
     }
+    guard let data else { throw SlackError.tooLarge(method: method) }
     return data
 }
 

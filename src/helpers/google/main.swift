@@ -17,6 +17,9 @@ private let mentionMarkup = #/<\s*(?:users\/|chat-user)[^<>]*>?/#.ignoresCase().
 enum Limit {
     static let messages = 40
     static let threadMessages = 200
+    static let recentReplies = 4  // of one thread, with `history`
+    static let recentRepliesTotal = 24
+    static let recentRepliesBytes = 64 * 1024  // as JSON
     static let messagePageSize = 100
     static let messagePages = 6
     static let rooms = 1_000
@@ -107,15 +110,19 @@ struct Output: Encodable, Sendable {
     var accountChanged: Bool?
     var active: String?  // only from `history`: when the newest message was posted, as in Room
     var hasMore: Bool?
+    var googleReplies: [Message]?  // only from the latest `history`: the newest replies of its threads, oldest first
     var pages: [SyncPage]?  // only from `sync`
     var clock: String?  // only from the first `sync`: messages after this time are new
+    var googleUnread: [GoogleUnread]?  // only from `sync` with hints: what Google itself lists as unread, newest first
+    var googleUnreadComplete: Bool?  // all pages of Google's searchable unread messages were checked
+    var hintsFailed: Bool?  // only from `sync`: the unread search is unavailable or failed this time
     var savedDrafts: String?  // from `state-load` or a conflicting draft save
     var savedHistory: String?
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
     var historyRevision: String?
     var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
     var shots: [Shot]?  // only from `shots`: attachments waiting in the composer
-    var thumbnail: String?  // only from `preview`: one PNG in base64
+    var thumbnail: String?  // `thumbnail` or `preview`: one PNG in base64
 }
 
 // MARK: - Errors
@@ -466,7 +473,7 @@ func body(of message: RawMessage) -> String {
 func fileInfo(_ file: RawMessage.Attachment) -> FileInfo? {
     guard let id = file.name, messageID(ofFile: id) != nil, file.source != "DRIVE_FILE",
           firstNonEmpty(file.attachmentDataRef?.resourceName) != nil else { return nil }
-    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0, image: Shots.supportsPreview(file.contentType) ? true : nil)
+    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0, image: PictureKind(file) == nil ? nil : true)
 }
 
 /// One path component without control characters, hidden-file dots, or marks that disguise an extension.
@@ -744,16 +751,13 @@ struct Client: Sendable {
         return try authorized(method, Self.chat + "media/" + path + "?alt=media")
     }
 
-    /// Keep an explicitly opened image in memory, even while it is being transferred.
-    func preview(media: String) async throws -> Output {
+    /// Keeps an image in memory, even while it is being transferred. A larger one is given up as soon as that is known.
+    func picture(media: String, limit: Int) async throws -> Data {
         let method = "media.download"
-        let request = try mediaRequest(method, media)
-        let (data, http) = try await read(method, request, limit: Shots.Limit.previewBytes)
+        let (data, http) = try await read(method, try mediaRequest(method, media), limit: limit)
         guard http.statusCode == 200 else { throw Self.failure(method, http, data) }
-        guard http.mimeType != "text/html", let png = Shots.preview(data) else {
-            throw GoogleError.usage("the preview of this file cannot be shown")
-        }
-        return Output(thumbnail: png)
+        guard http.mimeType != "text/html" else { throw GoogleError.usage("Google sent a web page instead of the image") }
+        return data
     }
 
     /// Saves a file to a temporary place on disk, which the caller must remove.
@@ -1174,6 +1178,8 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
     // bounded prefix and locate the exact root, even when timestamps tie.
     var boundary = before
     var seen = Set<String>()
+    var recent: [RawMessage] = []
+    var kept: [String: Int] = [:]
     var token = ""
     var needsMore: Bool { !token.isEmpty && newestFirst.count < Limit.messages }
     func addPage() async throws {
@@ -1181,7 +1187,13 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
         for message in page.messages ?? [] {
             guard let id = message.name, seen.insert(id).inserted else { continue }
             if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
-            guard message.threadReply != true else { continue }
+            guard message.threadReply != true else {
+                if before == nil, let thread = message.thread?.name, kept[thread, default: 0] < Limit.recentReplies {
+                    kept[thread, default: 0] += 1
+                    recent.append(message)
+                }
+                continue
+            }
             if let cursor = boundary {
                 if let time = message.createTime, cursor == "\(time),\(id)" { boundary = nil }
                 continue
@@ -1213,18 +1225,42 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
         await findMyReactions(shown, me: me, limit: Limit.reactionLookups - early.count, client: client, cache: &cache)
     }
     output.messages = render(shown.reversed(), threads: threads, me: me, cache: &cache)
+    output.googleReplies = recentReplies(recent, to: shown, me: me, cache: &cache)
     return output
+}
+
+/// The newest replies that came along with `shown`, oldest first. They cost no requests, not even for
+/// reactions. A reply is never cut short to fit: it is left out with the older ones of its thread, so
+/// what remains of a thread is always its end, without gaps.
+func recentReplies(_ newestFirst: [RawMessage], to shown: [RawMessage], me: String, cache: inout Cache) -> [Message]? {
+    let parents = Set(shown.compactMap { $0.thread?.name })
+    let chosen = newestFirst.lazy.filter { $0.thread?.name.map(parents.contains) == true }.prefix(Limit.recentRepliesTotal)
+    var bytes = 0
+    var full = Set<String>()
+    var kept: [Message] = []
+    for reply in render(Array(chosen), threads: [:], me: me, cache: &cache) where !full.contains(reply.thread) {
+        let size = (try? JSONEncoder().encode(reply).count) ?? .max
+        guard size <= Limit.recentRepliesBytes - bytes else {
+            full.insert(reply.thread)
+            continue
+        }
+        bytes += size
+        kept.append(reply)
+    }
+    return kept.isEmpty ? nil : kept.reversed()
 }
 
 /// The first message of the thread, then its replies, oldest first.
 func replies(room: String, thread: String, me: String, client: Client, cache: inout Cache) async -> Output {
     var output = Output()
     var newestFirst: [RawMessage] = []
+    var seen = Set<String>()
     var token = ""
     do {
         for _ in 0..<Limit.messagePages {
             let page = try await conversationPage(room, thread: thread, token: token, client: client)
-            newestFirst += page.messages ?? []
+            // Pages can overlap. The cap, the counts and the lookups are for distinct messages.
+            newestFirst += (page.messages ?? []).filter { $0.name.map { seen.insert($0).inserted } ?? false }
             token = page.nextPageToken ?? ""
             if token.isEmpty || newestFirst.count >= Limit.threadMessages { break }
         }
@@ -1559,7 +1595,8 @@ func multipart(_ file: URL, name: String, boundary: String) throws -> URL {
     return package
 }
 
-private func attachment(_ id: String, client: Client) async throws -> (RawMessage.Attachment, String) {
+/// Looks the file up on its own message, so an ID only ever leads to media that message really has.
+func attachment(_ id: String, client: Client) async throws -> (RawMessage.Attachment, String) {
     guard let message = messageID(ofFile: id) else { throw GoogleError.badResponse(method: "messages.get") }
     let raw: RawMessage = try await client.get(
         "messages.get", message, [("fields", RawMessage.Attachment.fields)])
@@ -1571,12 +1608,6 @@ private func attachment(_ id: String, client: Client) async throws -> (RawMessag
     }
 
     return (file, media)
-}
-
-func previewFile(_ id: String, client: Client) async throws -> Output {
-    let (file, media) = try await attachment(id, client: client)
-    guard Shots.supportsPreview(file.contentType) else { throw GoogleError.usage("this file has no image preview") }
-    return try await client.preview(media: media)
 }
 
 func download(
@@ -2197,11 +2228,12 @@ enum Command {
     case upload(String, thread: String?)
     case download(String)
     case preview(String)
+    case thumbnail(String)
 
     private static let usage = """
         usage: google login | logout | forget | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
-        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID
+        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID | thumbnail FILE_ID display
         """
 
     init(_ arguments: [String]) throws {
@@ -2289,6 +2321,11 @@ enum Command {
                 throw GoogleError.usage("FILE_ID must be the `id` of a file from `google history`")
             }
             self = arguments[0] == "preview" ? .preview(arguments[1]) : .download(arguments[1])
+        case ("thumbnail", 3):
+            guard messageID(ofFile: arguments[1]) != nil, arguments[2] == "display" else {
+                throw GoogleError.usage("usage: google thumbnail FILE_ID display")
+            }
+            self = .thumbnail(arguments[1])
         default: throw GoogleError.usage(Self.usage)
         }
     }
@@ -2399,6 +2436,8 @@ private func runInSlot(_ input: [String]) async -> Output {
             return try await download(id, client: request.signedIn, choose: chooseDestination)
         case .preview(let id):
             return try await previewFile(id, client: request.signedIn())
+        case .thumbnail(let id):
+            return try await thumbnail(id, client: request.signedIn())
         case .send, .reply, .edit:
             text = try readMessage()
         default:
@@ -2434,12 +2473,12 @@ func perform(
     _ command: Command, text: String, plan: SyncRequest = SyncRequest(), me: String, unread: Bool, client: Client, cache: inout Cache
 ) async throws -> Output {
     switch command {
-    case .login, .logout, .forget, .upload, .download, .preview:
+    case .login, .logout, .forget, .upload, .download, .preview, .thumbnail:
         break  // handled by run
     case .list(let mode):
         return await list(me: me, unread: unread, mode, client: client, cache: &cache)
     case .sync:
-        return await sync(plan, me: me, client: client, cache: &cache)
+        return await sync(plan, me: me, readState: unread, client: client, cache: &cache)
     case .history(let room, let before):
         return await history(room: room, before: before, me: me, client: client, cache: &cache)
     case .replies(let room, let thread):
