@@ -57,6 +57,8 @@ priv struct Threads {
     inbox: bool = false
     /// The open thread was chosen in My threads, so Escape goes back there.
     from_inbox: bool = false
+    /// That list, open or to go back to, has the active conversation's threads instead of My threads.
+    nearby: bool = false
     reveal: Option<ThreadReveal> = .None
     filter: ThreadFilter = .All
     drafts: Map<str, str> = Map.new()
@@ -81,6 +83,8 @@ priv enum ThreadMsg {
     Open(u64)
     Inbox
     Browse(ThreadFilter)
+    /// List the active conversation's threads, whatever the filter of My threads.
+    Nearby
     Close
     /// From a thread to My threads if it was opened there, otherwise to closed.
     Back
@@ -122,6 +126,13 @@ priv fn thread_has_draft(s: State, t: Thread) -> bool {
 
 priv fn thread_listed(s: State, t: Thread) -> bool {
     thread_involved(t) || thread_has_draft(s, t) || (t.fresh && google_waiting(s, t.room, t.id))
+}
+
+/// Whether to offer a thread of the active conversation, also one that was read and that you aren't
+/// part of. A stand-in without any reply or draft leads nowhere.
+priv fn thread_local(s: State, t: Thread) -> bool {
+    if s.rooms.is_empty() || s.rooms[s.active].gone || t.room != s.rooms[s.active].id { return false }
+    t.count > 0 || !t.replies.is_empty() || thread_has_draft(s, t) || (t.fresh && google_waiting(s, t.room, t.id))
 }
 
 priv fn thread_waiting(s: State, t: Thread, verb: str) -> bool {
@@ -631,6 +642,7 @@ priv fn thread_select(mut s: State, i: u64) {
     if s.threads.selected != .Some(i) { thread_rest(mut s) }
     s.threads.inbox = false
     s.threads.from_inbox = false
+    s.threads.nearby = false
     thread_dismiss_error(mut s)
     s.threads.selected = .Some(i)
     s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), wait: s.live })
@@ -665,6 +677,7 @@ priv fn thread_hide(mut s: State) {
     thread_rest(mut s)
     s.threads.inbox = false
     s.threads.from_inbox = false
+    s.threads.nearby = false
     s.threads.reveal = .None
     thread_dismiss_error(mut s)
     s.threads.selected = .None
@@ -919,11 +932,13 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
         }
         .Jump(i) => if i < s.threads.items.len() {
             let listed = s.threads.inbox
+            let nearby = listed && s.threads.nearby
             if thread_enter_room(mut s, i) {
                 // Select before absorbing the new page: at capacity a newly
                 // discovered thread could otherwise take the clicked slot.
                 thread_select(mut s, i)
                 s.threads.from_inbox = listed
+                s.threads.nearby = nearby
             }
         }
         .Inbox => {
@@ -935,10 +950,16 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
             thread_update(mut s, .Filter(filter))
             thread_update(mut s, .Inbox)
         }
+        .Nearby => {
+            thread_update(mut s, .Inbox)
+            s.threads.nearby = true
+        }
         .Back => {
             let inbox = s.threads.selected.is_some() && s.threads.from_inbox
+            let nearby = inbox && s.threads.nearby
             thread_hide(mut s)
             s.threads.inbox = inbox
+            s.threads.nearby = nearby
             if !inbox { s.panes.solo = false }
         }
         .Close => {
@@ -1107,11 +1128,13 @@ priv fn thread_rows(s: State) -> Vec<u64> {
     let times: Vec<u64> = []
     for i in 0..s.threads.items.len() {
         let t = s.threads.items[i]
-        let shown = thread_listed(s, t) && match s.threads.filter {
-            .All => true
-            .Mentions => t.named
-            .Unread => t.ping || t.fresh
-            .Following => t.following
+        let shown = if s.threads.nearby { thread_local(s, t) } else {
+            thread_listed(s, t) && match s.threads.filter {
+                .All => true
+                .Mentions => t.named
+                .Unread => t.ping || t.fresh
+                .Following => t.following
+            }
         }
         if shown { rows.push(i) }
         // Look up each preview once, outside the sort.
@@ -1420,10 +1443,15 @@ priv fn thread_parent(s: State, mut v: ui.View<Msg>, mut names: RichNames, p: Pa
     }
 }
 
+/// Each list keeps its own scroll position.
+priv fn thread_queue(s: State) -> str { if s.threads.nearby { "nearby" } else { "queue" } }
+
+priv fn thread_list_title(s: State) -> str { if s.threads.nearby { "Threads" } else { "My threads" } }
+
 priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
     let small = type_style(mut v, 12.0, p.soft, false)
     let rows = thread_rows(s)
-    v.row("filters", ui.Box { gap: 4.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 18.0, bottom: 10.0 } }) { mut v =>
+    if !s.threads.nearby { v.row("filters", ui.Box { gap: 4.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 18.0, bottom: 10.0 } }) { mut v =>
         for filter in [ThreadFilter.All, ThreadFilter.Mentions, ThreadFilter.Unread, ThreadFilter.Following] {
             let on = s.threads.filter == filter
             let name = match filter { .All => "All", .Mentions => "Mentions", .Unread => "Unread", .Following => "Following" }
@@ -1434,8 +1462,8 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
                 v.text_box("label", name, .Hug, .Hug, type_style(mut v, 12.0, if on { p.text } else { p.muted }, false))
             }
         }
-    }
-    v.scroll("queue", ui.Box { h: .Fill, pad: ui.Insets { left: 6.0, right: 6.0, bottom: 16.0 } }) { mut v =>
+    } }
+    v.scroll(thread_queue(s), ui.Box { h: .Fill, pad: ui.Insets { left: 6.0, right: 6.0, bottom: 16.0 } }) { mut v =>
         if rows.is_empty() {
             v.row("none", ui.Box { pad: ui.Insets.xy(10.0, 14.0) }) { mut v => v.text("text", "No threads in this view.", type_style(mut v, 14.0, p.muted, false)) }
         }
@@ -1484,7 +1512,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
                     thread_faces(s, mut v, t)
                     v.text("count", thread_replies(t.count), small)
                     v.space()
-                    v.text("why", if thread_has_draft(s, t) { "Draft" } else if t.following { "Following" } else if t.named { "Mentioned you" } else if thread_involved(t) { "Participating" } else { "Unread reply" }, small)
+                    v.text("why", if thread_has_draft(s, t) { "Draft" } else if t.following { "Following" } else if t.named { "Mentioned you" } else if thread_involved(t) { "Participating" } else if t.fresh || t.ping { "Unread reply" } else { "" }, small)
                 }
             }
             v.row("line$i", ui.Box { pad: ui.Insets.xy(10.0, 0.0) }) { mut v => thread_rule(mut v, "rule", p) }
@@ -1501,10 +1529,11 @@ priv fn thread_header(s: State, mut v: ui.View<Msg>, p: Palette) {
         if s.threads.selected is .Some(i) {
             let back = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)), pad: ui.Insets.xy(6.0, 5.0) })
             v.row("back", ui.Box { w: .Hug, style: back, gap: 7.0, align: .Center }) { mut v =>
-                v.on_click(.Thread(.Inbox))
-                v.describe_label("Back to my threads")
+                let nearby = s.threads.from_inbox && s.threads.nearby
+                v.on_click(.Thread(if nearby { .Back } else { .Inbox }))
+                v.describe_label(if nearby { "Back to this conversation’s threads" } else { "Back to my threads" })
                 v.icon("icon", "chevron.left", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { weight: 2, tint: .Color(ink(p.muted)) })
-                v.text_box("label", "My threads", .Hug, .Hug, title)
+                v.text_box("label", thread_list_title(s), .Hug, .Hug, title)
             }
             v.space()
             if !s.panes.solo {
@@ -1520,7 +1549,7 @@ priv fn thread_header(s: State, mut v: ui.View<Msg>, p: Palette) {
                 tint: if following { p.accent } else { p.muted }, pressed: p.border
             }, .Thread(.Follow))
         } else {
-            v.text_box("title", "My threads", .Hug, .Hug, title)
+            v.text_box("title", thread_list_title(s), .Hug, .Hug, title)
             v.space()
         }
         icon_action(mut v, p, IconAction { key: "close", label: "Close threads", symbol: "xmark", size: TOOLBAR_BUTTON, icon: 10.0, weight: 2, tint: p.muted, pressed: p.border }, .Thread(.Close))
@@ -1644,7 +1673,7 @@ priv fn thread_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
         radius: if focus { 0.0 } else { 12.0 }, clip_children: true
     })
     v.col("thread", ui.Box { style: surface, w: .Fixed(width), h: .Fill }) { mut v =>
-        v.describe_pane_title(if s.threads.inbox { "My threads" } else { "Thread" })
+        v.describe_pane_title(if s.threads.inbox { thread_list_title(s) } else { "Thread" })
         thread_header(s, mut v, p)
         if covers && !s.error.is_empty() {
             v.row("error", ui.Box { pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>

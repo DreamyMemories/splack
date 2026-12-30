@@ -51,19 +51,146 @@ test "a replies-only Google conversation opens its thread and stays unread until
     assert !b.s.threads.items[i].fresh && !b.s.rooms[1].unread && !waiting(b.s, "history", RD)
 }
 
-test "a replies-only Google conversation with several threads lets the reader choose one" {
+/// A thread of `room` that you aren't part of, already read, with one reply.
+priv fn rr_thread(room: str, clock: str) -> Thread {
+    let root = rd_post(clock)
+    root.ts = "$room/messages/$clock"
+    root.thread = "$room/threads/$clock"
+    root.replies = 1
+    let reply = Post { ts: "$room/messages/$clock.r", reply: true, text: "answer at $clock", ..root.clone() }
+    Thread { id: root.thread.clone(), room: room.clone(), root: move root, replies: [move reply], count: 1 }
+}
+
+/// The replies-only room is open. Its threads are 1 and 3; the others belong elsewhere or are empty.
+priv fn rr_mixed() -> State {
     let s = rd_state(false, false)
-    for clock in ["09:00:00", "09:10:00"] {
-        let root = rd_post(clock)
-        let _ = thread_add(mut s, Thread { id: root.thread.clone(), room: RD, root: move root, count: 1, following: true })
-    }
+    let _ = thread_add(mut s, Thread { following: true, fresh: true, ..rr_thread("spaces/O", "11:50:00") })
+    let _ = thread_add(mut s, rr_thread(RD, "09:00:00"))
+    let _ = thread_add(mut s, Thread { id: "$RD/threads/empty", room: RD, root: thread_stand_in("google", "$RD/threads/empty") })
+    let _ = thread_add(mut s, rr_thread(RD, "09:10:00"))
+    let _ = thread_add(mut s, Thread { named: true, ..rr_thread("spaces/O", "11:55:00") })
     s.threads.filter = .Mentions
     queue_do(mut s, .Open(1))
     queue_answer(mut s, "history", RD, rr_only("12:00:00"))
-    let b = nav_bench(move s, 1100.0, 760.0)
+    move s
+}
+
+priv fn rr_button(b: NavBench, name: str) -> bool { nav_rect(b, vim_list(b.s, .Messages).child(name)).w > 0.0 }
+
+test "Browse threads lists only this conversation's threads, read ones too, and Back returns to them" {
+    let b = nav_bench(rr_mixed(), 1100.0, 760.0)
+    let pane = pane_scope(b.s).child("thread")
     nav_click(mut b, vim_list(b.s, .Messages).child("Browse threads"))
-    assert b.s.threads.inbox && b.s.threads.selected.is_none() && thread_rows(b.s).len() == 2
-    assert !waiting(b.s, "history", RD) && !writes_pending(b.s)
+    assert b.s.threads.inbox && b.s.threads.selected.is_none() && thread_rows(b.s) == [3u64, 1u64]
+    assert b.s.work.is_empty() && b.s.pending.is_empty() && !writes_pending(b.s)
+    let list = vim_list(b.s, .Inbox)
+    for i in [0u64, 2, 4] { assert nav_rect(b, list.index(i)).w == 0.0 }
+    // Neither thread is unread or says so, and the filters of My threads don't apply here.
+    for i in [1u64, 3] {
+        assert nav_rect(b, list.index(i).child("origin").child("fresh")).w == 0.0
+        assert nav_rect(b, list.index(i).child("status").child("why")).w == 0.0
+    }
+    assert nav_rect(b, pane.child("filters")).w == 0.0 && b.s.threads.filter == .Mentions
+    for header in [true, false] {
+        nav_click(mut b, list.index(1))
+        capture_request(mut b.s)
+        assert b.s.threads.selected == .Some(1) && current(b.s) == RD && !waiting(b.s, "history", RD)
+        queue_answer(mut b.s, "replies", RD, Reply { messages: [b.s.threads.items[1].root.clone(), b.s.threads.items[1].replies[0].clone()] })
+        nav_frame(mut b)
+        if header { nav_click(mut b, pane.child("header").child("back")) } else { nav_input(mut b, .Key { key: .Escape, mods: ui.Mods {} }) }
+        assert b.s.threads.inbox && b.s.threads.selected.is_none() && thread_rows(b.s) == [3u64, 1u64]
+    }
+    nav_click(mut b, pane.child("header").child("close"))
+    assert !thread_open(b.s) && rr_button(b, "Browse threads")
+    // My threads is as it was.
+    editor_action(mut b, .Thread(.Inbox))
+    assert thread_rows(b.s) == [4u64] && b.s.threads.filter == .Mentions && nav_rect(b, pane.child("filters")).w > 0.0
+    editor_action(mut b, .Thread(.Filter(.All)))
+    assert thread_rows(b.s) == [0u64, 4u64]
+    editor_action(mut b, .Thread(.Jump(4)))
+    editor_action(mut b, .Thread(.Back))
+    assert b.s.threads.inbox && thread_rows(b.s) == [0u64, 4u64]
+}
+
+test "the only thread of a replies-only conversation can be opened again after it was read" {
+    let s = rd_state(false, false)
+    let post = rr_reply("12:00:00")
+    let _ = thread_add(mut s, Thread { following: true, ..rr_thread("spaces/O", "11:50:00") })
+    inbox_arrived(mut s, "google", s.account.clone(), s.rooms[1].clone(), RR_THREAD, post)
+    let i = thread_add(mut s, Thread { id: RR_THREAD.clone(), room: RD, root: thread_stand_in("google", RR_THREAD), count: 1, fresh: true })
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+    let b = nav_bench(move s, 1100.0, 760.0)
+    for _ in 0..2u64 {
+        assert !rr_button(b, "Browse threads")
+        nav_click(mut b, vim_list(b.s, .Messages).child("Open thread"))
+        capture_request(mut b.s)
+        assert b.s.threads.selected == .Some(i)
+        queue_answer(mut b.s, "replies", RD, Reply { messages: [Post { replies: 1, ..rd_post("09:00:00") }, post.clone()] })
+        assert !b.s.threads.items[i].fresh && !thread_listed(b.s, b.s.threads.items[i])
+        nav_frame(mut b)
+        nav_input(mut b, .Key { key: .Escape, mods: ui.Mods {} })
+        assert !thread_open(b.s)
+    }
+    // Once nothing is left in it, or the conversation is gone, there is nothing to offer.
+    b.s.threads.items[i].count = 0
+    b.s.threads.items[i].replies = []
+    nav_frame(mut b)
+    assert !rr_button(b, "Open thread") && !rr_button(b, "Browse threads")
+    let gone = rr_mixed()
+    queue_do(mut gone, .Thread(.Nearby))
+    gone.rooms[1].gone = true
+    assert thread_rows(gone).is_empty()
+}
+
+test "the keyboard moves through a conversation's threads and comes back to them" {
+    let b = vim_bench(rr_mixed())
+    nav_click(mut b, vim_list(b.s, .Messages).child("Browse threads"))
+    vim_type(mut b, "j")
+    assert vim_index(b.s, .Inbox) == .Some(3)
+    vim_type(mut b, "jj")
+    assert vim_index(b.s, .Inbox) == .Some(1)
+    vim_key(mut b, .Enter)
+    assert b.s.threads.selected == .Some(1)
+    vim_key(mut b, .Escape)
+    assert b.s.threads.inbox && thread_rows(b.s) == [3u64, 1u64]
+    // The shortcut still opens My threads.
+    vim_type(mut b, "t")
+    assert b.s.threads.inbox && thread_rows(b.s) == [4u64]
+}
+
+test "a conversation's thread list stays with its pane and survives a restart" {
+    let s = rr_mixed()
+    queue_do(mut s, .Thread(.Nearby))
+    let saved = local_history(s)
+    for open in [false, true] {
+        if open { queue_do(mut s, .Thread(.Jump(1))); s.pending = ""; s.work = [] }
+        pane_open(mut s, false)
+        s.switching = false
+        let there = s.panes.active
+        let here = s.panes.items[0].id
+        assert s.panes.items.len() == 2 && there != here
+        queue_do(mut s, .Thread(.Inbox))
+        assert thread_rows(s) == [4u64]
+        let layout = pane_encode(s)
+        assert layout.contains("\"nearby\":true")
+        assert pane_focus(mut s, here)
+        s.pending = ""
+        s.work = []
+        if open { assert s.threads.selected == .Some(1); queue_do(mut s, .Thread(.Back)) }
+        assert s.threads.inbox && thread_rows(s) == [3u64, 1u64]
+        assert pane_focus(mut s, there) && s.threads.inbox && thread_rows(s) == [4u64]
+        pane_close(mut s, there)
+        s.pending = ""
+        s.work = []
+        assert s.threads.inbox && thread_rows(s) == [3u64, 1u64]
+    }
+    let t = rd_state(false, false)
+    t.active = 1
+    let allowed: Set<str> = Set.new()
+    for room in t.rooms { let _ = allowed.insert(room.id.clone()) }
+    restore_history(mut t, move saved, allowed, false)
+    assert t.threads.inbox && t.threads.filter == .Mentions && thread_rows(t) == [3u64, 1u64]
 }
 
 test "Google refreshes a replies-only room again once sync finds a new conversation message" {
