@@ -431,21 +431,7 @@ priv fn rich_next(text: str, at: u64) -> u64 {
     while !text.is_char_boundary(end) { end += 1 }
     // Most text is plain ASCII.
     if end >= text.len() || text.byte(end) < 128 { return end }
-    let first = rich_point(text, at, end)
-    let flag = first >= 0x1f1e6 && first <= 0x1f1ff
-    while end < text.len() && text.byte(end) >= 128 {
-        let next = end + 1
-        while !text.is_char_boundary(next) { next += 1 }
-        let c = rich_point(text, end, next)
-        if c == 0x200d && next < text.len() {
-            // A joiner also takes the character after it.
-            next += 1
-            while !text.is_char_boundary(next) { next += 1 }
-        } else if flag && c >= 0x1f1e6 && c <= 0x1f1ff { flag = false }
-        else if !(c >= 0x1f3fb && c <= 0x1f3ff) && c != 0xfe0f && c != 0x20e3 && !(c >= 0x300 && c <= 0x36f) { return end }
-        end = next
-    }
-    end
+    text.next_grapheme(at)
 }
 
 @inline
@@ -492,10 +478,6 @@ priv fn rich_measure(mut v: ui.View<Msg>, mut names: RichNames, text: str, limit
 
 priv fn rich_height(size: f32) -> f32 { (size * 1.43).round() }
 
-priv fn rich_table(line: Vec<RichRun>) -> bool {
-    !line.is_empty() && line[0].kind is .Table | .TableHeader
-}
-
 /// Keep code padding at the edges of the block. A heading already separated by an empty
 /// line needs less space than one directly against the next paragraph or table.
 priv fn rich_padding(lines: Vec<Vec<RichRun>>, i: u64, count: u64) -> ui.Insets {
@@ -503,8 +485,8 @@ priv fn rich_padding(lines: Vec<Vec<RichRun>>, i: u64, count: u64) -> ui.Insets 
     let style = lines[i][0].style
     if style.block {
         return ui.Insets {
-            top: if i == 0 || !md_block(lines, i - 1) { 7.0 } else { 0.0 }
-            bottom: if i + 1 == count || !md_block(lines, i + 1) { 7.0 } else { 0.0 }
+            top: if i == 0 || !md_block(lines, i - 1) || lines[i - 1][0].style.block_end { 7.0 } else { 0.0 }
+            bottom: if style.block_end || i + 1 == count || !md_block(lines, i + 1) { 7.0 } else { 0.0 }
         }
     }
     if style.heading == 0 { return ui.Insets {} }
@@ -518,7 +500,8 @@ priv fn rich_body_height(lines: Vec<Vec<RichRun>>, size: f32, limit: u64 = std.u
     let ordinary = rich_height(size)
     let height: f32 = 0.0
     for i in 0..count {
-        if rich_table(lines[i]) { height += table_height(lines[i], size); continue }
+        if table_is(lines[i]) { height += table_height(lines[i], size); continue }
+        if md_separate(lines, i) { height += MD_BLOCK_GAP }
         let pad = rich_padding(lines, i, count)
         height += ordinary + pad.top + pad.bottom
     }
@@ -738,9 +721,10 @@ priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRu
     let plain = message_style(s, mut v, size, rgb, false)
     v.col(key, ui.Box {}) { mut v =>
         for i in 0..lines.len() {
-            if rich_table(lines[i]) { table_draw(s, mut v, i, lines[i], size, rgb, p); continue }
-            let back = md_background(mut v, lines, i, p)
+            if table_is(lines[i]) { table_draw(s, mut v, i, lines[i], size, rgb, p); continue }
+            if md_separate(lines, i) { v.rect("gap$i", ui.Box { h: .Fixed(MD_BLOCK_GAP) }) }
             let pad = rich_padding(lines, i, lines.len())
+            let back = if md_block(lines, i) { md_background(mut v, pad, p) } else { ui.StyleId.none() }
             v.row_ix(i, ui.Box { h: .Fixed(rich_height(size) + pad.top + pad.bottom), pad, align: .Center, style: back }) { mut v =>
                 if !lines[i].is_empty() && lines[i][0].style.quote {
                     v.rect("quote", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.muted)) }) })
@@ -855,13 +839,13 @@ priv fn timeline_day(date: str, year: str) -> str {
 priv fn timeline_excerpt(lines: Vec<Vec<RichRun>>) -> u64 {
     if lines.len() <= TIMELINE_LINES + 2 { return lines.len() }
     let end = TIMELINE_LINES
-    if !rich_table(lines[end - 1]) { return end }
-    while end < lines.len() && end < TIMELINE_TABLE_LINES && rich_table(lines[end]) { end += 1 }
-    if end == lines.len() || !rich_table(lines[end]) {
+    if !table_is(lines[end - 1]) { return end }
+    while end < lines.len() && end < TIMELINE_TABLE_LINES && table_is(lines[end]) { end += 1 }
+    if end == lines.len() || !table_is(lines[end]) {
         return if lines.len() <= end + 2 { lines.len() } else { end }
     }
     // For a longer table stop at a row boundary, unless that row alone is very tall.
-    for i in TIMELINE_LINES..end {
+    for i in TIMELINE_LINES..end + 1 {
         if lines[i - 1][0].target.ends_with("_") { return i }
     }
     TIMELINE_LINES
@@ -892,6 +876,14 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
     if row.fresh { row.height += INBOX_LINE }
     row.editing = active && actions_editing(s, .Messages) == .Some(i)
     row.full = i == 0 || row.fresh || row.editing || post.edited || !timeline_joined(posts[i - 1], post)
+    if !row.editing {
+        row.opened = opened
+        let display = if post.formatted.is_empty() { post.text } else { post.formatted }
+        let most = if opened { std.u64.MAX } else if display.contains("|") { TIMELINE_TABLE_LINES + 2 } else { TIMELINE_LINES + 2 }
+        row.lines = rich_lines(s, mut v, mut names, display, size, body, if row.full { 0.0 } else { TIMELINE_TOOLS }, most)
+        // Keep hover actions in the author row, clear of the entire grid or code panel.
+        if !row.lines.is_empty() && (table_is(row.lines[0]) || md_block(row.lines, 0)) { row.full = true }
+    }
     if row.full {
         row.lead += TIMELINE_LEAD
         row.height += TIMELINE_META
@@ -910,10 +902,6 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         return move row
     }
     row.height = row.head + TIMELINE_PAD
-    row.opened = opened
-    let display = if post.formatted.is_empty() { post.text } else { post.formatted }
-    let most = if row.opened { std.u64.MAX } else if display.contains("|") { TIMELINE_TABLE_LINES + 2 } else { TIMELINE_LINES + 2 }
-    row.lines = rich_lines(s, mut v, mut names, display, size, body, if row.full { 0.0 } else { TIMELINE_TOOLS }, most)
     let shown = timeline_excerpt(row.lines)
     row.long = row.lines.len() > shown
     if row.long {
