@@ -28,7 +28,7 @@ The blue preview shows how **↑** in an empty draft opens your last message for
 
 The red preview shows how **Esc** leaves the composer, **k** and **j** select messages and **i** returns to typing. It follows your Vim bindings. Click either preview to play or pause, or focus it and press **←** or **→** to step through it. Both use fictional messages. With macOS Reduce Motion on, playback starts only when you ask and the keys stay in place.
 
-Revisit the previews under **Settings → Keyboard shortcuts → Preview keys**. Choose **Updates** in the sidebar for the installed build, release highlights and newer versions. [Updates](UPDATES.md) explains how newer releases are checked.
+Revisit the previews under **Settings → Keyboard shortcuts → Preview keys**. Choose **Version** in the sidebar for the installed build, release highlights and newer versions. [Updates](UPDATES.md) explains how newer releases are checked.
 
 ## Writing messages
 
@@ -67,7 +67,7 @@ Open **⌘K** and start typing. Try `>` for actions, `@` for people and groups o
 - While Splack runs, it also checks other conversations and followed threads of every connected account in the background: about every 20 seconds for the open account, every minute for the others, and less often when the window is in the background. It stops for an account that needs you to reconnect, and never asks by itself.
 - Open **Inbox** with **⇧⌘A**. Keys **1–5** select All, Unread, Mentions, Direct messages or Thread replies. Press **j** or **k** to move, **u** to mark an item read or unread and **Return** to open it. **⌘J** jumps to the first unread message in a conversation. Your read markers stay local.
 - Splack normally refreshes the active conversation every 20 seconds, the open thread about every minute and the conversation list about every five minutes. Provider limits and connection failures can extend those intervals. Splack checks periodically while running; quitting stops notifications and sync.
-- **Settings → Updates** checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Install & Restart**. People using 0.1.0 need to install the first version with the public key by hand.
+- **Settings → Version** checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Install & Restart**. People using 0.1.0 need to install the first version with the public key by hand.
 
 ## Verification
 

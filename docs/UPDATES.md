@@ -4,11 +4,11 @@ Splack updates itself from [GitHub Releases](https://github.com/DreamyMemories/s
 
 **Coming from 0.1.0?** Install the first version with the public key by hand. After that, Splack can verify later updates. You don’t need a signing key or a GitHub account.
 
-The 0.2.0 development build includes the public key. Until the latest GitHub release includes `splack-update.json`, **Settings → Updates** will say “The latest release doesn’t include a signed update.” A build without a public key skips update checks entirely.
+The 0.2.0 development build includes the public key. Until the latest GitHub release includes `splack-update.json`, **Settings → Version** will say “The latest release doesn’t include a signed update.” A build without a public key skips update checks entirely.
 
 ## Using it
 
-- **Settings → Updates** shows a green tick and **Up to date** once a check confirms that you have the latest signed release. Otherwise it offers the update, or **Retry** if the check failed. The installed version, build number and What’s new list are underneath and work offline. When Splack finds a newer signed release, its highlights replace the installed ones. Splack keeps the signed details from the last check so you can read them again before downloading. If the release has no highlights, the list stays labelled with the installed version.
+- **Settings → Version** shows a green tick and **Up to date** once a check confirms that you have the latest signed release. Otherwise it offers the update, or **Retry** if the check failed. The installed version, build number and What’s new list are underneath and work offline. When Splack finds a newer signed release, its highlights replace the installed ones. Splack keeps the signed details from the last check so you can read them again before downloading. If the release has no highlights, the list stays labelled with the installed version.
 - Splack checks once a day and downloads a newer version. Turn this off on the same page. **Check for updates** still works.
 - When a download is ready, **Update ready** appears under your conversations. Nothing is installed until you choose **Install & Restart**.
 - Splack first saves your drafts and confirms that they are on disk. It waits for pending work and refuses to restart if a draft can’t be saved. Send or remove any attachments and resolve unconfirmed notification replies before restarting.
@@ -98,6 +98,6 @@ Sign the app with `SPLACK_SIGN_IDENTITY`, then pass the team identifier: `sh scr
 
 ## Tests
 
-`sh scripts/test-updater.sh` runs offline with temporary keys, stubbed downloads and small stand-in apps. It covers refusals, signed release notes, installation and rollback. `blood test` covers the Updates page and the rules for drafts and pending work. Neither uses the Keychain, `/Applications` or a real release.
+`sh scripts/test-updater.sh` runs offline with temporary keys, stubbed downloads and small stand-in apps. It covers refusals, signed release notes, installation and rollback. `blood test` covers the Version page and the rules for drafts and pending work. Neither uses the Keychain, `/Applications` or a real release.
 
 To see the page without installing anything, run `open -n Splack.app --args --demo --updates --update-ready`.

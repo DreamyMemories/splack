@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// A sentence for Settings → Updates. It never includes a local path or a server's reply.
+/// A sentence for Settings → Version. It never includes a local path or a server's reply.
 struct UpdateFailure: Error, Equatable {
     var text: String
     init(_ text: String) { self.text = text }
@@ -31,7 +31,7 @@ struct Version: Comparable, Sendable {
     }
 }
 
-/// Plain text for Settings → Updates. It travels inside the signed manifest.
+/// Plain text for Settings → Version. It travels inside the signed manifest.
 struct ReleaseChange: Codable, Equatable, Sendable {
     let title: String
     let detail: String
