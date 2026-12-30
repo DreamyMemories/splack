@@ -37,7 +37,7 @@ priv struct RoomNav {
     rows: Vec<NavRow> = []
     /// The top of every row, then the height of them all.
     tops: Vec<f32> = [0.0]
-    /// Room indexes in display order, by section.
+    /// Room indexes in display order, by section. Empty when `prefs` moved a room since.
     sections: Vec<Vec<u64>> = []
     /// The row of each room, or `NAV_NONE` inside a closed section.
     spots: Vec<u64> = []
@@ -108,12 +108,14 @@ priv fn nav_section(prefs: RoomPrefs, room: Room) -> RoomSection {
 /// The lines `thread_nested` draws, counted without ranking the threads.
 priv fn nav_lines(s: State) -> u64 {
     if s.settings || s.rooms.is_empty() { return 0 }
-    let room = s.rooms[s.active].id.clone()
     let n: u64 = 0
     for i in 0..s.threads.items.len() {
-        if s.threads.items[i].room == room && (s.threads.selected == .Some(i) || thread_involved(s.threads.items[i])) { n += 1 }
+        if s.threads.items[i].room == s.rooms[s.active].id && (s.threads.selected == .Some(i) || thread_involved(s.threads.items[i])) {
+            n += 1
+            if n > THREADS_NESTED { break }
+        }
     }
-    std.num.min(n, THREADS_NESTED + 1)
+    n
 }
 
 priv fn nav_stamp(s: State, nav: RoomNav) -> NavBuilt {
@@ -144,30 +146,14 @@ priv fn nav_at(nav: RoomNav, y: f32) -> u64 {
     lo
 }
 
-/// Rebuild the rows. What is on screen stays where it is, unless it is the room `moved`.
-priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
-    let next = nav_stamp(s, nav)
-    let anchor: Option<(NavRow, f32)> = .None
-    if nav.built is .Some(old) && old.generation == next.generation && old.rooms == next.rooms {
-        if nav.offset > 0.0 {
-            for r in nav_at(nav, nav.offset)..nav.rows.len() {
-                let steady = match nav.rows[r] { .Room(i) => s.rooms[i].id != moved, .Threads => false, _ => true }
-                if steady { anchor = .Some((nav.rows[r], nav.tops[r] - nav.offset)); break }
-            }
-        }
-    } else {
-        nav.offset = 0.0
-        nav.shown = ""
-        nav.drag = .None
-        nav.menu = .None
-    }
-
+/// Sort the rooms into their sections. Opening a room or closing a section does not change this.
+priv fn nav_arrange(s: State, prefs: RoomPrefs) -> Vec<Vec<u64>> {
     let ranks: Map<str, u64> = Map.new()
-    for id in nav.prefs.order { if !ranks.contains(id) { ranks.insert(id.clone(), ranks.len()) } }
+    for id in prefs.order { if !ranks.contains(id) { ranks.insert(id.clone(), ranks.len()) } }
     let pins: Map<str, u64> = Map.new()
-    for id in nav.prefs.pins { if !pins.contains(id) { pins.insert(id.clone(), pins.len()) } }
+    for id in prefs.pins { if !pins.contains(id) { pins.insert(id.clone(), pins.len()) } }
     let hidden: Map<str, bool> = Map.new()
-    for id in nav.prefs.hidden { hidden.insert(id.clone(), true) }
+    for id in prefs.hidden { hidden.insert(id.clone(), true) }
 
     let sections: Vec<Vec<u64>> = [[], [], [], [], []]
     let places: Vec<u64> = Vec.with_capacity(s.rooms.len())
@@ -184,23 +170,50 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
         places.push(place)
     }
     for k in 0..4u64 { sections[k].sort_by({ a, b => places[a].cmp(places[b]) }) }
+    move sections
+}
 
-    let rows: Vec<NavRow> = []
+/// Rebuild the rows. What is on screen stays where it is, unless it is the room `moved`.
+priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
+    let next = nav_stamp(s, nav)
+    let anchor: Option<(NavRow, f32)> = .None
+    if nav.built is .Some(old) && old.generation == next.generation && old.rooms == next.rooms {
+        if nav.offset > 0.0 {
+            for r in nav_at(nav, nav.offset)..nav.rows.len() {
+                let steady = match nav.rows[r] { .Room(i) => s.rooms[i].id != moved, .Threads => false, _ => true }
+                if steady { anchor = .Some((nav.rows[r], nav.tops[r] - nav.offset)); break }
+            }
+        }
+    } else {
+        nav.offset = 0.0
+        nav.shown = ""
+        nav.drag = .None
+        nav.menu = .None
+        nav.sections = []
+    }
+    if nav.sections.is_empty() { nav.sections = nav_arrange(s, nav.prefs) }
+
+    // The old rows are done with, so their memory is used again.
+    let rows = std.mem.take(mut nav.rows)
+    let tops = std.mem.take(mut nav.tops)
+    let spots = std.mem.take(mut nav.spots)
+    rows.clear()
+    tops.clear()
+    spots.clear()
     if !s.rooms.is_empty() { rows.push(.Inbox) }
     for section in [RoomSection.Pinned, RoomSection.Channels, RoomSection.Groups, RoomSection.Direct, RoomSection.Hidden] {
         let k = nav_index(section)
-        if sections[k].is_empty() { continue }
+        if nav.sections[k].is_empty() { continue }
         rows.push(.Head(section))
         let closed = nav.prefs.collapsed.contains(nav_key(section))
-        for i in sections[k] {
+        for i in nav.sections[k] {
             // The open conversation stays in sight in a closed section.
             if closed && i != s.active { continue }
             rows.push(.Room(i))
             if i == s.active && next.lines > 0 { rows.push(.Threads) }
         }
     }
-    let spots = Vec.filled(s.rooms.len(), NAV_NONE)
-    let tops: Vec<f32> = Vec.with_capacity(rows.len() + 1)
+    for _ in 0..s.rooms.len() { spots.push(NAV_NONE) }
     let y: f32 = 0.0
     for r in 0..rows.len() {
         tops.push(y)
@@ -217,20 +230,28 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
     }
     nav.rows = move rows
     nav.tops = move tops
-    nav.sections = move sections
     nav.spots = move spots
     nav.built = .Some(next)
 }
 
-/// Scroll as little as possible to show row `r`, with the heading above it and threads below it.
-priv fn nav_show(mut nav: RoomNav, r: u64, view: f32) {
+/// The offset that shows row `r` with as little scrolling as possible, along with the heading
+/// above it and threads below it.
+priv fn nav_reach(nav: RoomNav, r: u64, view: f32) -> f32 {
     let top = nav.tops[r]
     if r > 0 && nav.rows[r - 1] is .Head(_) { top = nav.tops[r - 1] }
     let end = r + 1
     if end < nav.rows.len() && nav.rows[end] is .Threads { end += 1 }
     let bottom = nav.tops[end]
-    if nav.offset + view < bottom { nav.offset = bottom - view }
-    if nav.offset > top { nav.offset = top }
+    std.num.min(if nav.offset + view < bottom { bottom - view } else { nav.offset }, top)
+}
+
+priv fn nav_show(mut nav: RoomNav, r: u64, view: f32) { nav.offset = nav_reach(nav, r, view) }
+
+/// Where the list belongs in a window of this height: at the active room if it changed, and
+/// within the content. The rows must be up to date.
+priv fn nav_rest(s: State, nav: RoomNav, view: f32) -> f32 {
+    let row = if s.active < nav.spots.len() && nav.shown != s.rooms[s.active].id { nav.spots[s.active] } else { NAV_NONE }
+    std.num.clamp(if row != NAV_NONE { nav_reach(nav, row, view) } else { nav.offset }, 0.0f32, nav_most(nav, view))
 }
 
 priv fn nav_settled(s: State, view: f32) -> bool {
@@ -240,24 +261,29 @@ priv fn nav_settled(s: State, view: f32) -> bool {
 /// Bring the rows up to date, show the active room if it changed, and stay within the content.
 priv fn nav_settle(s: State, mut nav: RoomNav, view: f32) {
     if nav.built != .Some(nav_stamp(s, nav)) { nav_build(s, mut nav, "") }
-    let id = current(s)
-    if nav.shown != id {
-        if s.active < nav.spots.len() && nav.spots[s.active] != NAV_NONE { nav_show(mut nav, nav.spots[s.active], view) }
-        nav.shown = id
-    }
+    nav.offset = nav_rest(s, nav, view)
+    nav.shown = current(s)
     nav.view = view
-    nav.offset = std.num.clamp(nav.offset, 0.0f32, nav_most(nav, view))
 }
 
-/// Optional, but cheap: keeps the rows built between frames. Without it they are still right, but `draw`
-/// builds them again until the next sidebar input. Call it before a frame, after replies.
+/// Build the rows again if they are out of date, without scrolling to the active room.
+priv fn nav_refresh(mut s: State) {
+    if s.nav.built == .Some(nav_stamp(s, s.nav)) { return }
+    let nav = std.mem.replace(mut s.nav, RoomNav {})
+    nav_build(s, mut nav, "")
+    s.nav = move nav
+}
+
+/// Optional, but cheap: keeps the rows built between frames. Without it they are still right, but
+/// `draw` copies and builds them every time. Call it before a frame, after replies.
 priv fn nav_reveal(mut s: State) {
     if s.layout.focus { s.nav.drag = .None; s.nav.menu = .None }
+    nav_refresh(mut s)
     let view = s.nav.view
-    if s.nav.built == .Some(nav_stamp(s, s.nav)) && (view == 0.0 || nav_settled(s, view)) { return }
-    let nav = std.mem.replace(mut s.nav, RoomNav {})
-    if view > 0.0 { nav_settle(s, mut nav, view) } else { nav_build(s, mut nav, "") }
-    s.nav = move nav
+    if view == 0.0 { return }
+    let offset = nav_rest(s, s.nav, view)
+    s.nav.offset = offset
+    s.nav.shown = current(s)
 }
 
 /// Use saved preferences for the account now shown. This does not count as a change.
@@ -284,8 +310,8 @@ priv fn nav_lift(drag: NavDrag, view: f32) -> f32 {
 
 /// The place in its section where a dragged room would land, counted without the room itself.
 /// Neighbors make way once it covers half of them.
-priv fn nav_slot(s: State, nav: RoomNav, drag: NavDrag, room: u64, view: f32) -> u64 {
-    let top = nav_lift(drag, view) + nav.offset
+priv fn nav_slot(s: State, nav: RoomNav, drag: NavDrag, room: u64, view: f32, offset: f32) -> u64 {
+    let top = nav_lift(drag, view) + offset
     let slot: u64 = 0
     for i in nav.sections[nav_index(nav_section(nav.prefs, s.rooms[room]))] {
         if i == room { continue }
@@ -334,17 +360,18 @@ priv fn nav_place(s: State, mut nav: RoomNav, room: u64, slot: u64) -> bool {
 
 priv fn nav_changed(s: State, mut nav: RoomNav, moved: str) {
     nav.revision += 1
+    if !moved.is_empty() { nav.sections = [] }
     nav_build(s, mut nav, moved)
     if nav.view > 0.0 { nav.offset = std.num.clamp(nav.offset, 0.0f32, nav_most(nav, nav.view)) }
 }
 
 /// How far to scroll per tick while a drag rests at the top or bottom.
-priv fn nav_pull(nav: RoomNav, view: f32) -> f32 {
+priv fn nav_pull(nav: RoomNav, view: f32, offset: f32) -> f32 {
     let .Some(drag) = nav.drag else { return 0.0 }
     if !drag.live { return 0.0 }
     let y = drag.top + drag.dy
     let past = if y < 4.0 { y - 4.0 } else if y + NAV_ROW > view - 4.0 { y + NAV_ROW - view + 4.0 } else { 0.0 }
-    if (past < 0.0 && nav.offset <= 0.0) || (past > 0.0 && nav.offset >= nav_most(nav, view)) { return 0.0 }
+    if (past < 0.0 && offset <= 0.0) || (past > 0.0 && offset >= nav_most(nav, view)) { return 0.0 }
     std.num.clamp(past / 3.0, -14.0f32, 14.0f32)
 }
 
@@ -484,13 +511,13 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
                 return if inside && nav.offset == drag.offset { .Some(i) } else { .None }
             }
             if nav.spots[i] == NAV_NONE { return .None }
-            let slot = nav_slot(s, nav, drag, i, view)
+            let slot = nav_slot(s, nav, drag, i, view, nav.offset)
             if nav_place(s, mut nav, i, slot) { nav_changed(s, mut nav, drag.room) }
         }
         .Cancel => nav.drag = .None
         .Tick => {
             nav.ticking = false
-            nav.offset = std.num.clamp(nav.offset + nav_pull(nav, nav.view), 0.0f32, nav_most(nav, nav.view))
+            nav.offset = std.num.clamp(nav.offset + nav_pull(nav, nav.view, nav.offset), 0.0f32, nav_most(nav, nav.view))
         }
     }
     .None
@@ -498,8 +525,11 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
 
 /// Call at the end of `interact`: moves keyboard focus and keeps an edge drag scrolling.
 priv fn room_nav_cmds(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    // Blood may draw before `nav_reveal` runs. Only the rows are updated here: scrolling to the
+    // height of the last input could drop the focused row after a resize.
+    nav_refresh(mut s)
     if std.mem.replace(mut s.nav.focus, .None) is .Some(id) { cmds.focus(id) }
-    if !s.nav.ticking && nav_pull(s.nav, s.nav.view) != 0.0 {
+    if !s.nav.ticking && nav_pull(s.nav, s.nav.view, s.nav.offset) != 0.0 {
         s.nav.ticking = true
         cmds.after(std.time.millis(16), .Nav(.Tick))
     }
@@ -516,17 +546,18 @@ priv fn nav_name(mut v: ui.View<Msg>, name: str, bold: bool, width: f32) -> str 
 /// The sidebar's list. It fills the space left in the column and draws only the rows in view.
 priv fn room_nav(s: State, mut v: ui.View<Msg>, p: Palette) {
     let view = nav_view(s, v.height())
-    if nav_settled(s, view) { nav_draw(s, s.nav, mut v, p, view) }
+    // `draw` cannot save the offset, so it is passed along: copying the rows costs more.
+    if s.nav.built == .Some(nav_stamp(s, s.nav)) { nav_draw(s, s.nav, mut v, p, view, nav_rest(s, s.nav, view)) }
     else {
         let nav = s.nav.clone()
         nav_settle(s, mut nav, view)
-        nav_draw(s, nav, mut v, p, view)
+        nav_draw(s, nav, mut v, p, view, nav.offset)
     }
 }
 
-priv fn nav_draw(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: f32) {
-    let first = nav_at(nav, nav.offset - NAV_OVER)
-    let end = if nav.rows.is_empty() { 0u64 } else { nav_at(nav, nav.offset + view + NAV_OVER) + 1 }
+priv fn nav_draw(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: f32, offset: f32) {
+    let first = nav_at(nav, offset - NAV_OVER)
+    let end = if nav.rows.is_empty() { 0u64 } else { nav_at(nav, offset + view + NAV_OVER) + 1 }
     let held: Option<u64> = .None
     let lift: f32 = 0.0
     // While a room is dragged, its row is taken out at `from` and a gap is opened at `gap`.
@@ -536,12 +567,12 @@ priv fn nav_draw(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
         held = .Some(room)
         lift = nav_lift(drag, view)
         from = nav.spots[room]
-        gap = nav_gap(s, nav, room, nav_slot(s, nav, drag, room, view))
+        gap = nav_gap(s, nav, room, nav_slot(s, nav, drag, room, view, offset))
     }
     // Rows slide aside for the gap, but must not trail behind a scrolling list.
-    let slide = held.is_some() && nav_pull(nav, view) == 0.0
+    let slide = held.is_some() && nav_pull(nav, view, offset) == 0.0
     let at = ui.ListAt {
-        first, end, anchor: first, top: nav_top(nav, first, from, gap) - nav.offset, count: nav.rows.len()
+        first, end, anchor: first, top: nav_top(nav, first, from, gap) - offset, count: nav.rows.len()
         // A row number past the end: the list would otherwise put the gap out of sight.
         sticky: if held.is_some() { .Some(ui.Sticky { row: nav.rows.len(), y: lift }) } else { .None }
     }
@@ -563,7 +594,7 @@ priv fn nav_draw(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
                             let box = v.style(ui.Style { animate: slide })
                             v.col("threads", ui.Box { style: box, h: .Fixed(nav.tops[r + 1] - nav.tops[r]) }) { mut v => thread_nested(s, mut v, p) }
                         }
-                        .Room(i) => nav_room(s, nav, mut v, p, i, nav_top(nav, d, from, gap) - nav.offset, view, false, slide)
+                        .Room(i) => nav_room(s, nav, mut v, p, i, nav_top(nav, d, from, gap) - offset, view, false, slide)
                     }
                 }
                 // The list places its last child itself, so the held row keeps its identity and
@@ -711,22 +742,22 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
 priv fn room_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     if s.nav.menu.is_none() || s.layout.focus { return }
     let view = nav_view(s, v.height())
-    if nav_settled(s, view) { nav_menu(s, s.nav, mut v, p, view) }
+    if s.nav.built == .Some(nav_stamp(s, s.nav)) { nav_menu(s, s.nav, mut v, p, view, nav_rest(s, s.nav, view)) }
     else {
         let nav = s.nav.clone()
         nav_settle(s, mut nav, view)
-        nav_menu(s, nav, mut v, p, view)
+        nav_menu(s, nav, mut v, p, view, nav.offset)
     }
 }
 
-priv fn nav_menu(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: f32) {
+priv fn nav_menu(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: f32, offset: f32) {
     let .Some(menu) = nav.menu else { return }
     let .Some(i) = nav_find(s, menu.room) else { return }
     if nav.spots[i] == NAV_NONE { return }
     let actions = nav_actions(s, nav, i)
     let window = v.height()
     let height = actions.len().to_f32() * 30.0 + 12.0
-    let row = FRAME + HEADER + 8.0 + nav.tops[nav.spots[i]] - nav.offset
+    let row = FRAME + HEADER + 8.0 + nav.tops[nav.spots[i]] - offset
     let below = row + NAV_ROW
     let y = std.num.clamp(if below + height > window - 8.0 { row - height } else { below }, 8.0f32, std.num.max(8.0f32, window - height - 8.0))
     let x: f32 = if s.layout.expanded { 81.0 + 224.0 - 40.0 } else { 260.0 - 40.0 }
