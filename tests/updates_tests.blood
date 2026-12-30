@@ -1,0 +1,302 @@
+namespace splack
+
+priv fn update_live() -> State {
+    let s = storage_live()
+    s.updates.helper = "/helpers/updater"
+    s.updates.known = true
+    s.updates.due = std.u64.MAX
+    s.updates.reply = UpdateReply { current: "0.2.0", version: "0.3.0", ready: true, sha256: "a".repeat(64) }
+    move s
+}
+
+/// Pretend that the writer saved everything it was given.
+priv fn update_saves(mut s: State) {
+    while !s.saves.is_empty() {
+        let .Some(save) = s.saves.try_remove(0) else { break }
+        let done = local_result(save)
+        done.revision = TEST_REVISION
+        local_complete(mut s, done, 0)
+    }
+}
+
+priv fn update_id(name: str) -> ui.Id {
+    ui.key("window").child("root").child("settings").child("updates").child(name)
+}
+
+test "the demo and previews never run the updater" {
+    let s = demo()
+    for msg in [UpdateMsg.Show, .Find, .Check, .Download, .Install, .Reveal] { update(mut s, .Updates(msg)) }
+    update_next(mut s, std.u64.MAX)
+    assert s.updates.page == .Version && s.updates.queued.is_empty() && s.updates.phase == .Idle && s.updates.due == 0
+    assert update_wait(s, 5, 900, false) == 900
+    // A preview with a sample update cannot start one either.
+    s.updates.reply = UpdateReply { current: "0.2.0", version: "0.3.0", ready: true }
+    update(mut s, .Updates(.Install))
+    assert s.updates.phase == .Idle && s.updates.queued.is_empty()
+}
+
+test "a launch reports in first, then looks for updates only if that is on" {
+    let s = queue_live()
+    s.updates.helper = "/helpers/updater"
+    update_next(mut s, 100)
+    assert s.updates.queued.is_empty() && update_wait(s, 100, 5000, false) == 1500
+    update_next(mut s, 100 + UPDATE_FIRST)
+    assert std.mem.take(mut s.updates.queued) == "status"
+    update_receive(mut s, "status", UpdateReply { current: "0.2.0" }, 1000)
+    update_next(mut s, 1001)
+    assert s.updates.queued.is_empty()
+    update_next(mut s, 1000 + UPDATE_SETTLE)
+    assert std.mem.take(mut s.updates.queued) == "automatic"
+    update_receive(mut s, "automatic", UpdateReply { current: "0.2.0" }, 2000)
+    assert s.updates.due == 2000 + UPDATE_EVERY
+    update(mut s, .Updates(.Toggle))
+    assert !s.updates.prefs.automatic && s.updates.due == std.u64.MAX
+    update(mut s, .Updates(.Toggle))
+    update_next(mut s, 3000)
+    assert s.updates.queued == "automatic"
+    // Without a release key there is nothing to look for, now or later.
+    let t = queue_live()
+    t.updates.helper = "/helpers/updater"
+    update_receive(mut t, "status", UpdateReply { configured: false, error: "Updates aren’t set up in this build." }, 0)
+    update(mut t, .Updates(.Check))
+    update(mut t, .Updates(.Download))
+    assert t.updates.error.is_empty() && update_summary(t).title == "This build can’t update itself"
+    assert t.updates.due == std.u64.MAX && t.updates.queued.is_empty() && t.updates.phase == .Idle
+}
+
+test "a manual check downloads by itself only when automatic updates are on" {
+    for automatic in [true, false] {
+        let s = update_live()
+        s.updates.reply = UpdateReply { current: "0.2.0" }
+        s.updates.prefs.automatic = automatic
+        update(mut s, .Updates(.Find))
+        assert s.settings && s.updates.page == .Version && s.updates.phase == .Checking && s.updates.queued == "check"
+        s.updates.queued = ""
+        update_receive(mut s, "check", UpdateReply { current: "0.2.0", version: "0.3.0" }, 0)
+        assert (s.updates.phase == .Downloading) == automatic && (s.updates.queued == "download") == automatic
+        assert update_summary(s).title == if automatic { "Downloading Splack 0.3.0…" } else { "Splack 0.3.0 is available" }
+        update_receive(mut s, if automatic { "download" } else { "check" }, UpdateReply { current: "0.2.0", error: "offline" }, 0)
+        assert s.updates.phase == .Idle && s.updates.error == "offline"
+    }
+}
+
+test "offline release information never starts a download after a failed check" {
+    let s = update_live()
+    let cached = UpdateReply { current: "0.2.0", version: "0.3.0", build: 5, error: "offline" }
+    s.updates.phase = .Checking
+    update_receive(mut s, "check", cached, 0)
+    assert version_summary(s.updates).newer && s.updates.error == "offline"
+    assert s.updates.phase == .Idle && s.updates.queued.is_empty()
+    update(mut s, .Updates(.Install))
+    assert !update_closing(s) && s.updates.queued.is_empty()
+}
+
+test "nothing installs until the draft is on disk, and input waits from then on" {
+    let s = update_live()
+    queue_do(mut s, .Edit("keep me"))
+    queue_do(mut s, .Updates(.Show))
+    queue_do(mut s, .Updates(.Install))
+    assert s.updates.phase == .Saving && s.updates.queued.is_empty()
+    assert !update_step(mut s, 0, false) && s.saves.len() >= 1
+    queue_do(mut s, .Edit("too late"))
+    queue_do(mut s, .Close)
+    queue_do(mut s, .Send)
+    assert s.drafts.lookup("C1") == .Some("keep me") && s.settings && s.work.is_empty()
+    // The writer has taken the save but not finished it.
+    let save = s.saves.clone()
+    s.saves = []
+    assert !update_step(mut s, 1, true) && s.updates.phase == .Saving
+    s.saves = move save
+    update_saves(mut s)
+    assert update_step(mut s, 2, false) && s.updates.phase == .Preparing && s.updates.queued == "install"
+    update_receive(mut s, "automatic", UpdateReply { current: "0.2.0", version: "0.4.0", ready: true, sha256: "b".repeat(64), error: "late" }, 3)
+    assert s.updates.phase == .Preparing && s.updates.error.is_empty()
+    assert helper_args(update_request("install", s.updates)) == ["install", "a".repeat(64)]
+    assert helper_args(update_request("check", s.updates)) == ["check"]
+    update_receive(mut s, "install", UpdateReply { current: "0.2.0", version: "0.3.0", ready: true, sha256: "a".repeat(64), leaving: true, restart: "1".repeat(36) }, 4)
+    assert s.updates.phase == .Leaving && s.drafts.lookup("C1") == .Some("keep me")
+}
+
+test "restarting requires a final confirmation after checking for late notification replies" {
+    provide { std.sys.MemFs } {
+        for late in [false, true] {
+            let (s, id) = review_event()
+            s.updates = update_live().updates
+            s.updates.restart_file = "/restart"
+            update(mut s, .Updates(.Install))
+            assert update_step(mut s, 0, false) && s.updates.phase == .Preparing
+            notification_retire(mut s)
+            assert s.notify.targets.is_empty()
+            let token = "12345678-0123-4567-8901-123456789abc"
+            update_receive(mut s, "install", UpdateReply { current: "0.2.0", version: "0.3.0", ready: true, sha256: "a".repeat(64), leaving: true, restart: token.clone() }, 1)
+            if late { notification_event(mut s, NOTIFY_REPLY, id, 0, "keep these words") }
+            assert update_confirm(mut s, false) == !late
+            if late {
+                assert s.updates.phase == .Idle && std.sys.Fs.read_text("/restart")? == "cancel:$token"
+                assert review_kept(mut s, "keep these words")
+            } else { assert std.sys.Fs.read_text("/restart")? == token }
+        }
+    }
+}
+
+test "a refused installation leaves the window open and usable" {
+    for reply in [UpdateReply { error: "Couldn’t start the updater." }, UpdateReply { current: "0.2.0", version: "0.3.0", ready: true },
+                  UpdateReply { current: "0.2.0", version: "0.3.0", ready: true, leaving: true, error: "Another copy of Splack is open." }] {
+        let s = update_live()
+        update(mut s, .Updates(.Install))
+        assert update_step(mut s, 0, false) && s.updates.phase == .Preparing
+        update_receive(mut s, "install", reply.clone(), 1)
+        assert s.updates.phase == .Idle && !s.updates.error.is_empty() && update_ready(s)
+        queue_do(mut s, .Edit("still here"))
+        assert s.drafts.lookup("C1") == .Some("still here")
+    }
+}
+
+test "pending sends, edits, downloads and sign-ins block an installation" {
+    let s = update_live()
+    queue_do(mut s, .Edit("on its way"))
+    queue_do(mut s, .Send)
+    update(mut s, .Updates(.Install))
+    assert s.updates.phase == .Idle && s.updates.error.contains("finish sending")
+    for verb in ["reply", "edit", "delete", "react", "upload", "logout", "download", "login", "list", "shots", "inline-send", "inline-reply"] {
+        let t = update_live()
+        t.work.push(Request { helper: "", verb: verb.clone(), id: "C1", body: "" })
+        update(mut t, .Updates(.Install))
+        assert t.updates.phase == .Idle && !t.updates.error.is_empty()
+    }
+    let e = update_live()
+    e.actions.stage = .Edit
+    update(mut e, .Updates(.Install))
+    assert e.updates.phase == .Idle && e.updates.error.contains("message edit")
+    let b = update_live()
+    b.updates.reply.blocked = "Splack is on a read-only disk."
+    update(mut b, .Updates(.Install))
+    assert b.updates.phase == .Idle && b.updates.queued.is_empty()
+}
+
+test "a restart protects unsent attachments in parked accounts and unconfirmed notification replies" {
+    let s = update_live()
+    shot_put(mut s, "C1", ["pending"])
+    s.recent.insert("slack:2", "C1")
+    switch_provider(mut s, "slack:2")
+    s.pending = ""
+    assert shot_files(s, "C1").is_empty() && update_objection(s).contains("draft attachments")
+    s.shots = Shots {}
+    s.arrivals.failures.push(NoticeFailure { serial: 10, slot: "slack", account: ARRIVAL_ACCOUNT, text: "keep" })
+    assert update_objection(s).contains("unconfirmed notification")
+    s.arrivals.failures = []
+    assert update_objection(s).is_empty() && update_wait(s, 1, 500, false) == 500
+}
+
+test "drafts that cannot be saved stop the installation, in either account" {
+    let s = update_live()
+    queue_do(mut s, .Edit("only copy"))
+    s.locked = true
+    update(mut s, .Updates(.Install))
+    assert update_step(mut s, 0, false) && s.updates.phase == .Idle && s.updates.error.contains("couldn’t be saved")
+    let f = update_live()
+    queue_do(mut f, .Edit("only copy"))
+    update(mut f, .Updates(.Install))
+    assert !update_step(mut f, 0, false)
+    let .Some(save) = f.saves.try_remove(0) else { assert false; return }
+    let failed = local_result(save)
+    failed.retry = .Some(move save)
+    local_complete(mut f, failed, 0)
+    assert update_step(mut f, 1, false) && f.updates.phase == .Idle && f.drafts.lookup("C1") == .Some("only copy")
+    let c = update_live()
+    c.storage.drafts = LocalFile { failed: true }
+    assert update_drafts(c, false) == .Unsaved
+    // The other account's draft counts too. The switch itself queued a save for it.
+    let p = update_live()
+    queue_do(mut p, .Edit("parked"))
+    p.recent.insert("google", "spaces/R")
+    queue_do(mut p, .Provider("google"))
+    assert p.host == "google" && p.updates.helper == "/helpers/updater" && update_ready(p)
+    assert update_drafts(p, false) == .Waiting
+    update_saves(mut p)
+    assert update_drafts(p, false) == .Saved
+    if (try p.accounts.index_of("slack")) is .Ok(i) { p.accounts.with_value_mut(i) { mut a => a.storage.drafts.failed = true } }
+    assert update_drafts(p, false) == .Unsaved
+}
+
+test "without drafts or an account there is nothing to wait for" {
+    let s = update_live()
+    s.storage = LocalStorage {}
+    assert update_drafts(s, false) == .Saved
+    s.live = false
+    assert update_drafts(s, false) == .Saved
+    s.live = true
+    s.drafts.insert("C1", "never loaded")
+    assert update_drafts(s, false) == .Unsaved
+}
+
+test "the Version page works at the smallest window and says what each button does" {
+    for size in [(820.0f32, 520.0f32), (1100.0f32, 760.0f32)] {
+        let b = nav_bench(update_live(), size.0, size.1)
+        let side = ui.key("window").child("root").child("side")
+        nav_click(mut b, side.child("update"))
+        assert b.s.settings && b.s.updates.page == .Version && !b.s.shortcuts
+        let header = ui.key("window").child("root").child("settings").child("header")
+        let tab = nav_rect(b, settings_item_id(.Version))
+        let done = nav_rect(b, header.child("Done"))
+        assert tab.w > 0.0 && done.x >= tab.x + tab.w && done.x + done.w <= size.0
+        nav_click(mut b, update_id("automatic"))
+        assert !b.s.updates.prefs.automatic
+        nav_click(mut b, settings_item_id(.Appearance))
+        assert b.s.updates.page == .Hidden && b.scene.rect_of(update_id("status")).is_none()
+        nav_click(mut b, settings_item_id(.Version))
+        nav_click(mut b, update_id("status").child("actions").child("Install & Restart"))
+        assert b.s.updates.phase == .Saving && b.scene.rect_of(update_id("status").child("actions")).is_none()
+    }
+    let b = nav_bench(update_live(), 820.0, 520.0)
+    b.s.updates.reply.blocked = "This Mac account can’t replace Splack in its current folder."
+    editor_action(mut b, .Updates(.Show))
+    let actions = update_id("status").child("actions")
+    assert b.scene.rect_of(actions.child("Install & Restart")).is_none()
+    nav_click(mut b, actions.child("Show in Finder"))
+    assert b.s.updates.queued == "reveal"
+}
+
+test "only a verified check without an error says up to date" {
+    let b = nav_bench(update_live(), 820.0, 520.0)
+    let status = update_id("status")
+    let tick = status.child("summary").child("heading").child("current")
+    b.s.updates.reply = UpdateReply { current: "0.2.0" }
+    editor_action(mut b, .Updates(.Show))
+    assert !update_summary(b.s).current && b.scene.rect_of(tick).is_none()
+    b.s.updates.reply.latest = true
+    editor_action(mut b, .Updates(.Version))
+    assert update_summary(b.s).title == "Up to date" && b.scene.rect_of(tick).is_some()
+    b.s.updates.error = "offline"
+    editor_action(mut b, .Updates(.Show))
+    assert update_summary(b.s).title == "Couldn’t check for updates" && b.scene.rect_of(tick).is_none()
+    nav_click(mut b, status.child("actions").child("Retry"))
+    assert b.s.updates.phase == .Checking && b.s.updates.queued == "check" && b.s.updates.error.is_empty()
+    assert !update_summary(b.s).current && b.scene.rect_of(tick).is_none()
+    b.s.updates.phase = .Idle
+    b.s.updates.reply.version = "0.3.0"
+    assert !update_summary(b.s).current && update_summary(b.s).title == "Splack 0.3.0 is available"
+}
+
+test "the palette finds updates without disturbing a draft" {
+    let b = nav_bench(update_live(), 1100.0, 760.0)
+    editor_action(mut b, .Edit("half a thought"))
+    command_open(mut b, ">install update")
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.updates.page == .Version && b.s.updates.phase == .Idle && !b.s.switching
+    editor_input(mut b, .Key { key: .Escape })
+    b.s.updates.reply = UpdateReply { current: "0.2.0" }
+    command_open(mut b, ">check for updates")
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.updates.phase == .Checking && b.s.drafts.lookup("C1") == .Some("half a thought")
+}
+
+test "only the release page of a real version is opened" {
+    let s = update_live()
+    update(mut s, .Updates(.Releases))
+    assert s.url == "https://github.com/DreamyMemories/splack/releases/tag/v0.3.0"
+    s.updates.reply = UpdateReply { configured: false }
+    update(mut s, .Updates(.Releases))
+    assert s.url == "https://github.com/DreamyMemories/splack/releases"
+    assert !(std.json.decode<UpdatePrefs>(r#"{"automatic":false}"#)?).automatic
+}

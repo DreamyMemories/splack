@@ -1,0 +1,418 @@
+namespace splack
+
+priv const INBOX_SLACK: str = "11112222333344445555666677778888"
+priv const INBOX_GOOGLE: str = "99992222333344445555666677778888"
+
+priv fn inbox_post_at(ts: str, text: str) -> Post { Post { author: "Ana", user: "U1", time: "09:00", date: "2026-12-30", ts: ts.clone(), text: text.clone() } }
+
+/// Slack in front with a direct message room, and Google behind it.
+priv fn inbox_pair() -> State {
+    let s = storage_live()
+    s.rooms.push(Room { id: "D1", name: "Ana", dm: true })
+    let other = Account { account: INBOX_GOOGLE, locked: false, expired: false, rooms: [Room { id: "spaces/A", name: "Bo", dm: true }, Room { id: "spaces/B", name: "Lab" }]
+        active: 0, drafts: Map.new(), mentions: Mentions {}, failures: Map.new(), history: Map.new(), more: Map.new(), threads: Threads {} }
+    other.storage.history.revision = "empty"
+    s.accounts.insert("google", move other)
+    inbox_enter(mut s)
+    move s
+}
+
+priv fn inbox_texts(s: State) -> str {
+    let out = ""
+    for i in s.inbox.shown { out.push("${s.inbox.rows[i].excerpt}${if s.inbox.rows[i].unread { "*" } else { "" }};") }
+    move out
+}
+
+priv fn inbox_google(text: str, name: str, created: str) -> Post {
+    Post { author: "Bo", time: "10:00", date: "2026-12-30", ts: "spaces/A/messages/$name", thread: "spaces/A/threads/$name", created: created.clone(), text: text.clone() }
+}
+
+test "Slack IDs, Google times and local times share one clock" {
+    assert inbox_moment("1970-01-02T00:00:01.5") == 86_401_500_000
+    assert inbox_moment("2026-12-30T00:00:00") == 1_798_588_800_000_000
+    assert inbox_at(Post { author: "", text: "", time: "", ts: "1798588800.000200" }) == inbox_moment("2026-12-30T00:00:00.0002")
+    assert inbox_at(Post { author: "", text: "", time: "", ts: "1798588800.1" }) == 1_798_588_800_100_000
+    assert inbox_moment("2028-03-01T00:00:00") - inbox_moment("2028-02-28T00:00:00") == 172_800_000_000
+    assert inbox_at(Post { author: "", text: "", time: "Now", ts: "spaces/A/messages/x" }) == 0 && inbox_moment("20é6-13-99T") == 0
+}
+
+test "arrivals of both workspaces are ordered by time, counted once and filtered" {
+    let s = inbox_pair()
+    let slack = s.rooms[3].clone()
+    let google = Room { id: "spaces/A", name: "Bo", dm: true }
+    inbox_arrived(mut s, "slack", INBOX_SLACK, slack, "", inbox_post_at("1798588800.000100", "first"))
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, google, "", inbox_google("second", "x", "2026-12-30T00:00:05.000000"))
+    let mention = inbox_post_at("1798588810.000100", "third")
+    mention.mentioned = true
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[1].clone(), "", mention)
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[1].clone(), "", mention)
+    // Channel talk that has nothing to do with me is not for the inbox.
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[2].clone(), "", inbox_post_at("1798588811.000100", "chatter"))
+    let reply = inbox_post_at("1798588820.000100", "fourth")
+    reply.participating = true
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[1].clone(), "1798588000.000100", reply)
+    inbox_update(mut s, .Show(.All))
+    assert inbox_texts(s) == "fourth*;third*;second*;first*;" && inbox_badge(s) == 4
+    assert s.rooms[1].unread && s.rooms[2].unread && s.rooms[3].unread
+    assert if s.accounts.get_view("google") is .Some(a) { a.rooms[0].unread && a.storage.history.changed } else { false }
+    inbox_update(mut s, .Show(.Mentions))
+    assert inbox_texts(s) == "third*;"
+    inbox_update(mut s, .Show(.Direct))
+    assert inbox_texts(s) == "second*;first*;"
+    inbox_update(mut s, .Show(.Threads))
+    assert inbox_texts(s) == "fourth*;"
+    inbox_update(mut s, .Clear { all: false })
+    assert inbox_badge(s) == 3
+    inbox_update(mut s, .Show(.Unread))
+    assert inbox_texts(s) == "third*;second*;first*;"
+}
+
+test "a message for another account is dropped and never opens" {
+    let s = inbox_pair()
+    let google = Room { id: "spaces/A", name: "Bo", dm: true }
+    inbox_arrived(mut s, "google", INBOX_SLACK, google, "", inbox_google("wrong", "x", "2026-12-30T00:00:05"))
+    inbox_arrived(mut s, "elsewhere", INBOX_SLACK, google, "", inbox_google("wrong", "x", "2026-12-30T00:00:05"))
+    assert inbox_badge(s) == 0 && s.inbox.rows.is_empty()
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, google, "", inbox_google("right", "x", "2026-12-30T00:00:05"))
+    let key = s.inbox.rows[0].key.clone()
+    s.accounts.with_value_mut(0) { mut a => a.account = INBOX_SLACK }
+    inbox_update(mut s, .Open { slot: "google", key })
+    assert s.host == "slack" && !s.error.is_empty()
+    inbox_index(mut s)
+    assert s.inbox.rows.is_empty() && inbox_badge(s) == 0
+}
+
+test "opening an item switches workspace and goes to its room, and a busy one stays put" {
+    let s = inbox_pair()
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, Room { id: "spaces/A", name: "Bo", dm: true }, "", inbox_google("hi", "x", "2026-12-30T00:00:05"))
+    inbox_update(mut s, .Toggle)
+    s.pending = "send"
+    inbox_update(mut s, .Choose)
+    assert s.host == "slack" && s.inbox.open && !s.error.is_empty()
+    s.pending = ""
+    inbox_update(mut s, .Choose)
+    assert s.host == "google" && current(s) == "spaces/A" && !s.inbox.open && s.error.is_empty()
+    assert inbox_badge(s) == 0 && !s.rooms[0].unread
+    // What was in the other workspace is still there.
+    assert s.accounts.contains("slack") && s.inbox.books.contains("slack")
+}
+
+test "a first page is quiet, a later one is unread until the conversation opens" {
+    let s = inbox_pair()
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "old")], false)
+    assert inbox_badge(s) == 0 && !s.rooms[3].unread
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "old"), inbox_post_at("200.000001", "new"), inbox_post_at("201.000001", "newer")], false)
+    assert inbox_badge(s) == 2 && s.rooms[3].unread
+    update(mut s, .Open(3))
+    assert inbox_badge(s) == 0 && !s.rooms[3].unread
+    assert if s.history.get_view("D1") is .Some(posts) { inbox_line(s, "D1", posts) == .Some(1) } else { false }
+    inbox_update(mut s, .First)
+    assert s.timeline.room == "D1" && s.timeline.held
+    update(mut s, .Open(0))
+    assert s.inbox.visit.line.is_empty()
+}
+
+test "reading waits for the window to be in front" {
+    let s = inbox_pair()
+    update(mut s, .Open(3))
+    s.pending = ""
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "old")], false)
+    s.inbox.visit.fresh = false
+    let _ = inbox_attend(mut s, true)
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "old"), inbox_post_at("200.000001", "new")], false)
+    assert inbox_badge(s) == 1 && s.rooms[3].unread
+    assert inbox_attend(mut s, false)
+    assert inbox_badge(s) == 0 && !s.rooms[3].unread && s.inbox.visit.line.contains("200.000001")
+    history_page(mut s, "D1", [inbox_post_at("200.000001", "new"), inbox_post_at("300.000001", "seen")], false)
+    assert inbox_badge(s) == 0
+}
+
+test "marking by hand holds until the conversation is opened again" {
+    let s = inbox_pair()
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "a"), inbox_post_at("200.000001", "b"), inbox_post_at("300.000001", "c")], false)
+    update(mut s, .Open(3))
+    s.pending = ""
+    let posts = s.history.lookup("D1") ?? []
+    inbox_from(mut s, "D1", "", posts[1])
+    assert inbox_badge(s) == 2 && s.rooms[3].unread && !inbox_unread(s, "slack", "D1", "", posts[0]) && inbox_unread(s, "slack", "D1", "", posts[2])
+    history_page(mut s, "D1", posts, false)
+    assert inbox_badge(s) == 2 && s.rooms[3].unread
+    update(mut s, .Open(0))
+    assert inbox_badge(s) == 2
+    inbox_update(mut s, .Room { room: "D1", unread: false })
+    assert inbox_badge(s) == 0 && !s.rooms[3].unread
+    inbox_update(mut s, .Room { room: "D1", unread: true })
+    assert inbox_badge(s) == 1 && s.rooms[3].unread
+    // Nothing is loaded here, so only the dot can show it.
+    inbox_update(mut s, .Room { room: "C2", unread: true })
+    assert s.rooms[1].unread && inbox_badge(s) == 1
+    update(mut s, .Open(1))
+    assert !s.rooms[1].unread
+    // Read state never becomes a request.
+    for r in s.work { assert r.verb == "history" || r.verb == "replies" || r.verb == "list" || r.verb == "around" }
+}
+
+test "thread replies stay unread until their thread opens on Slack" {
+    let s = inbox_pair()
+    let root = queue_post("100.000001", "root")
+    root.replies = 1
+    root.participating = true
+    history_page(mut s, "C1", [root.clone()], false)
+    thread_sync(mut s)
+    assert s.threads.items.len() == 1
+    let reply = inbox_post_at("200.000001", "answer")
+    reply.thread = "100.000001"
+    reply.participating = true
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[0].clone(), "100.000001", reply)
+    assert inbox_badge(s) == 1 && !s.rooms[0].unread
+    update(mut s, .Open(1))
+    s.pending = ""
+    update(mut s, .Open(0))
+    s.pending = ""
+    assert inbox_badge(s) == 1
+    inbox_update(mut s, .Show(.All))
+    inbox_update(mut s, .Choose)
+    assert s.threads.selected == .Some(0) && inbox_badge(s) == 0
+}
+
+test "marks survive a relaunch, and only for conversations that are still listed" {
+    let first = inbox_pair()
+    history_page(mut first, "D1", [inbox_post_at("100.000001", "a"), inbox_post_at("200.000001", "b")], false)
+    history_page(mut first, "C2", [inbox_post_at("100.000001", "x")], false)
+    inbox_from(mut first, "D1", "", (first.history.lookup("D1") ?? [])[1])
+    inbox_arrived(mut first, "slack", INBOX_SLACK, Room { id: "GONE", name: "gone", dm: true }, "", inbox_post_at("300.000001", "lost"))
+    let files = storage_read(mut first)
+    let s = storage_reopen(first, move files)
+    assert inbox_badge(s) == 1 && s.rooms[3].unread && !s.storage.history.changed
+    assert if s.inbox.books.get_view("slack") is .Some(book) { book.account == INBOX_SLACK && book.items.len() == 2 } else { false }
+    // A file written before the inbox existed opens with nothing unread.
+    let bare = local_history(first)
+    bare.activity = SavedInbox {}
+    let json = std.json.encode(bare)
+    let from = json.find(",\"activity\":") ?? json.len()
+    let old = "${json[0..from]}}"
+    assert if (try std.json.decode<SavedHistory>(old)) is .Ok(book) { book.activity.marks.is_empty() && book.account == INBOX_SLACK } else { false }
+}
+
+test "a workspace in the background saves its marks under its own account and revision" {
+    let s = inbox_pair()
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, Room { id: "spaces/A", name: "Bo", dm: true }, "", inbox_google("hi", "x", "2026-12-30T00:00:05"))
+    assert local_wait(s, 1, 5000, false) == 0
+    local_queue(mut s, 1, false)
+    local_queue(mut s, 0, true)
+    let found: u64 = 0
+    for save in s.saves {
+        if save.host != "google" { continue }
+        found += 1
+        assert save.account == INBOX_GOOGLE && save.revision == "empty" && save.helper == "/helpers/google"
+        assert if save.document is .History(book) { book.account == INBOX_GOOGLE && book.activity.items.len() == 1 } else { false }
+    }
+    assert found == 1
+    local_complete(mut s, LocalResult { host: "google", account: INBOX_GOOGLE, previous: "empty", revision: TEST_REVISION, drafts: false }, 2)
+    assert if s.accounts.get_view("google") is .Some(a) { a.storage.history.revision == TEST_REVISION } else { false }
+}
+
+test "items outlive an evicted page and every list stays bounded" {
+    let s = inbox_pair()
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "a")], false)
+    let _ = s.history.remove("D1")
+    inbox_index(mut s)
+    assert inbox_texts(s) == "a;"
+    for i in 0..500u64 {
+        inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[3].clone(), "", inbox_post_at("${1000 + i}.000001", std.text.join(Vec.filled(200, "word"), " ")))
+        inbox_from(mut s, "D1", "", inbox_post_at("${1000 + i}.000001", "x"))
+    }
+    let .Some(book) = s.inbox.books.get_view("slack") else { assert false; return }
+    assert book.items.len() == INBOX_KEPT && book.flags.len() <= INBOX_FLAGS && book.items[0].post.ts == "1499.000001"
+    assert book.items[0].post.text.len() <= INBOX_TEXT + 4
+}
+
+test "signing out forgets the workspace and a demo never mixes with it" {
+    let s = inbox_pair()
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[3].clone(), "", inbox_post_at("100.000001", "private"))
+    assert inbox_badge(s) == 1
+    switch_provider(mut s, "demo")
+    assert !inbox_texts(s).contains("private") && inbox_badge(s) > 0
+    switch_provider(mut s, "slack")
+    assert inbox_badge(s) == 1
+    inbox_drop(mut s, "slack")
+    assert inbox_badge(s) == 0 && s.inbox.rows.is_empty()
+}
+
+test "the inbox works from the keyboard and the pointer in a real scene" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    let unread = inbox_badge(b.s)
+    assert unread > 1
+    let cmd = ui.Mods { cmd: true, shift: true }
+    nav_input(mut b, .Key { key: .Char { ch: 'a' }, mods: cmd })
+    assert b.s.inbox.open && b.s.inbox.cursor == 0
+    nav_input(mut b, .Key { key: .Char { ch: '2' } })
+    assert b.s.inbox.filter == .Unread && b.s.inbox.shown.len() == unread
+    nav_input(mut b, .Key { key: .Char { ch: 'j' } })
+    assert b.s.inbox.cursor == 1
+    nav_input(mut b, .Key { key: .Up })
+    assert b.s.inbox.cursor == 0
+    nav_input(mut b, .Key { key: .Char { ch: 'u' } })
+    assert inbox_badge(b.s) == unread - 1
+    nav_input(mut b, .Key { key: .Left })
+    assert b.s.inbox.filter == .All
+    nav_input(mut b, .Key { key: .Escape })
+    assert !b.s.inbox.open
+    nav_click(mut b, nav_list_id().child("unified"))
+    assert b.s.inbox.open
+    let row = b.s.inbox.rows[b.s.inbox.shown[0]].clone()
+    let room = ""
+    if b.s.inbox.books.get_view("demo") is .Some(book) { for item in book.items { if inbox_item_key(item) == row.key { room = item.room.clone() } } }
+    nav_input(mut b, .Key { key: .Enter })
+    assert !b.s.inbox.open && current(b.s) == room
+    // The draft gets the letters again.
+    assert b.scene.focused() == editor_focus(b.s)
+}
+
+test "the shortcuts of the inbox can be changed and give way to a key someone chose" {
+    let s = demo()
+    assert key_label(s, .Inbox) == "⇧⌘A" && key_label(s, .Unread) == "⌘J"
+    s.keys.bound = key_resolve([KeyPref { action: "palette.open", keys: "cmd+j" }])
+    assert key_label(s, .Palette) == "⌘J" && key_label(s, .Unread).is_empty()
+}
+
+/// Every row again, and what they are after making them from scratch. Both must be the same.
+priv fn inbox_both(mut s: State) -> (str, str) {
+    let kept = "${inbox_badge(s)} ${inbox_dump(s)}"
+    s.inbox.sources = []
+    inbox_index(mut s)
+    (move kept, "${inbox_badge(s)} ${inbox_dump(s)}")
+}
+
+priv fn inbox_dump(s: State) -> str {
+    let out = "${s.inbox.cursor}:${s.inbox.shown.len()} "
+    for r in s.inbox.rows { out.push("${r.slot} ${r.key} ${r.place} ${r.excerpt} ${r.unread}\n") }
+    move out
+}
+
+priv fn inbox_sound(mut s: State) {
+    let (kept, made) = inbox_both(mut s)
+    assert kept == made
+}
+
+test "closing a thread before its replies load does not make old replies unread" {
+    let s = inbox_pair()
+    let root = queue_post("100.000001", "root")
+    root.replies = 1
+    root.participating = true
+    history_page(mut s, "C1", [root.clone()], false)
+    thread_sync(mut s)
+    thread_select(mut s, 0)
+    thread_update(mut s, .Close)
+    let reply = inbox_post_at("200.000001", "old answer")
+    reply.thread = "100.000001"
+    s.threads.items[0].replies = [reply]
+    inbox_scan_thread(mut s, 0)
+    assert s.inbox.rows.len() == 1 && inbox_badge(s) == 0
+    // One that arrives later is still news.
+    let next = inbox_post_at("300.000001", "new answer")
+    next.thread = "100.000001"
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[0].clone(), "100.000001", next)
+    assert inbox_badge(s) == 1
+}
+
+test "a message without a usable time is listed once however often its page loads" {
+    let s = inbox_pair()
+    let odd = inbox_post_at("odd", "timeless")
+    odd.time = "Now"
+    for _ in 0..3u64 { history_page(mut s, "D1", [odd.clone(), inbox_post_at("100.000001", "a")], false) }
+    assert inbox_texts(s) == "a;timeless;"
+}
+
+test "rows kept from before are the ones that would be made again" {
+    let s = inbox_pair()
+    let page: Vec<Post> = [inbox_post_at("100.000001", "a"), inbox_post_at("200.000001", "b"), inbox_post_at("300.000001", "c")]
+    history_page(mut s, "D1", page.clone(), false)
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, Room { id: "spaces/A", name: "Bo", dm: true }, "", inbox_google("hi", "x", "2026-12-30T00:00:05"))
+    inbox_update(mut s, .Show(.Unread))
+    inbox_from(mut s, "D1", "", page[1])
+    inbox_sound(mut s)
+    assert inbox_badge(s) == 3 && inbox_texts(s) == "hi*;c*;b*;"
+    // The highlight stays on its message while rows around it are read.
+    inbox_update(mut s, .Step { down: true, view: 400.0 })
+    inbox_update(mut s, .Mark { slot: "google", key: s.inbox.rows[0].key.clone(), unread: false })
+    assert inbox_texts(s) == "c*;b*;" && s.inbox.cursor == 0
+    inbox_sound(mut s)
+    // The same page again changes nothing, and an edit or a deletion does.
+    history_page(mut s, "D1", page.clone(), false)
+    inbox_sound(mut s)
+    page[1].text = "edited"
+    history_page(mut s, "D1", page.clone(), false)
+    assert inbox_texts(s) == "c*;edited*;"
+    history_page(mut s, "D1", [page[0].clone(), page[2].clone()], false)
+    assert inbox_texts(s) == "c*;"
+    inbox_sound(mut s)
+    update(mut s, .Open(3))
+    assert inbox_badge(s) == 0 && inbox_texts(s).is_empty()
+    inbox_sound(mut s)
+}
+
+test "kept rows follow the conversation list and never outlive access" {
+    let s = inbox_pair()
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[3].clone(), "", inbox_post_at("100.000001", "a"))
+    let mention = inbox_post_at("90.000001", "m")
+    mention.mentioned = true
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[1].clone(), "", mention)
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, Room { id: "spaces/A", name: "Bo", dm: true }, "", inbox_google("hi", "x", "2026-12-30T00:00:05"))
+    s.rooms[1].name = "renamed"
+    s.rooms.insert(0, Room { id: "NEW", name: "new" })?
+    inbox_index(mut s)
+    assert s.inbox.rows.len() == 3 && s.inbox.rows[2].place.ends_with("#renamed")
+    inbox_sound(mut s)
+    // Not listed for a while, and back again.
+    let direct = s.rooms.pop() ?? Room { id: "", name: "" }
+    inbox_index(mut s)
+    assert inbox_badge(s) == 2 && !inbox_texts(s).contains("a*")
+    s.rooms.push(direct)
+    inbox_index(mut s)
+    assert inbox_badge(s) == 3
+    // Locked, expired or replaced: its rows go at the next update, whatever caused that.
+    s.accounts.with_value_mut(0) { mut a => a.locked = true }
+    update(mut s, .Open(1))
+    assert inbox_badge(s) == 2 && !inbox_texts(s).contains("hi")
+    s.accounts.with_value_mut(0) { mut a => a.locked = false }
+    inbox_index(mut s)
+    assert inbox_badge(s) == 3
+    s.expired = true
+    inbox_index(mut s)
+    assert inbox_badge(s) == 1 && inbox_texts(s) == "hi*;"
+}
+
+/// Whether the inbox is full and its rows are still the ones made last.
+priv fn inbox_kept(s: State) -> bool {
+    if s.inbox.books.get_view("slack") is .Some(book) { book.items.len() == INBOX_KEPT && !book.changed } else { false }
+}
+
+test "a page that reaches further back than a full inbox changes nothing" {
+    let s = inbox_pair()
+    let page: Vec<Post> = []
+    for i in 0..INBOX_KEPT + 40 { page.push(inbox_post_at("${1000 + i}.000001", "m$i")) }
+    history_page(mut s, "D1", page.clone(), false)
+    assert inbox_kept(s) && s.inbox.rows[INBOX_KEPT - 1].excerpt == "m40"
+    inbox_scan(mut s, "D1")
+    assert inbox_kept(s)
+    inbox_sound(mut s)
+}
+
+test "a refreshed list keeps every unread dot and takes reading elsewhere into account" {
+    let s = inbox_pair()
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "a")], false)
+    history_page(mut s, "D1", [inbox_post_at("100.000001", "a"), inbox_post_at("200.000001", "b")], false)
+    history_page(mut s, "C2", [inbox_post_at("100.000001", "x")], false)
+    // Channel talk is not in the inbox, so only its page knows.
+    history_page(mut s, "C2", [inbox_post_at("100.000001", "x"), inbox_post_at("200.000001", "y")], false)
+    inbox_update(mut s, .Room { room: "C3", unread: true })
+    let before: Map<str, str> = Map.new()
+    for i in 0..s.rooms.len() { before.insert(s.rooms[i].id.clone(), ""); s.rooms[i].unread = false }
+    inbox_listed(mut s, before)
+    assert !s.rooms[0].unread && s.rooms[1].unread && s.rooms[2].unread && s.rooms[3].unread && inbox_badge(s) == 1
+    for i in 0..s.rooms.len() { s.rooms[i].unread = false }
+    s.rooms[3].read = "1970-01-01T00:05:00"
+    inbox_listed(mut s, before)
+    assert s.rooms[1].unread && s.rooms[2].unread && !s.rooms[3].unread && inbox_badge(s) == 0
+}

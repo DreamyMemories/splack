@@ -168,9 +168,9 @@ enum SavedState {
 
     // MARK: Encryption
 
-    /// Ties a file to its provider, account and kind, so it is useless anywhere else.
+    /// Ties a file to its provider, slot, account and kind, so it is useless anywhere else.
     private static func scope(_ kind: Kind, _ key: Key) -> Data {
-        Data("splack-state-1/\(provider)/\(key.account)/\(kind.rawValue)".utf8)
+        Data("splack-state-1/\(folder)/\(key.account)/\(kind.rawValue)".utf8)
     }
 
     private static func seal(_ document: Data, _ kind: Kind, _ key: Key) throws -> Data {
@@ -222,14 +222,17 @@ enum SavedState {
     private static let base = URL.applicationSupportDirectory
     #endif
 
-    /// Opens and locks Splack/<provider> without following links. Returns nil if it does not exist.
+    /// "slack", or "slack-2" for a second sign-in.
+    private static var folder: String { AccountSlot.name(provider) }
+
+    /// Opens and locks Splack/<folder> without following links. Returns nil if it does not exist.
     /// No network request is ever made under this lock, so saving while quitting does not wait for one.
     private static func withDirectory<Value>(create: Bool, _ body: (Int32) throws -> Value) throws -> Value? {
         let failure = Failure(text: "cannot open the saved state folder")
         var directory = open(base.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard directory >= 0 else { throw failure }
         defer { close(directory) }
-        for name in ["Splack", provider] {
+        for name in ["Splack", folder] {
             if create, mkdirat(directory, name, 0o700) != 0, errno != EEXIST { throw failure }
             let next = openat(directory, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             if next < 0, errno == ENOENT { return nil }
@@ -243,7 +246,7 @@ enum SavedState {
             guard errno == EINTR else { throw failure }
         }
         if create {
-            var url = base.appending(path: "Splack/\(provider)", directoryHint: .isDirectory)
+            var url = base.appending(path: "Splack/\(folder)", directoryHint: .isDirectory)
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             do { try url.setResourceValues(values) } catch { throw failure }

@@ -1,0 +1,744 @@
+namespace splack
+
+// `State` is always the active pane: its account, room, thread, editor and scroll position.
+// Every write is addressed from there. The other panes only remember where they were, read
+// the account data that is already loaded, and never send anything but `PaneMsg`. Choosing
+// one moves the active pane's place out of `State` and the chosen one's in.
+
+/// Where a pane was when it was last active. For the active pane only `id` is current, and the
+/// rest waits for its account to connect while `waiting`.
+priv struct Pane {
+    id: u64
+    /// The workspace, and the identity that had confirmed access to `room`.
+    slot: str = ""
+    account: str = ""
+    room: str = ""
+    thread: str = ""
+    inbox: bool = false
+    /// Give the thread the full pane, even on a wide display.
+    solo: bool = false
+    from_inbox: bool = false
+    timeline: Timeline = Timeline {}
+    /// Keep the same reply on screen across focus changes, hiding and rewrapping.
+    viewport: ThreadWindow = ThreadWindow {}
+    composer: Composer = Composer {}
+    editor: Editor = .Default
+    waiting: bool = false
+    /// Its own drafts beside another pane's, and which ones it has now. See pane_drafts.blood.
+    lane: u64 = 0
+    main: PaneHold = PaneHold {}
+    side: PaneHold = PaneHold {}
+}
+
+/// Who a message is drawn for. Only the `Active` pane has actions on messages. `Foreign` is an
+/// inactive pane of an account that is not the active one, whose pictures are not loaded.
+@derive(Copy, Eq)
+priv enum Reader { Active, Idle, Foreign }
+
+/// A divider being dragged. `share` goes back on Escape.
+@derive(Copy)
+priv struct PaneGrip { node: u64, down: bool, from: f32, size: f32, lo: f32, hi: f32, span: f32, share: f32 }
+
+/// A pane being carried by its header. It becomes a move after `NAV_SLOP` points.
+@derive(Copy)
+priv struct PaneLift { id: u64, from_x: f32, from_y: f32, x: f32, y: f32, live: bool = false, target: Option<(u64, PaneSide)> = .None }
+
+/// All panes share one pool of IDs and draft lanes. Only the current tab's tree
+/// participates in layout, keyboard navigation, resizing and rearrangement.
+priv struct Panes {
+    nodes: Vec<PaneNode> = []
+    items: Vec<Pane> = []
+    active: u64 = 0
+    next: u64 = 1
+    tabs: Vec<PaneTab> = []
+    tab: u64 = 0
+    solo: bool = false
+    /// Show just the active pane. A window too small for the layout does the same by itself.
+    zoom: bool = false
+    /// The window at the last frame, for actions that depend on the geometry.
+    window: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    grip: Option<PaneGrip> = .None
+    lift: Option<PaneLift> = .None
+    /// An account has confirmed the restored places, so the file may be replaced.
+    ready: bool = false
+    /// This window opened for something else, such as `--compose`, and leaves the file alone.
+    frozen: bool = false
+    saved: str = ""
+}
+
+@derive(Copy)
+priv enum PaneMsg {
+    NewTab, ThreadTab, ThreadList, Tab(u64), CycleTab(bool)
+    Split { down: bool }
+    /// `.None` is the active pane.
+    Close(Option<u64>)
+    Focus { id: u64, editor: Editor }
+    Go(PaneSide), Next(bool), Swap(PaneSide)
+    Zoom, Rotate, Even
+    Scroll { id: u64, at: u64, lift: f32, head: Option<f32>, view: f32 }
+    Latest(u64)
+    Grip { node: u64, at: f32 }, Slide(f32), Release(f32), Cancel
+    Step { node: u64, by: f32 }, Reset(u64)
+    Lift { id: u64, x: f32, y: f32 }, Carry { x: f32, y: f32 }, Drop
+}
+
+priv fn pane_split(s: State) -> bool { s.panes.items.len() > 1 }
+priv fn pane_divided(s: State) -> bool { s.panes.nodes.len() > 1 }
+priv fn pane_solo(s: State) -> bool { s.panes.solo && thread_open(s) && !s.inbox.open }
+
+/// Something on screen is following the pointer.
+priv fn pane_dragging(s: State) -> bool {
+    s.panes.grip.is_some() || (if s.panes.lift is .Some(lift) { lift.live } else { false })
+}
+
+/// Whether an action came from a pane's controls or keys, so the editor gets the keyboard back.
+priv fn pane_acts(msg: Msg) -> bool {
+    let .Pane(action) = msg else { return false }
+    match action {
+        .Scroll { .. } | .Latest(_) | .Grip { .. } | .Slide(_) | .Step { .. } | .Lift { .. } | .Carry { .. } => false
+        _ => true
+    }
+}
+
+priv fn pane_index(s: State, id: u64) -> Option<u64> { s.panes.items.find_index(|p| p.id == id) }
+
+priv fn pane_reflow(mut panes: Panes) {
+    for i in 0..panes.items.len() { panes.items[i].viewport.partial = true }
+}
+
+// ---- geometry
+
+/// The space for all panes, next to the sidebar. In focus mode the window controls are above it.
+priv fn pane_area(s: State, vw: f32, vh: f32) -> ui.Rect {
+    let x = if s.layout.focus { FRAME } else { (if s.layout.expanded { RAIL_WIDTH + 1.0 } else { 0.0 }) + pane_rooms(s, vw) }
+    let y = if s.layout.focus || tabbed(s) { FRAME + HEADER + 4.0 } else { FRAME }
+    ui.Rect { x, y, w: vw - x - FRAME, h: vh - y - FRAME }
+}
+
+/// The height a message list is laid out for, counted like that of a window with one pane.
+priv fn pane_height(s: State, vw: f32, vh: f32) -> f32 {
+    if pane_split(s) { pane_frame(s, vw, vh).h + FRAME * 2.0 } else { vh }
+}
+
+/// The sidebar's width beside a split. It gives way before the panes do.
+priv fn pane_rooms(s: State, vw: f32) -> f32 {
+    if s.layout.focus { return 0.0 }
+    let rooms: f32 = if s.panel_drag is .Some(drag) && drag.panel == .Rooms && drag.window == vw { drag.width }
+        else if s.layout.rooms > 0 { s.layout.rooms.to_f32() } else if s.layout.expanded { 224.0 } else { 260.0 }
+    std.num.clamp(rooms, ROOMS_MIN, pane_rooms_most(s, vw))
+}
+
+priv fn pane_rooms_most(s: State, vw: f32) -> f32 {
+    let rail: f32 = if s.layout.expanded { RAIL_WIDTH + 1.0 } else { 0.0 }
+    let least = if s.panes.zoom { 348.0f32 } else { tree_min(s.panes.nodes, 0).w }
+    std.num.clamp(vw - rail - FRAME - least, ROOMS_MIN, ROOMS_MAX)
+}
+
+/// Whether only the active pane is shown, because of zoom or a small window.
+priv fn pane_alone(s: State, area: ui.Rect) -> bool {
+    let least = tree_min(s.panes.nodes, 0)
+    s.panes.zoom || area.w < least.w || area.h < least.h
+}
+
+priv fn pane_layout(s: State, vw: f32, vh: f32) -> PaneLayout {
+    let area = pane_area(s, vw, vh)
+    if pane_alone(s, area) { return PaneLayout { frames: [PaneFrame { id: s.panes.active, rect: area }] } }
+    let out = PaneLayout {}
+    tree_place(s.panes.nodes, 0, area, mut out)
+    move out
+}
+
+priv fn pane_window(s: State) -> ui.Size {
+    if s.panes.window.w > 0.0 { s.panes.window } else { ui.Size { w: 1100.0, h: 760.0 } }
+}
+
+priv fn pane_frame(s: State, vw: f32, vh: f32) -> ui.Rect {
+    for f in pane_layout(s, vw, vh).frames { if f.id == s.panes.active { return f.rect } }
+    pane_area(s, vw, vh)
+}
+
+/// The conversation and its thread within a pane `width` points wide. Without room for both,
+/// the thread covers the conversation, whose width is then zero.
+priv fn pane_columns(width: f32, open: bool, wanted: f32) -> (f32, f32) {
+    if !open { return (width, 0.0) }
+    let most = width - 1.0 - 348.0
+    if most < THREAD_MIN { return (0.0, width) }
+    let thread = std.num.clamp(wanted, THREAD_MIN, std.num.min(THREAD_MAX, most))
+    (width - 1.0 - thread, thread)
+}
+
+priv fn pane_thread_wanted(s: State) -> f32 {
+    if s.panel_drag is .Some(drag) && drag.panel == .Thread { drag.width }
+    else if s.layout.thread > 0 { s.layout.thread.to_f32() } else { 335.0 }
+}
+
+priv fn pane_sizes(s: State, vw: f32, vh: f32) -> Panels {
+    let rooms = pane_rooms(s, vw)
+    let w = pane_frame(s, vw, vh).w
+    let (main, thread) = if pane_solo(s) { (0.0f32, w) } else { pane_columns(w, thread_open(s), pane_thread_wanted(s)) }
+    let rail: f32 = if !s.layout.focus && s.layout.expanded { RAIL_WIDTH + 1.0 } else { 0.0 }
+    Panels { rail, rooms, main, thread, spare: std.num.max(0.0f32, main - 348.0), room_spare: std.num.max(0.0f32, pane_rooms_most(s, vw) - rooms) }
+}
+
+/// The parent of the active conversation and thread. The path has the pane's ID and not its
+/// place, so moving or resizing a pane keeps the native scroll position.
+priv fn pane_scope(s: State) -> ui.Id {
+    if pane_split(s) { pane_body(s.panes.active) } else { ui.key("window").child("root") }
+}
+
+priv fn pane_card(id: u64) -> ui.Id { ui.key("window").child("root").child("panes").child("p$id").child("card") }
+priv fn pane_body(id: u64) -> ui.Id { pane_card(id).child("body") }
+
+// ---- what the inactive panes read
+
+/// Whether the account of a pane is connected in this window, as the identity that owned it.
+priv fn pane_loaded(s: State, pane: Pane) -> bool {
+    if pane.slot == active_slot(s) { return (s.live || s.host == "demo") && !s.locked && !s.expired && s.account == pane.account }
+    if s.live && s.accounts.get_view(pane.slot) is .Some(a) { !a.locked && !a.expired && a.account == pane.account } else { false }
+}
+
+/// The room, if the provider still lists it. Nothing of a pane is shown without this.
+priv fn pane_room(s: State, pane: Pane) -> Option<Room> {
+    if !pane_loaded(s, pane) { return .None }
+    if pane.slot == active_slot(s) { return if nav_find(s, pane.room) is .Some(i) { .Some(s.rooms[i].clone()) } else { .None } }
+    let .Some(a) = s.accounts.get_view(pane.slot) else { return .None }
+    let .Some(i) = a.rooms.find_index(|r| r.id == pane.room) else { return .None }
+    .Some(a.rooms[i].clone())
+}
+
+/// The rooms open in panes of one account, each once and the active one first. Only rooms
+/// this account lists are included, so a refresh of these never asks for anything else.
+priv fn pane_targets(s: State, slot: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    let here = active_slot(s) == slot && s.live
+    if here && !s.rooms.is_empty() { ids.push(current(s)) }
+    if !pane_split(s) { return move ids }
+    for pane in s.panes.items {
+        if pane.id == s.panes.active || pane.slot != slot || slot == "demo" || ids.contains(pane.room) { continue }
+        if pane_room(s, pane).is_some() { ids.push(pane.room.clone()) }
+    }
+    move ids
+}
+
+/// Whether an inactive pane of the active account shows a room, or one of its threads.
+priv fn pane_shows(s: State, room: str, thread: str = "") -> bool {
+    if !pane_split(s) { return false }
+    let slot = active_slot(s)
+    for pane in s.panes.items {
+        if pane.id != s.panes.active && pane.slot == slot && pane.account == s.account && pane.room == room &&
+           (thread.is_empty() || pane.thread == thread) { return true }
+    }
+    false
+}
+
+// ---- moving between panes
+
+/// What opening another conversation also ends.
+priv fn pane_settle(mut s: State) {
+    // Another pane can show the same message. An edit must not follow the keyboard into it, where
+    // words meant for the composer would change a message that was already sent.
+    actions_hide(mut s)
+    s.inbox.open = false
+    if emoji_open(s) { emoji_close(mut s) }
+    if !s.context.is_empty() {
+        // The room holds a page around a search result, which must not pass for the latest one.
+        leave_context(mut s)
+        s.timeline = Timeline {}
+        if s.live && s.pending.is_empty() {
+            s.pending = "history"
+            s.background_sync = true
+            capture_request(mut s)
+        }
+    }
+    s.work.retain { r => r.verb != "profile" }
+    s.background_sync = false
+    s.profile = .None
+    s.found = .None
+    s.settings = false
+    s.switching = false
+    s.filter = ""
+    s.vim = Vim {}
+    s.vim_view = VimView {}
+}
+
+/// The active pane's place, taken out of `State`.
+priv fn pane_park(mut s: State) {
+    let .Some(i) = pane_index(s, s.panes.active) else { return }
+    lane_settle(mut s)
+    remember_position(mut s)
+    compose_remember(mut s.composer)
+    s.composer.rows = []
+    s.composer.naming = false
+    s.composer.panel = .Closed
+    s.timeline.hover = .None
+    let pane = Pane {
+        id: s.panes.active, slot: active_slot(s), account: s.account.clone(), room: current(s)
+        inbox: s.threads.inbox, solo: s.panes.solo, from_inbox: s.threads.from_inbox, editor: s.editor
+        timeline: std.mem.replace(mut s.timeline, Timeline {})
+        viewport: std.mem.replace(mut s.viewport, ThreadWindow {})
+        composer: std.mem.replace(mut s.composer, Composer {}), lane: s.panes.items[i].lane
+        main: std.mem.replace(mut s.panes.items[i].main, PaneHold {}), side: std.mem.replace(mut s.panes.items[i].side, PaneHold {})
+    }
+    if s.threads.selected is .Some(at) {
+        pane.thread = s.threads.items[at].id.clone()
+        // The first split changes the parent ID. Read-only rows can also
+        // have different heights, for example when a link card disappears.
+        if !pane.viewport.list.is_none() {
+            pane.viewport.list = pane_body(pane.id).child("thread").child("feed${thread_draft_key(s.threads.items[at])}")
+            pane.viewport.partial = true
+        }
+    }
+    s.panes.items[i] = move pane
+    s.panes.solo = false
+    s.broadcast = ""
+    s.threads.selected = .None
+    s.threads.inbox = false
+    s.threads.from_inbox = false
+    s.threads.reveal = .None
+}
+
+/// Make a pane the active one. Its account is in `State` and lists its room.
+priv fn pane_unpark(mut s: State, id: u64) {
+    let .Some(i) = pane_index(s, id) else { return }
+    let .Some(room) = nav_find(s, s.panes.items[i].room) else { return }
+    let stub = Pane { id, slot: s.panes.items[i].slot.clone(), account: s.panes.items[i].account.clone(), room: s.panes.items[i].room.clone() }
+    stub.lane = s.panes.items[i].lane
+    stub.main = std.mem.replace(mut s.panes.items[i].main, PaneHold {})
+    stub.side = std.mem.replace(mut s.panes.items[i].side, PaneHold {})
+    let pane = std.mem.replace(mut s.panes.items[i], move stub)
+    tab_activate(mut s.panes, id)
+    s.active = room
+    s.inbox.open = false
+    s.editor = pane.editor
+    if pane.timeline.room == pane.room { s.timeline = move pane.timeline } else { restore_position(mut s) }
+    // Sending or another window can have changed the draft. Its text wins over the undo history.
+    let draft = if pane.composer.reply { s.threads.drafts.lookup(pane.composer.key) } else { s.drafts.lookup(pane.composer.key) }
+    s.composer = if !pane.composer.key.is_empty() && (draft ?? "") == pane.composer.field.value { move pane.composer } else { Composer {} }
+    s.threads.reveal = .None
+    s.threads.inbox = pane.inbox
+    s.threads.from_inbox = pane.from_inbox
+    s.threads.selected = if pane.thread.is_empty() { .None } else { pane_thread(mut s, pane.room, pane.thread) }
+    s.panes.solo = pane.solo && thread_open(s)
+    s.viewport = ThreadWindow {}
+    if s.threads.selected is .Some(at) {
+        s.threads.items[at].ping = false
+        s.threads.items[at].fresh = false
+        if pane.viewport.list == vim_list(s, .Replies) {
+            s.viewport = move pane.viewport
+            s.viewport.partial = true
+        } else { s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[at]) }) }
+    }
+    history_resume(mut s)
+    let latest = s.rooms[room].active.clone()
+    if !s.panes.solo { roster_seen(mut s, room, latest) }
+    inbox_enter(mut s)
+    if s.threads.selected is .Some(at) { inbox_scan_thread(mut s, at) }
+    // A page that is already here is refreshed by the next sync, so moving between panes
+    // costs no requests.
+    if s.live && s.pending.is_empty() && !s.history.contains(pane.room) && !prefetch_open(mut s, false) {
+        s.pending = "history"
+        capture_request(mut s)
+    }
+    thread_absorb(mut s, true)
+    thread_load(mut s)
+    lane_settle(mut s)
+}
+
+/// Find a thread again, or ask for it if this window has let it go.
+priv fn pane_thread(mut s: State, room: str, id: str) -> Option<u64> {
+    let known = thread_find(s, room, id)
+    if known.is_some() { return known }
+    if s.history.get_view(room) is .Some(posts) && posts.find_index(|post| !post.broadcast && !post.reply && thread_id(post) == id) is .Some(at) {
+        let t = Thread { id: id.clone(), room: room.clone(), count: posts[at].replies, root: posts[at].clone(), loaded: !s.live }
+        thread_note(mut t)
+        return .Some(thread_add(mut s, move t))
+    }
+    if !s.live { return .None }
+    let root = Post { author: "", time: "", text: "Loading original message…", ts: id.clone(), thread: id.clone() }
+    .Some(thread_add(mut s, Thread { id: id.clone(), room: room.clone(), root: move root }))
+}
+
+/// Move to another pane, changing account if needed. Returns false, leaving everything as it
+/// was, when a change is still on its way to the provider or the room cannot be opened.
+priv fn pane_focus(mut s: State, id: u64) -> bool {
+    if id == s.panes.active { return true }
+    let .Some(i) = pane_index(s, id) else { return false }
+    if !s.pending.is_empty() || setup_visible(s) { return false }
+    let slot = s.panes.items[i].slot.clone()
+    let here = slot == active_slot(s)
+    if (here || s.accounts.contains(slot)) && pane_room(s, s.panes.items[i]).is_none() {
+        s.error = "That conversation isn’t available. Close its pane or open another conversation."
+        return false
+    }
+    if !here && (slot == "demo" || changing_account(s)) { return false }
+    if !here && writes_pending(s) {
+        s.error = "Wait for your changes to finish before switching accounts."
+        return false
+    }
+    let previous = s.panes.active
+    pane_settle(mut s)
+    if here {
+        pane_park(mut s)
+        s.error = ""
+        pane_unpark(mut s, id)
+        return true
+    }
+    let room = s.panes.items[i].room.clone()
+    pane_park(mut s)
+    tab_activate(mut s.panes, id)
+    s.panes.items[i].waiting = true
+    // An account that is not connected yet has to confirm this room, like the last place at launch.
+    if !s.accounts.contains(slot) { s.recent.insert(slot.clone(), move room) }
+    setup_connect(mut s, slot)
+    if active_slot(s) != slot { s.panes.items[i].waiting = false; pane_unpark(mut s, previous); return false }
+    if s.live && !s.rooms.is_empty() { pane_unpark(mut s, id) }
+    true
+}
+
+/// Go to a pane somebody chose. If it cannot open, the keyboard must not fall back to this one.
+priv fn pane_choose(mut s: State, id: u64) -> bool {
+    if pane_focus(mut s, id) { return true }
+    pane_refused(mut s)
+    false
+}
+
+/// Another place was chosen and did not open. Leave the keyboard nowhere, so words meant for it
+/// neither change an edited message nor go to the conversation that is still here. An open edit is
+/// kept. Escape, or a click on a composer, brings the keyboard back.
+priv fn pane_refused(mut s: State) {
+    if s.settings || setup_visible(s) { return }
+    if s.error.is_empty() { s.error = "Splack is still busy. Try again in a moment." }
+    if s.switching { s.quick.problem = s.error.clone() }
+    // A panel in front has the keyboard already.
+    if focus_layered(s) { return }
+    actions_hide(mut s)
+    s.vim = Vim { pane: if s.editor == .Reply { .Replies } else { .Messages }, held: true, focus: .Some(ui.Id.none()) }
+}
+
+/// Go to the next of `ids` after the one at `at`, passing over any that cannot be opened.
+priv fn pane_cycle(mut s: State, ids: Vec<u64>, at: u64, forward: bool) -> bool {
+    let n = ids.len()
+    for k in 1..n {
+        if pane_focus(mut s, ids[if forward { (at + k) % n } else { (at + n - k) % n }]) {
+            // Nobody asked for the ones that were passed over.
+            if k > 1 { s.error = "" }
+            return true
+        }
+        if !s.pending.is_empty() || writes_pending(s) { break }
+    }
+    if n > 1 { pane_refused(mut s) }
+    false
+}
+
+/// Back to one pane. The thread keeps its scroll position under its new ID.
+priv fn pane_collapse(mut s: State) {
+    let window = s.panes.window
+    s.panes = Panes { window, solo: s.panes.solo && thread_open(s), ready: s.panes.ready, frozen: s.panes.frozen, saved: std.mem.take(mut s.panes.saved) }
+    if s.threads.selected.is_some() && !s.viewport.list.is_none() {
+        s.viewport.list = vim_list(s, .Replies)
+        s.viewport.partial = true
+    }
+}
+
+priv fn pane_drop_item(mut s: State, id: u64) {
+    let .Some(i) = pane_index(s, id) else { return }
+    if id == s.panes.active || !tab_remove(mut s.panes, id) { return }
+    let .Some(gone) = s.panes.items.try_remove(i) else { return }
+    s.panes.grip = .None
+    s.panes.lift = .None
+    // Only an open conversation keeps more than one page.
+    if gone.slot == active_slot(s) && gone.room != current(s) && !pane_shows(s, gone.room) && s.history.get_view(gone.room) is .Some(posts) && posts.len() > 40 {
+        let end = posts.len()
+        let latest = posts.slice(end - 40, end)
+        s.history.insert(gone.room.clone(), move latest)
+        s.more.insert(gone.room.clone(), true)
+    }
+    lane_hush(mut s, gone)
+    lane_fold(mut s, gone.lane)
+    if s.panes.items.len() > 1 { lane_release(mut s, gone); return }
+    // A window with one pane only has ordinary drafts.
+    let last = s.panes.items[0].lane
+    lane_fold(mut s, last)
+    pane_collapse(mut s)
+}
+
+priv fn pane_close(mut s: State, id: u64) {
+    if !pane_split(s) {
+        if id == s.panes.active && thread_open(s) { thread_update(mut s, .Close) }
+        return
+    }
+    lane_settle(mut s)
+    let two = s.panes.items.len() == 2
+    let ends = [p.lane for p in s.panes.items if two || p.id == id]
+    let objection = lane_objection(s, ends)
+    if !objection.is_empty() { s.error = move objection; return }
+    if id != s.panes.active { s.error = ""; pane_drop_item(mut s, id); return }
+    // Prefer the panes that take over the space, in reading order.
+    let order: Vec<u64> = []
+    if tree_find(s.panes.nodes, id) is .Some(at) && tree_parent(s.panes.nodes, at) is .Some(parent) {
+        for k in parent..tree_end(s.panes.nodes, parent) { if s.panes.nodes[k] is .Leaf(other) && other != id { order.push(other) } }
+    }
+    for other in tree_leaves(s.panes.nodes) { if other != id && !order.contains(other) { order.push(other) } }
+    // A tab with just one pane returns to a neighbouring tab. Never close the
+    // last pane of the window or discard the other tab's split layout.
+    if order.is_empty() { order = tab_neighbours(s) }
+    // First without changing account, which can have to wait for a write.
+    for same in [true, false] {
+        for other in order {
+            let .Some(i) = pane_index(s, other) else { continue }
+            if (s.panes.items[i].slot == active_slot(s)) != same { continue }
+            // Only the drafts of the open account can move.
+            if !same && ends.find_index(|lane| lane > 0 && !lane_scopes(s, lane).is_empty()).is_some() {
+                s.error = "Send or clear this pane’s own draft before closing it."
+                return
+            }
+            if pane_focus(mut s, other) { pane_drop_item(mut s, id); return }
+        }
+    }
+}
+
+/// The original pane keeps the drafts it already shows, whether another pane
+/// is about to open beside it or in its own tab.
+priv fn pane_begin(mut s: State) {
+    if !s.panes.items.is_empty() { return }
+    let lane = lane_new(s)
+    let side = if s.threads.selected.is_some() { shot_scope(s, compose_key(s, true)) } else { "" }
+    s.panes.next = 2
+    s.panes.active = 1
+    s.panes.nodes = [.Leaf(1)]
+    s.panes.items = [Pane { id: 1, lane, main: PaneHold { at: shot_scope(s, current(s)) }, side: PaneHold { at: side } }]
+}
+
+priv fn pane_can_add(mut s: State) -> bool {
+    if current(s).is_empty() || !s.pending.is_empty() || setup_visible(s) || pane_dragging(s) { return false }
+    if s.panes.items.len() >= PANES_MAX {
+        s.error = "You can have up to $PANES_MAX panes across tabs. Close a pane first."
+        pane_refused(mut s)
+        return false
+    }
+    true
+}
+
+/// Split the active pane. The new one opens `room`, or else shows the same conversation while
+/// the command palette offers others.
+priv fn pane_open(mut s: State, down: bool, room: str = "") {
+    if !pane_can_add(mut s) { return }
+    let window = pane_window(s)
+    let first = s.panes.items.is_empty()
+    pane_begin(mut s)
+    let id = s.panes.next
+    let nodes = s.panes.nodes.clone()
+    let _ = tree_insert(mut nodes, s.panes.active, id, if down { .Down } else { .Right })
+    let old = std.mem.replace(mut s.panes.nodes, move nodes)
+    // The sidebar can shrink, so measure with the new layout.
+    let zoom = std.mem.replace(mut s.panes.zoom, false)
+    if pane_alone(s, pane_area(s, window.w, window.h)) {
+        s.panes.nodes = move old
+        s.panes.zoom = zoom
+        if first { pane_collapse(mut s) }
+        s.error = "There’s no room for another pane. Enlarge the window or close a pane first."
+        pane_refused(mut s)
+        return
+    }
+    s.error = ""
+    pane_settle(mut s)
+    let here = current(s)
+    let lane = lane_new(s, if room.is_empty() { here } else { room })
+    pane_park(mut s)
+    s.panes.next += 1
+    s.panes.items.push(Pane { id, slot: active_slot(s), account: s.account.clone(), room: move here, lane })
+    pane_unpark(mut s, id)
+    timeline_update(mut s, .Latest)
+    if !room.is_empty() {
+        if nav_find(s, room) is .Some(i) && room != current(s) { open_room(mut s, i) }
+        return
+    }
+    // Both panes show the same conversation until one is chosen. Escape keeps it that way.
+    s.switching = false
+    update(mut s, .Switch)
+    switch_tab(mut s, .Conversations)
+    s.quick.split = true
+}
+
+/// Forget the panes of an account that signed out here.
+priv fn pane_forget(mut s: State, slot: str) {
+    let gone = [p.id for p in s.panes.items if p.slot == slot && p.id != s.panes.active]
+    for id in gone { pane_drop_item(mut s, id) }
+}
+
+/// After an account connected, changed or was cancelled. Drop panes that belong to the demo or
+/// to another identity, and return to an open pane when connecting to a new one was cancelled.
+priv fn pane_sync(mut s: State) {
+    if s.live { s.panes.ready = true }
+    if !pane_split(s) { return }
+    let gone: Vec<u64> = []
+    let slot = active_slot(s)
+    for pane in s.panes.items {
+        if pane.id == s.panes.active { continue }
+        let owner: Option<str> = if pane.slot == slot { if s.live { .Some(s.account.clone()) } else { .None } }
+            else if s.accounts.get_view(pane.slot) is .Some(a) { .Some(a.account.clone()) } else { .None }
+        if (pane.slot == "demo" && s.host != "demo") || (owner is .Some(account) && account != pane.account) { gone.push(pane.id) }
+    }
+    for id in gone { pane_drop_item(mut s, id) }
+    let .Some(i) = pane_index(s, s.panes.active) else { return }
+    if !s.panes.items[i].waiting || s.panes.items[i].slot == slot || !s.live { return }
+    let wanted = s.panes.items[i].id
+    s.panes.items[i].waiting = false
+    let back = s.panes.items.find_index(|p| p.id != wanted && pane_room(s, p).is_some() && p.slot == slot)
+    if back is .Some(k) { let id = s.panes.items[k].id; pane_unpark(mut s, id) }
+}
+
+/// The account of the active pane has listed its rooms. Finish opening the pane that asked
+/// for it, and give the restored panes beside it their reading positions.
+priv fn pane_arrive(mut s: State) {
+    pane_sync(mut s)
+    if !pane_split(s) || !s.live { return }
+    for i in 0..s.panes.items.len() {
+        if s.panes.items[i].slot != active_slot(s) || s.panes.items[i].id == s.panes.active || !s.panes.items[i].timeline.room.is_empty() { continue }
+        let room = s.panes.items[i].room.clone()
+        s.panes.items[i].timeline = position_timeline(s, room)
+    }
+    let .Some(i) = pane_index(s, s.panes.active) else { return }
+    if !std.mem.replace(mut s.panes.items[i].waiting, false) { return }
+    let room = s.panes.items[i].room.clone()
+    let thread = std.mem.take(mut s.panes.items[i].thread)
+    if room != current(s) || s.panes.items[i].account != s.account {
+        s.panes.solo = false
+        return
+    }
+    if s.panes.items[i].inbox { thread_update(mut s, .Inbox) }
+    else if !thread.is_empty() && thread_arg(s) != thread && pane_thread(mut s, room, thread) is .Some(at) { thread_select(mut s, at) }
+    s.panes.solo = s.panes.items[i].solo && thread_open(s)
+    if s.threads.selected.is_some() { s.threads.from_inbox = s.panes.items[i].from_inbox }
+}
+
+priv fn pane_scroll(mut s: State, id: u64, at: u64, lift: f32, head: Option<f32>, view: f32) {
+    let .Some(i) = pane_index(s, id) else { return }
+    if id == s.panes.active { return }
+    let room = s.panes.items[i].room.clone()
+    let ts: Option<str> = if pane_posts(s, s.panes.items[i]) is .Some(posts) && at < posts.len() { .Some(posts[at].ts.clone()) } else { .None }
+    if s.panes.items[i].timeline.room != room { s.panes.items[i].timeline = Timeline { room } }
+    s.panes.items[i].timeline.held = ts.is_some()
+    s.panes.items[i].timeline.at = at
+    s.panes.items[i].timeline.ts = ts ?? ""
+    s.panes.items[i].timeline.lift = lift
+    s.panes.items[i].timeline.head = head
+    if view > 0.0 { s.panes.items[i].timeline.view = view }
+    pane_note(mut s, i)
+}
+
+/// Remember the reading position of an inactive pane, unless the active one shows the same room.
+priv fn pane_note(mut s: State, i: u64) {
+    if s.panes.items[i].slot != active_slot(s) || s.panes.items[i].room == current(s) { return }
+    s.storage.history.changed = true
+    let spot = position_of(s, s.panes.items[i].timeline)
+    position_save(mut s, s.panes.items[i].room.clone(), move spot)
+}
+
+priv fn pane_posts(s: State, pane: Pane) -> Option<view Vec<Post>> {
+    if pane.slot == active_slot(s) { return s.history.get_view(pane.room) }
+    let .Some(a) = s.accounts.get_view(pane.slot) else { return .None }
+    a.history.get_view(pane.room)
+}
+
+// ---- actions
+
+priv fn pane_slide(mut s: State, at: f32) {
+    let .Some(grip) = s.panes.grip else { return }
+    if !std.f32.is_finite(at) || grip.node >= s.panes.nodes.len() { return }
+    let size = std.num.clamp((grip.size + at - grip.from).round(), grip.lo, grip.hi)
+    s.panes.nodes[grip.node] = .Split { down: grip.down, share: size / grip.span }
+}
+
+priv fn pane_cancel(mut s: State) {
+    if std.mem.replace(mut s.panes.grip, .None) is .Some(grip) && grip.node < s.panes.nodes.len() {
+        s.panes.nodes[grip.node] = .Split { down: grip.down, share: grip.share }
+    }
+    s.panes.lift = .None
+}
+
+priv fn pane_edge(s: State, node: u64) -> Option<PaneEdge> {
+    let window = pane_window(s)
+    for edge in pane_layout(s, window.w, window.h).edges { if edge.node == node { return .Some(edge) } }
+    .None
+}
+
+/// All panes, also those that zoom or a small window hides.
+priv fn pane_map(s: State) -> PaneLayout {
+    let window = pane_window(s)
+    let area = pane_area(s, window.w, window.h)
+    let least = tree_min(s.panes.nodes, 0)
+    let out = PaneLayout {}
+    tree_place(s.panes.nodes, 0, ui.Rect { w: std.num.max(area.w, least.w), h: std.num.max(area.h, least.h), ..area }, mut out)
+    move out
+}
+
+priv fn pane_update(mut s: State, move msg: PaneMsg) {
+    match move msg {
+        .NewTab => tab_picker(mut s, false)
+        .ThreadTab => tab_picker(mut s, true)
+        .ThreadList => tab_here(mut s, current(s), "", true)
+        .Tab(at) => tab_select(mut s, at)
+        .CycleTab(next) => if tabbed(s) && !pane_dragging(s) {
+            let ids = [tab_active(s.panes, at) for at in 0..s.panes.tabs.len()]
+            let here = s.panes.tab
+            if pane_cycle(mut s, ids, here, next) { s.inbox.open = false }
+        }
+        .Split { down } => pane_open(mut s, down)
+        .Close(id) => pane_close(mut s, id ?? s.panes.active)
+        .Focus { id, editor } => if pane_choose(mut s, id) && editor != .Default { s.editor = editor }
+        .Go(side) => if pane_divided(s) && tree_toward(pane_map(s), s.panes.active, side) is .Some(id) { let _ = pane_choose(mut s, id) }
+        .Next(forward) => if pane_divided(s) {
+            let ids = tree_leaves(s.panes.nodes)
+            let at = ids.find_index(|id| id == s.panes.active) ?? 0
+            let _ = pane_cycle(mut s, ids, at, forward)
+        }
+        .Swap(side) => if pane_divided(s) && tree_toward(pane_map(s), s.panes.active, side) is .Some(id) { let _ = tree_swap(mut s.panes.nodes, s.panes.active, id) }
+        .Zoom => if pane_divided(s) { s.panes.zoom = !s.panes.zoom }
+        .Rotate => { let _ = tree_rotate(mut s.panes.nodes, s.panes.active) }
+        .Even => tree_even(mut s.panes.nodes)
+        .Scroll { id, at, lift, head, view } => pane_scroll(mut s, id, at, lift, head, view)
+        .Latest(id) => if id != s.panes.active && pane_index(s, id) is .Some(i) { s.panes.items[i].timeline.held = false; pane_note(mut s, i) }
+        .Grip { node, at } => if pane_divided(s) && pane_edge(s, node) is .Some(edge) && std.f32.is_finite(at) && s.panes.nodes[node] is .Split { share, .. } {
+            s.panes.grip = .Some(PaneGrip { node, down: edge.down, from: at, size: edge.size, lo: edge.lo, hi: edge.hi, span: edge.span, share })
+        }
+        .Slide(at) => pane_slide(mut s, at)
+        .Release(at) => {
+            let moved = if s.panes.grip is .Some(grip) { at != grip.from } else { false }
+            if moved { pane_slide(mut s, at); s.panes.grip = .None } else { pane_cancel(mut s) }
+        }
+        .Cancel => pane_cancel(mut s)
+        .Step { node, by } => if pane_divided(s) && pane_edge(s, node) is .Some(edge) {
+            s.panes.nodes[node] = .Split { down: edge.down, share: std.num.clamp(edge.size + by, edge.lo, edge.hi) / edge.span }
+        }
+        .Reset(node) => {
+            s.panes.grip = .None
+            if node < s.panes.nodes.len() && s.panes.nodes[node] is .Split { down, .. } { s.panes.nodes[node] = .Split { down, share: 0.5 } }
+        }
+        .Lift { id, x, y } => if pane_index(s, id).is_some() { s.panes.lift = .Some(PaneLift { id, from_x: x, from_y: y, x, y }) }
+        .Carry { x, y } => if s.panes.lift is .Some(old) {
+            let lift = old
+            lift.x = x
+            lift.y = y
+            if std.f32.abs(x - lift.from_x) + std.f32.abs(y - lift.from_y) > NAV_SLOP { lift.live = true }
+            let window = pane_window(s)
+            lift.target = if lift.live { tree_drop(pane_layout(s, window.w, window.h), lift.id, x, y) } else { .None }
+            s.panes.lift = .Some(lift)
+        }
+        .Drop => if std.mem.replace(mut s.panes.lift, .None) is .Some(lift) {
+            // A press that went nowhere is a click on the header.
+            if !lift.live { let _ = pane_choose(mut s, lift.id) }
+            else if lift.target is .Some(goal) {
+                let nodes = s.panes.nodes.clone()
+                if tree_move(mut nodes, lift.id, goal.0, goal.1) {
+                    let old = std.mem.replace(mut s.panes.nodes, move nodes)
+                    let window = pane_window(s)
+                    if pane_alone(s, pane_area(s, window.w, window.h)) {
+                        s.panes.nodes = move old
+                        s.error = "There’s no room for that arrangement. Enlarge the window first."
+                    }
+                }
+            }
+        }
+    }
+}

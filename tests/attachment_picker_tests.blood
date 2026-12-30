@@ -1,0 +1,114 @@
+namespace splack
+
+test "the plus button, shortcut and command each open a multi-file picker and never upload" {
+    provide { ui.desktop.Host.Memory } {
+        for reply in [false, true] {
+            let b = suggest_bench(reply)
+            let key = compose_key(b.s, reply)
+            let scope = shot_scope(b.s, key)
+            editor_input(mut b, .Commit { text: "caption" })
+            ui.desktop.MemoryDesktopCtrl.reset()
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/note.txt", "/picture.png"]))
+            nav_click(mut b, draft_tools(b.s, reply).child(if reply { "Attach file to thread" } else { "Attach file" }))
+            assert b.s.shots.picker is .Some(p) && p.scope == scope && b.s.work.is_empty()
+            editor_input(mut b, .Key { key: .Enter })
+            assert drafted(b.s, reply) == "caption" && b.s.work.is_empty()
+            shot_choose(mut b.s)
+            assert ui.desktop.MemoryDesktopCtrl.open_calls()[0].allows_multiple
+            assert b.s.work.len() == 1 && b.s.work[0].verb == "shots" && b.s.work[0].id == "add-files"
+            assert b.s.work[0].thread == scope && b.s.work[0].files == ["/note.txt", "/picture.png"]
+            receive(mut b.s, b.s.serial, Reply { shots: [shot_named("a", "note.txt"), shot_named("b", "picture.png")] })
+            assert shot_ids(b.s, key) == "a,b" && b.s.work.is_empty()
+            editor_input(mut b, .Key { key: .Char { ch: 'u' }, mods: ui.Mods { cmd: true } })
+            assert b.s.shots.picker is .Some(p) && p.scope == scope
+            shot_choose(mut b.s)
+            assert b.s.shots.picker.is_none() && b.s.work.is_empty() && shot_ids(b.s, key) == "a,b"
+            command_open(mut b, ">attach files")
+            editor_input(mut b, .Key { key: .Enter })
+            assert b.s.shots.picker is .Some(p) && p.scope == scope && !b.s.switching
+            shot_choose(mut b.s)
+            assert ui.desktop.MemoryDesktopCtrl.open_calls().len() == 3 && b.s.work.is_empty()
+        }
+    }
+}
+
+test "an old file picker cannot follow a room or workspace change" {
+    provide { ui.desktop.Host.Memory } {
+        for change in 0..3u64 {
+            let s = queue_live()
+            ui.desktop.MemoryDesktopCtrl.reset()
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/file.png"]))
+            update(mut s, .Shot(.Choose { key: "C1", reply: false }))
+            assert s.shots.picker.is_some()
+            if change == 0 { s.slot = 2 }
+            if change == 1 { s.active = 1 }
+            if change == 2 { s.inbox.open = true }
+            shot_choose(mut s)
+            assert s.shots.picker.is_none() && s.work.is_empty() && ui.desktop.MemoryDesktopCtrl.open_calls().is_empty()
+        }
+    }
+}
+
+test "a grouped upload on the second workspace keeps the attachment IDs with its account" {
+    let s = queue_live()
+    s.slot = 2
+    shot_put(mut s, "C1", ["a", "b"])
+    queue_do(mut s, .Edit("caption"))
+    queue_do(mut s, .Send)
+    assert shot_request_of(s, "send") == "--slot=slack:2 --account=${s.account} share C1 --files=a,b"
+    assert s.work.len() == 1 && s.work[0].body == "caption"
+    queue_answer(mut s, "send", "C1", Reply { error: "files may have been shared" })
+    assert !shot_ready(mut s, "C1") && shot_ids(s, "C1") == "a,b"
+    s.slot = 1
+    assert shot_ids(s, "C1").is_empty()
+    update(mut s, .Shot(.Remove("a")))
+    s.slot = 2
+    assert shot_ids(s, "C1") == "a,b"
+}
+
+test "ten documents can be reviewed and removed without losing a multiline caption in a small split" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        for reply in [false, true] {
+            let b = pane_bench(820.0, 520.0)
+            b.s.fonts.current.size = 20
+            pane_open(mut b.s, true, "D")
+            editor_action(mut b, .Pane(.Focus { id: 1, editor: .Message }))
+            if reply { editor_action(mut b, .Thread(.Open(0))) }
+            let key = compose_key(b.s, reply)
+            editor_input(mut b, .Focus { id: draft_focus(b.s, key, reply) })
+            let text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"
+            draft_paste(mut b, text)
+            shot_add(mut b.s, key, .Files(["/file$i.txt" for i in 0..10u64]))
+            receive(mut b.s, b.s.serial, Reply { shots: [Shot { id: "f$i", name: "file$i.txt", size: 128 } for i in 0..10u64] })
+            editor_input(mut b, .Resize { width: 820.0, height: 520.0 })
+            let bounds = pane_rect(b, 1)
+            let body = pane_body(1)
+            let tray = (if reply { body.child("thread").child("shotInset") } else { body.child("main") }).child("shots")
+            let box = nav_rect(b, draft_root(b.s, reply))
+            let review = tray.child("reviewf0")
+            let files = nav_rect(b, review)
+            assert bounds.h >= PANE_MIN_H && bounds.h < 260.0
+            assert files.h > 0.0 && files.y >= bounds.y && files.y + files.h <= box.y
+            assert box.h > 0.0 && box.y + box.h <= bounds.y + bounds.h
+            assert b.s.composer.field.top + b.s.composer.field.visible == 8
+            let last = nav_rect(b, draft_focus(b.s, key, reply))
+            assert last.y >= box.y && last.y + last.h <= box.y + box.h
+            nav_input(mut b, .Wheel { x: files.x + 20.0, y: files.y + 15.0, dy: 1.0e5, precise: true })
+            nav_wait(mut b, 4)
+            let remove = ui.Id.none()
+            for row in 0..10u64 {
+                let button = review.child("line$row").child("f9").child("corner").child("remove")
+                if b.scene.rect_of(button).is_some() { remove = button; break }
+            }
+            let target = nav_rect(b, remove)
+            assert target.w > 0.0 && target.y >= files.y && target.y + target.h <= files.y + files.h
+            nav_click(mut b, remove)
+            assert shot_files(b.s, key).len() == 9 && !shot_files(b.s, key).contains("f9")
+            assert drafted(b.s, reply) == text
+            editor_input(mut b, .Resize { width: 1200.0, height: 1050.0 })
+            assert b.s.composer.field.visible == DRAFT_LINES
+            editor_input(mut b, .Commit { text: "!" })
+            assert drafted(b.s, reply) == "$text!"
+        }
+    }
+}

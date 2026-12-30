@@ -1,0 +1,312 @@
+namespace splack
+
+/// Two Slack rooms with a message of your own in each, and Google Chat in the background.
+priv fn kept_live() -> State {
+    let s = pane_live()
+    s.history.insert("A", [
+        Post { author: "Me", time: "10:00", mine: true, text: "one", ts: "1.1", thread: "1.1" }
+        Post { author: "Me", time: "10:01", mine: true, text: "see #news", ts: "2.1", thread: "2.1", links: [PostLink { at: 4, text: "#news", raw: "<#C9>" }] }
+    ])
+    // Another room can hold a message with the same ID.
+    s.history.insert("C", [Post { author: "Me", time: "10:00", mine: true, text: "elsewhere", ts: "1.1", thread: "1.1" }])
+    move s
+}
+
+priv fn kept_open(mut s: State, at: u64) {
+    actions_open(mut s, at)
+    actions_update(mut s, .Edit)
+}
+
+/// Leave an edit unsaved, the way Escape does.
+priv fn kept_leave(mut s: State, at: u64, text: str) {
+    kept_open(mut s, at)
+    actions_update(mut s, .Type { line: 0, text: text.clone() })
+    actions_update(mut s, .Close)
+}
+
+test "every unsaved edit is kept for its own message, with its links" {
+    let s = kept_live()
+    kept_leave(mut s, 0, "one, unsaved")
+    kept_leave(mut s, 1, "now see #news")
+    s.active = 1
+    kept_open(mut s, 0)
+    assert actions_text(s) == "elsewhere"
+    actions_update(mut s, .Type { line: 0, text: "elsewhere, unsaved" })
+    // Leaving the room keeps it too.
+    s.active = 0
+    actions_sync(mut s)
+    assert s.actions.kept.len() == 3
+    kept_open(mut s, 0)
+    assert actions_text(s) == "one, unsaved"
+    kept_open(mut s, 1)
+    assert actions_text(s) == "now see #news" && s.actions.links == [PostLink { at: 8, text: "#news", raw: "<#C9>" }]
+    // Editing one again replaces it.
+    actions_update(mut s, .Type { line: 0, text: "later #news" })
+    actions_update(mut s, .Close)
+    assert s.actions.kept.len() == 3 && s.pending.is_empty()
+    kept_open(mut s, 1)
+    assert actions_text(s) == "later #news"
+}
+
+test "Cancel, the original text, a save and a deletion each clear only their own edit" {
+    for way in 0..5u64 {
+        let s = kept_live()
+        kept_leave(mut s, 0, "one, unsaved")
+        kept_leave(mut s, 1, "two, unsaved")
+        kept_open(mut s, 0)
+        match way {
+            0 => actions_update(mut s, .Cancel)
+            1 => { actions_update(mut s, .Type { line: 0, text: "one" }); actions_update(mut s, .Close) }
+            2 => { actions_update(mut s, .Save); actions_answer(mut s, "") }
+            3 => { actions_update(mut s, .Type { line: 0, text: "one" }); actions_update(mut s, .Save); assert s.pending.is_empty() }
+            _ => {
+                actions_update(mut s, .Close)
+                actions_open(mut s, 0)
+                actions_update(mut s, .Delete)
+                assert s.actions.kept.len() == 2
+                actions_update(mut s, .Confirm)
+                actions_answer(mut s, "")
+            }
+        }
+        assert s.actions.kept.len() == 1 && s.actions.kept[0].text == "two, unsaved"
+        assert s.actions.sent.is_none() && s.actions.stage == .Hidden
+        if way < 4 {
+            kept_open(mut s, 0)
+            assert actions_text(s) == (if way == 2 { "one, unsaved" } else { "one" })
+        }
+    }
+    // Nothing is left for the updater to object to.
+    let u = kept_live()
+    kept_leave(mut u, 0, "one, unsaved")
+    assert update_objection(u).contains("message edit")
+    kept_open(mut u, 0)
+    actions_update(mut u, .Type { line: 0, text: "one" })
+    actions_update(mut u, .Save)
+    assert update_objection(u).is_empty()
+    let d = demo()
+    kept_leave(mut d, 2, "Noon?")
+    kept_open(mut d, 2)
+    actions_update(mut d, .Save)
+    assert actions_posts(d)[2].text == "Noon?" && d.actions.kept.is_empty()
+}
+
+test "a failed save keeps its text beside another edit" {
+    let s = kept_live()
+    kept_leave(mut s, 1, "two, unsaved")
+    kept_open(mut s, 0)
+    actions_update(mut s, .Type { line: 0, text: "sent" })
+    actions_update(mut s, .Save)
+    capture_request(mut s)
+    // Its answer arrives while the other message is being edited.
+    actions_update(mut s, .Close)
+    kept_open(mut s, 1)
+    actions_answer(mut s, "offline")
+    assert s.error == "offline" && actions_text(s) == "two, unsaved" && s.actions.kept.len() == 2
+    kept_open(mut s, 0)
+    assert actions_text(s) == "sent"
+    // A full queue refuses the request without leaving the editor waiting for it.
+    s.work = []
+    for i in 0..12u64 { s.work.push(Request { helper: "", verb: "thumbnail", id: "$i", body: "" }) }
+    actions_update(mut s, .Save)
+    capture_request(mut s)
+    assert s.actions.sent.is_none() && actions_text(s) == "sent" && s.actions.error.contains("Try again") && s.actions.kept.len() == 2
+}
+
+test "an answer from an earlier session changes nothing, and the text stays" {
+    for error in ["", "offline"] {
+        for open in [true, false] {
+            let s = kept_live()
+            kept_open(mut s, 0)
+            actions_update(mut s, .Type { line: 0, text: "sent" })
+            actions_update(mut s, .Save)
+            capture_request(mut s)
+            let serial = queue_serial(s, "edit", "A")
+            assert serial != 0
+            if !open { actions_update(mut s, .Close) }
+            s.generation += 1
+            actions_sync(mut s)
+            receive(mut s, serial, Reply { error: error.clone() })
+            assert s.actions.sent.is_none() && s.error == error && s.pending.is_empty()
+            assert actions_posts(s)[0].text == "one" && !actions_posts(s)[0].edited
+            assert s.actions.kept.len() == 1
+            kept_open(mut s, 0)
+            assert actions_text(s) == "sent"
+        }
+    }
+}
+
+test "at the limit a new edit is refused, and the kept ones still open" {
+    let s = kept_live()
+    let posts: Vec<Post> = []
+    for i in 0..ACTIONS_KEPT + 1 { posts.push(Post { author: "Me", time: "10:00", mine: true, text: "post $i", ts: "${i + 1}.5", thread: "${i + 1}.5" }) }
+    s.history.insert("A", move posts)
+    for i in 0..ACTIONS_KEPT { kept_leave(mut s, i, "unsaved $i") }
+    assert s.actions.kept.len() == ACTIONS_KEPT
+    kept_open(mut s, ACTIONS_KEPT)
+    assert s.actions.stage == .Menu && s.actions.error.contains("unsaved edits") && s.actions.kept.len() == ACTIONS_KEPT
+    kept_open(mut s, 0)
+    assert actions_text(s) == "unsaved 0"
+    actions_update(mut s, .Cancel)
+    kept_open(mut s, ACTIONS_KEPT)
+    assert s.actions.stage == .Edit
+}
+
+test "edits wait with their account, open or closed, and block an update from there" {
+    let s = kept_live()
+    kept_leave(mut s, 0, "one, unsaved")
+    kept_open(mut s, 1)
+    actions_update(mut s, .Type { line: 0, text: "now see #news" })
+    let generation = s.generation
+    switch_provider(mut s, "google")
+    s.pending = ""
+    assert s.host == "google" && s.actions.stage == .Hidden && s.actions.kept.is_empty()
+    assert if s.accounts.get_view("slack") is .Some(a) { a.edits.len() == 2 } else { false }
+    let reason = update_objection(s)
+    assert reason.contains("message edit") && reason.contains("general") && reason.contains(slot_label(s, "slack"))
+    // An account that is locked or signed out does not give away its conversations.
+    for locked in [true, false] {
+        if (try s.accounts.index_of("slack")) is .Ok(i) { s.accounts.with_value_mut(i) { mut a => a.locked = locked; a.expired = !locked } }
+        assert update_objection(s).contains("message edit") && !update_objection(s).contains("general")
+    }
+    if (try s.accounts.index_of("slack")) is .Ok(i) { s.accounts.with_value_mut(i) { mut a => a.locked = false; a.expired = false } }
+    // The same room and message ID in this account is a different message.
+    s.history.insert("A", [Post { author: "Me", time: "10:00", mine: true, text: "google", ts: "1.1", thread: "1.1" }])
+    s.active = nav_find(s, "A") ?? 0
+    assert current(s) == "A"
+    kept_open(mut s, 0)
+    assert actions_text(s) == "google"
+    actions_update(mut s, .Cancel)
+    switch_provider(mut s, "slack")
+    s.pending = ""
+    assert s.generation > generation && s.actions.kept.len() == 2 && s.actions.stage == .Hidden
+    assert roster_keeps(s, "A", []) && update_objection(s).contains("general")
+    kept_open(mut s, 1)
+    assert actions_text(s) == "now see #news" && s.actions.links.len() == 1
+    actions_update(mut s, .Cancel)
+    kept_open(mut s, 0)
+    assert actions_text(s) == "one, unsaved"
+    actions_update(mut s, .Save)
+    assert request_for(s).argument == "1.1" && request_for(s).id == "A" && request_for(s).account == "slack-key"
+    actions_answer(mut s, "")
+    s.work = []
+    s.pending = ""
+    assert s.actions.kept.is_empty() && update_objection(s).is_empty()
+}
+
+test "edits survive a new session of the same person, never another person's" {
+    let s = kept_live()
+    kept_leave(mut s, 0, "one, unsaved")
+    kept_open(mut s, 1)
+    actions_update(mut s, .Type { line: 0, text: "two, unsaved" })
+    s.generation += 1
+    actions_sync(mut s)
+    assert s.actions.stage == .Hidden && s.actions.kept.len() == 2
+    kept_open(mut s, 0)
+    assert actions_text(s) == "one, unsaved"
+    // A list that names nobody keeps them. An open edit still belongs to whoever opened it.
+    actions_identity(mut s, "")
+    assert s.actions.stage == .Hidden && s.actions.kept.len() == 2
+    kept_open(mut s, 0)
+    let account = std.mem.replace(mut s.account, "someone-else")
+    assert !actions_visible(s)
+    s.account = move account
+    actions_identity(mut s, "someone-else")
+    s.account = "someone-else"
+    assert s.actions.stage == .Hidden && s.actions.kept.is_empty()
+    kept_open(mut s, 0)
+    assert actions_text(s) == "one"
+}
+
+test "signing in again as the same person keeps edits, and a replaced session forgets them" {
+    for same in [true, false] {
+        let s = kept_live()
+        kept_leave(mut s, 0, "one, unsaved")
+        kept_open(mut s, 1)
+        actions_update(mut s, .Type { line: 0, text: "two, unsaved" })
+        s.setup.page = .Waiting
+        // An answer that names nobody must not discard anything.
+        let blank = Reply { rooms: [Room { id: "A", name: "general" }] }
+        s.drafts = Map.new()
+        assert setup_resume(mut s, mut blank) && s.setup.page == .Problem && s.actions.kept.len() == 1 && s.actions.stage == .Edit
+        s.setup.page = .Waiting
+        let generation = s.generation
+        let reply = Reply { account: if same { "slack-key" } else { "someone-else" }, rooms: [Room { id: "C", name: "random" }, Room { id: "A", name: "general" }] }
+        assert setup_resume(mut s, mut reply) == same
+        if !same {
+            setup_replace(mut s)
+            assert s.actions.kept.is_empty() && s.actions.stage == .Hidden
+            continue
+        }
+        actions_sync(mut s)
+        assert s.generation == generation + 1 && current(s) == "A" && s.actions.kept.len() == 2
+        s.pending = ""
+        for (at, text) in [(1u64, "two, unsaved"), (0u64, "one, unsaved")] {
+            kept_open(mut s, at)
+            assert actions_text(s) == text
+        }
+        actions_update(mut s, .Save)
+        assert s.pending == "edit" && request_for(s).argument == "1.1"
+    }
+}
+
+test "a reopened edit still notices a change made elsewhere, wherever the message is now" {
+    let s = kept_live()
+    kept_leave(mut s, 0, "one, unsaved")
+    let posts = actions_posts(s)
+    posts[0].text = "edited elsewhere"
+    let older: Vec<Post> = [Post { author: "Dee", time: "09:00", text: "older", ts: "0.1", thread: "0.1" }]
+    for post in posts { older.push(post.clone()) }
+    s.history.insert("A", move older)
+    kept_open(mut s, 1)
+    assert actions_text(s) == "one, unsaved" && s.actions.target is .Some(t) && t.at == 1
+    // Closing and opening it again does not lose the warning.
+    actions_update(mut s, .Close)
+    kept_open(mut s, 1)
+    actions_update(mut s, .Save)
+    assert s.pending.is_empty() && s.actions.error.contains("changed") && actions_text(s) == "one, unsaved"
+    actions_update(mut s, .Save)
+    assert s.pending == "edit" && request_for(s).argument == "1.1" && request_for(s).body == "one, unsaved"
+}
+
+test "an edit of a message that can no longer be edited here can still be given up" {
+    let s = kept_live()
+    kept_leave(mut s, 0, "one, unsaved")
+    let posts = actions_posts(s)
+    posts[0].editing = "blocked"
+    s.history.insert("A", move posts)
+    kept_open(mut s, 0)
+    assert s.actions.stage == .Edit && actions_text(s) == "one, unsaved"
+    actions_update(mut s, .Save)
+    assert s.pending.is_empty() && s.actions.error == ACTIONS_BLOCKED
+    actions_update(mut s, .Cancel)
+    assert s.actions.kept.is_empty() && update_objection(s).is_empty()
+    kept_open(mut s, 0)
+    assert s.actions.stage == .Menu
+}
+
+test "the rail and Escape keep both edits in the window" {
+    let s = kept_live()
+    s.layout.expanded = true
+    let b = nav_bench(move s, 1440.0, 900.0)
+    let rail = ui.key("window").child("root").child("rail")
+    let menu = popover_id("actions").child("menu")
+    for (at, text) in [(0u64, " first"), (1u64, " second")] {
+        editor_input(mut b, .Activate { id: actions_more(b, false, at) })
+        editor_input(mut b, .Activate { id: menu.child("edit") })
+        editor_input(mut b, .Commit { text: text.clone() })
+        if at == 0 { editor_input(mut b, .Key { key: .Escape }) }
+    }
+    nav_click(mut b, rail.child("workspacegoogle"))
+    assert b.s.host == "google" && !actions_visible(b.s)
+    capture_request(mut b.s)
+    nav_click(mut b, rail.child("workspaceslack"))
+    assert b.s.host == "slack" && current(b.s) == "A"
+    capture_request(mut b.s)
+    for (at, text) in [(0u64, "one first"), (1u64, "see #news second")] {
+        editor_input(mut b, .Activate { id: actions_more(b, false, at) })
+        editor_input(mut b, .Activate { id: menu.child("edit") })
+        assert actions_text(b.s) == text
+        editor_input(mut b, .Key { key: .Escape })
+    }
+    assert pane_writes(b.s).is_empty()
+}

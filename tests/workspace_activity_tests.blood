@@ -1,0 +1,65 @@
+namespace splack
+
+test "closing the unified inbox restores the same pane, thread, draft and editor" {
+    for split in [false, true] {
+        let b = pane_bench()
+        if split { editor_action(mut b, .Pane(.Split { down: false })) }
+        editor_action(mut b, .Thread(.Open(0)))
+        let .Some(i) = b.s.threads.selected else { assert false; return }
+        let key = thread_draft_key(b.s.threads.items[i])
+        b.s.threads.drafts.insert(key.clone(), "unsent")
+        b.s.editor = .Reply
+        let pane = b.s.panes.active
+        let scope = pane_scope(b.s)
+        editor_action(mut b, .Inbox(.Toggle))
+        assert b.s.inbox.open && b.s.threads.selected == .Some(i)
+        assert panel_sizes(b.s, 820.0).thread == 0.0 && !panel_narrow(b.s, 820.0)
+        assert b.scene.rect_of(scope.child("thread")).is_none()
+        editor_input(mut b, .Key { key: .Escape, mods: ui.Mods {} })
+        assert !b.s.inbox.open && pane_scope(b.s) == scope && b.s.panes.active == pane
+        assert b.s.threads.selected == .Some(i) && b.s.threads.drafts.lookup(key) == .Some("unsent")
+        assert b.s.editor == .Reply && b.scene.rect_of(scope.child("thread")).is_some()
+    }
+}
+
+test "resume, sync, saved history and inline replies address the second Slack workspace" {
+    let s = storage_live()
+    s.recent.insert("slack:2", "C1")
+    s.drafts.insert("C1", "first")
+    resume_workspaces(mut s, 10)
+    assert slot_list(helper_args(s.work[0])) == "--slot=slack:2 list --resume"
+    let room = Room { id: "C1", name: "Other", dm: true }
+    let files = Restored { drafts_revision: TEST_REVISION, history_revision: "empty" }
+    receive(mut s, s.serial, Reply { account: ARRIVAL_ACCOUNT, accountName: "Workshop", rooms: [room.clone()] }, 20, .None, .Some(files))
+    assert active_slot(s) == "slack" && slot_label(s, "slack:2") == "Workshop"
+    assert s.accounts.contains("slack:2") && s.drafts.lookup("C1") == .Some("first")
+    let post = queue_post("12.000001", "new here")
+    activity_arrived(mut s, "slack:2", ARRIVAL_ACCOUNT, room, "", post)
+    assert s.inbox.rows.len() == 1 && s.inbox.rows[0].slot == "slack:2" && !s.rooms[0].unread
+    inbox_flush(mut s, 1, true)
+    assert s.saves.len() == 1 && s.saves[0].host == "slack:2" && s.saves[0].account == ARRIVAL_ACCOUNT
+    let at = s.arrivals.recent[0].address.clone()
+    notification_respond(mut s, at, "only in workshop")
+    assert slot_list(helper_args(s.work[0])) == "--slot=slack:2 --account=$ARRIVAL_ACCOUNT send C1 --mentions="
+    receive(mut s, s.serial, Reply {})
+    let _ = sync_look(mut s, T0)
+    let _ = sync_look(mut s, T0 + 5 * SYNC_SECOND)
+    assert sync_count(s, "slack:2") == 1 && sync_count(s, "slack") == 1
+    for r in s.work {
+        if r.slot == "slack:2" { assert slot_list(helper_args(r)) == "--slot=slack:2 --account=$ARRIVAL_ACCOUNT sync" }
+        else { assert slot_list(helper_args(r)) == "--account=${s.account} sync" }
+    }
+}
+
+test "background resume refuses a changed or duplicate identity even with valid credentials" {
+    for duplicate in [true, false] {
+        let s = storage_live()
+        let identity = if duplicate { s.account.clone() } else { ARRIVAL_ACCOUNT }
+        if !duplicate { account_record(mut s, "slack:2", SYNC_OTHER, "Expected") }
+        s.recent.insert("slack:2", "C1")
+        resume_workspaces(mut s, 10)
+        receive(mut s, s.serial, Reply { account: identity, rooms: [Room { id: "C1", name: "Private" }] })
+        assert !s.accounts.contains("slack:2") && s.arrivals.retry.lookup("slack:2") == .Some(std.u64.MAX)
+        assert s.inbox.rows.is_empty() && current(s) == "C1"
+    }
+}

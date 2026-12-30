@@ -1,0 +1,77 @@
+namespace splack
+
+/// The installed notes come from this app's resources. Any notes about a newer
+/// build come from the updater, after it verifies the release signature.
+@derive(Eq, std.Json)
+priv struct ReleaseChange { title: str, detail: str }
+
+@derive(Eq, std.Json)
+priv struct ReleaseNotes { version: str = "", build: u64 = 0, changes: Vec<ReleaseChange> = [] }
+
+priv fn release_version(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 4 || (part.len() > 1 && part.byte(0) == '0') { return false }
+        for c in part.chars() { if c < '0' || c > '9' { return false } }
+    }
+    true
+}
+
+priv fn version_load(path: str) -> ReleaseNotes needs { std.sys.Fs } {
+    let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 8192)) else { return ReleaseNotes {} }
+    let .Ok(text) = (try data.to_str()) else { return ReleaseNotes {} }
+    let .Ok(notes) = (try std.json.decode<ReleaseNotes>(text)) else { return ReleaseNotes {} }
+    if !release_version(notes.version) || notes.build == 0 || notes.build > 999999 || notes.changes.len() > 12 { return ReleaseNotes {} }
+    for change in notes.changes {
+        if change.title.trim().is_empty() || change.title.len() > 60 || change.detail.trim().is_empty() || change.detail.len() > 240 {
+            return ReleaseNotes {}
+        }
+    }
+    move notes
+}
+
+priv struct VersionSummary { installed: str, available: str, heading: str, newer: bool, remote: bool, local: bool }
+
+priv fn version_summary(u: Updates) -> VersionSummary {
+    let current = if u.reply.current.is_empty() { u.installed.version.clone() } else { u.reply.current.clone() }
+    let local = !current.is_empty() && current == u.installed.version
+    let name = if local && u.installed.build > 0 { "$current (build ${u.installed.build})" } else { current.clone() }
+    let newer = release_version(u.reply.version)
+    let remote = newer && !u.reply.changes.is_empty()
+    // The build only matters when it is all that changed.
+    let available = if newer && current == u.reply.version && u.reply.build > 0 {
+        "${u.reply.version} (build ${u.reply.build})"
+    } else { u.reply.version.clone() }
+    let version = if remote { available.clone() } else if newer && current == u.reply.version { name.clone() } else { current.clone() }
+    let heading = if version.is_empty() { "What’s new" } else { "What’s new in $version" }
+    let installed = if current.is_empty() { "Version information is unavailable." } else { "Installed: Splack $name" }
+    VersionSummary { installed, available, heading, newer, remote, local }
+}
+
+/// The installed build and its highlights, or those of a newer signed release. The Version
+/// page scrolls as a whole, so this never needs a scroll area of its own.
+priv fn version_notes(u: Updates, mut v: ui.View<Msg>, p: Palette, link: bool) {
+    let summary = version_summary(u)
+    let small = type_style(mut v, 13.0, p.muted, false)
+    v.text_box("installed", summary.installed, .Fill, .Hug, small)
+    v.row("notes", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text_box("title", summary.heading, .Fill, .Hug, type_style(mut v, 15.0, p.text, true))
+        v.describe_heading()
+        if link { control(mut v, p, if summary.newer { "Release notes" } else { "GitHub releases" }, false, .Updates(.Releases)) }
+    }
+    let changes = if summary.remote { u.reply.changes } else { u.installed.changes }
+    if (!summary.remote && !summary.local) || changes.is_empty() {
+        v.text_box("empty", "Release notes are available on GitHub.", .Fill, .Hug, small)
+        return
+    }
+    v.col("changes", ui.Box { gap: 16.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        for i in 0..changes.len() {
+            v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+                v.text_box("title", changes[i].title, .Fill, .Hug, type_style(mut v, 14.0, p.text, true))
+                v.describe_heading()
+                v.text_box("detail", changes[i].detail, .Fill, .Hug, small)
+            }
+        }
+    }
+}

@@ -1,0 +1,515 @@
+namespace splack
+
+/// The filters both message searches understand. Everything here works on
+/// messages and names already in memory, so typing never asks a provider.
+@derive(Copy, Eq)
+priv enum QueryOp { From, In, Has, Is, Before, After }
+
+/// One word, quoted phrase or filter. `value` starts at `at` and has no quotes.
+priv struct QueryToken { start: u64, end: u64, at: u64 = 0, op: Option<QueryOp> = .None, value: str }
+
+/// A conversation in one account. The active account has an empty slot.
+priv struct QueryPlace { slot: str, account: str, room: str, group: u64, host: str }
+
+/// The names a filter can complete. Built at most once each time a palette opens.
+priv struct QueryNames {
+    ready: bool = false
+    people: Vec<str> = []
+    places: Vec<QueryPlace> = []
+    /// The name of each place, for the matcher.
+    names: Vec<str> = []
+    /// Where the conversations of the other accounts start in `places`.
+    away: u64 = 0
+}
+
+/// A parsed query. Repeated from: or in: filters widen the search. The others narrow it.
+priv struct Query {
+    words: Vec<str> = []
+    filtered: bool = false
+    /// Only filters that also describe a conversation, such as is:unread.
+    rooms: bool = true
+    by: bool = false
+    me: bool = false
+    people: Set<str> = Set.new()
+    inside: bool = false
+    places: Set<str> = Set.new()
+    file: bool = false
+    image: bool = false
+    link: bool = false
+    reaction: bool = false
+    unread: bool = false
+    mention: bool = false
+    thread: bool = false
+    dm: bool = false
+    /// Both exclusive, as in Slack.
+    before: str = ""
+    after: str = ""
+    today: str = ""
+    /// A filter value nothing can match.
+    never: bool = false
+}
+
+/// What Tab writes over `start..end` of the query.
+priv struct Completion { start: u64, end: u64, text: str, label: str, detail: str, symbol: str }
+
+priv const QUERY_SHOWN: u64 = 6
+priv const SAVED_KEPT: u64 = 20
+priv const SAVED_BYTES: u64 = 1024
+
+priv fn query_op_name(op: QueryOp) -> str {
+    match op { .From => "from", .In => "in", .Has => "has", .Is => "is", .Before => "before", .After => "after" }
+}
+
+priv fn query_op_help(op: QueryOp) -> (str, str) {
+    match op {
+        .From => ("Sent by someone", "person")
+        .In => ("In a conversation", "number")
+        .Has => ("With a file, link or image", "paperclip")
+        .Is => ("Unread, a mention or a thread", "line.3.horizontal.decrease.circle")
+        .Before => ("Sent before a date", "calendar")
+        .After => ("Sent after a date", "calendar")
+    }
+}
+
+/// The filter a name before a colon stands for. A typo counts only in the longer names, so
+/// `note:` and `https:` stay words.
+priv fn query_op(name: str) -> Option<QueryOp> {
+    match name {
+        "from" | "by" | "author" | "fr" | "frm" => return .Some(.From)
+        "in" | "channel" | "room" => return .Some(.In)
+        "has" | "hsa" => return .Some(.Has)
+        "is" => return .Some(.Is)
+        "before" | "until" | "bef" => return .Some(.Before)
+        "after" | "since" | "aft" => return .Some(.After)
+        _ => {}
+    }
+    // "-from" excludes. One letter less would ask for the opposite.
+    if name.len() < 4 || name.starts_with("-") { return .None }
+    for op in [QueryOp.From, QueryOp.Before, QueryOp.After] { if one_typo(query_op_name(op), name) { return .Some(op) } }
+    .None
+}
+
+/// Split at spaces outside quotes. A quote left open runs to the end, as it does while typing.
+priv fn query_tokens(text: str) -> Vec<QueryToken> {
+    let out: Vec<QueryToken> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if std.text.is_ascii_space(text.byte(at)) { at += 1; continue }
+        let start = at
+        let colon = std.u64.MAX
+        let quoted = false
+        let any = false
+        while at < text.len() && (quoted || !std.text.is_ascii_space(text.byte(at))) {
+            let b = text.byte(at)
+            if b == '"' { quoted = !quoted; any = true }
+            else if b == ':' && !any && colon == std.u64.MAX { colon = at }
+            at += 1
+        }
+        let op = if colon == std.u64.MAX { Option<QueryOp>.None } else { query_op(std.text.ascii_lower_str(text[start..colon].clone())) }
+        let from = if op.is_some() { colon + 1 } else { start }
+        let value: str = text[from..at].clone().replace("\"", "").trim().clone()
+        if op.is_none() && value.is_empty() { continue }
+        out.push(QueryToken { start, end: at, at: from, op, value })
+    }
+    move out
+}
+
+/// Names with spaces are quoted, so another filter can follow.
+priv fn query_quote(value: str) -> str {
+    let plain = value.replace("\"", "")
+    if plain.contains(" ") || plain.contains("\t") { "\"$plain\"" } else { move plain }
+}
+
+/// Without the mark people type before a name, and whether it asks for people (2) or channels (1).
+priv fn query_mark(value: str) -> (str, u64) {
+    if value.starts_with("#") { (value[1..value.len()].trim(), 1) }
+    else if value.starts_with("@") { (value[1..value.len()].trim(), 2) }
+    else { (value.clone(), 0) }
+}
+
+priv fn query_same(a: str, b: str) -> bool { a.len() == b.len() && search_at(a, b) == .Some(0u64) }
+
+/// Fuzzy matches, best first. Names a typo away follow when there are few others.
+priv fn query_rank(value: str, names: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if value.is_empty() {
+        for i in 0..names.len() { out.push(i) }
+        return move out
+    }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    for hit in matcher.rank_lines(value, names, 0, .Fuzzy) { out.push(hit.index) }
+    if out.len() < QUERY_SHOWN && value.len() >= 4 && value.len() <= 200 {
+        let words = switch_words(value)
+        let ranked = out.clone()
+        for i in 0..names.len() { if !ranked.contains(i) && switch_typo(names[i], words) { out.push(i) } }
+    }
+    move out
+}
+
+/// Which names a filter value means: the exact name, else names with every word, else fuzzy ones.
+priv fn query_resolve(value: str, names: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if value.is_empty() { return move out }
+    for i in 0..names.len() { if query_same(names[i], value) { out.push(i) } }
+    if !out.is_empty() { return move out }
+    let words = search_words(value, false)
+    for i in 0..names.len() {
+        let missing = for word in words { if search_at(names[i], word).is_none() { break true } } else { false }
+        if !missing { out.push(i) }
+    }
+    if out.is_empty() { query_rank(value, names) } else { move out }
+}
+
+priv fn query_person(mut out: QueryNames, mut seen: Set<str>, name: str) {
+    if name.is_empty() || name == "You" { return }
+    if seen.insert(std.text.lower(name)) { out.people.push(name.clone()) }
+}
+
+priv fn query_people(mut out: QueryNames, mut seen: Set<str>, people: Vec<Person>, rooms: Vec<Room>, history: Map<str, Vec<Post>>, threads: Vec<Thread>) {
+    for person in people { query_person(mut out, mut seen, person.name) }
+    for room in rooms { if room.dm && !room.group { query_person(mut out, mut seen, room.name) } }
+    // Neighbors often share an author. Skip the lookup when they do.
+    let last = ""
+    for posts in history.values_view() {
+        for post in posts { if post.author != last { last = post.author.clone(); query_person(mut out, mut seen, post.author) } }
+    }
+    for t in threads {
+        if t.root.author != last { last = t.root.author.clone(); query_person(mut out, mut seen, t.root.author) }
+        for post in t.replies { if post.author != last { last = post.author.clone(); query_person(mut out, mut seen, post.author) } }
+    }
+}
+
+/// People and conversations in the open account, then in the others unless they are locked.
+priv fn query_names(s: State, away: bool) -> QueryNames {
+    let out = QueryNames { ready: true }
+    let seen: Set<str> = Set.new()
+    query_people(mut out, mut seen, s.mentions.people, s.rooms, s.history, s.threads.items)
+    for room in s.rooms {
+        out.places.push(QueryPlace { slot: "", account: s.account.clone(), room: room.id.clone(), group: room_group(room), host: s.host.clone() })
+        out.names.push(room.name.clone())
+    }
+    out.away = out.places.len()
+    if !away || !s.live { return move out }
+    for slot in s.accounts.keys_view() {
+        let .Some(a) = s.accounts.get_view(slot) else { continue }
+        if a.locked || a.expired { continue }
+        query_people(mut out, mut seen, a.mentions.people, a.rooms, a.history, a.threads.items)
+        for room in a.rooms {
+            out.places.push(QueryPlace { slot: slot.clone(), account: a.account.clone(), room: room.id.clone(), group: room_group(room), host: slot_host(slot) })
+            out.names.push(room.name.clone())
+        }
+    }
+    move out
+}
+
+priv fn query_place_key(slot: str, room: str) -> str { "$slot\n$room" }
+
+priv fn query_days(today: str, back: i64) -> Option<str> {
+    let date: std.time.Date = std.time.parse_date(today) catch { std.Malformed { .. } => return .None }
+    if std.time.add_days_checked(date, 0 - back) is .Some(day) { .Some("$day") } else { .None }
+}
+
+/// `2026-12-31`, `today`, `yesterday`, `week`, `month`, or a count such as `3d` or `2w`.
+priv fn query_date(value: str, today: str) -> Option<str> {
+    let word = std.text.ascii_lower_str(value)
+    if (try std.time.parse_date(word)) is .Ok(_) { return .Some(word) }
+    match word {
+        "today" => return query_days(today, 0)
+        "yesterday" => return query_days(today, 1)
+        "week" => return query_days(today, 7)
+        "month" => return query_days(today, 30)
+        _ => {}
+    }
+    if word.len() < 2 || word.len() > 4 || !(word.ends_with("d") || word.ends_with("w")) { return .None }
+    let days: i64 = 0
+    for i in 0..word.len() - 1 {
+        if !std.text.is_ascii_digit(word.byte(i)) { return .None }
+        days = days * 10 + (word.byte(i) - '0').to_i64()
+    }
+    query_days(today, if word.ends_with("w") { days * 7 } else { days })
+}
+
+priv fn query_choices(op: QueryOp) -> Vec<(str, str, str)> {
+    if op == .Has {
+        [("file", "Has an attachment", "paperclip"), ("link", "Has a web address", "link"), ("image", "Has a picture", "photo"), ("reaction", "Someone reacted", "face.smiling")]
+    } else {
+        [("unread", "In an unread conversation or thread", "circle.fill"), ("mention", "Mentions you", "at"), ("thread", "Part of a thread", "bubble.left.and.bubble.right"), ("dm", "In a direct message", "person")]
+    }
+}
+
+/// How well `word` abbreviates a fixed name: a prefix, then skipped letters, then one typo.
+priv fn query_near(name: str, word: str) -> u64 {
+    if word.is_empty() || name.starts_with(word) { return 3 }
+    if word.len() >= 3 && word.byte(0) == name.byte(0) {
+        let at: u64 = 0
+        for i in 0..name.len() { if at < word.len() && name.byte(i) == word.byte(at) { at += 1 } }
+        if at == word.len() { return 2 }
+    }
+    if word.len() >= 4 && one_typo(name, word) { 1 } else { 0 }
+}
+
+/// The fixed values a word can mean, best first.
+priv fn query_picks(op: QueryOp, word: str) -> Vec<u64> {
+    let choices = query_choices(op)
+    let plain = std.text.ascii_lower_str(word)
+    if plain.len() > 4 && plain.ends_with("s") { plain = plain[0..plain.len() - 1].clone() }
+    let out: Vec<u64> = []
+    for level in [3u64, 2, 1] {
+        for i in 0..choices.len() { if query_near(choices[i].0, plain) == level { out.push(i) } }
+        if !out.is_empty() { break }
+    }
+    move out
+}
+
+/// An empty filter, such as `from:` before a name is typed, changes nothing yet.
+priv fn query_parse(tokens: Vec<QueryToken>, names: QueryNames, today: str) -> Query {
+    let q = Query { today: today.clone() }
+    for token in tokens {
+        let .Some(op) = token.op else { q.words.push(token.value.clone()); continue }
+        if token.value.is_empty() { continue }
+        q.filtered = true
+        match op {
+            .From => {
+                q.by = true
+                q.rooms = false
+                let (value, _) = query_mark(token.value)
+                if std.text.ascii_lower_str(value) == "me" { q.me = true; continue }
+                for i in query_resolve(value, names.people) { q.people.insert(std.text.lower(names.people[i])) }
+            }
+            .In => {
+                q.inside = true
+                let (value, kind) = query_mark(token.value)
+                for i in query_resolve(value, names.names) {
+                    let place = names.places[i]
+                    if (kind == 1 && place.group != 0) || (kind == 2 && place.group == 0) { continue }
+                    q.places.insert(query_place_key(place.slot, place.room))
+                }
+            }
+            .Has => {
+                q.rooms = false
+                let picks = query_picks(op, token.value)
+                if picks.is_empty() { q.never = true; continue }
+                match picks[0] { 0 => q.file = true, 1 => q.link = true, 2 => q.image = true, _ => q.reaction = true }
+            }
+            .Is => {
+                let picks = query_picks(op, token.value)
+                if picks.is_empty() { q.never = true; continue }
+                match picks[0] { 0 => q.unread = true, 1 => { q.mention = true; q.rooms = false }, 2 => { q.thread = true; q.rooms = false }, _ => q.dm = true }
+            }
+            .Before | .After => {
+                q.rooms = false
+                // Half a date is still being typed.
+                let .Some(day) = query_date(token.value, today) else { continue }
+                if op == .Before { if q.before.is_empty() || day < q.before { q.before = move day } }
+                else if day > q.after { q.after = move day }
+            }
+        }
+    }
+    move q
+}
+
+priv fn query_needs_names(tokens: Vec<QueryToken>) -> bool {
+    for token in tokens { if token.op is .Some(op) && (op == .From || op == .In) { return true } }
+    false
+}
+
+/// What a post inherits from its conversation or thread.
+@derive(Copy)
+priv struct QueryScene { unread: bool = false, dm: bool = false, thread: bool = false }
+
+priv fn query_link(post: Post) -> bool { !post.links.is_empty() || post.text.contains("https://") || post.text.contains("http://") }
+
+priv fn query_image(post: Post) -> bool {
+    for file in post.files { if file_picture(file) { return true } }
+    false
+}
+
+/// The filters that say something about the message itself, without its author or conversation.
+priv fn query_flags(q: Query, post: Post, scene: QueryScene) -> bool {
+    if q.never || (q.unread && (!scene.unread || post.mine)) || (q.dm && !scene.dm) || (q.mention && !post.mentioned) { return false }
+    if q.thread && !scene.thread && post.replies == 0 && (post.thread.is_empty() || post.thread == post.ts || post.ts.starts_with("spaces/")) { return false }
+    if (q.file && post.files.is_empty()) || (q.reaction && post.reactions.is_empty()) { return false }
+    if (q.image && !query_image(post)) || (q.link && !query_link(post)) { return false }
+    if q.before.is_empty() && q.after.is_empty() { return true }
+    // The demo has times but no dates. Its day is today.
+    let day: view str = if post.date.is_empty() { q.today } else { post.date }
+    !day.is_empty() && (q.before.is_empty() || day < q.before) && (q.after.is_empty() || day > q.after)
+}
+
+priv fn query_matches(q: Query, post: Post, scene: QueryScene, mut miss: u64) -> bool {
+    if q.filtered {
+        if !query_flags(q, post, scene) { return false }
+        if q.by && !(q.me && post.mine) && !(!q.people.is_empty() && !(post.mine && post.author == "You") && q.people.contains(std.text.lower(post.author))) { return false }
+        if q.words.is_empty() { return true }
+    }
+    search_matches(post, q.words, mut miss)
+}
+
+/// "9 Oct 2026", for a date Splack wrote itself.
+priv fn query_day(day: str) -> str { search_when(Post { author: "", text: "", time: "", date: day.clone() }).replace(",", "").trim() }
+
+/// One value a filter can take, and how its row describes it.
+priv struct QueryValue { value: str, label: str = "", detail: str, symbol: str }
+
+priv fn query_put(mut out: Vec<Completion>, token: QueryToken, op: QueryOp, move item: QueryValue) {
+    out.push(Completion {
+        start: token.start, end: token.end, text: "${query_op_name(op)}:${query_quote(item.value)} "
+        label: if item.label.is_empty() { item.value.clone() } else { item.label.clone() }, detail: item.detail.clone(), symbol: item.symbol.clone()
+    })
+}
+
+/// Completions of the filter value being typed. A value that is already complete has none, so
+/// Return opens the first result again.
+priv fn query_values(s: State, names: QueryNames, token: QueryToken, op: QueryOp) -> Vec<Completion> {
+    let out: Vec<Completion> = []
+    match op {
+        .From => {
+            let (value, _) = query_mark(token.value)
+            let plain = std.text.ascii_lower_str(value)
+            if plain == "me" { return move out }
+            if plain.is_empty() || plain == "m" { query_put(mut out, token, op, QueryValue { value: "me", detail: "Messages you sent", symbol: "person.crop.circle" }) }
+            for i in query_rank(value, names.people) {
+                if query_same(names.people[i], value) { return [] }
+                if out.len() < QUERY_SHOWN { query_put(mut out, token, op, QueryValue { value: names.people[i].clone(), detail: "Person", symbol: "person" }) }
+            }
+        }
+        .In => {
+            let (value, kind) = query_mark(token.value)
+            let seen: Set<str> = Set.new()
+            for i in query_rank(value, names.names) {
+                let place = names.places[i]
+                if (kind == 1 && place.group != 0) || (kind == 2 && place.group == 0) { continue }
+                if query_same(names.names[i], value) { return [] }
+                if out.len() >= QUERY_SHOWN { continue }
+                // One name can be in several accounts, and the filter means all of them.
+                if !seen.insert(std.text.lower(names.names[i])) { continue }
+                let what = match place.group { 0 => if place.host == "google" { "Space" } else { "Channel" }, 1 => "Group chat", _ => "Direct message" }
+                let detail = if place.slot.is_empty() { move what } else { "${slot_label(s, place.slot)} · $what" }
+                query_put(mut out, token, op, QueryValue { value: names.names[i].clone(), detail, symbol: match place.group { 0 => "number", 1 => "person.2", _ => "person" } })
+            }
+        }
+        .Has | .Is => {
+            let choices = query_choices(op)
+            for i in query_picks(op, token.value) {
+                let (name, detail, symbol) = choices[i]
+                if name == std.text.ascii_lower_str(token.value) { return [] }
+                query_put(mut out, token, op, QueryValue { value: name.clone(), detail: detail.clone(), symbol: symbol.clone() })
+            }
+        }
+        .Before | .After => {
+            let word = std.text.ascii_lower_str(token.value)
+            if (try std.time.parse_date(word)) is .Ok(_) || word == "today" || word == "yesterday" { return move out }
+            for (name, label) in [("today", "today"), ("yesterday", "yesterday"), ("week", "a week ago"), ("month", "a month ago")] {
+                // Nothing can be sent after today.
+                if (op == .After && name == "today") || query_near(name, word) == 0 { continue }
+                let .Some(day) = query_date(name, s.today) else { continue }
+                query_put(mut out, token, op, QueryValue { value: if name.ends_with("day") { name.clone() } else { day.clone() }, label: label.clone(), detail: query_day(day), symbol: "calendar" })
+            }
+            if out.is_empty() && query_date(word, s.today) is .Some(day) { query_put(mut out, token, op, QueryValue { value: day.clone(), label: query_day(day), detail: day.clone(), symbol: "calendar" }) }
+        }
+    }
+    move out
+}
+
+/// The names of filters, for a word that could be the start of one.
+priv fn query_filters(token: QueryToken) -> Vec<Completion> {
+    let out: Vec<Completion> = []
+    let word = std.text.ascii_lower_str(token.value)
+    // One letter is the start of too many other words.
+    if word.len() == 1 { return move out }
+    for level in [3u64, 2, 1] {
+        for op in [QueryOp.From, QueryOp.In, QueryOp.Has, QueryOp.Is, QueryOp.After, QueryOp.Before] {
+            let name = query_op_name(op)
+            if query_near(name, word) != level { continue }
+            let (detail, symbol) = query_op_help(op)
+            out.push(Completion { start: token.start, end: token.end, text: "$name:", label: "$name:", detail, symbol })
+        }
+        if !out.is_empty() { break }
+    }
+    move out
+}
+
+/// The token that ends at or surrounds the caret.
+priv fn query_at(tokens: Vec<QueryToken>, caret: u64) -> Option<u64> {
+    for i in 0..tokens.len() { if tokens[i].start < caret && caret <= tokens[i].end { return .Some(i) } }
+    .None
+}
+
+/// The same search in Slack's own words, for a request the user starts. Filters Slack doesn't have
+/// are left out here and applied to its answer. Plain words are sent exactly as typed.
+priv fn query_wire(s: State, text: str) -> str {
+    let tokens = query_tokens(text)
+    if tokens.find_index(|token| token.op.is_some()).is_none() { return text.trim() }
+    let parts: Vec<str> = []
+    for token in tokens {
+        let .Some(op) = token.op else { parts.push(text[token.start..token.end].clone()); continue }
+        if token.value.is_empty() { continue }
+        let (value, _) = query_mark(token.value)
+        match op {
+            .From => parts.push(if std.text.ascii_lower_str(value) == "me" { "from:me" } else { query_wire_person(s, value) })
+            .In => {
+                let names: Vec<str> = []
+                for room in s.rooms { names.push(room.name.clone()) }
+                let found = query_resolve(value, names)
+                if found.len() != 1 { parts.push("in:${query_quote(value)}"); continue }
+                let room = s.rooms[found[0]]
+                parts.push(if room.dm && !room.group && !room.user.is_empty() { "in:<@${room.user}>" } else { "in:${query_quote(room.name)}" })
+            }
+            .Has => if !query_picks(op, value).is_empty() {
+                parts.push(match query_picks(op, value)[0] { 0 | 2 => "has:file", 1 => "has:link", _ => "has:reaction" })
+            }
+            .Is => if !query_picks(op, value).is_empty() {
+                match query_picks(op, value)[0] { 2 => parts.push("is:thread"), 3 => parts.push("is:dm"), _ => {} }
+            }
+            .Before | .After => if query_date(value, s.today) is .Some(day) { parts.push("${query_op_name(op)}:$day") }
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn query_wire_person(s: State, value: str) -> str {
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    for person in s.mentions.people { ids.push(person.id.clone()); names.push(person.name.clone()) }
+    for room in s.rooms { if room.dm && !room.group && !room.user.is_empty() && !ids.contains(room.user) { ids.push(room.user.clone()); names.push(room.name.clone()) } }
+    let found = query_resolve(value, names)
+    if found.len() == 1 { "from:<@${ids[found[0]]}>" } else { "from:${query_quote(value)}" }
+}
+
+priv fn saved_find(s: State, text: str) -> Option<u64> {
+    let plain = text.trim()
+    s.storage.searches.find_index(|item| item == plain)
+}
+
+/// The saved searches to offer for `text`, the one used last first.
+priv fn saved_matches(s: State, text: str, limit: u64) -> Vec<u64> {
+    let plain = text.trim()
+    let out: Vec<u64> = []
+    let n = s.storage.searches.len()
+    for k in 0..n {
+        let item = s.storage.searches[n - 1 - k]
+        if out.len() == limit { break }
+        if item != plain && (plain.is_empty() || search_at(item, plain).is_some()) { out.push(n - 1 - k) }
+    }
+    move out
+}
+
+priv fn saved_add(mut s: State, text: str) {
+    let plain: str = text.trim().clone()
+    if plain.is_empty() || plain.len() > SAVED_BYTES || saved_find(s, plain).is_some() { return }
+    while s.storage.searches.len() >= SAVED_KEPT { let _ = s.storage.searches.try_remove(0) }
+    s.storage.searches.push(move plain)
+    s.storage.history.changed = true
+}
+
+priv fn saved_remove(mut s: State, i: u64) {
+    if s.storage.searches.try_remove(i).is_some() { s.storage.history.changed = true }
+}
+
+/// Using a search moves it to the front of the list and keeps it from being dropped.
+priv fn saved_use(mut s: State, i: u64) -> str {
+    let .Some(text) = s.storage.searches.try_remove(i) else { return "" }
+    s.storage.searches.push(text.clone())
+    s.storage.history.changed = true
+    move text
+}

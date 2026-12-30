@@ -62,16 +62,19 @@ priv fn format_lines(mut s: State, kind: BlockKind) {
     let result = ""
     let n: u64 = 1
     let caret = sel.caret
+    let edits: Vec<StyleEdit> = []
     for i in first..last + 1 {
         if i != first { result.push("\n") }
         let line = f.value[draft_begin(f, i)..draft_end(f, i)]
         if line.trim().is_empty() && first != last { result.push(line); continue }
         let prefix = md_prefix(line)
         result.push(line[0..prefix.indent])
+        let from = result.len()
         if !remove || prefix.kind != kind {
             result.push(match kind { .Number => "$n. ", .Heading => "## ", .Quote => "> ", _ => "- " })
             n += 1
         }
+        edits.push(StyleEdit { at: draft_begin(f, i) + prefix.indent, removed: prefix.end - prefix.indent, added: result.len() - from })
         if sel.is_empty() {
             let old = sel.caret - lo
             caret = lo + result.len() + (old - std.num.min(old, prefix.end))
@@ -80,7 +83,117 @@ priv fn format_lines(mut s: State, kind: BlockKind) {
     }
     let start = if sel.is_empty() { caret } else { lo }
     let end = if sel.is_empty() { caret } else { lo + result.len() }
-    format_replace(mut s, lo, hi, move result, start, end)
+    format_restyle(mut s, edits, lo, hi, move result, start, end)
+}
+
+/// One replacement inside a style change: where it starts in the old text, and the bytes removed and added.
+@derive(Copy)
+priv struct StyleEdit { at: u64, removed: u64 = 0, added: u64 = 0 }
+
+/// How a selected line wears a style already: not at all, just outside the selection, or inside it.
+@derive(Copy, Eq)
+priv enum Worn { No, Around, Within }
+
+/// A style change that moves people already chosen in the draft along with their names. Only the
+/// markers named in `edits` change, so an identity never comes from the text.
+priv fn format_restyle(mut s: State, edits: Vec<StyleEdit>, lo: u64, hi: u64, move replacement: str, start: u64, end: u64) {
+    let key = s.composer.key.clone()
+    let old = s.composer.field.value.clone()
+    let rev = s.composer.field.rev
+    let people = s.mentions.marks.remove(key) ?? []
+    let moves = mention_moves(people, edits)
+    format_replace(mut s, lo, hi, move replacement, start, end)
+    if s.composer.field.rev == rev {
+        // Nothing changed, for example because the draft would be too long.
+        if !people.is_empty() { s.mentions.marks.insert(key, move people) }
+        return
+    }
+    if people.is_empty() { return }
+    mention_carry(mut s.mentions, key, move people, old, s.composer.field.value, moves)
+    draft_moved(mut s.composer.field, old, move moves)
+    // Removing an empty pair can look for suggestions while the people are set aside. Look again,
+    // so Return can't swap a chosen person for a namesake.
+    if !s.composer.rows.is_empty() && !s.composer.rows[0].emoji { s.composer.rows = []; compose_suggest(mut s) }
+}
+
+/// The part of each selected line that an inline style can wrap. Styles end at a line break and
+/// their markers must touch the text, so leave out edge spaces, list markers and code blocks.
+priv fn format_spans(f: DraftField) -> Vec<(u64, u64)> {
+    let sel = f.selection
+    let first = draft_line(f.starts, sel.start())
+    let last = draft_line(f.starts, sel.end())
+    let out: Vec<(u64, u64)> = []
+    // Follow code blocks from the top once. Looking again for each line is slow in a large paste.
+    let fence = MdFence {}
+    for i in 0..last + 1 {
+        let begin = draft_begin(f, i)
+        let line = f.value[begin..draft_end(f, i)]
+        let inside = fence.count > 0
+        fence = md_fence(line, fence)
+        if i < first || inside { continue }
+        // An empty strikethrough pair at the start of a line, `~~~~`, also reads as a fence.
+        if sel.is_empty() { out.push((sel.caret, sel.caret)); break }
+        if fence.count > 0 { continue }
+        let hi = std.num.min(sel.end(), draft_end(f, i))
+        let lo = std.num.min(hi, std.num.max(sel.start(), begin + md_prefix(line).end))
+        while lo < hi && std.text.is_ascii_space(f.value.byte(lo)) { lo += 1 }
+        // A space can carry a combining mark. A splice can't start inside that character.
+        lo = std.num.min(hi, ui.doc.boundary(f.value, lo, .After))
+        while lo < hi && std.text.is_ascii_space(f.value.byte(hi - 1)) { hi -= 1 }
+        if lo < hi { out.push((lo, hi)) }
+    }
+    move out
+}
+
+/// Whether the marker at the start of `text` is closed by the one at its end, as when it is drawn.
+priv fn format_closed(text: str, mark: str) -> bool {
+    let n = mark.len()
+    if text.len() <= n * 2 || !text.starts_with(mark) || !text.ends_with(mark) { return false }
+    let budget = text.len() * 2 + 64
+    md_close(text, n, mark.byte(0), n, mut budget) == .Some(text.len() - n)
+}
+
+/// Wrap each line on its own, or unwrap them when all of them already have the style.
+priv fn format_inline(mut s: State, mark: str) {
+    let f = s.composer.field
+    let n = mark.len()
+    let whole = f.value.len()
+    let spans = format_spans(f)
+    let several = spans.len() > 1
+    let lines: Vec<(u64, u64, Worn)> = []
+    let remove = true
+    for (lo, hi) in spans {
+        let text = f.value[lo..hi]
+        let worn = if f.value[0..lo].ends_with(mark) && f.value[hi..whole].starts_with(mark) { Worn.Around }
+            else if format_closed(text, mark) { Worn.Within } else { Worn.No }
+        // Part of this line has the style. More markers would show as text and could not be toggled back.
+        if several && worn == .No && !format_closed("$mark$text$mark", mark) { continue }
+        if worn == .No { remove = false }
+        lines.push((lo, hi, worn))
+    }
+    if lines.is_empty() { return }
+    let edits: Vec<StyleEdit> = []
+    for (lo, hi, worn) in lines {
+        if !remove {
+            if worn == .No { edits.push(StyleEdit { at: lo, added: n }); edits.push(StyleEdit { at: hi, added: n }) }
+        } else if worn == .Around { edits.push(StyleEdit { at: lo - n, removed: n }); edits.push(StyleEdit { at: hi, removed: n }) }
+        else { edits.push(StyleEdit { at: lo, removed: n }); edits.push(StyleEdit { at: hi - n, removed: n }) }
+    }
+    // Keep lines that needed no change in the selection, so the next toggle covers the same ones.
+    let start = std.num.min(lines[0].0, edits[0].at)
+    let tail = edits[edits.len() - 1]
+    let end = std.num.max(lines[lines.len() - 1].1, tail.at + tail.removed)
+    let result = ""
+    let at = start
+    for edit in edits {
+        result.push(f.value[at..edit.at])
+        if edit.added > 0 { result.push(mark) }
+        at = edit.at + edit.removed
+    }
+    result.push(f.value[at..end])
+    let inset: u64 = if remove || several { 0 } else { n }
+    let size = result.len()
+    format_restyle(mut s, edits, start, end, move result, start + inset, start + size - inset)
 }
 
 priv fn format_apply(mut s: State, style: Format) {
@@ -89,6 +202,9 @@ priv fn format_apply(mut s: State, style: Format) {
         .Number => { format_lines(mut s, .Number); return }
         .Bullet => { format_lines(mut s, .Bullet); return }
         .Quote => { format_lines(mut s, .Quote); return }
+        .Bold => { format_inline(mut s, "**"); return }
+        .Italic => { format_inline(mut s, "_"); return }
+        .Strike => { format_inline(mut s, "~~"); return }
         _ => {}
     }
     let f = s.composer.field
@@ -96,12 +212,7 @@ priv fn format_apply(mut s: State, style: Format) {
     let hi = f.selection.end()
     let content = f.value[lo..hi]
     let block = style == .Block || (style == .Code && content.contains("\n"))
-    let marker = match style {
-        .Bold => "**"
-        .Italic => "_"
-        .Strike => "~~"
-        _ => md_ticks(content, if block { 3 } else { 1 })
-    }
+    let marker = md_ticks(content, if block { 3 } else { 1 })
     let left = marker.clone()
     let right = marker.clone()
     if block {
@@ -127,18 +238,18 @@ priv fn format_apply(mut s: State, style: Format) {
 
 priv const FORMAT_COUNT: u64 = 10
 
-priv fn format_row(i: u64) -> (str, str, str, DraftAction) {
+priv fn format_row(i: u64) -> (str, str, Option<KeyAct>, DraftAction) {
     match i {
-        0 => ("Bold", "bold", "⌘B", .Apply(.Bold))
-        1 => ("Italic", "italic", "⌘I", .Apply(.Italic))
-        2 => ("Strikethrough", "strikethrough", "⇧⌘X", .Apply(.Strike))
-        3 => ("Inline code", "chevron.left.forwardslash.chevron.right", "⇧⌘C", .Apply(.Code))
-        4 => ("Code block", "curlybraces", "", .Apply(.Block))
-        5 => ("Heading", "textformat.size", "", .Apply(.Heading))
-        6 => ("Numbered list", "list.number", "⇧⌘7", .Apply(.Number))
-        7 => ("Bulleted list", "list.bullet", "⇧⌘8", .Apply(.Bullet))
-        8 => ("Quote", "text.quote", "", .Apply(.Quote))
-        _ => ("Preview message", "eye", "⇧⌘E", .Preview)
+        0 => ("Bold", "bold", .Some(.Bold), .Apply(.Bold))
+        1 => ("Italic", "italic", .Some(.Italic), .Apply(.Italic))
+        2 => ("Strikethrough", "strikethrough", .Some(.Strike), .Apply(.Strike))
+        3 => ("Inline code", "chevron.left.forwardslash.chevron.right", .Some(.Code), .Apply(.Code))
+        4 => ("Code block", "curlybraces", .Some(.Block), .Apply(.Block))
+        5 => ("Heading", "textformat.size", .Some(.Heading), .Apply(.Heading))
+        6 => ("Numbered list", "list.number", .Some(.Number), .Apply(.Number))
+        7 => ("Bulleted list", "list.bullet", .Some(.Bullet), .Apply(.Bullet))
+        8 => ("Quote", "text.quote", .Some(.Quote), .Apply(.Quote))
+        _ => ("Preview message", "eye", .Some(.Preview), .Preview)
     }
 }
 
@@ -154,17 +265,21 @@ priv fn format_focus(s: State) -> ui.Id {
 
 priv fn format_attach(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let tool = if s.composer.panel == .Preview && !s.composer.field.starts.is_empty() { "preview" } else { "format" }
-    let trigger = draft_tools(s, s.composer.reply).child(tool)
+    let tools = draft_tools(s, s.composer.reply)
+    let trigger = tools.child(tool)
+    // A narrow pane has no formatting button. Stay next to its composer.
+    if scene.rect_of(trigger).is_none() { trigger = tools.child(if s.composer.reply { "emoji" } else { "Insert emoji" }) }
     popover_settle(mut s.composer.popover, mut scene, "format", trigger, ui.Id.none())
 }
 
-priv fn format_menu(c: Composer, mut v: ui.View<Msg>, p: Palette) {
+priv fn format_menu(s: State, c: Composer, mut v: ui.View<Msg>, p: Palette) {
     let row = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)), pad: ui.Insets.xy(9.0, 0.0) })
     let title = type_style(mut v, 13.0, p.text, false)
     let shortcut = type_style(mut v, 12.0, p.soft, false)
     for i in 0..FORMAT_COUNT {
         if i == 3 || i == 5 || i == 9 { v.rect("line$i", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) }) }
-        let (name, icon, keys, action) = format_row(i)
+        let (name, icon, act, action) = format_row(i)
+        let keys = if act is .Some(named) { key_label(s, named) } else { "" }
         v.row_ix(i, ui.Box { style: row, h: .Fixed(POPOVER_ROW), align: .Center, gap: 10.0 }) { mut v =>
             v.icon("icon", icon, ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { tint: .Color(ink(p.soft)) })
             v.text("label", name, title)
@@ -204,8 +319,8 @@ priv fn format_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     let c = s.composer
     let width = if c.panel == .Menu { 220.0f32 } else { std.num.min(624.0f32, v.width() - 32.0) }
     let spec = PopoverSpec { width, leading: !c.reply, gap: 1.0 }
-    popover(mut v, p, "format", if c.panel == .Menu { "Formatting" } else { "Message preview" }, c.popover, spec, draft_msg(c.key, c.reply, .Close)) { mut v =>
-        if c.panel == .Menu { format_menu(c, mut v, p) }
+    popover(s, mut v, p, "format", if c.panel == .Menu { "Formatting" } else { "Message preview" }, c.popover, spec, draft_msg(c.key, c.reply, .Close)) { mut v =>
+        if c.panel == .Menu { format_menu(s, c, mut v, p) }
         else { format_preview(s, mut v, p, width) }
     }
 }

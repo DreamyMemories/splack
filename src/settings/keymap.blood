@@ -1,0 +1,589 @@
+namespace splack
+
+/// Every shortcut that can be changed. To add one:
+///   1. Add a name here and one row to `key_entries`, next to its context. The `id` is saved in
+///      preferences, so never rename or reuse it.
+///   2. Bind it with `key_bind` for a window or menu, or `key_on` for a focused control.
+///   3. Show it with `key_label` in menus, commands and hints, never as a literal.
+/// The directory, recorder, conflict checks and saved file follow from the row.
+@derive(Copy, Eq)
+priv enum KeyAct {
+    Palette, Find, SaveSearch, Inbox, Unread, Rail, Focus, Settings, Refresh, Pin, Hide
+    Read, Mute, Notifications, ClearInbox, InboxUnread, InboxMentions, InboxDirect, InboxThreads
+    InboxNext, InboxPrevious, InboxMark, FilterAll, FilterUnread, FilterMentions, FilterDirect, FilterThreads
+    Manage, Appearance, Shortcuts, LinkPreviews, Updates, Version, VimMode, ResetWidths, ZoomIn, ZoomOut, ZoomReset
+    Threads, Follow, Following, UnreadThreads, ThreadMentions, CloseThreads
+    NewTab, ThreadTab, NextTab, PreviousTab, Tab1, Tab2, Tab3, Tab4, Tab5, Tab6
+    SplitRight, SplitDown, ClosePane, ZoomPane, NextPane, PreviousPane
+    PaneLeft, PaneRight, PaneUp, PaneDown, SwapLeft, SwapRight, SwapUp, SwapDown, RotateSplit, EvenPanes
+    RoomMenu, RoomUp, RoomDown
+    Bold, Italic, Strike, Code, Number, Bullet, Preview
+    Format, Block, Heading, Quote, Emoji, Attach
+    SelectNewest, SelectedEdit, SelectedDelete, SelectedReact, SelectedReply
+    VimEdit, VimDelete, VimReact
+    VimLeft, VimRight, VimUp, VimDown, VimFirst, VimLast, VimInsert, VimReply, VimThreads, VimFind
+}
+
+/// Where a shortcut works. Anywhere shares its keys with the sidebar and the composer.
+@derive(Copy, Eq)
+priv enum KeyContext { Anywhere, Sidebar, Composer, Selected, Vim, Inbox }
+
+priv struct KeyEntry {
+    act: KeyAct
+    id: str
+    name: str
+    keys: str = ""
+    aliases: str
+    context: KeyContext = .Anywhere
+    /// Settings has to stay reachable from the keyboard, or a bad map could not be repaired there.
+    required: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct Chord { key: ui.KeyIn, mods: ui.Mods }
+
+/// `keys` is empty for a shortcut the user removed.
+@derive(Eq, std.Json)
+priv struct KeyPref { action: str, keys: str = "" }
+@derive(std.Json)
+priv struct KeyFile { version: u64 = 0, bindings: Vec<KeyPref> = [] }
+
+/// `custom` is false for a default, including one that gave way to another action.
+@derive(Copy)
+priv struct KeyBound { act: KeyAct, chord: Option<Chord> = .None, custom: bool = false }
+
+/// The shortcut being recorded. `taken` waits for the user to replace another action's keys.
+@derive(Copy)
+priv struct KeyEdit { act: KeyAct, held: ui.Mods = ui.Mods {}, refused: Option<Chord> = .None, taken: Option<(Chord, KeyAct)> = .None }
+
+priv struct Keymap {
+    prefs: Vec<KeyPref> = []
+    bound: Vec<KeyBound> = key_resolve([])
+    edit: Option<KeyEdit> = .None
+    asking: bool = false
+    focus: Option<ui.Id> = .None
+    revision: u64 = 0
+    saved: u64 = 0
+    /// The saved file could not be used. It is set aside before the first save.
+    damaged: bool = false
+}
+
+@derive(Copy)
+priv enum KeysMsg {
+    Record(KeyAct), Press { act: KeyAct, key: ui.KeyIn, mods: ui.Mods }, Held { act: KeyAct, mods: ui.Mods }, Blur(KeyAct)
+    Replace, Cancel, Clear(KeyAct), Reset(KeyAct), AskReset, ResetAll, ArrowEdit
+}
+
+priv const KEYS_VERSION: u64 = 1
+priv const KEYS_BYTES: u64 = 32768
+priv const KEYS_MOST: u64 = 256
+
+priv fn zoom_entry(action: ZoomMsg) -> KeyEntry {
+    match action {
+        .In => KeyEntry { act: .ZoomIn, id: "window.zoom-in", name: "Zoom in", keys: "cmd+plus", aliases: "increase interface size larger bigger text font scale plus equals" }
+        .Out => KeyEntry { act: .ZoomOut, id: "window.zoom-out", name: "Zoom out", keys: "cmd+-", aliases: "decrease interface size smaller text font scale minus" }
+        .Reset => KeyEntry { act: .ZoomReset, id: "window.zoom-reset", name: "Reset zoom", keys: "cmd+0", aliases: "actual size default interface text font scale 100%" }
+    }
+}
+
+priv fn key_entries() -> Vec<KeyEntry> {
+    [
+        KeyEntry { act: .Palette, id: "palette.open", name: "Open command palette", keys: "cmd+k", aliases: "find search switch conversations jump channel person people dm direct messages actions commands" },
+        KeyEntry { act: .Find, id: "messages.find", name: "Find messages", keys: "cmd+f", aliases: "search text message history workspace" },
+        KeyEntry { act: .SaveSearch, id: "palette.save", name: "Save or remove search", keys: "cmd+s", aliases: "palette favorite star bookmark filter" },
+        KeyEntry { act: .Inbox, id: "inbox.open", name: "Open or close Inbox", keys: "cmd+shift+a", aliases: "unified unread mentions direct messages dms activity all workspaces" },
+        KeyEntry { act: .Unread, id: "messages.first-unread", name: "Jump to first unread", keys: "cmd+j", aliases: "new messages divider line oldest" },
+        KeyEntry { act: .Read, id: "conversation.read", name: "Mark conversation as read or unread", aliases: "channel chat new messages" },
+        KeyEntry { act: .Mute, id: "conversation.mute", name: "Mute or unmute conversation", aliases: "channel notifications quiet" },
+        KeyEntry { act: .Notifications, id: "settings.notifications", name: "Notification settings", aliases: "sounds alerts badge quiet" },
+        KeyEntry { act: .InboxUnread, id: "inbox.unread", name: "Show unread inbox", aliases: "new activity catch up" },
+        KeyEntry { act: .InboxMentions, id: "inbox.mentions", name: "Show inbox mentions", aliases: "notifications activity" },
+        KeyEntry { act: .InboxDirect, id: "inbox.direct", name: "Show inbox direct messages", aliases: "dms activity" },
+        KeyEntry { act: .InboxThreads, id: "inbox.threads", name: "Show inbox thread replies", aliases: "activity" },
+        KeyEntry { act: .ClearInbox, id: "inbox.clear", name: "Mark inbox as read", aliases: "all clear catch up" },
+        KeyEntry { act: .InboxNext, id: "inbox.next", name: "Next inbox item", keys: "j", aliases: "move down", context: .Inbox },
+        KeyEntry { act: .InboxPrevious, id: "inbox.previous", name: "Previous inbox item", keys: "k", aliases: "move up", context: .Inbox },
+        KeyEntry { act: .InboxMark, id: "inbox.mark", name: "Mark inbox item as read or unread", keys: "u", aliases: "toggle done", context: .Inbox },
+        KeyEntry { act: .FilterAll, id: "inbox.filter.all", name: "All activity", keys: "1", aliases: "filter", context: .Inbox },
+        KeyEntry { act: .FilterUnread, id: "inbox.filter.unread", name: "Unread activity", keys: "2", aliases: "filter", context: .Inbox },
+        KeyEntry { act: .FilterMentions, id: "inbox.filter.mentions", name: "Mentions", keys: "3", aliases: "filter", context: .Inbox },
+        KeyEntry { act: .FilterDirect, id: "inbox.filter.direct", name: "Direct messages", keys: "4", aliases: "filter dms", context: .Inbox },
+        KeyEntry { act: .FilterThreads, id: "inbox.filter.threads", name: "Thread replies", keys: "5", aliases: "filter", context: .Inbox },
+        KeyEntry { act: .Rail, id: "workspace.rail", name: "Toggle workspace rail", keys: "cmd+/", aliases: "hide show sidebar accounts compact expand collapse slash" },
+        KeyEntry { act: .Focus, id: "workspace.focus", name: "Toggle focus mode", keys: "cmd+.", aliases: "hide show both sidebars distraction free full width period dot" },
+        KeyEntry { act: .Settings, id: "settings.open", name: "Open or close settings", keys: "cmd+,", aliases: "preferences accounts login log out sign in slack google appearance theme keyboard shortcuts comma", required: true },
+        KeyEntry { act: .Refresh, id: "messages.refresh", name: "Refresh messages", keys: "cmd+r", aliases: "reload sync history latest" },
+        KeyEntry { act: .Pin, id: "conversation.pin", name: "Pin or unpin conversation", keys: "cmd+shift+p", aliases: "sidebar favorite star top room channel" },
+        KeyEntry { act: .Hide, id: "conversation.hide", name: "Hide or show conversation", keys: "cmd+shift+h", aliases: "sidebar unhide restore remove archive room channel" },
+        KeyEntry { act: .Threads, id: "threads.open", name: "Open My threads", aliases: "thread replies" },
+        KeyEntry { act: .Follow, id: "threads.follow", name: "Follow or unfollow thread", aliases: "bookmark" },
+        KeyEntry { act: .Following, id: "threads.following", name: "Show followed threads", aliases: "bookmarks" },
+        KeyEntry { act: .UnreadThreads, id: "threads.unread", name: "Show unread threads", aliases: "new replies" },
+        KeyEntry { act: .ThreadMentions, id: "threads.mentions", name: "Show thread mentions", aliases: "pings" },
+        KeyEntry { act: .CloseThreads, id: "threads.close", name: "Close threads", aliases: "dismiss thread panel" },
+        KeyEntry { act: .Manage, id: "settings.accounts", name: "Manage accounts", aliases: "settings workspace" },
+        KeyEntry { act: .Appearance, id: "settings.appearance", name: "Appearance", aliases: "theme font" },
+        KeyEntry { act: .Shortcuts, id: "settings.keys", name: "Keyboard shortcuts", aliases: "remap bindings" },
+        KeyEntry { act: .LinkPreviews, id: "settings.links", name: "Link previews", aliases: "github linear cards issue" },
+        KeyEntry { act: .Updates, id: "settings.updates", name: "Check for updates", aliases: "open install update download release upgrade version" },
+        KeyEntry { act: .Version, id: "settings.version", name: "Version", aliases: "about splack what’s whats new changes changelog release notes build" },
+        KeyEntry { act: .VimMode, id: "vim.toggle", name: "Toggle Vim navigation", aliases: "enable disable" },
+        KeyEntry { act: .ResetWidths, id: "panels.reset", name: "Reset panel widths", aliases: "sidebar thread layout" },
+        zoom_entry(.In), zoom_entry(.Out), zoom_entry(.Reset),
+        KeyEntry { act: .NewTab, id: "tab.new", name: "New tab", keys: "cmd+t", aliases: "open conversation thread channel person dm" },
+        KeyEntry { act: .ThreadTab, id: "tab.thread", name: "Open thread in new tab", keys: "opt+cmd+t", aliases: "replies browse threads full width" },
+        KeyEntry { act: .NextTab, id: "tab.next", name: "Next tab", keys: "ctrl+tab", aliases: "switch cycle forward" },
+        KeyEntry { act: .PreviousTab, id: "tab.previous", name: "Previous tab", keys: "ctrl+shift+tab", aliases: "switch cycle back" },
+        KeyEntry { act: .Tab1, id: "tab.1", name: "Go to tab 1", keys: "cmd+1", aliases: "switch first" },
+        KeyEntry { act: .Tab2, id: "tab.2", name: "Go to tab 2", keys: "cmd+2", aliases: "switch second" },
+        KeyEntry { act: .Tab3, id: "tab.3", name: "Go to tab 3", keys: "cmd+3", aliases: "switch third" },
+        KeyEntry { act: .Tab4, id: "tab.4", name: "Go to tab 4", keys: "cmd+4", aliases: "switch fourth" },
+        KeyEntry { act: .Tab5, id: "tab.5", name: "Go to tab 5", keys: "cmd+5", aliases: "switch fifth" },
+        KeyEntry { act: .Tab6, id: "tab.6", name: "Go to tab 6", keys: "cmd+6", aliases: "switch sixth" },
+        KeyEntry { act: .SplitRight, id: "pane.split-right", name: "Split right", keys: "cmd+d", aliases: "pane divide window side by side column vertical" },
+        KeyEntry { act: .SplitDown, id: "pane.split-down", name: "Split down", keys: "cmd+\\", aliases: "pane divide window below row horizontal backslash" },
+        KeyEntry { act: .ClosePane, id: "pane.close", name: "Close pane", keys: "cmd+w", aliases: "split unsplit remove close tab thread" },
+        KeyEntry { act: .ZoomPane, id: "pane.zoom", name: "Zoom pane", keys: "cmd+e", aliases: "split maximize fullscreen unzoom restore only" },
+        KeyEntry { act: .NextPane, id: "pane.next", name: "Next pane", keys: "cmd+]", aliases: "split focus cycle" },
+        KeyEntry { act: .PreviousPane, id: "pane.previous", name: "Previous pane", keys: "cmd+[", aliases: "split focus cycle" },
+        KeyEntry { act: .PaneLeft, id: "pane.focus-left", name: "Focus pane on the left", keys: "opt+cmd+left", aliases: "split move between" },
+        KeyEntry { act: .PaneRight, id: "pane.focus-right", name: "Focus pane on the right", keys: "opt+cmd+right", aliases: "split move between" },
+        KeyEntry { act: .PaneUp, id: "pane.focus-up", name: "Focus pane above", keys: "opt+cmd+up", aliases: "split move between" },
+        KeyEntry { act: .PaneDown, id: "pane.focus-down", name: "Focus pane below", keys: "opt+cmd+down", aliases: "split move between" },
+        KeyEntry { act: .SwapLeft, id: "pane.move-left", name: "Move pane left", aliases: "split swap rearrange" },
+        KeyEntry { act: .SwapRight, id: "pane.move-right", name: "Move pane right", aliases: "split swap rearrange" },
+        KeyEntry { act: .SwapUp, id: "pane.move-up", name: "Move pane up", aliases: "split swap rearrange" },
+        KeyEntry { act: .SwapDown, id: "pane.move-down", name: "Move pane down", aliases: "split swap rearrange" },
+        KeyEntry { act: .RotateSplit, id: "pane.rotate", name: "Rotate split", aliases: "pane rearrange horizontal vertical" },
+        KeyEntry { act: .EvenPanes, id: "pane.even", name: "Even out panes", aliases: "split balance equal resize reset" },
+        KeyEntry { act: .RoomMenu, id: "conversation.menu", name: "Conversation options", keys: "shift+f10", aliases: "sidebar context menu pin unpin hide restore", context: .Sidebar },
+        KeyEntry { act: .RoomUp, id: "conversation.move-up", name: "Move conversation up", keys: "opt+up", aliases: "sidebar drag reorder arrange option", context: .Sidebar },
+        KeyEntry { act: .RoomDown, id: "conversation.move-down", name: "Move conversation down", keys: "opt+down", aliases: "sidebar drag reorder arrange option", context: .Sidebar },
+        KeyEntry { act: .Bold, id: "format.bold", name: "Bold", keys: "cmd+b", aliases: "format markdown", context: .Composer },
+        KeyEntry { act: .Italic, id: "format.italic", name: "Italic", keys: "cmd+i", aliases: "format markdown", context: .Composer },
+        KeyEntry { act: .Strike, id: "format.strikethrough", name: "Strikethrough", keys: "cmd+shift+x", aliases: "format markdown", context: .Composer },
+        KeyEntry { act: .Code, id: "format.code", name: "Inline code", keys: "cmd+shift+c", aliases: "format markdown", context: .Composer },
+        KeyEntry { act: .Number, id: "format.numbered-list", name: "Numbered list", keys: "cmd+shift+7", aliases: "format markdown ordered", context: .Composer },
+        KeyEntry { act: .Bullet, id: "format.bulleted-list", name: "Bulleted list", keys: "cmd+shift+8", aliases: "format markdown unordered", context: .Composer },
+        KeyEntry { act: .Preview, id: "message.preview", name: "Preview message", keys: "cmd+shift+e", aliases: "format markdown table", context: .Composer },
+        KeyEntry { act: .Format, id: "format.open", name: "Format message", aliases: "markdown menu", context: .Composer },
+        KeyEntry { act: .Block, id: "format.block", name: "Code block", aliases: "markdown fenced code", context: .Composer },
+        KeyEntry { act: .Heading, id: "format.heading", name: "Heading", aliases: "markdown title", context: .Composer },
+        KeyEntry { act: .Quote, id: "format.quote", name: "Quote", aliases: "markdown blockquote", context: .Composer },
+        KeyEntry { act: .Emoji, id: "emoji.open", name: "Insert emoji", aliases: "picker shortcode", context: .Composer },
+        KeyEntry { act: .Attach, id: "composer.attach", name: "Attach files", keys: "cmd+u", aliases: "photo screenshot upload paperclip", context: .Composer },
+        KeyEntry { act: .SelectNewest, id: "composer.select-newest", name: "Select newest message in an empty draft", keys: "opt+up", aliases: "last reply browse arrow navigate", context: .Composer },
+        KeyEntry { act: .SelectedEdit, id: "selected.edit", name: "Edit your message", keys: "e", aliases: "change fix", context: .Selected },
+        KeyEntry { act: .SelectedDelete, id: "selected.delete", name: "Ask to delete your message", keys: "d", aliases: "remove confirm", context: .Selected },
+        KeyEntry { act: .SelectedReact, id: "selected.react", name: "Add a reaction", keys: "r", aliases: "react emoji", context: .Selected },
+        KeyEntry { act: .SelectedReply, id: "selected.reply", name: "Reply in thread", keys: "t", aliases: "answer message", context: .Selected },
+        KeyEntry { act: .VimLeft, id: "vim.left", name: "Back to messages or sidebar", keys: "h", aliases: "vim move left pane thread close between panes", context: .Vim },
+        KeyEntry { act: .VimRight, id: "vim.right", name: "Open conversation, thread or reply", keys: "l", aliases: "vim move right pane message composer between panes", context: .Vim },
+        KeyEntry { act: .VimDown, id: "vim.down", name: "Next item", keys: "j", aliases: "vim down channel conversation message reply", context: .Vim },
+        KeyEntry { act: .VimUp, id: "vim.up", name: "Previous item", keys: "k", aliases: "vim up channel conversation message reply", context: .Vim },
+        KeyEntry { act: .VimFirst, id: "vim.first", name: "First loaded message", keys: "g", aliases: "vim top oldest", context: .Vim },
+        KeyEntry { act: .VimLast, id: "vim.last", name: "Last loaded message", keys: "shift+G", aliases: "vim bottom latest", context: .Vim },
+        KeyEntry { act: .VimInsert, id: "vim.insert", name: "Focus the composer", keys: "i", aliases: "vim insert type write draft", context: .Vim },
+        KeyEntry { act: .VimReply, id: "vim.reply", name: "Reply in thread", keys: "r", aliases: "vim answer message", context: .Vim },
+        KeyEntry { act: .VimEdit, id: "vim.edit", name: "Edit your message", keys: "e", aliases: "vim selected change fix", context: .Vim },
+        KeyEntry { act: .VimDelete, id: "vim.delete", name: "Ask to delete your message", keys: "d", aliases: "vim selected remove confirm", context: .Vim },
+        KeyEntry { act: .VimReact, id: "vim.react", name: "Add a reaction", keys: "a", aliases: "vim selected react emoji", context: .Vim },
+        KeyEntry { act: .VimThreads, id: "vim.threads", name: "Open My threads", keys: "t", aliases: "vim inbox threads", context: .Vim },
+        KeyEntry { act: .VimFind, id: "vim.find", name: "Find messages", keys: "/", aliases: "vim search", context: .Vim }
+    ]
+}
+
+priv fn key_context(context: KeyContext) -> str {
+    match context { .Anywhere => "", .Sidebar => "Sidebar", .Composer => "Composer", .Selected => "Selected message", .Vim => "Vim navigation", .Inbox => "Inbox" }
+}
+
+priv fn key_entry(act: KeyAct) -> Option<KeyEntry> {
+    for entry in key_entries() { if entry.act == act { return .Some(entry.clone()) } }
+    .None
+}
+
+/// macOS names a chord by its unshifted key in lowercase. A plain letter keeps the case it typed.
+priv fn chord_of(key: ui.KeyIn, mods: ui.Mods) -> Chord {
+    let .Char { ch } = key else { return Chord { key, mods } }
+    // On a US keyboard + is Shift and =. Other layouts and the number pad
+    // report + directly. Treat the variants as one shortcut, even in the recorder.
+    if (ch == '=' || ch == '+') && mods.cmd && !mods.ctrl && !mods.opt {
+        return Chord { key: .Char { ch: '+' }, mods: ui.Mods { cmd: true } }
+    }
+    let upper = ch >= 'A' && ch <= 'Z'
+    let lower = ch >= 'a' && ch <= 'z'
+    let plain = !mods.cmd && !mods.opt && !mods.ctrl
+    // Without Shift, a capital letter comes from Caps Lock.
+    if upper && !(plain && mods.shift) { return Chord { key: .Char { ch: ch + 32 }, mods } }
+    if lower && plain && mods.shift { return Chord { key: .Char { ch: ch - 32 }, mods } }
+    Chord { key, mods }
+}
+
+priv fn chord_text(c: Chord) -> str {
+    let out = ""
+    if c.mods.ctrl { out.push("ctrl+") }
+    if c.mods.opt { out.push("opt+") }
+    if c.mods.shift { out.push("shift+") }
+    if c.mods.cmd { out.push("cmd+") }
+    out.push(match c.key {
+        .Char { ch } => if ch == '+' { "plus" } else { std.text.from_scalar(ch) }
+        .F { n } => "f$n"
+        .Tab => "tab"
+        .Up => "up", .Down => "down", .Left => "left", .Right => "right", .PageUp => "pageup", .PageDown => "pagedown"
+        _ => ""
+    })
+    move out
+}
+
+priv fn chord_key(part: str) -> Option<ui.KeyIn> {
+    match std.text.ascii_lower_str(part) {
+        "up" => return .Some(.Up), "down" => return .Some(.Down)
+        "left" => return .Some(.Left), "right" => return .Some(.Right)
+        "pageup" => return .Some(.PageUp), "pagedown" => return .Some(.PageDown)
+        "plus" => return .Some(.Char { ch: '+' })
+        "tab" => return .Some(.Tab)
+        _ => {}
+    }
+    if part.is_empty() { return .None }
+    if std.text.char_count(part) == 1 { return .Some(.Char { ch: std.text.scalar_at(part, 0) }) }
+    if part.byte(0) != 'f' && part.byte(0) != 'F' { return .None }
+    let n: Option<u64> = try std.num.parse_u64(part[1..part.len()])
+    if n is .Some(i) && i >= 1 && i <= 12 { .Some(.F { n: i.to_u8() }) } else { .None }
+}
+
+priv fn chord_parse(text: str) -> Option<Chord> {
+    if text.is_empty() || text.len() > 48 { return .None }
+    let mods = ui.Mods {}
+    let key: Option<ui.KeyIn> = .None
+    for part in text.split("+") {
+        // The key comes last, and there is only one.
+        if key.is_some() { return .None }
+        match std.text.ascii_lower_str(part) {
+            "cmd" => mods.cmd = true
+            "shift" => mods.shift = true
+            "opt" => mods.opt = true
+            "ctrl" => mods.ctrl = true
+            _ => { key = chord_key(part); if key.is_none() { return .None } }
+        }
+    }
+    let .Some(named) = key else { return .None }
+    // A capital letter on its own can only be typed with Shift.
+    if named is .Char { ch } && ch >= 'A' && ch <= 'Z' && !mods.cmd && !mods.opt && !mods.ctrl { mods.shift = true }
+    .Some(chord_of(named, mods))
+}
+
+priv fn chord_mods(mods: ui.Mods) -> str {
+    "${if mods.ctrl { "⌃" } else { "" }}${if mods.opt { "⌥" } else { "" }}${if mods.shift { "⇧" } else { "" }}${if mods.cmd { "⌘" } else { "" }}"
+}
+
+priv fn chord_label(c: Chord) -> str {
+    let plain = !c.mods.cmd && !c.mods.opt && !c.mods.ctrl
+    let key = match c.key {
+        // A typed character already shows what Shift did to it.
+        .Char { ch } => if plain { return std.text.from_scalar(ch) } else if ch >= 'a' && ch <= 'z' { std.text.from_scalar(ch - 32) }
+            else if ch == '-' { "−" } else { std.text.from_scalar(ch) }
+        .F { n } => "F$n"
+        .Up => "↑", .Down => "↓", .Left => "←", .Right => "→", .PageUp => "Page Up", .PageDown => "Page Down"
+        .Enter => "Return", .Escape => "Esc", .Tab => "Tab", .Space => "Space", .Backspace => "Delete"
+        .Delete => "Forward Delete", .Insert => "Insert", .Home => "Home", .End => "End", .Hotkey { .. } => ""
+    }
+    "${chord_mods(c.mods)}$key"
+}
+
+/// Chords macOS or its menus take before Splack sees them, or that people expect to be theirs.
+priv fn chord_system(c: Chord) -> bool {
+    let .Char { ch } = c.key else { return false }
+    let m = c.mods
+    if !m.cmd { return false }
+    if m.ctrl { return ch == 'f' || ch == 'q' || ch == 'd' }
+    if m.opt { return ch == 'h' || ch == 'm' || ch == 'd' || ch == 'w' }
+    // The tabbed window leaves Close Pane to Splack and reserves Shift-Command-W for Close Window.
+    if m.shift { return ch == 'w' || ch == 'q' || ch == '`' || ch == '/' || (ch >= '3' && ch <= '6') }
+    ch == 'q' || ch == 'h' || ch == 'm' || ch == '`'
+}
+
+/// Why a chord cannot be used in `context`, or nothing.
+priv fn chord_problem(c: Chord, context: KeyContext) -> str {
+    let label = chord_label(c)
+    let m = c.mods
+    let plain = !m.cmd && !m.opt && !m.ctrl
+    let char = false
+    match c.key {
+        .Char { ch } => {
+            if ch <= 32 || (ch >= 127 && ch < 160) || (ch >= 0xE000 && ch <= 0xF8FF) || ch > 0x10FFFF { return "That key can’t be used." }
+            char = true
+        }
+        .F { n } => if n < 1 || n > 12 { return "That key can’t be used." }
+        .Up | .Down => if (!m.opt || m.ctrl) && !(m.cmd && m.ctrl && !m.opt) { return "$label moves the cursor or selection. Add ⌥." }
+        .Left | .Right => {
+            // The composer binds these explicitly, ahead of the field's line movement.
+            if m.cmd && m.opt && !m.ctrl && !m.shift && context != .Vim && context != .Selected { return "" }
+            if !(m.cmd && m.ctrl && !m.opt) { return "$label moves the cursor or selection. Add ⌃⌘." }
+        }
+        .Tab => if !m.ctrl || m.cmd || m.opt { return "$label is reserved for moving around." }
+        .PageUp | .PageDown => if plain { return "$label scrolls messages. Add ⌘ or ⌥." }
+        _ => return "$label is reserved for typing and moving around."
+    }
+    if context == .Vim { return if char && plain { "" } else { "Vim navigation uses single letters and symbols." } }
+    if context == .Selected { return if char && plain { "" } else { "Use a single letter or symbol for a selected message." } }
+    if context == .Inbox && char && plain { return "" }
+    if m.ctrl && m.opt { return "⌃⌥ is reserved for VoiceOver." }
+    if char && !m.cmd && !m.ctrl { return if m.opt { "⌥ types symbols. Add ⌘." } else { "Add ⌘ or ⌃ so “$label” can still be typed." } }
+    if !(ui.edit_key_on(c.key, m, true) is .Pass) { return "$label is reserved for editing text." }
+    if chord_system(c) { return "$label is reserved by macOS." }
+    ""
+}
+
+/// Whether two shortcuts can be reached from the same place.
+priv fn key_meets(a: KeyContext, b: KeyContext) -> bool {
+    a == b || (a != .Vim && b != .Vim && (a == .Anywhere || b == .Anywhere)) ||
+        (a == .Inbox && b == .Sidebar) || (a == .Sidebar && b == .Inbox)
+}
+
+priv fn key_free(entries: Vec<KeyEntry>, bound: Vec<KeyBound>, at: u64, chord: Chord) -> bool {
+    for i in 0..bound.len() {
+        if i != at && bound[i].chord == .Some(chord) && key_meets(entries[i].context, entries[at].context) { return false }
+    }
+    true
+}
+
+/// The keys in force. A required action chooses first, then the user's choices, then the defaults.
+/// A default added by an update never takes keys the user already gave to something else.
+priv fn key_resolve(prefs: Vec<KeyPref>) -> Vec<KeyBound> {
+    let entries = key_entries()
+    let bound: Vec<KeyBound> = []
+    for entry in entries { bound.push(KeyBound { act: entry.act }) }
+    for pass in 0..4u64 {
+        for i in 0..entries.len() {
+            let entry = entries[i]
+            // Passes 0 and 1 settle the required actions, 2 the user's choices and 3 the defaults.
+            if entry.required != (pass < 2) || bound[i].chord.is_some() || bound[i].custom { continue }
+            if pass % 2 == 1 {
+                if chord_parse(entry.keys) is .Some(chord) && key_free(entries, bound, i, chord) { bound[i].chord = .Some(chord) }
+                continue
+            }
+            let .Some(at) = prefs.find_index(|pref| pref.action == entry.id) else { continue }
+            if prefs[at].keys.is_empty() { bound[i].custom = !entry.required; continue }
+            if chord_parse(prefs[at].keys) is .Some(chord) && chord_problem(chord, entry.context).is_empty() && key_free(entries, bound, i, chord) {
+                bound[i] = KeyBound { act: entry.act, chord: .Some(chord), custom: true }
+            }
+        }
+    }
+    move bound
+}
+
+priv fn key_find(map: Keymap, act: KeyAct) -> KeyBound {
+    for b in map.bound { if b.act == act { return b } }
+    KeyBound { act }
+}
+
+priv fn key_label(s: State, act: KeyAct) -> str {
+    if key_find(s.keys, act).chord is .Some(chord) { chord_label(chord) } else { "" }
+}
+
+/// Bind the keys of `act` for the open window, menu or dialog.
+priv fn key_bind(s: State, mut v: ui.View<Msg>, act: KeyAct, move msg: Msg) {
+    if key_find(s.keys, act).chord is .Some(c) { key_attach(mut v, c, false, move msg) }
+}
+
+/// Bind the keys of `act` while the control just drawn has keyboard focus.
+priv fn key_on(s: State, mut v: ui.View<Msg>, act: KeyAct, move msg: Msg) {
+    if key_find(s.keys, act).chord is .Some(c) { key_attach(mut v, c, true, move msg) }
+}
+
+priv fn key_attach(mut v: ui.View<Msg>, c: Chord, focused: bool, move msg: Msg) {
+    if c.key is .Char { ch: '+' } && c.mods == (ui.Mods { cmd: true }) {
+        let variants: [(u32, bool); 3] = [('=', false), ('=', true), ('+', true)]
+        for (ch, shift) in variants {
+            let mods = ui.Mods { shift, ..c.mods }
+            if focused { v.on_key(.Char { ch }, mods, msg.clone()) }
+            else { v.key(.Char { ch }, mods, msg.clone()) }
+        }
+    }
+    if focused { v.on_key(c.key, c.mods, move msg) }
+    else { v.key(c.key, c.mods, move msg) }
+}
+
+priv fn command_keys(s: State, mut v: ui.View<Msg>) {
+    if s.keys.prefs.is_empty() || s.switching || s.search.open || actions_visible(s) || emoji_open(s) ||
+       s.nav.menu.is_some() || s.account_menu || s.profile.is_some() || format_open(s) { return }
+    key_bind(s, mut v, .Manage, .Setup(.Show))
+    key_bind(s, mut v, .Appearance, .Shortcuts(false))
+    key_bind(s, mut v, .Shortcuts, .Shortcuts(true))
+    key_bind(s, mut v, .LinkPreviews, .Card(.Page))
+    key_bind(s, mut v, .Notifications, .Notify(.Show))
+    key_bind(s, mut v, .Updates, .Updates(.Find))
+    key_bind(s, mut v, .Version, .Updates(.Version))
+    key_bind(s, mut v, .VimMode, .Vim(.Toggle))
+    key_bind(s, mut v, .ResetWidths, .Panel(.ResetBoth))
+    if s.rooms.is_empty() { return }
+    if !s.inbox.open && s.active < s.rooms.len() {
+        key_bind(s, mut v, .Read, .Inbox(.Room { room: current(s), unread: !s.rooms[s.active].unread }))
+        key_bind(s, mut v, .Mute, .Notify(.Mute(current(s))))
+    }
+    key_bind(s, mut v, .InboxUnread, .Inbox(.Show(.Unread)))
+    key_bind(s, mut v, .InboxMentions, .Inbox(.Show(.Mentions)))
+    key_bind(s, mut v, .InboxDirect, .Inbox(.Show(.Direct)))
+    key_bind(s, mut v, .InboxThreads, .Inbox(.Show(.Threads)))
+    if inbox_badge(s) > 0 { key_bind(s, mut v, .ClearInbox, .Inbox(.Clear { all: true })) }
+    key_bind(s, mut v, .Threads, .Thread(.Inbox))
+    key_bind(s, mut v, .Following, .Thread(.Browse(.Following)))
+    key_bind(s, mut v, .UnreadThreads, .Thread(.Browse(.Unread)))
+    key_bind(s, mut v, .ThreadMentions, .Thread(.Browse(.Mentions)))
+    if s.inbox.open { return }
+    if s.threads.selected.is_some() { key_bind(s, mut v, .Follow, .Thread(.Follow)) }
+    if thread_open(s) { key_bind(s, mut v, .CloseThreads, .Thread(.Close)) }
+}
+
+priv fn thread_keys(s: State, vim: bool) -> str {
+    let label = key_label(s, .Threads)
+    if label.is_empty() && vim { key_label(s, .VimThreads) } else { move label }
+}
+
+priv fn key_changed(map: Keymap) -> bool {
+    map.bound.find_index(|b| b.custom).is_some()
+}
+
+/// The other action that has `chord` where `act` works.
+priv fn key_taken(map: Keymap, act: KeyAct, chord: Chord) -> Option<KeyAct> {
+    let entries = key_entries()
+    let .Some(mine) = entries.find_index(|entry| entry.act == act) else { return .None }
+    for entry in entries {
+        if entry.act != act && key_meets(entry.context, entries[mine].context) && key_find(map, entry.act).chord == .Some(chord) { return .Some(entry.act) }
+    }
+    .None
+}
+
+priv fn key_store(mut map: Keymap, act: KeyAct, chord: Option<Chord>) {
+    let .Some(entry) = key_entry(act) else { return }
+    map.prefs.retain { pref => pref.action != entry.id }
+    if chord != chord_parse(entry.keys) {
+        map.prefs.push(KeyPref { action: entry.id.clone(), keys: if chord is .Some(c) { chord_text(c) } else { "" } })
+    }
+    map.bound = key_resolve(map.prefs)
+    map.revision += 1
+}
+
+/// Give `chord` to `act`, or explain why not and keep recording.
+priv fn key_choose(mut map: Keymap, act: KeyAct, chord: Chord) {
+    let .Some(entry) = key_entry(act) else { return }
+    if !chord_problem(chord, entry.context).is_empty() { map.edit = .Some(KeyEdit { act, refused: .Some(chord) }); return }
+    if key_taken(map, act, chord) is .Some(other) { map.edit = .Some(KeyEdit { act, taken: .Some((chord, other)) }); return }
+    key_store(mut map, act, .Some(chord))
+    map.edit = .None
+}
+
+priv fn key_required(act: KeyAct) -> bool {
+    if key_entry(act) is .Some(entry) { entry.required } else { false }
+}
+
+/// Stop recording and leave every shortcut as it was.
+priv fn key_stop(mut map: Keymap) {
+    map.edit = .None
+    map.asking = false
+}
+
+priv fn key_update(mut s: State, action: KeysMsg) {
+    if !(s.settings && s.shortcuts && !setup_visible(s)) && !(action is .ArrowEdit && setup_personalizing(s)) { return }
+    let editing = s.keys.edit
+    if !(action is .AskReset) { s.keys.asking = false }
+    let act: Option<KeyAct> = if editing is .Some(edit) { .Some(edit.act) } else { .None }
+    match action {
+        .ArrowEdit => {
+            key_stop(mut s.keys)
+            s.layout.arrow_edit = !s.layout.arrow_edit
+            return
+        }
+        .Record(next) => { s.keys.edit = .Some(KeyEdit { act: next }); act = .Some(next) }
+        .Press { act: from, key, mods } => {
+            if act != .Some(from) { return }
+            if key is .Escape && mods == (ui.Mods {}) { s.keys.edit = .None } else { key_choose(mut s.keys, from, chord_of(key, mods)) }
+        }
+        .Held { act: from, mods } => {
+            if editing is .Some(edit) && edit.act == from && edit.taken.is_none() { s.keys.edit = .Some(KeyEdit { held: mods, ..edit }) }
+            return
+        }
+        .Blur(from) => {
+            // Asking about a conflict moves focus to its buttons.
+            if editing is .Some(edit) && edit.act == from && edit.taken.is_none() { s.keys.edit = .None }
+            return
+        }
+        .Replace => {
+            let .Some(edit) = editing else { return }
+            let .Some((chord, other)) = edit.taken else { return }
+            if key_required(other) { return }
+            key_store(mut s.keys, other, .None)
+            key_store(mut s.keys, edit.act, .Some(chord))
+            s.keys.edit = .None
+        }
+        .Cancel => s.keys.edit = .None
+        .Clear(from) => {
+            if key_required(from) { return }
+            s.keys.edit = .None
+            key_store(mut s.keys, from, .None)
+            act = .Some(from)
+        }
+        .Reset(from) => {
+            let .Some(entry) = key_entry(from) else { return }
+            if chord_parse(entry.keys) is .Some(chord) { key_choose(mut s.keys, from, chord) }
+            else { key_store(mut s.keys, from, .None); s.keys.edit = .None }
+            act = .Some(from)
+        }
+        .AskReset => { s.keys.edit = .None; s.keys.asking = true; s.keys.focus = .Some(key_help_id().child("Reset")); return }
+        .ResetAll => {
+            // Choices for actions this version does not know belong to a newer one.
+            let entries = key_entries()
+            s.keys.prefs.retain { pref => entries.find_index(|entry| entry.id == pref.action).is_none() }
+            s.keys.bound = key_resolve(s.keys.prefs)
+            s.keys.edit = .None
+            s.keys.revision += 1
+            act = .None
+        }
+    }
+    s.keys.focus = .Some(if act is .Some(row) { key_focus(s, row) } else { shortcut_filter_id() })
+}
+
+/// Settings is on screen by the time a control in it is focused.
+priv fn key_cmds(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if std.mem.replace(mut s.keys.focus, .None) is .Some(id) { cmds.focus(id) }
+}
+
+/// Read a saved map. Anything malformed is ignored one shortcut at a time. Unknown actions are kept
+/// for the version that wrote them.
+priv fn key_decode(json: str) -> Option<Vec<KeyPref>> {
+    let .Ok(file) = (try std.json.decode<KeyFile>(json)) else { return .None }
+    if file.version != KEYS_VERSION || file.bindings.len() > KEYS_MOST { return .None }
+    let prefs: Vec<KeyPref> = []
+    for pref in file.bindings {
+        if pref.action.is_empty() || pref.action.len() > 64 || pref.keys.len() > 64 { continue }
+        if prefs.find_index(|old| old.action == pref.action).is_none() { prefs.push(pref.clone()) }
+    }
+    .Some(move prefs)
+}
+
+priv fn key_load(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() { return }
+    let file = "${s.prefs}.keys"
+    // No file means an earlier version, or no changes yet: the defaults are what it had.
+    let exists: Option<bool> = try std.sys.Fs.exists(file)
+    if exists == .Some(false) { return }
+    let prefs: Option<Vec<KeyPref>> = .None
+    if (try std.sys.Fs.read_regular_bounded_nofollow(file, KEYS_BYTES)) is .Ok(data) && (try data.to_str()) is .Ok(json) { prefs = key_decode(json) }
+    if move prefs is .Some(saved) {
+        s.keys.bound = key_resolve(saved)
+        s.keys.prefs = move saved
+    } else { s.keys.damaged = true }
+}
+
+priv fn key_sync(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() || s.keys.revision == s.keys.saved { return }
+    s.keys.saved = s.keys.revision
+    let file = "${s.prefs}.keys"
+    if s.keys.damaged {
+        // Set the unreadable or newer file aside instead of writing over it.
+        if (try std.sys.Fs.rename(file, "$file.bak")) is .Err(_) { s.error = "Couldn’t save your shortcuts."; return }
+        s.keys.damaged = false
+    }
+    let body = std.json.encode(KeyFile { version: KEYS_VERSION, bindings: s.keys.prefs.clone() })
+    std.sys.Fs.write_atomic(file, body) catch { std.sys.IoError { .. } => s.error = "Couldn’t save your shortcuts." }
+}

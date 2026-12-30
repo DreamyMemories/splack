@@ -1,0 +1,417 @@
+namespace splack
+
+/// `kept_live` with an update ready to install and an unsaved edit of each message in "general".
+priv fn unsaved_live() -> State {
+    let s = kept_live()
+    // Background work only runs for an account ID of the real form.
+    s.account = SYNC_ME.clone()
+    s.updates = update_live().updates
+    kept_leave(mut s, 0, "one, unsaved")
+    kept_leave(mut s, 1, "two, unsaved")
+    move s
+}
+
+priv fn unsaved_list(s: State, ids: Vec<str>, error: str = "") -> Reply {
+    Reply { account: s.account.clone(), error: error.clone(), rooms: [Room { id: id.clone(), name: if id == "A" { "general" } else { "random" } } for id in ids] }
+}
+
+/// Everything the last frame drew, for text that must not be anywhere in it.
+priv fn unsaved_drawn(b: NavBench, text: str) -> bool {
+    let d = b.scene.slab.v.decl
+    let all = std.text.from_utf8(d.bytes.slice(0, d.bytes.len())) catch { std.Malformed { .. } => return true }
+    all.contains(text)
+}
+
+priv fn unsaved_press(mut b: NavBench, serial: u64, name: str) {
+    editor_input(mut b, .Focus { id: kept_id(serial).child(name) })
+    editor_input(mut b, .Key { key: .Enter })
+}
+
+/// The window settles after every input, which `nav_click` leaves out.
+priv fn unsaved_install(mut b: NavBench) {
+    nav_click(mut b, update_id("status").child("actions").child("Install & Restart"))
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+    assert b.s.updates.goal.is_none()
+}
+
+test "edits of messages that were deleted or are no longer loaded can be copied and discarded one at a time" {
+    let b = nav_bench(unsaved_live(), 820.0, 520.0)
+    b.s.history.insert("A", [Post { author: "Dee", time: "11:00", text: "later", ts: "9.1", thread: "9.1" }])
+    editor_action(mut b, .Updates(.Show))
+    unsaved_install(mut b)
+    assert b.s.updates.phase == .Idle && b.s.updates.error.contains("listed below")
+    let first = b.s.actions.kept[0].serial
+    let second = b.s.actions.kept[1].serial
+    assert first != second && unsaved_drawn(b, "one, unsaved") && unsaved_drawn(b, "two, unsaved")
+    // The keyboard reaches the first edit right after the update's own buttons.
+    editor_input(mut b, .Focus { id: update_id("status").child("actions").child("Show in Finder") })
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.scene.focused() == kept_id(first).child("Copy text")
+    let list = nav_rect(b, ui.key("window").child("root").child("settings").child("updates"))
+    let button = nav_rect(b, b.scene.focused())
+    assert button.y >= list.y && button.y + button.h <= list.y + list.h
+    editor_input(mut b, .Key { key: .Enter })
+    assert std.mem.take(mut b.s.clipboard) == "one, unsaved" && b.s.actions.kept.len() == 2
+    // Asking first, with the keyboard on the answer that changes nothing.
+    unsaved_press(mut b, first, "Discard…")
+    assert b.scene.focused() == kept_id(first).child("Keep edit") && b.s.actions.kept.len() == 2
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.scene.focused() == kept_id(first).child("Discard…") && b.s.updates.discard == 0
+    // A double click does not get past the question either.
+    let spot = nav_rect(b, b.scene.focused())
+    for _ in 0..2u64 {
+        nav_input(mut b, .Down { x: spot.x + spot.w / 2.0, y: spot.y + spot.h / 2.0 })
+        nav_input(mut b, .Up { x: spot.x + spot.w / 2.0, y: spot.y + spot.h / 2.0 })
+    }
+    assert b.s.actions.kept.len() == 2
+    editor_action(mut b, .Updates(.Show))
+    unsaved_press(mut b, first, "Discard…")
+    unsaved_press(mut b, first, "Discard")
+    assert b.s.actions.kept.len() == 1 && b.s.actions.kept[0].text == "two, unsaved"
+    assert b.scene.focused() == kept_id(second).child("Discard…") && b.s.updates.error.contains("message edit")
+    unsaved_press(mut b, second, "Discard…")
+    unsaved_press(mut b, second, "Discard")
+    assert b.s.actions.kept.is_empty() && b.s.updates.error.is_empty() && b.scene.focused() == settings_item_id(.Version)
+    assert !unsaved_drawn(b, "Unsaved message edits") && b.s.drafts.lookup("A").is_none() && b.s.clipboard.is_empty()
+    assert pane_writes(b.s).is_empty() && b.s.pending.is_empty()
+    unsaved_install(mut b)
+    assert b.s.updates.phase == .Saving
+}
+
+test "an edit in a conversation that was left keeps its name and text hidden" {
+    for waiting in [false, true] {
+        let b = nav_bench(unsaved_live(), 1100.0, 760.0)
+        b.s.active = 1
+        // Part of a list says nothing about the rest.
+        b.s.roster = .Some(unsaved_list(b.s, ["C"], "offline"))
+        assert roster_apply(mut b.s) && !b.s.rooms[0].gone && kept_rows(b.s)[0].place == "general"
+        if waiting { editor_action(mut b, .Updates(.Show)); unsaved_install(mut b); assert unsaved_drawn(b, "edit in general") }
+        b.s.roster = .Some(unsaved_list(b.s, ["C"]))
+        // While Settings is open the list waits, but what it says already counts.
+        assert roster_apply(mut b.s) == !waiting
+        if !waiting { assert b.s.rooms.len() == 2; editor_action(mut b, .Updates(.Show)) }
+        nav_frame(mut b)
+        assert !unsaved_drawn(b, "general")
+        unsaved_install(mut b)
+        assert b.s.updates.phase == .Idle && b.s.updates.error.contains("message edit")
+        for text in ["general", "one, unsaved", "two, unsaved"] { assert !unsaved_drawn(b, text) }
+        assert unsaved_drawn(b, "A conversation you can’t open now")
+        let serial = b.s.actions.kept[0].serial
+        unsaved_press(mut b, serial, "Copy text")
+        assert b.s.clipboard == "one, unsaved" && !unsaved_drawn(b, "one, unsaved")
+        unsaved_press(mut b, serial, "Discard…")
+        unsaved_press(mut b, serial, "Discard")
+        assert b.s.actions.kept.len() == 1
+        // Back in the conversation, the other one can be read again.
+        b.s.settings = false
+        b.s.roster = .Some(unsaved_list(b.s, ["A", "C"]))
+        assert roster_apply(mut b.s) && kept_rows(b.s)[0].text == "two, unsaved"
+    }
+}
+
+test "edits of another account are listed there, and a stopped account only gives their number" {
+    let b = nav_bench(unsaved_live(), 1100.0, 760.0)
+    editor_action(mut b, .Provider("google"))
+    b.s.pending = ""
+    b.s.work = []
+    editor_action(mut b, .Updates(.Show))
+    let rows = kept_rows(b.s)
+    assert rows.len() == 2 && rows[0].account == slot_label(b.s, "slack") && unsaved_drawn(b, "one, unsaved") && unsaved_drawn(b, "general")
+    unsaved_install(mut b)
+    unsaved_press(mut b, rows[0].serial, "Copy text")
+    assert std.mem.take(mut b.s.clipboard) == "one, unsaved"
+    unsaved_press(mut b, rows[0].serial, "Discard…")
+    // Access stops between the question and the answer.
+    for locked in [true, false] {
+        if (try b.s.accounts.index_of("slack")) is .Ok(i) { b.s.accounts.with_value_mut(i) { mut a => a.locked = locked; a.expired = !locked } }
+        for act in [KeptAct.Copy, .Discard] { editor_action(mut b, .Updates(.Edit { serial: rows[0].serial, act })) }
+        assert b.s.clipboard.is_empty() && kept_closed(b.s)[0].count == 2
+        // The refusal from before named the conversation. It must not stay on the page.
+        assert !unsaved_drawn(b, "general") && unsaved_drawn(b, "message edit")
+        unsaved_install(mut b)
+        for text in ["general", "one, unsaved", "two, unsaved"] { assert !unsaved_drawn(b, text) }
+        assert unsaved_drawn(b, "2 edits in ${slot_label(b.s, "slack")}") && b.s.updates.phase == .Idle
+    }
+    nav_click(mut b, ui.key("window").child("root").child("settings").child("updates").child("unsaved").child("closedslack").child("Reconnect"))
+    assert b.s.host == "slack" && setup_visible(b.s) && b.s.actions.kept.len() == 2 && pane_writes(b.s).is_empty()
+}
+
+test "the open account hides its edits too once it is locked or expired" {
+    for locked in [true, false] {
+        let b = nav_bench(unsaved_live(), 1100.0, 760.0)
+        b.s.locked = locked
+        b.s.expired = !locked
+        let serial = b.s.actions.kept[0].serial
+        editor_action(mut b, .Updates(.Show))
+        for act in [KeptAct.Copy, .Ask, .Discard] { editor_action(mut b, .Updates(.Edit { serial, act })) }
+        unsaved_install(mut b)
+        for text in ["general", "one, unsaved", "two, unsaved"] { assert !unsaved_drawn(b, text) }
+        assert b.s.clipboard.is_empty() && b.s.actions.kept.len() == 2 && kept_closed(b.s)[0].count == 2
+    }
+}
+
+test "a late answer cannot discard newer text, or the edit that is open" {
+    let s = unsaved_live()
+    let old = s.actions.kept[0].serial
+    update(mut s, .Updates(.Edit { serial: old, act: .Discard }))
+    assert s.actions.kept.len() == 2
+    update(mut s, .Updates(.Edit { serial: old, act: .Ask }))
+    kept_open(mut s, 0)
+    // While its editor is open, only the editor can change it.
+    assert kept_rows(s).len() == 1
+    update(mut s, .Updates(.Edit { serial: old, act: .Discard }))
+    actions_update(mut s, .Type { line: 0, text: "one, newer" })
+    actions_update(mut s, .Close)
+    for act in [KeptAct.Copy, .Discard] { update(mut s, .Updates(.Edit { serial: old, act })) }
+    assert s.actions.kept.len() == 2 && s.actions.kept[0].text == "one, newer" && s.clipboard.is_empty()
+    // The same while it is being saved.
+    kept_open(mut s, 0)
+    actions_update(mut s, .Save)
+    capture_request(mut s)
+    actions_update(mut s, .Close)
+    assert kept_rows(s).len() == 1 && kept_rows(s)[0].text == "two, unsaved" && update_objection(s).contains("finish sending")
+}
+
+test "an edit that turns up during an installation still stops it, in any account" {
+    provide { std.sys.MemFs } {
+        for parked in [false, true] {
+            let s = unsaved_live()
+            let late = std.mem.take(mut s.actions.kept)
+            if parked { switch_provider(mut s, "google"); s.pending = "" }
+            s.storage = LocalStorage {}
+            s.saves = []
+            for i in 0..s.accounts.len() { s.accounts.with_value_mut(i) { mut a => a.storage = LocalStorage {}; a.drafts = Map.new() } }
+            s.drafts = Map.new()
+            s.updates.restart_file = "/restart"
+            update(mut s, .Updates(.Install))
+            assert s.updates.phase == .Saving
+            s.updates.phase = .Leaving
+            let token = "12345678-0123-4567-8901-123456789abc"
+            s.updates.reply.restart = token.clone()
+            if parked {
+                if (try s.accounts.index_of("slack")) is .Ok(i) { s.accounts.with_value_mut(i) { mut a => a.edits = late.clone() } }
+            } else { s.actions.kept = late.clone() }
+            // Nothing on the page can clear the way once the restart has begun.
+            for act in [KeptAct.Ask, .Discard] { update(mut s, .Updates(.Edit { serial: late[0].serial, act })) }
+            assert !update_confirm(mut s, false) && s.updates.phase == .Idle && s.updates.error.contains("message edit")
+            assert std.sys.Fs.read_text("/restart")? == "cancel:$token" && kept_rows(s).len() == 2
+        }
+    }
+}
+
+test "a long list of edits fits the smallest window and says where it is at the limit" {
+    let s = kept_live()
+    s.updates = update_live().updates
+    s.rooms[0].name = "a-very-long-conversation-name-".repeat(6)
+    let posts: Vec<Post> = []
+    for i in 0..ACTIONS_KEPT + 1 { posts.push(Post { author: "Me", time: "10:00", mine: true, text: "post $i", ts: "${i + 1}.5", thread: "${i + 1}.5" }) }
+    s.history.insert("A", move posts)
+    for i in 0..ACTIONS_KEPT { kept_leave(mut s, i, "unsaved $i ".repeat(200)) }
+    kept_open(mut s, ACTIONS_KEPT)
+    assert s.actions.error.contains("Settings → Version")
+    actions_update(mut s, .Close)
+    // 820 by 520 at 150% zoom.
+    let b = nav_bench(move s, 547.0, 347.0)
+    editor_action(mut b, .Updates(.Show))
+    let list = nav_rect(b, ui.key("window").child("root").child("settings").child("updates"))
+    // A refused installation takes the keyboard to the first edit, and the arrow keys to the others.
+    editor_input(mut b, .Focus { id: update_id("status").child("actions").child("Install & Restart") })
+    editor_input(mut b, .Key { key: .Enter })
+    let rows = kept_rows(b.s)
+    for i in 0..ACTIONS_KEPT {
+        let id = kept_id(rows[i].serial).child("Discard…")
+        let r = nav_rect(b, id)
+        assert b.scene.focused() == id && r.x >= list.x && r.x + r.w <= list.x + list.w && r.y >= list.y && r.y + r.h <= list.y + list.h
+        editor_input(mut b, .Key { key: .Down })
+    }
+    for _ in 0..ACTIONS_KEPT + 1 { editor_input(mut b, .Key { key: .Up }) }
+    let top = nav_rect(b, b.scene.focused())
+    assert b.scene.focused() == kept_id(rows[0].serial).child("Discard…") && top.y >= list.y && top.y + top.h <= list.y + list.h
+    for _ in 1..ACTIONS_KEPT { editor_input(mut b, .Key { key: .Down }) }
+    let last = b.s.actions.kept[ACTIONS_KEPT - 1].serial
+    unsaved_press(mut b, last, "Copy text")
+    assert b.s.clipboard == b.s.actions.kept[ACTIONS_KEPT - 1].text
+}
+
+/// Answer a background list of "slack", the way a worker does.
+priv fn unsaved_synced(mut s: State, move reply: Reply) {
+    if !s.sync.slots.contains("slack") { s.sync.slots.insert("slack", SyncSlot { account: SYNC_ME, epoch: "100.000000" }) }
+    s.serial += 1
+    s.work.push(Request { helper: "", verb: "sync-list", id: "", body: "", slot: "slack", account: SYNC_ME, serial: s.serial, background: true })
+    receive(mut s, s.serial, move reply, T0)
+}
+
+priv fn unsaved_reply(ids: Vec<str>, error: str = "", account: str = "") -> Reply { unsaved_list(State { account: if account.is_empty() { SYNC_ME.clone() } else { account.clone() } }, ids, error) }
+
+priv fn unsaved_names(rooms: Vec<Room>) -> str { std.text.join([room.id.clone() for room in rooms], " ") }
+
+priv fn unsaved_parked(s: State) -> str { if s.accounts.get_view("slack") is .Some(a) { "${a.active}: ${unsaved_names(a.rooms)}" } else { "none" } }
+
+priv fn unsaved_hidden(b: NavBench) -> bool {
+    !unsaved_drawn(b, "general") && !unsaved_drawn(b, "one, unsaved") && !unsaved_drawn(b, "two, unsaved") && unsaved_drawn(b, "A conversation you can’t open now")
+}
+
+test "a background list that leaves out a conversation hides its edits, on the card and in the refusal" {
+    let b = nav_bench(unsaved_live(), 1100.0, 760.0)
+    editor_action(mut b, .Provider("google"))
+    b.s.pending = ""
+    b.s.work = []
+    editor_action(mut b, .Updates(.Show))
+    unsaved_install(mut b)
+    assert unsaved_drawn(b, "edit in general") && unsaved_drawn(b, "one, unsaved") && unsaved_parked(b.s) == "0: A C"
+    // A partial, empty or foreign list says nothing about the conversation.
+    for reply in [unsaved_reply(["C"], "room list truncated at 1"), Reply { account: SYNC_ME }, unsaved_reply(["C"], "", "someone-else")] {
+        unsaved_synced(mut b.s, reply.clone())
+        nav_frame(mut b)
+        assert unsaved_drawn(b, "edit in general") && unsaved_drawn(b, "one, unsaved") && unsaved_parked(b.s) == "0: A C"
+    }
+    unsaved_synced(mut b.s, unsaved_reply(["C", "N"]))
+    nav_frame(mut b)
+    // The refusal from before is still there, without the name. No conversation moved or went away.
+    assert unsaved_hidden(b) && unsaved_drawn(b, "message edit") && unsaved_parked(b.s) == "0: A C N"
+    // A later partial list does not bring it back.
+    unsaved_synced(mut b.s, unsaved_reply(["C"], "room list truncated at 1"))
+    unsaved_install(mut b)
+    assert unsaved_hidden(b) && b.s.updates.phase == .Idle
+    let rows = kept_rows(b.s)
+    unsaved_press(mut b, rows[0].serial, "Copy text")
+    assert std.mem.take(mut b.s.clipboard) == "one, unsaved" && unsaved_hidden(b)
+    unsaved_press(mut b, rows[0].serial, "Discard…")
+    unsaved_press(mut b, rows[0].serial, "Discard")
+    assert kept_rows(b.s).len() == 1 && kept_rows(b.s)[0].serial == rows[1].serial
+    // Opening the account does not reveal it either, before its own list arrives.
+    editor_action(mut b, .Provider("slack"))
+    b.s.pending = ""
+    b.s.work = []
+    assert b.s.host == "slack" && b.s.rooms.len() == 3
+    editor_action(mut b, .Updates(.Show))
+    assert unsaved_hidden(b)
+    editor_action(mut b, .Provider("google"))
+    b.s.pending = ""
+    b.s.work = []
+    editor_action(mut b, .Updates(.Show))
+    assert unsaved_hidden(b)
+    unsaved_synced(mut b.s, unsaved_reply(["A", "C"]))
+    nav_frame(mut b)
+    assert unsaved_drawn(b, "two, unsaved") && kept_rows(b.s)[0].place == "general"
+}
+
+test "a background list that arrives as its account opens still counts" {
+    let b = nav_bench(unsaved_live(), 1100.0, 760.0)
+    editor_action(mut b, .Updates(.Show))
+    unsaved_install(mut b)
+    unsaved_synced(mut b.s, Reply { account: SYNC_ME, rooms: [Room { id: "C", name: "random" }] })
+    nav_frame(mut b)
+    assert unsaved_hidden(b) && unsaved_names(b.s.rooms) == "A C" && current(b.s) == "A" && b.s.actions.kept.len() == 2
+}
+
+test "a list that waits behind Settings is not forgotten when another account opens" {
+    for complete in [true, false] {
+        let b = nav_bench(unsaved_live(), 1100.0, 760.0)
+        editor_action(mut b, .Updates(.Show))
+        unsaved_install(mut b)
+        roster_receive(mut b.s, unsaved_list(b.s, ["C", "N"], if complete { "" } else { "offline" }))
+        nav_frame(mut b)
+        assert b.s.roster.is_some() && unsaved_hidden(b) == complete
+        editor_action(mut b, .Provider("google"))
+        b.s.pending = ""
+        b.s.work = []
+        assert b.s.host == "google" && b.s.roster.is_none() && b.s.rooms.find_index(|room| room.gone).is_none()
+        editor_action(mut b, .Updates(.Show))
+        unsaved_install(mut b)
+        assert unsaved_hidden(b) == complete && unsaved_drawn(b, "edit in general") == !complete
+        assert unsaved_parked(b.s) == "0: A C" && kept_rows(b.s).len() == 2
+        editor_action(mut b, .Provider("slack"))
+        b.s.pending = ""
+        b.s.work = []
+        editor_action(mut b, .Updates(.Show))
+        assert unsaved_hidden(b) == complete && b.s.actions.kept.len() == 2
+        // The account's own list clears it up again.
+        b.s.settings = false
+        b.s.roster = .Some(unsaved_list(b.s, ["A", "C"]))
+        assert roster_apply(mut b.s) && kept_rows(b.s)[0].text == "one, unsaved"
+    }
+}
+
+/// Google open with an edit of its own, and Slack behind it with two.
+priv fn unsaved_both() -> State {
+    let s = unsaved_live()
+    switch_provider(mut s, "google")
+    s.pending = ""
+    s.work = []
+    s.history.insert("A", [Post { author: "Me", time: "10:00", mine: true, text: "google", ts: "1.1", thread: "1.1" }])
+    s.active = nav_find(s, "A") ?? 0
+    kept_leave(mut s, 0, "google, unsaved")
+    move s
+}
+
+test "signing out clears only that account's edits, and a failed sign-out clears none" {
+    for slot in ["slack", "google"] {
+        for expired in [false, true] {
+            let s = unsaved_both()
+            if slot == "slack" {
+                if (try s.accounts.index_of("slack")) is .Ok(i) { s.accounts.with_value_mut(i) { mut a => a.expired = expired } }
+            } else { s.expired = expired }
+            for error in ["offline", ""] {
+                queue_do(mut s, .Setup(.Show))
+                queue_do(mut s, .Setup(.Disconnect(slot.clone())))
+                queue_do(mut s, .Setup(.Confirm))
+                assert s.work.find_index(|r| r.verb == "logout").is_some()
+                queue_answer(mut s, "logout", "", Reply { error: error.clone() })
+                s.pending = ""
+                s.work = []
+                let total = s.actions.kept.len()
+                for key in s.accounts.keys_view() { if s.accounts.get_view(key) is .Some(a) { total += a.edits.len() } }
+                assert total == if !error.is_empty() { 3 } else if slot == "slack" { 1 } else { 2 }
+            }
+            let left = kept_rows(s)
+            assert left[0].text == if slot == "slack" { "google, unsaved" } else { "one, unsaved" }
+            assert update_objection(s).contains("message edit")
+            for row in left {
+                update(mut s, .Updates(.Edit { serial: row.serial, act: .Ask }))
+                update(mut s, .Updates(.Edit { serial: row.serial, act: .Discard }))
+            }
+            assert kept_rows(s).is_empty() && kept_closed(s).is_empty() && update_objection(s).is_empty()
+        }
+    }
+}
+
+test "another person signing in to an expired account clears its edits and no others" {
+    let s = unsaved_both()
+    s.expired = true
+    queue_do(mut s, .Provider("google"))
+    s.work = []
+    assert setup_visible(s) && s.actions.kept.len() == 1
+    s.pending = "list"
+    apply_reply(mut s, Reply { account: ARRIVAL_ACCOUNT, rooms: [Room { id: "A", name: "theirs" }] })
+    assert s.account == ARRIVAL_ACCOUNT && s.actions.kept.is_empty() && kept_rows(s).len() == 2
+    for row in kept_rows(s) {
+        assert row.account == slot_label(s, "slack")
+        update(mut s, .Updates(.Edit { serial: row.serial, act: .Ask }))
+        update(mut s, .Updates(.Edit { serial: row.serial, act: .Discard }))
+    }
+    assert !update_objection(s).contains("message edit")
+}
+
+test "opening Version puts an open edit away where it can be found" {
+    for changed in [true, false] {
+        let s = kept_live()
+        s.updates = update_live().updates
+        let b = nav_bench(move s, 1100.0, 760.0)
+        editor_input(mut b, .Activate { id: actions_more(b, false, 0) })
+        editor_input(mut b, .Activate { id: popover_id("actions").child("menu").child("edit") })
+        if changed { editor_input(mut b, .Commit { text: " more" }) }
+        assert b.s.actions.stage == .Edit && actions_inline(b.s).is_some()
+        editor_action(mut b, .Settings)
+        nav_click(mut b, settings_item_id(.Version))
+        unsaved_install(mut b)
+        if !changed { assert b.s.updates.phase == .Saving; continue }
+        assert b.s.updates.phase == .Idle && unsaved_drawn(b, "edit in general") && unsaved_drawn(b, "one more")
+        assert kept_rows(b.s).len() == 1 && pane_writes(b.s).is_empty()
+        // Editing the message again goes on from the same text.
+        editor_action(mut b, .Close)
+        editor_input(mut b, .Activate { id: actions_more(b, false, 0) })
+        editor_input(mut b, .Activate { id: popover_id("actions").child("menu").child("edit") })
+        assert actions_text(b.s) == "one more"
+    }
+}

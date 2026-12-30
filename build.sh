@@ -15,13 +15,15 @@ mkdir -p "$app/MacOS" "$app/Resources"
 blood build -o "$app/MacOS/Splack"
 sh scripts/build-helpers.sh "$app/MacOS"
 cp resources/Info.plist "$app/Info.plist"
-cp resources/Splack.icns resources/Mark.png "$app/Resources/"
+cp resources/Splack.icns resources/Mark.png resources/BloodDrop.wav "$app/Resources/"
+plutil -insert build -integer "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" \
+    -o "$app/Resources/WhatsNew.json" resources/WhatsNew.json
 mkdir -p "$app/Resources/notices/blood" "$app/Resources/docs"
 cp notices/blood/* "$app/Resources/notices/blood/"
 cp notices/README.md notices/LICENSE.* "$app/Resources/notices/"
 cp docs/THEMES.md "$app/Resources/docs/"
 identity=${SPLACK_SIGN_IDENTITY:--}
-for helper in slack google; do
+for helper in slack google links updater; do
     codesign --force --options runtime --sign "$identity" --identifier "local.splack.desktop.$helper" "$app/MacOS/$helper"
 done
 codesign --force --options runtime --sign "$identity" "$stage/Splack.app"

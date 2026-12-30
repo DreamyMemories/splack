@@ -14,7 +14,7 @@ priv fn delivery_show(mut s: State, r: Request, sent: Receipt) -> bool {
        (reply && (sent.thread != r.thread || sent.ts == r.thread)) ||
        (!reply && s.host == "slack" && sent.thread != sent.ts) { return false }
     let post = Post {
-        author: "You", user: sent.user.clone(), mine: true, text: r.body.clone(), editing: "receipt"
+        author: "You", user: sent.user.clone(), mine: true, text: r.body.clone(), editing: "receipt", broadcast: r.broadcast
         ts: sent.ts.clone(), thread: sent.thread.clone(), date: sent.date.clone(), time: sent.time.clone(), created: sent.created.clone()
     }
     if s.history.get_view(r.id) is .Some(posts) {
@@ -25,30 +25,38 @@ priv fn delivery_show(mut s: State, r: Request, sent: Receipt) -> bool {
             if post.user.is_empty() { post.user = posts[i].user.clone() }
         }
     }
-    if reply {
-        let .Some(i) = thread_find(s, r.id, r.thread) else { return false }
-        if thread_has(s.threads.items[i], sent.ts) { return true }
-        let limit = if s.threads.selected == .Some(i) { REPLIES_KEPT } else { REPLIES_RESTING }
-        let posts = std.mem.take(mut s.threads.items[i].replies)
-        if posts.len() >= limit { let _ = posts.try_remove(0) }
-        posts.push(move post)
-        s.threads.items[i].replies = move posts
-        if s.threads.items[i].count < std.u64.MAX { s.threads.items[i].count += 1 }
-        s.threads.items[i].joined = true
-        s.viewport = ThreadWindow {}
-        thread_store(mut s, i)
-    } else {
-        let active = current(s) == r.id
-        if !active && !s.history.contains(r.id) { return false }
-        let limit = if active { HISTORY_LIMIT } else { 40u64 }
-        let posts = s.history.shift_remove(r.id) ?? []
-        if posts.len() >= limit {
-            let _ = posts.try_remove(0)
-            s.more.insert(r.id.clone(), true)
-        }
-        posts.push(move post)
-        cache_room(mut s, r.id, move posts)
+    if !reply { return delivery_append(mut s, r.id, move post) }
+    let .Some(i) = thread_find(s, r.id, r.thread) else { return false }
+    // A Slack broadcast has one timestamp and two places to display it. Don't
+    // splice it into the middle of a page opened around a search result.
+    if r.broadcast && s.host == "slack" && (r.id != current(s) || s.context.is_empty()) &&
+       s.history.get_view(r.id) is .Some(page) && page.find_index(|p| p.ts == sent.ts).is_none() {
+        let _ = delivery_append(mut s, r.id, post.clone())
     }
+    if thread_has(s.threads.items[i], sent.ts) { return true }
+    let limit = if s.threads.selected == .Some(i) || pane_shows(s, r.id, r.thread) { REPLIES_KEPT } else { REPLIES_RESTING }
+    let posts = std.mem.take(mut s.threads.items[i].replies)
+    if posts.len() >= limit { let _ = posts.try_remove(0) }
+    posts.push(move post)
+    s.threads.items[i].replies = move posts
+    if s.threads.items[i].count < std.u64.MAX { s.threads.items[i].count += 1 }
+    s.threads.items[i].joined = true
+    s.viewport = ThreadWindow {}
+    thread_store(mut s, i)
+    true
+}
+
+priv fn delivery_append(mut s: State, room: str, move post: Post) -> bool {
+    let active = current(s) == room
+    if !active && !s.history.contains(room) { return false }
+    let limit = if active || pane_shows(s, room) { HISTORY_LIMIT } else { 40u64 }
+    let posts = s.history.shift_remove(room) ?? []
+    if posts.len() >= limit {
+        let _ = posts.try_remove(0)
+        s.more.insert(room.clone(), true)
+    }
+    posts.push(move post)
+    cache_room(mut s, room, move posts)
     true
 }
 
@@ -64,7 +72,16 @@ priv fn delivery_start(body: str) -> Vec<DraftStep> {
     [DraftStep { text: body.clone(), start: 0, end: body.len(), left: body.len() }]
 }
 
-priv fn delivery_key(r: Request) -> str { if r.verb == "reply" { "${r.id}/${r.argument}" } else { r.id.clone() } }
+priv fn delivery_key(r: Request) -> str {
+    if !r.draft.is_empty() { return r.draft.clone() }
+    if r.verb == "reply" { "${r.id}/${r.argument}" } else { r.id.clone() }
+}
+
+/// Another pane may send a message of its own to the same conversation meanwhile.
+priv fn draft_sending(s: State, key: str) -> bool {
+    for r in s.work { if (r.verb == "send" || r.verb == "reply") && delivery_key(r) == key { return true } }
+    false
+}
 
 /// The smallest replacement that turns `old` into `text`: from, to, and its end in `text`.
 priv fn draft_diff(old: str, text: str) -> (u64, u64, u64) {

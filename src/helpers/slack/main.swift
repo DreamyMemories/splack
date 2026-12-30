@@ -67,6 +67,8 @@ struct Message: Encodable, Sendable {
     var editing: String?  // "flattens" or "blocked", when an edit would lose something else
     var edited: Bool? = nil  // true when Slack says so, and otherwise left out
     var formatted: String?
+    var notice: Bool? = nil  // true for "joined the channel" and the like, which nobody wrote
+    var broadcast: Bool? = nil
 }
 
 /// A link or channel as it appears in `text`, with the Slack markup behind it.
@@ -96,18 +98,23 @@ struct Output: Encodable, Sendable {
     var emoji: [Emoji]?  // omitted except by `emoji`
     var people: [Person]?  // only from `list`, and only when there are any
     var account: String?  // only from `list`: a key for preferences that belong to one account
+    var accountName: String?  // only from `list`: the workspace, to tell several sign-ins apart
     var needsApproval: Bool?
     var accountChanged: Bool?
     var profile: Profile?
     var presence: [Presence]?
     var art: [Art]?
-    var thumbnail: String?  // only from `thumbnail`: one PNG in base64
+    var thumbnail: String?  // `thumbnail` or `preview`: one PNG in base64
+    var pages: [SyncPage]?  // only from `sync`
+    var clock: String?  // only from the first `sync`: the server's time, from which messages are new
+    var hintsFailed: Bool?  // only from `sync`: search could not point at mentions this time
     var hasMore: Bool?  // only from `history`: whether there are older messages, when known
     var savedDrafts: String?  // from `state-load` or a conflicting draft save
     var savedHistory: String?
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
     var historyRevision: String?
     var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
+    var shots: [Shot]?  // only from `shots`: attachments waiting in the composer
 }
 
 // MARK: - Errors
@@ -163,7 +170,8 @@ enum SlackError: Error {
 }
 
 func describe(_ error: any Error) -> String {
-    (error as? SlackError)?.text ?? (error as? SavedState.Failure)?.text ?? "internal error"
+    (error as? SlackError)?.text ?? (error as? SavedState.Failure)?.text ?? (error as? Shots.Failure)?.text
+        ?? "internal error"
 }
 
 // MARK: - Slack payloads
@@ -298,6 +306,13 @@ struct RawMessage: Decodable {
     var reply_count: Int?
     var reply_users: [String]?
     var edited: Edited?
+    var subtype: String?
+
+    /// Slack records joins, renames, pins and so on as messages. Unknown kinds count as such too.
+    var isNotice: Bool {
+        guard let subtype else { return false }
+        return !["thread_broadcast", "file_share", "me_message", "bot_message"].contains(subtype)
+    }
 }
 
 struct HistoryPage: Decodable {
@@ -329,9 +344,10 @@ struct UserPage: Decodable {
     var response_metadata: Metadata?
 }
 
-struct Identity: Codable, Sendable {
+struct Identity: Codable, Equatable, Sendable {
     var team_id: String?
     var user_id: String?
+    var team: String?  // the workspace's name; nil only in caches from before it was kept
 }
 
 struct EmojiReply: Decodable {
@@ -346,6 +362,7 @@ struct PostBody: Encodable {
     var channel: String
     var text: String?
     var thread_ts: String?
+    var reply_broadcast: Bool?
     var ts: String?
     var markdown_text: String?
 }
@@ -667,7 +684,11 @@ func readable(_ message: RawMessage, names: [String: String]) -> Readable {
         result.added.append(words)
     }
     for file in message.files ?? [] where !file.isDownloadable {
-        result.added.append("[file: \(safeFileName(file.name, file.title))]")
+        if file.isGone {
+            result.added.append(file.mode == "tombstone" ? "[File deleted]" : "[File unavailable]")
+        } else {
+            result.added.append("[file: \(safeFileName(file.name, file.title))]")
+        }
     }
     return result
 }
@@ -810,6 +831,12 @@ struct Client: Sendable {
         try await post(method, body: Data(formEncode(fields).utf8), type: "application/x-www-form-urlencoded")
     }
 
+    /// For fields that depend on the request. Sorted, so the same request is always the same bytes.
+    func postForm<Reply: Decodable>(_ method: String, fields: [String: String]) async throws -> Reply {
+        let body = fields.sorted { $0.key < $1.key }.map { formEncode([$0.key: $0.value]) }.joined(separator: "&")
+        return try await post(method, body: Data(body.utf8), type: "application/x-www-form-urlencoded")
+    }
+
     private func post<Reply: Decodable>(_ method: String, body: Data, type: String) async throws -> Reply {
         guard let url = URL(string: Self.base + method) else { throw SlackError.badResponse(method: method) }
         var request = URLRequest(url: url)
@@ -819,7 +846,19 @@ struct Client: Sendable {
         return try await perform(method, request)
     }
 
-    private func perform<Reply: Decodable>(_ method: String, _ original: URLRequest) async throws -> Reply {
+    /// Slack's own clock as a message timestamp. Any answer carries it, and this one is cheap.
+    func serverTime() async throws -> String {
+        guard let url = URL(string: Self.base + "auth.test") else { throw SlackError.badResponse(method: "auth.test") }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        var date: Date?
+        let _: Ignored = try await perform("auth.test", request) { date = serverDate($0.value(forHTTPHeaderField: "Date")) }
+        return "\(Int((date ?? Date()).timeIntervalSince1970)).000000"
+    }
+
+    private func perform<Reply: Decodable>(
+        _ method: String, _ original: URLRequest, answered: (HTTPURLResponse) -> Void = { _ in }
+    ) async throws -> Reply {
         var request = original
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
 
@@ -841,6 +880,7 @@ struct Client: Sendable {
         } catch {
             throw SlackError.network(method: method, reason: Self.reason(error))
         }
+        answered(http)
 
         let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
         if http.statusCode == 429 { throw SlackError.rateLimited(method: method, retryAfter: retryAfter) }
@@ -951,10 +991,10 @@ struct Cache: Sendable {
 
     private static var directory: URL? {
         #if SLACK_TESTS
-        return TestHooks.cache
+        return TestHooks.folder
         #else
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("splack.slack-cli", isDirectory: true)
+            .appendingPathComponent(AccountSlot.name("splack.slack-cli"), isDirectory: true)
         #endif
     }
 
@@ -981,10 +1021,20 @@ struct Cache: Sendable {
 func identify(client: Client, cached: Identity?) async -> Result<Identity, SlackError> {
     if let cached, cached.user_id != nil, cached.team_id != nil { return .success(cached) }
     do {
-        return .success(try await client.postForm("auth.test", [:]))
+        var me: Identity = try await client.postForm("auth.test", [:])
+        me.team = clean(me.team ?? "", limit: Limit.nameCharacters)
+        return .success(me)
     } catch {
         return .failure(error as? SlackError ?? .badResponse(method: "auth.test"))
     }
+}
+
+/// Asks once more if the cache is from before workspace names were kept. A name is never worth failing for.
+func identifyNamed(client: Client, cached: Identity?) async -> Result<Identity, SlackError> {
+    if cached?.team != nil { return await identify(client: client, cached: cached) }
+    let asked = await identify(client: client, cached: nil)
+    guard case .failure = asked, let cached else { return asked }
+    return await identify(client: client, cached: cached)
 }
 
 // MARK: - Name resolution
@@ -1069,7 +1119,9 @@ func accountKey(_ identity: Identity) -> String? {
 
 /// Known names are good for a week, or for a day in a full list. A refresh looks up only a few.
 func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Output {
-    async let identity = identify(client: client, cached: cache.people.identity)
+    // Opening a saved place should not wait for the workspace's name. A later refresh finds it.
+    async let identity = mode == .resume ? identify(client: client, cached: cache.people.identity)
+        : identifyNamed(client: client, cached: cache.people.identity)
     var cache = cache
     var output = Output()
     var conversations: [Conversation] = []
@@ -1098,9 +1150,8 @@ func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Outpu
     // The rooms are complete without an account key, so failing to get one is not reported.
     if case .success(let me) = await identity, let key = accountKey(me) {
         output.account = key
-        if cache.people.identity?.team_id != me.team_id || cache.people.identity?.user_id != me.user_id {
-            cache.remember(me)
-        }
+        output.accountName = firstNonEmpty(me.team)
+        if cache.people.identity != me { cache.remember(me) }
     }
     cache.save()
     if output.error.isEmpty, let error = names.error { output.error = error.text }
@@ -1383,7 +1434,9 @@ func present(
             date: local?.date ?? "",
             links: edit.links.isEmpty ? nil : edit.links, editing: edit.loss,
             edited: firstNonEmpty(message.edited?.ts) == nil ? nil : true,
-            formatted: formatted == text ? nil : formatted)
+            formatted: formatted == text ? nil : formatted, notice: message.isNotice ? true : nil,
+            broadcast: message.subtype == "thread_broadcast" && message.thread_ts != ts &&
+                message.thread_ts.map(isTimestamp) == true ? true : nil)
     }
     return output
 }
@@ -1415,11 +1468,12 @@ func slackPost(channel: String, thread: String?, text: String) -> PostBody {
     return PostBody(channel: channel, text: ChatFormatting.chat(text), thread_ts: thread)
 }
 
-func send(channel: String, thread: String? = nil, text: String, client: Client) async -> Output {
+func send(channel: String, thread: String? = nil, broadcast: Bool = false, text: String, client: Client) async -> Output {
     var receipt: Receipt?
     var output = await change("message may have been sent") {
-        let posted: Posted = try await client.postJSON(
-            "chat.postMessage", slackPost(channel: channel, thread: thread, text: text))
+        var body = slackPost(channel: channel, thread: thread, text: text)
+        if thread != nil && broadcast { body.reply_broadcast = true }
+        let posted: Posted = try await client.postJSON("chat.postMessage", body)
         receipt = posted.receipt(in: channel, thread: thread)
     }
     output.sent = receipt
@@ -1497,9 +1551,12 @@ func readInput() throws -> String {
     return text
 }
 
-func readMessage(limit: Int = Limit.sendCharacters, mentions: [String] = []) throws -> String {
+func readMessage(limit: Int = Limit.sendCharacters, mentions: [String] = [], optional: Bool = false) throws -> String {
     let text = try readInput()
-    guard text.contains(where: { !$0.isWhitespace }) else { throw SlackError.usage("message is empty") }
+    guard text.contains(where: { !$0.isWhitespace }) else {
+        guard optional, mentions.isEmpty else { throw SlackError.usage("message is empty") }
+        return ""
+    }
     let escaped = try outgoing(text, mentions: mentions)
     guard escaped.unicodeScalars.count <= limit else { throw SlackError.usage("message too long") }
     return escaped
@@ -1936,7 +1993,7 @@ struct Access: Sendable {
 
 /// One generic password in the login keychain holds the whole session.
 enum Keychain {
-    private static let service = "splack.slack-cli"
+    static var service: String { AccountSlot.name("splack.slack-cli") }
     private static var item: [CFString: Any] {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: "session"]
     }
@@ -1957,7 +2014,7 @@ enum Keychain {
     static func read() throws -> Data? {
         var query = item
         query[kSecReturnData] = true
-        query.merge(KeychainPolicy.readOptions(Array(CommandLine.arguments.dropFirst()))) { _, option in option }
+        query.merge(KeychainPolicy.readOptions(AccountSlot.processArguments(provider: "slack"))) { _, option in option }
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
@@ -1970,7 +2027,7 @@ enum Keychain {
         let value: [CFString: Any] = [kSecValueData: try JSONEncoder().encode(session)]
         var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
         if status == errSecItemNotFound {
-            let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Slack session"]) { $1 }
+            let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Slack session" + (AccountSlot.number == 1 ? "" : " \(AccountSlot.number)")]) { $1 }
             status = SecItemAdd(new as CFDictionary, nil)
         }
         try check(status)
@@ -1993,9 +2050,9 @@ enum Keychain {
 /// Serializes session changes between processes. Close the descriptor to unlock.
 func lockSession() throws -> Int32 {
     #if SLACK_TESTS
-    let path = TestHooks.lock
+    let path = AccountSlot.name(TestHooks.lock)
     #else
-    let path = NSTemporaryDirectory() + "splack.slack-cli.lock"
+    let path = NSTemporaryDirectory() + AccountSlot.name("splack.slack-cli") + ".lock"
     #endif
     let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
     guard descriptor >= 0 else { throw SlackError.usage("cannot lock the Slack session") }
@@ -2016,9 +2073,12 @@ func environmentValue(_ name: String) -> String? {
     firstNonEmpty(ProcessInfo.processInfo.environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
+/// Only the first slot takes a token from a terminal. In another one it would post as the wrong person.
+func environmentToken() -> String? { AccountSlot.number == 1 ? environmentValue("SLACK_TOKEN") : nil }
+
 /// SLACK_TOKEN wins; otherwise the saved session, refreshed when it is about to expire.
 func currentAccess() async throws -> Access {
-    if let token = environmentValue("SLACK_TOKEN") {
+    if let token = environmentToken() {
         guard isUserToken(token) else { throw SlackError.usage("SLACK_TOKEN must be a Slack user token (xoxp-)") }
         return Access(token: token)
     }
@@ -2183,6 +2243,16 @@ func login(clientID given: String?) async throws {
     let lock = try lockSession()
     defer { close(lock) }
     try SavedState.saveSignIn(session)
+    Cache.removeAll()
+}
+
+/// Drops a sign-in that turned out to be connected in another slot. Providers can share one grant between
+/// sign-ins of the same person, so revoking it here would end the other one as well.
+func forget() throws {
+    let lock = try lockSession()
+    defer { close(lock) }
+    try Keychain.delete()
+    SavedState.forget()
     Cache.removeAll()
 }
 
@@ -2463,10 +2533,15 @@ func isTimestamp(_ text: String) -> Bool {
 /// Stands in for everything outside the process. slack_tests.swift sets these before running anything.
 enum TestHooks {
     nonisolated(unsafe) static var protocols: [AnyClass] = []
-    nonisolated(unsafe) static var keychain: Data?
+    nonisolated(unsafe) static var keychains: [Int: Data] = [:]
+    static var keychain: Data? {
+        get { keychains[AccountSlot.number] }
+        set { keychains[AccountSlot.number] = newValue }
+    }
     nonisolated(unsafe) static var open: (URL) -> Bool = { _ in false }
     static let cache = FileManager.default.temporaryDirectory
         .appendingPathComponent("slack-tests-\(UUID().uuidString)", isDirectory: true)
+    static var folder: URL { cache.deletingLastPathComponent().appendingPathComponent(AccountSlot.name(cache.lastPathComponent), isDirectory: true) }
     static let lock = cache.path + ".lock"
     static let support = cache.appendingPathExtension("support")  // must exist before anything is saved
 }
@@ -2490,20 +2565,22 @@ enum Command {
     case setup
     case login(String?)
     case logout
+    case forget
     case list(ListMode)
     case emoji
+    case sync
     case history(String, HistoryRange)
     case replies(String, thread: String)
     case send(String, mentions: [String])
-    case reply(String, thread: String, mentions: [String])
+    case reply(String, thread: String, mentions: [String], broadcast: Bool)
     case edit(String, ts: String, parts: Bool)
     case delete(String, ts: String)
     case react(String, ts: String, name: String, add: Bool)
     case huddle(String, browserOnly: Bool)
 
     private static let usage = """
-        usage: slack setup | login [CLIENT_ID] | logout | list [--refresh or --resume] | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
-        send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--parts] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
+        usage: slack setup | login [CLIENT_ID] | logout | forget | list [--refresh or --resume] | sync | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
+        send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] [--broadcast] | edit ROOM TS [--parts] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
         """
 
     init(_ arguments: [String]) throws {
@@ -2516,20 +2593,25 @@ enum Command {
             }
             self = .login(arguments[1])
         case ("logout", 1): self = .logout
+        case ("forget", 1): self = .forget
         case ("list", 1): self = .list(.full)
         case ("list", 2):
             guard let mode = ListMode(rawValue: arguments[1]), mode != .full else { throw SlackError.usage(Self.usage) }
             self = .list(mode)
         case ("emoji", 1): self = .emoji
+        case ("sync", 1): self = .sync
         case ("history", 2), ("history", 3):
             self = .history(try Self.channel(arguments[1]), try Self.range(arguments.dropFirst(2).first))
         case ("replies", 3): self = .replies(try Self.channel(arguments[1]), thread: try Self.timestamp(arguments[2]))
         case ("send", 2), ("send", 3):
             self = .send(try Self.channel(arguments[1]), mentions: try Self.mentions(arguments.dropFirst(2).first))
-        case ("reply", 3), ("reply", 4):
+        case ("reply", 3...5):
+            let broadcast = arguments.last == "--broadcast"
+            let options = arguments.dropFirst(3).dropLast(broadcast ? 1 : 0)
+            guard options.count <= 1 else { throw SlackError.usage(Self.usage) }
             self = .reply(
                 try Self.channel(arguments[1]), thread: try Self.timestamp(arguments[2]),
-                mentions: try Self.mentions(arguments.dropFirst(3).first))
+                mentions: try Self.mentions(options.first), broadcast: broadcast)
         case ("edit", 3),
              ("edit", 4) where arguments[3] == "--parts":
             self = .edit(try Self.channel(arguments[1]), ts: try Self.timestamp(arguments[2]), parts: arguments.count == 4)
@@ -2622,9 +2704,18 @@ extension AccountCommand {
     }
 }
 
+/// The slot applies to everything the command does, including its refreshes and uploads.
 func run(_ input: [String]) async -> Output {
+    guard let (slot, arguments) = try? AccountSlot.split(input, provider: SavedState.provider) else {
+        return Output(error: AccountSlot.Invalid.message)
+    }
+    return await AccountSlot.$number.withValue(slot) { await runInSlot(arguments) }
+}
+
+private func runInSlot(_ input: [String]) async -> Output {
     do {
         let request = try AccountCommand(input)
+        if let shots = try Shots.run(request) { return Output(shots: shots) }
         let arguments = request.arguments
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
@@ -2633,7 +2724,7 @@ func run(_ input: [String]) async -> Output {
             return Output()
         }
         if let command = try SavedState.Command(request) {
-            guard environmentValue("SLACK_TOKEN") == nil else {
+            guard environmentToken() == nil else {
                 throw SlackError.usage("drafts and history are not saved while SLACK_TOKEN is set")
             }
             return try SavedState.run(command, request)
@@ -2650,6 +2741,9 @@ func run(_ input: [String]) async -> Output {
         case .logout:
             try await logout()
             return Output()
+        case .forget:
+            try forget()
+            return Output()
         default:
             return try await runSignedIn(command, request: request)
         }
@@ -2665,8 +2759,14 @@ func run(_ input: [String]) async -> Output {
 func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Output {
     // Reject bad input before touching the Keychain or the network.
     var text = ""
+    var plan = SyncRequest()
     switch command {
-    case .send(_, let mentions), .reply(_, _, let mentions): text = try readMessage(mentions: mentions)
+    case .sync:
+        guard let request = SyncRequest.read(),
+              request.isValid(room: { isSlackID($0, kinds: "CDG") }, thread: { isTimestamp($1) }, time: isTimestamp)
+        else { throw SlackError.usage("sync takes its plan as JSON on stdin") }
+        plan = request
+    case .send(_, let mentions), .reply(_, _, let mentions, _): text = try readMessage(mentions: mentions)
     case .edit(_, _, let parts): text = try readEdit(parts: parts)
     default: break
     }
@@ -2674,10 +2774,12 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
     let client = Client(token: access.token)
 
     switch command {
-    case .setup, .login, .logout:
+    case .setup, .login, .logout, .forget:
         return Output()  // handled by run
     case .list(let mode):
         return await list(mode, client: client, cache: access.cache)
+    case .sync:
+        return await sync(plan, client: client, cache: access.cache)
     case .emoji:
         return await listEmoji(client: client, cache: access.cache)
     case .history(let channel, let range):
@@ -2686,8 +2788,8 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
         return await replies(channel: channel, thread: thread, client: client, cache: access.cache)
     case .send(let channel, _):
         return await send(channel: channel, text: text, client: client)
-    case .reply(let channel, let thread, _):
-        return await send(channel: channel, thread: thread, text: text, client: client)
+    case .reply(let channel, let thread, _, let broadcast):
+        return await send(channel: channel, thread: thread, broadcast: broadcast, text: text, client: client)
     case .edit(let channel, let ts, _):
         return await edit(channel: channel, ts: ts, text: text, client: client)
     case .delete(let channel, let ts):

@@ -34,6 +34,88 @@ priv fn queue_text(s: State, id: str) -> str {
     move out
 }
 
+test "an identical background page advances its clock without a new frame, but an edit, error or recovery draws" {
+    let s = sync_ready()
+    let first = Reply { messages: [queue_post("99.000000", "before")] }
+    queue_do(mut s, .Refresh)
+    assert receive_work(mut s, s.serial, WorkerResult { reply: first.clone() }, T0 + 6 * SYNC_SECOND)
+    let now = T0 + 26 * SYNC_SECOND
+    queue_do(mut s, .Sync(s.generation))
+    assert !receive_work(mut s, s.serial, WorkerResult { reply: first.clone() }, now)
+    assert s.work.is_empty() && queue_text(s, "C1") == "before;"
+    let .Some(rec) = s.sync.slots.get_view("slack") else { assert false; return }
+    assert rec.marks.get_view("C1") is .Some(mark) && mark.turn.checked == now
+    let edited = Reply { messages: [queue_post("99.000000", "after")] }
+    for answer in [edited.clone(), Reply { error: "network error" }, edited.clone()] {
+        s.pending = "history"
+        s.background_sync = true
+        capture_request(mut s)
+        assert receive_work(mut s, s.serial, WorkerResult { reply: answer.clone() }, now)
+        assert queue_text(s, "C1") == "after;" && s.error == answer.error
+    }
+    queue_do(mut s, .Sync(s.generation))
+    assert receive_work(mut s, s.serial, WorkerResult { reply: Reply { messages: edited.messages.clone(), hasMore: true } }, now)
+    assert timeline_has_older(s, "C1")
+    queue_do(mut s, .Sync(s.generation))
+    assert receive_work(mut s, s.serial, WorkerResult { reply: Reply { needsApproval: true } }, now)
+    assert s.locked && s.paused
+}
+
+test "a mention in the idle room draws once and returning to it clears the unread dot" {
+    let s = sync_ready()
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    inbox_enter(mut s)
+    let first = queue_post("99.000000", "before")
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: [first.clone()] })
+    let _ = inbox_attend(mut s, true)
+    s.arrivals.window = .Inactive
+    let mention = Post { mentioned: true, ..queue_post("101.000000", "please look") }
+    let page = Reply { messages: [first, mention] }
+    queue_do(mut s, .Sync(s.generation))
+    assert receive_work(mut s, s.serial, WorkerResult { reply: page.clone() }, T0 + SYNC_INTERVAL)
+    assert s.rooms[0].unread && inbox_badge(s) == 1 && s.notify.queue.len() == 1
+    s.arrivals.window = .Active
+    assert inbox_attend(mut s, false)
+    assert !s.rooms[0].unread && inbox_badge(s) == 0
+    queue_do(mut s, .Sync(s.generation))
+    assert !receive_work(mut s, s.serial, WorkerResult { reply: page.clone() }, T0 + 2 * SYNC_INTERVAL)
+    assert s.notify.queue.len() == 1 && inbox_badge(s) == 0
+    // The next identical page still has a visible effect if the roster changed.
+    s.rooms[0].unread = true
+    queue_do(mut s, .Sync(s.generation))
+    assert receive_work(mut s, s.serial, WorkerResult { reply: page }, T0 + 3 * SYNC_INTERVAL)
+    assert !s.rooms[0].unread
+}
+
+test "unchanged presence refreshes its expiry without redrawing or skipping a later change" {
+    let s = queue_live()
+    for (now, state, draw) in [(T0, "active", true), (T0 + PRESENCE_REFRESH, "active", false), (T0 + 2 * PRESENCE_REFRESH, "away", true)] {
+        presence_scan(mut s, ["U1"], now)
+        let reply = Reply { presence: [Presence { id: "U1", state: state.clone() }] }
+        assert receive_work(mut s, s.serial, WorkerResult { reply }, now) == draw
+        assert s.art.presence.people.get_view("U1") is .Some(entry) && entry.checked == now && entry.state == state
+    }
+}
+
+test "empty sync pages advance scheduling without disturbing measured replies" {
+    let s = sync_ready()
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    s.viewport.partial = true
+    let empty = Reply { pages: [SyncPage { room: "C2" }] }
+    assert !receive_work(mut s, s.serial, WorkerResult { reply: move empty }, now)
+    assert s.viewport.partial && s.work.is_empty()
+    let .Some(rec) = s.sync.slots.get_view("slack") else { assert false; return }
+    assert rec.due > now && rec.marks.get_view("C2") is .Some(mark) && mark.turn.checked == now
+    let later = rec.due
+    let _ = sync_look(mut s, later)
+    let new = Reply { pages: [SyncPage { room: "C2", messages: [queue_post("101.000000", "new")] }] }
+    assert receive_work(mut s, s.serial, WorkerResult { reply: move new }, later)
+    assert !s.viewport.partial && s.rooms[1].unread
+}
+
 test "quick switching keeps the newest two reads and files a late one under its own room" {
     let s = queue_live()
     queue_do(mut s, .Refresh)

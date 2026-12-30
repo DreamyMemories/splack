@@ -1,0 +1,416 @@
+namespace splack
+
+// Independent review of ad0aba7..fd43185. Every test states the behavior that should hold.
+// Fictional accounts only: no helper runs.
+
+/// Slack open, with one notified message in C1 that can be answered.
+priv fn review_notified() -> (State, NoticeAddress) {
+    let s = storage_live()
+    let room = s.rooms[0].clone()
+    let account = s.account.clone()
+    activity_arrived(mut s, "slack", account, room, "", queue_post("12.000003", "Question"))
+    let address = s.arrivals.recent[0].address.clone()
+    (move s, address)
+}
+
+/// A direct message in Google.
+priv fn review_post() -> Post {
+    Post { author: "Bea", room: "spaces/D", ts: "spaces/D/messages/1", created: "2026-01-02T09:00:05.000", createTime: "2026-01-02T09:00:05Z", text: "Hello", time: "09:00" }
+}
+
+test "review: reconnecting an expired session keeps the notification reply that it failed to send" {
+    let (s, address) = review_notified()
+    notification_respond(mut s, address, "my only copy")
+    receive(mut s, s.serial, Reply { error: "Slack error (chat.postMessage): token_revoked" })
+    assert s.expired && s.arrivals.failures.len() == 1
+    s.setup.page = .Waiting
+    s.pending = "login"
+    capture_request(mut s)
+    queue_answer(mut s, "login", "", Reply {})
+    queue_answer(mut s, "list", "", Reply { account: s.account.clone(), rooms: s.rooms.clone() })
+    assert s.live && !s.expired
+    assert s.arrivals.failures.len() == 1
+}
+
+test "review: a notification reply refused before sending can still be recovered" {
+    let (s, address) = review_notified()
+    s.locked = true
+    notification_respond(mut s, address, "my only copy")
+    assert !writes_pending(s)
+    let kept = s.arrivals.failures.find_index(|f| f.text == "my only copy").is_some()
+    assert kept
+}
+
+test "review: messages sent while a session was expired are still read after reconnecting" {
+    let s = sync_ready()
+    let account = s.account.clone()
+    s.expired = true
+    s.setup.page = .Waiting
+    s.pending = "login"
+    capture_request(mut s)
+    queue_answer(mut s, "login", "", Reply {})
+    queue_answer(mut s, "list", "", Reply { account, rooms: s.rooms.clone() })
+    s.work = []
+    let _ = sync_look(mut s, T0 + 40 * SYNC_SECOND)
+    let _ = sync_look(mut s, T0 + 46 * SYNC_SECOND)
+    assert if s.sync.slots.get_view("slack") is .Some(rec) { rec.epoch == "100.000000" } else { false }
+}
+
+test "review: reconnecting keeps the unread dot of a conversation the inbox still counts" {
+    let s = storage_live()
+    s.rooms[1].dm = true
+    let account = s.account.clone()
+    let room = s.rooms[1].clone()
+    activity_arrived(mut s, "slack", account, room, "", queue_post("12.000003", "Hi"))
+    assert s.rooms[1].unread && inbox_badge(s) == 1
+    let listed = s.rooms.clone()
+    listed[1].unread = false
+    s.expired = true
+    s.setup.page = .Waiting
+    s.pending = "list"
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account, rooms: move listed })
+    assert inbox_badge(s) == 1
+    assert s.rooms[1].unread
+}
+
+test "review: unlocking a parked account recovers saved work that could not be read before" {
+    let s = storage_live()
+    s.locked = true
+    s.storage = LocalStorage {}
+    local_warning(mut s.storage)
+    assert local_unavailable(s.storage)
+    s.accounts.insert("google", Account { account: ARRIVAL_ACCOUNT, locked: false, expired: false, rooms: [Room { id: "spaces/A", name: "a" }], active: 0, drafts: Map.new(), mentions: Mentions {}, failures: Map.new(), history: Map.new(), more: Map.new(), threads: Threads {} })
+    queue_do(mut s, .Provider("google"))
+    s.work = []
+    queue_do(mut s, .Provider("slack"))
+    assert s.host == "slack" && s.setup.page == .Keychain
+    queue_do(mut s, .Setup(.Unlock))
+    queue_answer(mut s, "unlock", "", Reply {})
+    let .Some(i) = s.work.find_index(|r| r.verb == "history") else { assert false; return }
+    assert s.work[i].restore
+}
+
+test "review: reading in Google elsewhere counts for a workspace refreshed in the background" {
+    let s = sync_two()
+    let room = s.rooms[1].clone()
+    activity_arrived(mut s, "google", SYNC_OTHER, room, "", review_post())
+    assert inbox_badge(s) == 1
+    switch_provider(mut s, "slack")
+    s.work = []
+    s.pending = ""
+    s.sync.slots.modify("google", { mut rec => rec.list = 0; rec.due = 0 })
+    let now = T0 + 80 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let read = Room { id: "spaces/D", name: "Bea", dm: true, active: "2026-01-02T09:00:05.000", read: "2026-01-02T09:00:06.000" }
+    let _ = sync_answer(mut s, "google", now, Reply { account: SYNC_OTHER, rooms: [Room { id: "spaces/A", name: "a" }, read] })
+    assert inbox_badge(s) == 0
+}
+
+test "review: opening a workspace later still notices what was read in Google elsewhere" {
+    let s = sync_two()
+    let room = s.rooms[1].clone()
+    activity_arrived(mut s, "google", SYNC_OTHER, room, "", review_post())
+    switch_provider(mut s, "slack")
+    s.work = []
+    s.pending = ""
+    s.sync.slots.modify("google", { mut rec => rec.list = 0; rec.due = 0 })
+    let now = T0 + 80 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let list = Reply { account: SYNC_OTHER, rooms: [Room { id: "spaces/A", name: "a" }, Room { id: "spaces/D", name: "Bea", dm: true, active: "2026-01-02T09:00:05.000", read: "2026-01-02T09:00:06.000" }] }
+    let _ = sync_answer(mut s, "google", now, list.clone())
+    switch_provider(mut s, "google")
+    s.pending = ""
+    roster_receive(mut s, move list)
+    assert s.roster.is_none() && s.host == "google" && current(s) == "spaces/A"
+    assert inbox_badge(s) == 0
+}
+
+test "review: a background list keeps a Google conversation unread that was marked by hand" {
+    let s = sync_two()
+    let room = s.rooms[1].clone()
+    activity_arrived(mut s, "google", SYNC_OTHER, room, "", review_post())
+    let key = s.inbox.rows[0].key.clone()
+    inbox_set(mut s, "google", key, false)
+    switch_provider(mut s, "slack")
+    s.work = []
+    s.pending = ""
+    inbox_set(mut s, "google", key, true)
+    inbox_index(mut s)
+    assert if s.accounts.get_view("google") is .Some(a) { a.rooms[1].unread } else { false }
+    s.sync.slots.modify("google", { mut rec => rec.list = 0; rec.due = 0 })
+    let now = T0 + 80 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let _ = sync_answer(mut s, "google", now, Reply { account: SYNC_OTHER, rooms: [Room { id: "spaces/A", name: "a" }, Room { id: "spaces/D", name: "Bea", dm: true, active: "2026-01-02T09:00:05.000" }] })
+    assert inbox_badge(s) == 1
+    assert if s.accounts.get_view("google") is .Some(a) { a.rooms[1].unread } else { false }
+}
+
+test "review: a Google workspace resumed in the background asks for its full unread states" {
+    let s = storage_live()
+    arrival_other(mut s)
+    switch_provider(mut s, "google")
+    capture_request(mut s)
+    queue_answer(mut s, "history", "spaces/B", Reply {})
+    let .Some(i) = s.work.find_index(|r| r.verb == "roster") else { assert false; return }
+    assert s.work[i].argument.is_empty()
+}
+
+test "review: a workspace whose background resume was refused asks to be reconnected" {
+    for reply in [Reply { error: "Google Chat error: invalid_grant" }, Reply { needsApproval: true }] {
+        let s = storage_live()
+        s.recent.insert("google", "spaces/B")
+        resume_workspaces(mut s, 10)
+        receive(mut s, s.serial, reply.clone(), 20)
+        assert s.error.is_empty() && !s.settings
+        let (locked, expired) = account_stopped(s, "google")
+        assert locked || expired
+    }
+}
+
+test "review: a stopped account leaves the inbox however the problem was found" {
+    let s = storage_live()
+    s.rooms[1].dm = true
+    let account = s.account.clone()
+    let room = s.rooms[1].clone()
+    activity_arrived(mut s, "slack", account, room, "", queue_post("12.000003", "Hi"))
+    assert inbox_badge(s) == 1
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { error: "Slack error (conversations.history): token_revoked" })
+    assert s.expired && inbox_owner(s, "slack").is_none()
+    assert inbox_badge(s) == 0
+}
+
+test "review: an excluded sender is not turned into a wanted one" {
+    let s = storage_live()
+    s.today = "2026-12-30"
+    for text in ["report -from:me", "report -before:2026-12-01", "report -after:2026-12-01"] {
+        let wire = query_wire(s, text)
+        assert wire == text
+    }
+}
+
+// ---- what macOS reports, from its first guard on
+
+/// `review_notified` with notifications on, and the ID macOS has for it.
+priv fn review_event() -> (State, u64) {
+    let s = storage_live()
+    s.rooms[1].dm = true
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    let id = review_announce(mut s, "12.000003")
+    (move s, id)
+}
+
+priv fn review_announce(mut s: State, ts: str) -> u64 {
+    let account = s.account.clone()
+    let room = s.rooms[1].clone()
+    activity_arrived(mut s, "slack", account, room, "", queue_post(ts, "Question"))
+    s.notify.targets[s.notify.targets.len() - 1].id
+}
+
+/// The reply can be copied and dismissed where its owner looks, and was not sent.
+priv fn review_kept(mut s: State, text: str) -> bool {
+    if writes_pending(s) || s.arrivals.failures.len() != 1 || !s.arrivals.failures[0].refused { return false }
+    let serial = s.arrivals.failures[0].serial
+    s.clipboard = ""
+    notice_problem(mut s, serial, true)
+    if s.clipboard != text { return false }
+    notice_problem(mut s, serial, false)
+    s.arrivals.failures.is_empty()
+}
+
+priv fn review_login(mut s: State, account: str) {
+    s.setup.page = .Waiting
+    s.pending = "login"
+    capture_request(mut s)
+    queue_answer(mut s, "login", "", Reply {})
+    let rooms = s.rooms.clone()
+    queue_answer(mut s, "list", "", Reply { account: account.clone(), rooms: move rooms })
+}
+
+test "review: a reply that macOS reports while access is stopped can be copied" {
+    for stop in 0..5u64 {
+        let (s, id) = review_event()
+        match stop {
+            0 => s.locked = true
+            1 => s.expired = true
+            2 => { s.setup.page = .Waiting; s.pending = "list" }
+            3 => s.updates.phase = .Saving
+            _ => for i in 0..12u64 { s.work.push(Request { helper: "", verb: "history", id: "R$i", body: "", serial: 9000 + i }) }
+        }
+        notification_event(mut s, NOTIFY_REPLY, id, 0, "my only copy")
+        assert !s.error.is_empty() && !s.error.contains("only copy")
+        for note in s.notify.queue { assert !note.body.contains("only copy") }
+        // It holds a restart back only until the user dealt with it.
+        assert s.arrivals.failures.len() == 1
+        assert review_kept(mut s, "my only copy")
+    }
+}
+
+test "review: a reply to a retired notification is kept but never sent" {
+    for how in 0..4u64 {
+        let (s, id) = review_event()
+        match how {
+            0 => { s.active = 1; s.notify.front = true; notification_retire(mut s) }
+            1 => { notify_toggle_mute(mut s, "C2"); notification_retire(mut s) }
+            2 => { let _ = s.rooms.try_remove(1); notification_retire(mut s) }
+            _ => update(mut s, .Notify(.Enable))
+        }
+        assert s.notify.targets.is_empty() && s.notify.retired.len() == 1
+        notification_event(mut s, NOTIFY_OPEN, id, 0, "")
+        assert s.arrivals.failures.is_empty()
+        notification_event(mut s, NOTIFY_REPLY, id, 0, "typed before")
+        assert review_kept(mut s, "typed before")
+        // Its ID is used up.
+        notification_event(mut s, NOTIFY_REPLY, id, 0, "again")
+        assert s.arrivals.failures.is_empty() && !writes_pending(s)
+    }
+}
+
+test "review: replies with no certain conversation are not kept" {
+    let (s, id) = review_event()
+    notification_event(mut s, NOTIFY_STALE_REPLY, 0, 0, "from an earlier run")
+    notification_event(mut s, NOTIFY_REPLY, id + 100, 0, "unknown")
+    notification_event(mut s, NOTIFY_LONG_REPLY, id + 100, 0, "unknown")
+    assert s.arrivals.failures.is_empty() && !writes_pending(s) && s.notify.targets.len() == 1
+    notification_event(mut s, NOTIFY_REPLY, id, 0, "  ")
+    assert s.arrivals.failures.is_empty() && !writes_pending(s)
+}
+
+test "review: a reply that is too long or whose message was forgotten can be copied" {
+    let (s, id) = review_event()
+    notification_event(mut s, NOTIFY_LONG_REPLY, id, 0, "an essay")
+    assert review_kept(mut s, "an essay")
+    let next = review_announce(mut s, "13.000003")
+    s.arrivals.recent = []
+    notification_event(mut s, NOTIFY_REPLY, next, 0, "late")
+    assert review_kept(mut s, "late")
+}
+
+test "review: signing in again keeps an earlier reply only for the same person" {
+    for same in [true, false] {
+        let (s, id) = review_event()
+        let before = s.account.clone()
+        notification_event(mut s, NOTIFY_REPLY, id, 0, "sent")
+        receive(mut s, s.serial, Reply { error: "Slack error (chat.postMessage): token_revoked" })
+        assert s.expired && s.arrivals.failures.len() == 1 && !s.arrivals.failures[0].refused
+        s.expired = false
+        let late = review_announce(mut s, "13.000003")
+        s.expired = true
+        s.sync.slots.insert("slack", SyncSlot { account: before.clone(), epoch: "100.000000" })
+        review_login(mut s, if same { before.clone() } else { ARRIVAL_ACCOUNT })
+        assert s.live && !s.expired && s.arrivals.failures.len() == (if same { 1u64 } else { 0u64 })
+        assert s.sync.slots.contains("slack") == same
+        s.arrivals.failures = []
+        notification_event(mut s, NOTIFY_REPLY, late, 0, "typed under the old session")
+        assert !writes_pending(s)
+        if same { assert review_kept(mut s, "typed under the old session") } else { assert s.arrivals.failures.is_empty() }
+    }
+}
+
+test "review: signing out leaves nothing that is hidden and blocks a restart" {
+    for active in [true, false] {
+        let (s, id) = review_event()
+        let late = review_announce(mut s, "13.000003")
+        s.sync.slots.insert("slack", SyncSlot { account: s.account.clone(), epoch: "100.000000" })
+        s.expired = true
+        notification_event(mut s, NOTIFY_REPLY, id, 0, "mine")
+        assert s.arrivals.failures.len() == 1 && update_objection(s).contains("notification replies")
+        if active { setup_logged_out(mut s, "") }
+        else {
+            forget_arrivals(mut s)
+            account_drop(mut s, "slack")
+        }
+        assert s.arrivals.failures.is_empty() && s.notify.retired.is_empty() && !s.sync.slots.contains("slack")
+        assert !update_objection(s).contains("notification replies")
+        notification_event(mut s, NOTIFY_REPLY, late, 0, "after")
+        assert s.arrivals.failures.is_empty() && !writes_pending(s)
+    }
+}
+
+test "review: a kept reply cannot outlive its account behind an empty list" {
+    let (s, id) = review_event()
+    s.expired = true
+    notification_event(mut s, NOTIFY_REPLY, id, 0, "mine")
+    let rooms = s.rooms.clone()
+    let account = s.account.clone()
+    s.pending = "list"
+    apply_reply(mut s, Reply { account })
+    assert !s.live && s.arrivals.failures.len() == 1
+    s.pending = "list"
+    apply_reply(mut s, Reply { account: ARRIVAL_ACCOUNT, rooms: move rooms })
+    assert s.live && s.account == ARRIVAL_ACCOUNT && s.arrivals.failures.is_empty()
+}
+
+test "review: a refused reply of a background account waits there and names it" {
+    let s = storage_live()
+    arrival_other(mut s)
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    activity_arrived(mut s, "google", ARRIVAL_ACCOUNT, Room { id: "spaces/B", name: "Bea", dm: true }, "", queue_post("spaces/B/messages/1", "Hi"))
+    s.accounts.modify("google", { mut a => a.expired = true })
+    notification_event(mut s, NOTIFY_REPLY, s.notify.targets[0].id, 0, "for Bea")
+    assert s.arrivals.failures.len() == 1 && s.arrivals.failures[0].slot == "google" && s.error.contains("Google")
+    notice_problem(mut s, s.arrivals.failures[0].serial, true)
+    assert s.clipboard.is_empty()
+    switch_provider(mut s, "google")
+    assert review_kept(mut s, "for Bea")
+}
+
+test "review: retiring notifications follows its room through a reordered list" {
+    let (s, _) = review_event()
+    notification_retire(mut s)
+    assert s.notify.targets.len() == 1 && s.notify.targets[0].place == 1
+    s.rooms.insert(0, Room { id: "C0", name: "new" }) catch { std.NotFound { .. } => assert false }
+    notification_retire(mut s)
+    assert s.notify.targets.len() == 1 && s.notify.targets[0].place == 2
+    let _ = s.rooms.try_remove(2)
+    notification_retire(mut s)
+    assert s.notify.targets.is_empty()
+}
+
+// ---- lists
+
+test "review: a Google workspace resumed in the background reads its unread states soon, within limits" {
+    let s = storage_live()
+    arrival_other(mut s)
+    let start = T0 + 5 * SYNC_SECOND
+    let _ = sync_look(mut s, T0)
+    let _ = sync_look(mut s, start)
+    let _ = sync_answer(mut s, "google", start, Reply { account: ARRIVAL_ACCOUNT, clock: "2026-01-02T09:00:00Z" })
+    let first = start + SYNC_BACKGROUND
+    let _ = sync_look(mut s, first)
+    let .Some(i) = s.work.find_index(|r| r.verb == "sync-list" && r.slot == "google") else { assert false; return }
+    assert s.work[i].argument == LIST_REFRESH && s.work[i].background
+    let _ = sync_answer(mut s, "google", first, Reply { account: ARRIVAL_ACCOUNT, error: "rate limited (spaces.list), retry after 90s" })
+    // Nothing before the limit ends, and no list straight after it.
+    for at in [30u64, 80] {
+        let _ = sync_look(mut s, first + at * SYNC_SECOND)
+        assert sync_count(s, "google") == 0
+    }
+    let .Some(rec) = s.sync.slots.get_cloned("google") else { assert false; return }
+    assert rec.limited == first + 90 * SYNC_SECOND && rec.list == first + SYNC_BACKOFF
+    // A good list is followed by the usual wait.
+    s.work = []
+    // The jump looks like sleep, after which the network gets a moment.
+    let _ = sync_look(mut s, rec.list)
+    let again = rec.list + 3 * SYNC_SECOND
+    let _ = sync_look(mut s, again)
+    let _ = sync_answer(mut s, "google", again, Reply { account: ARRIVAL_ACCOUNT, rooms: [Room { id: "spaces/A", name: "Announcements" }, Room { id: "spaces/B", name: "Bea", dm: true }] })
+    assert if s.sync.slots.get_view("google") is .Some(r) { r.list == again + SYNC_LIST } else { false }
+}
+
+test "review: reconnecting keeps a channel dot that only Splack knows about" {
+    let s = storage_live()
+    s.rooms[1].unread = true
+    let listed = s.rooms.clone()
+    listed[1].unread = false
+    let account = s.account.clone()
+    s.expired = true
+    s.setup.page = .Waiting
+    s.pending = "list"
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account, rooms: move listed })
+    assert s.rooms[1].unread
+}

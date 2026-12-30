@@ -1,0 +1,317 @@
+namespace splack
+
+priv const CARD_PULL: str = "https://github.com/Harbor/lens.kit/pull/128"
+priv const CARD_ISSUE: str = "https://linear.app/harbor/issue/ENG-42"
+priv const CARD_NOW: u64 = 1_000_000_000_000
+
+/// Three messages in C1. The first two have links, and C2 has the first one again.
+priv fn cards_live() -> State {
+    let s = queue_live()
+    s.history.insert("C1", [
+        queue_post("1.1", "see $CARD_PULL/files please"), queue_post("2.1", "and <$CARD_ISSUE/a-private-title|this>"), queue_post("3.1", "no link")
+    ])
+    s.history.insert("C2", [queue_post("4.1", CARD_PULL)])
+    cards_sync(mut s)
+    move s
+}
+
+priv fn cards_found(text: str) -> str {
+    let out = ""
+    for link in card_links(demo(), queue_post("1", text)) { out.push("${link.url} ") }
+    out.trim()
+}
+
+priv fn cards_load_one(mut s: State, room: str, url: str) { update(mut s, .Card(.Load { room: room.clone(), url: url.clone() })) }
+
+priv fn cards_good(title: str) -> CardReply {
+    CardReply { card: .Some(CardInfo { kind: "pull", key: "#128", place: "Harbor/lens.kit", title: title.clone(), status: "Open", tone: "open", person: "maya" }), signed: true }
+}
+
+priv fn cards_entry(s: State, room: str, url: str) -> CardEntry {
+    s.cards.entries.get_cloned(card_key(room, url)) ?? CardEntry { error: "none" }
+}
+
+priv fn cards_title(s: State, room: str, url: str) -> str {
+    if cards_entry(s, room, url).info is .Some(info) { info.title.clone() } else { "" }
+}
+
+priv fn cards_text(room: State) -> str { std.json.encode(local_history(room)) }
+
+test "only exact pull request and issue addresses become cards" {
+    for tail in ["", "/", "/files", "?w=1", "#discussion_r1", ".", ",", ")", ">", "|label>", "*", "\n", " x", "…", "。"] {
+        assert cards_found("see $CARD_PULL$tail") == CARD_PULL
+    }
+    assert cards_found("(https://github.com/a/b_c/issues/7) https://linear.app/Harbor/issue/eng-42/slug") == "https://github.com/a/b_c/issues/7 $CARD_ISSUE"
+    assert cards_found("[Lens]($CARD_PULL) PR:$CARD_PULL https://github.com/harbor/LENS.kit/pull/128") == CARD_PULL
+    for bad in [
+        "http://github.com/a/b/pull/1", "https://github.com.evil.example/a/b/pull/1", "https://github.com@evil.example/a/b/pull/1"
+        "https://user@github.com/a/b/pull/1", "https://github.com:443/a/b/pull/1", "https://www.github.com/a/b/pull/1", "https://gist.github.com/a/b/pull/1"
+        "https://evil.example/?u=https://github.com/a/b/pull/1", "https://evil.example/https://github.com/a/b/pull/1", "xhttps://github.com/a/b/pull/1"
+        "https://github.com/a/b", "https://github.com/a/b/pull/", "https://github.com/a/b/pull/0", "https://github.com/a/b/pull/01", "https://github.com/a/b/pull/1a"
+        "https://github.com/a/b/pull/1.diff", "https://github.com/a/b/pull/1-2", "https://github.com/a/b/pull/1%2f", "https://github.com/a/b/pull/1234567890"
+        "https://github.com/a/../pull/1", "https://github.com/a/b%2fc/pull/1", "https://github.com//b/pull/1", "https://github.com/-a/b/pull/1", "https://github.com/a/b/pulls/1"
+        "https://linear.app/harbor/issue/42", "https://linear.app/harbor/issue/ENG", "https://linear.app/harbor/issue/ENG-", "https://linear.app/harbor/issue/4NG-1"
+        "https://linear.app/harbor/project/ENG-42", "https://linear.app.evil.example/harbor/issue/ENG-42", "https://linear.app/issue/ENG-42", "https://github.com/", "https://linear.app/"
+    ] { assert cards_found(bad).is_empty() }
+    assert cards_found("`$CARD_PULL` and\n```\n$CARD_ISSUE\n```\nend").is_empty()
+    let many = ""
+    for i in 1..200u64 { many.push("https://github.com/a/b/pull/$i ") }
+    assert cards_found(many) == "https://github.com/a/b/pull/1 https://github.com/a/b/pull/2 https://github.com/a/b/pull/3"
+}
+
+test "nothing is looked up until it is asked for, and the address stays out of the arguments" {
+    let b = nav_bench(cards_live(), 1100.0, 760.0)
+    cards_scan(mut b.s, b.scene, CARD_NOW, true, true)
+    cards_scan(mut b.s, b.scene, CARD_NOW + CARD_SECOND, true, true)
+    assert b.s.cards.jobs.is_empty() && b.s.work.is_empty()
+    nav_click(mut b, feed_content(0).child("card0").child("face").child("action"))
+    nav_click(mut b, feed_content(0).child("card0").child("face"))
+    assert b.s.cards.jobs.len() == 1 && b.s.url == CARD_PULL && b.s.work.is_empty() && b.s.pending.is_empty()
+    let r = card_request("/helpers/links", b.s.cards.jobs[0])
+    assert r.verb == "card" && r.body == CARD_PULL && r.id.is_empty() && r.argument.is_empty() && r.account.is_empty()
+    // The title in a Linear address is not needed, so it is not passed on.
+    cards_load_one(mut b.s, "C1", "$CARD_ISSUE/a-private-title")
+    assert b.s.cards.jobs[1].url == CARD_ISSUE
+    cards_load_one(mut b.s, "C1", "https://evil.example/")
+    assert b.s.cards.jobs.len() == 2
+}
+
+test "an answer stays with its room and account and is never saved" {
+    let s = cards_live()
+    let before = cards_text(s)
+    cards_load_one(mut s, "C1", CARD_PULL)
+    cards_receive(mut s, 1, cards_good("Secret lens"), CARD_NOW)
+    assert cards_title(s, "C1", CARD_PULL) == "Secret lens" && cards_title(s, "C2", CARD_PULL).is_empty()
+    assert cards_text(s) == before && !std.json.encode(local_drafts(s)).contains("Secret")
+    actions_open(mut s, 0)
+    actions_update(mut s, .Copy)
+    assert !s.clipboard.is_empty() && !s.clipboard.contains("Secret")
+    // Another account in the same place, with an answer still on the way.
+    cards_load_one(mut s, "C2", CARD_PULL)
+    s.account = "88887777666655554444333322221111"
+    cards_receive(mut s, 2, cards_good("Secret lens"), CARD_NOW)
+    assert s.cards.entries.len() == 0 && s.cards.jobs.is_empty()
+    let t = cards_live()
+    t.cards.prefs.auto = true
+    cards_load_one(mut t, "C1", CARD_PULL)
+    switch_provider(mut t, "google")
+    cards_receive(mut t, 1, cards_good("Secret lens"), CARD_NOW)
+    assert t.cards.entries.len() == 0 && t.cards.jobs.is_empty() && t.cards.prefs.auto
+    // Without a confirmed account nothing is asked.
+    let u = cards_live()
+    u.expired = true
+    cards_load_one(mut u, "C1", CARD_PULL)
+    assert u.cards.jobs.is_empty() && cards_entry(u, "C1", CARD_PULL).error == "paused"
+}
+
+test "losing access removes a card and a connection problem keeps it" {
+    let s = cards_live()
+    cards_load_one(mut s, "C1", CARD_PULL)
+    cards_receive(mut s, 1, cards_good("Lens"), CARD_NOW)
+    let serial: u64 = 1
+    for (error, kept) in [("network", true), ("service", true), ("helper", true), ("missing", false), ("rejected", false), ("workspace", false)] {
+        cards_load_one(mut s, "C1", CARD_PULL)
+        serial += 1
+        assert cards_entry(s, "C1", CARD_PULL).busy
+        cards_receive(mut s, serial, CardReply { error: error.clone(), signed: true }, CARD_NOW)
+        assert cards_title(s, "C1", CARD_PULL).is_empty() != kept && !cards_entry(s, "C1", CARD_PULL).busy
+    }
+    // A reply without a card is an error, not an empty card.
+    cards_load_one(mut s, "C1", CARD_PULL)
+    cards_receive(mut s, serial + 1, CardReply {}, CARD_NOW)
+    assert cards_entry(s, "C1", CARD_PULL).error == "service"
+    assert card_decode("").error == "helper" && card_decode("{\"error\":\"missing\",\"wait\":0,\"signed\":false,\"name\":\"\"}").error == "missing"
+}
+
+test "a limit holds back that service only, then lifts" {
+    let s = cards_live()
+    cards_load_one(mut s, "C1", CARD_PULL)
+    s.cards.jobs[0].started = true
+    cards_receive(mut s, 1, CardReply { error: "limited", wait: 90 }, CARD_NOW)
+    cards_load_one(mut s, "C2", CARD_PULL)
+    cards_load_one(mut s, "C1", CARD_ISSUE)
+    let .Some(i) = cards_next(mut s, CARD_NOW + 89 * CARD_SECOND) else { assert false; return }
+    assert s.cards.jobs.len() == 1 && s.cards.jobs[i].service == "linear" && cards_entry(s, "C2", CARD_PULL).error == "limited"
+    // Refusing on the spot does not extend the limit.
+    assert s.cards.limited.lookup("github") == .Some(CARD_NOW + 90 * CARD_SECOND)
+    cards_load_one(mut s, "C2", CARD_PULL)
+    s.cards.jobs = s.cards.jobs.slice(1, 2)
+    assert cards_next(mut s, CARD_NOW + 90 * CARD_SECOND).is_some()
+}
+
+test "the queue and the cache are bounded" {
+    let s = cards_live()
+    for i in 1..200u64 {
+        cards_load_one(mut s, "C1", "https://github.com/a/b/pull/$i")
+        assert s.cards.jobs.len() <= CARD_QUEUE && s.cards.entries.len() <= CARD_MAX
+    }
+    let kept = "https://github.com/a/b/pull/1"
+    assert cards_entry(s, "C1", kept).busy
+    for i in 1..200u64 {
+        cards_load_one(mut s, "C1", "https://github.com/a/b/pull/$i")
+        if !s.cards.jobs.is_empty() { cards_receive(mut s, s.cards.jobs[0].serial, cards_good("$i"), CARD_NOW) }
+        assert s.cards.entries.len() <= CARD_MAX
+    }
+}
+
+test "automatic mode looks up only what stays in view, in front, and not again at once" {
+    let b = nav_bench(cards_live(), 1100.0, 760.0)
+    update(mut b.s, .Card(.Mode(CardPrefs { auto: true, github: false })))
+    cards_scan(mut b.s, b.scene, CARD_NOW, false, true)
+    cards_scan(mut b.s, b.scene, CARD_NOW + CARD_SECOND, false, true)
+    assert b.s.cards.jobs.is_empty() && cards_wait(b.s, CARD_NOW, 5000, 0) == 5000
+    cards_scan(mut b.s, b.scene, CARD_NOW, true, true)
+    assert b.s.cards.jobs.is_empty() && cards_wait(b.s, CARD_NOW, 5000, 0) == 400
+    let now = CARD_NOW + CARD_DWELL
+    cards_scan(mut b.s, b.scene, now, true, false)
+    // Linear has no key yet, so it is not asked.
+    assert b.s.cards.jobs.len() == 1 && b.s.cards.jobs[0].url == CARD_PULL && b.s.cards.jobs[0].auto
+    assert cards_wait(b.s, now, 5000, 0) == 0 && cards_wait(b.s, now, 5000, 2) <= 1500
+    cards_receive(mut b.s, 1, cards_good("Lens"), now)
+    for _ in 0..4u64 { now += CARD_SECOND; cards_scan(mut b.s, b.scene, now, true, true) }
+    assert b.s.cards.jobs.is_empty()
+    now += CARD_FRESH
+    cards_scan(mut b.s, b.scene, now, true, true)
+    assert b.s.cards.jobs.len() == 1 && cards_title(b.s, "C1", CARD_PULL) == "Lens"
+    cards_receive(mut b.s, 2, CardReply { error: "network" }, now)
+    cards_scan(mut b.s, b.scene, now + 20 * CARD_SECOND, true, true)
+    assert b.s.cards.jobs.is_empty()
+    cards_scan(mut b.s, b.scene, now + 31 * CARD_SECOND, true, true)
+    assert b.s.cards.jobs.len() == 1
+    // Leaving before its turn gives the place back.
+    update(mut b.s, .Open(2))
+    nav_frame(mut b)
+    cards_scan(mut b.s, b.scene, now + 32 * CARD_SECOND, true, true)
+    assert b.s.cards.jobs.is_empty() && !cards_entry(b.s, "C1", CARD_PULL).busy
+}
+
+test "automatic previews lose their turn when the conversation is covered or the window resigns" {
+    for cover in 0..5u64 {
+        let b = nav_bench(cards_live(), 1100.0, 760.0)
+        update(mut b.s, .Card(.Mode(CardPrefs { auto: true })))
+        cards_scan(mut b.s, b.scene, CARD_NOW, true, true)
+        cards_scan(mut b.s, b.scene, CARD_NOW + CARD_DWELL, true, false)
+        assert b.s.cards.jobs.len() == 1 && b.s.cards.jobs[0].auto
+        b.s.cards.jobs[0].started = cover == 2
+        cards_load_one(mut b.s, "C1", "https://github.com/a/b/issues/19")
+        if cover == 0 { b.s.settings = true }
+        if cover == 1 { b.s.inbox.open = true }
+        if cover == 2 { b.s.search.open = true }
+        if cover == 3 { update(mut b.s, .Card(.Mode(CardPrefs {}))) }
+        cards_scan(mut b.s, b.scene, CARD_NOW + CARD_DWELL + 1, cover != 4, true)
+        assert b.s.cards.jobs.len() == 1 && !b.s.cards.jobs[0].auto && !cards_entry(b.s, "C1", CARD_PULL).busy
+    }
+}
+
+test "turning previews off removes the cards and what was loaded" {
+    let b = nav_bench(cards_live(), 1100.0, 760.0)
+    let tall = feed_rect(b.scene, feed_row(0)).h
+    assert b.scene.rect_of(feed_content(0).child("card0")).is_some()
+    cards_load_one(mut b.s, "C1", CARD_PULL)
+    update(mut b.s, .Card(.Mode(CardPrefs { off: true, auto: true })))
+    nav_frame(mut b)
+    assert b.scene.rect_of(feed_content(0).child("card0")).is_none() && b.s.cards.entries.len() == 0 && b.s.cards.jobs.is_empty()
+    assert feed_near(tall - feed_rect(b.scene, feed_row(0)).h, CARD_HEIGHT + TIMELINE_GAP) && !b.s.cards.prefs.auto
+}
+
+test "a card has one height in every state, in messages and in threads" {
+    for width in [820.0f32, 1100.0f32] {
+        let s = demo()
+        cards_demo(mut s)
+        thread_update(mut s, .Open(0))
+        let b = nav_bench(move s, width, 1400.0)
+        let feed = ui.key("window").child("root").child("thread").child("feed${thread_draft_key(b.s.threads.items[b.s.threads.selected ?? 0])}")
+        let seen: u64 = 0
+        for i in 0..b.s.threads.items[b.s.threads.selected ?? 0].replies.len() + 1 {
+            for j in 0..3u64 { if b.scene.rect_of(feed.index(i).child("content").child("card$j").child("face")) is .Some(r) { assert feed_near(r.h, CARD_HEIGHT); seen += 1 } }
+        }
+        assert seen == 2
+        let posts = b.s.history.lookup("G") ?? []
+        let last: f32 = 0.0
+        for i in 0..posts.len() {
+            for j in 0..3u64 {
+                let face = feed_content(i).child("card$j").child("face")
+                if b.scene.rect_of(face) is .Some(r) {
+                    assert feed_near(r.h, CARD_HEIGHT) && r.y > last
+                    last = r.y + r.h
+                    if b.scene.rect_of(face.child("about").child("title")) is .Some(t) { assert t.x + t.w <= r.x + r.w }
+                    // The row was measured with its cards.
+                    let row = feed_rect(b.scene, feed_row(i))
+                    assert last <= row.y + row.h + 0.6
+                    seen += 1
+                }
+            }
+        }
+        assert seen >= 5
+        // Loading and failing change nothing about the layout.
+        let height = feed_rect(b.scene, feed_row(posts.len() - 1)).h
+        for entry in [CardEntry { busy: true }, CardEntry { error: "keychain" }, CardEntry { error: "limited" }, CardEntry {}] {
+            b.s.cards.entries.insert(card_key("G", "https://github.com/splack-demo/private/pull/4"), entry.clone())
+            nav_frame(mut b)
+            assert feed_near(feed_rect(b.scene, feed_row(posts.len() - 1)).h, height)
+        }
+    }
+}
+
+test "the demo answers from fixtures and starts nothing" {
+    let s = demo()
+    cards_demo(mut s)
+    assert s.cards.jobs.is_empty() && s.work.is_empty() && cards_title(s, "G", "https://github.com/splack-demo/riverwalk/pull/128").starts_with("Keep the lens")
+    cards_load_one(mut s, "G", "https://github.com/splack-demo/riverwalk/pull/900")
+    assert cards_entry(s, "G", "https://github.com/splack-demo/riverwalk/pull/900").error == "demo" && s.cards.jobs.is_empty()
+    update(mut s, .Card(.Page))
+    update(mut s, .Card(.Connect("github")))
+    assert s.cards.jobs.is_empty() && !s.cards.note.is_empty()
+}
+
+test "a key is only requested from Settings, one at a time, and replaces what the old one saw" {
+    let s = cards_live()
+    s.prefs = "/nowhere/prefs"
+    cards_load_one(mut s, "C1", CARD_PULL)
+    cards_receive(mut s, 1, cards_good("Lens"), CARD_NOW)
+    cards_load_one(mut s, "C1", CARD_ISSUE)
+    cards_receive(mut s, 2, CardReply { error: "connect" }, CARD_NOW)
+    let b = nav_bench(move s, 1100.0, 760.0)
+    nav_click(mut b, feed_content(1).child("card0").child("face").child("action"))
+    assert b.s.settings && b.s.cards.page && b.s.cards.jobs.is_empty()
+    let services = ui.key("window").child("root").child("settings").child("cards").child("page").child("services")
+    nav_click(mut b, services.child("linear").child("Connect"))
+    update(mut b.s, .Card(.Disconnect("github")))
+    assert b.s.cards.jobs.len() == 1 && b.s.cards.jobs[0].verb == "login"
+    let r = card_request("/helpers/links", b.s.cards.jobs[0])
+    assert r.verb == "login" && r.id == "linear" && r.body.is_empty()
+    // It belongs to the Mac, not to the open account.
+    b.s.account = "88887777666655554444333322221111"
+    cards_receive(mut b.s, 3, CardReply { error: "cancelled" }, CARD_NOW)
+    assert !b.s.cards.prefs.linear && b.s.cards.note.is_empty()
+    update(mut b.s, .Card(.Connect("linear")))
+    cards_receive(mut b.s, 4, CardReply { signed: true, name: "maya, Harbor" }, CARD_NOW)
+    assert b.s.cards.prefs.linear && b.s.cards.names.lookup("linear") == .Some("maya, Harbor")
+    assert !std.json.encode(b.s.cards.prefs).contains("maya")
+    cards_load_one(mut b.s, "C1", CARD_ISSUE)
+    cards_load_one(mut b.s, "C1", CARD_PULL)
+    update(mut b.s, .Card(.Disconnect("linear")))
+    let serial = b.s.cards.serial
+    cards_receive(mut b.s, serial, CardReply {}, CARD_NOW)
+    assert !b.s.cards.prefs.linear && b.s.cards.jobs.len() == 1 && b.s.cards.jobs[0].service == "github" && cards_entry(b.s, "C1", CARD_ISSUE).error == "none"
+}
+
+test "the link page opens from the palette and closes like the others" {
+    for width in [820.0f32, 1100.0f32] {
+        let b = nav_bench(demo(), width, 520.0)
+        command_open(mut b, "link previews")
+        editor_input(mut b, .Key { key: .Enter })
+        assert b.s.settings && b.s.cards.page && !b.s.switching
+        let settings = ui.key("window").child("root").child("settings")
+        let done = nav_rect(b, settings.child("header").child("Done"))
+        assert done.w > 0.0 && done.x + done.w <= width
+        nav_click(mut b, settings.child("cards").child("page").child("mode").child("Automatic"))
+        assert b.s.cards.prefs.auto
+        nav_click(mut b, settings_item_id(.Shortcuts))
+        assert b.s.shortcuts && !b.s.cards.page
+        nav_click(mut b, settings_item_id(.Links))
+        assert !b.s.shortcuts && b.s.cards.page
+        nav_input(mut b, .Key { key: .Escape })
+        assert !b.s.settings && !b.s.cards.page
+    }
+}

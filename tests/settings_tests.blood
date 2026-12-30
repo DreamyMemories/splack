@@ -1,0 +1,309 @@
+namespace splack
+
+test "Settings sidebar visits every section with arrows and keeps the draft when closed" {
+    for (width, height) in [(1100.0f32, 760.0f32), (546.6875, 346.6875)] {
+        let b = nav_bench(demo(), width, height)
+        editor_action(mut b, .Edit("pick up here"))
+        editor_action(mut b, .Settings)
+        assert settings_selected(b.s) == .Appearance
+        editor_input(mut b, .Focus { id: settings_item_id(.Appearance) })
+        for section in [SettingsSection.Notifications, .Shortcuts, .Links, .Version, .Accounts, .Appearance] {
+            editor_input(mut b, .Key { key: .Down })
+            assert settings_selected(b.s) == section && b.scene.focused() == settings_item_id(section)
+            assert b.s.pending.is_empty() && b.s.work.is_empty() && b.s.updates.queued.is_empty() && !b.s.notify.ask
+        }
+        editor_input(mut b, .Key { key: .Up })
+        assert settings_selected(b.s) == .Accounts
+        nav_click(mut b, settings_item_id(.Version))
+        assert b.s.updates.page == .Version && settings_label(settings_selected(b.s)).0 == "Version"
+        let nav = ui.key("window").child("root").child("settings-nav")
+        assert b.scene.rect_of(nav.child("Version")).is_some() && b.scene.rect_of(nav.child("Updates")).is_none()
+        editor_action(mut b, .Updates(.Show))
+        assert settings_selected(b.s) == .Version && b.s.updates.queued.is_empty()
+        nav_click(mut b, shortcut_page().child("header").child("Done"))
+        assert !b.s.settings && drafted(b.s, false) == "pick up here"
+    }
+}
+
+test "onboarding lets people choose appearance and keyboard behavior before signing in" {
+    let s = demo()
+    update(mut s, .Edit("stay in this demo"))
+    s.setup.page = .Welcome
+    let b = nav_bench(move s, 820.0, 520.0)
+    let page = shortcut_page().child("onboarding")
+    let welcome = page.child("Welcome to Splack").child("options")
+    nav_click(mut b, welcome.child("customize"))
+    assert b.s.setup.page == .Customize && !b.s.notify.ask
+    let prefs = page.child("preferences")
+    nav_click(mut b, prefs.child("themes").child("Blood Red"))
+    nav_click(mut b, prefs.child("choices").child("arrows").child("toggle"))
+    nav_click(mut b, prefs.child("choices").child("vim").child("toggle"))
+    nav_click(mut b, prefs.child("zoom").child("stepper").child("Zoom in"))
+    nav_click(mut b, prefs.child("notifications"))
+    assert !b.s.notify.ask && b.s.notify.queue.is_empty()
+    nav_click(mut b, page.child("ready").child("open"))
+    assert b.s.setup.page == .Welcome
+    nav_click(mut b, welcome.child("demo"))
+    assert !b.s.live && !setup_visible(b.s) && b.s.work.is_empty()
+    assert b.s.layout.arrow_edit && b.s.layout.vim && b.s.theme == BLOOD_RED && b.s.layout.zoom == 110
+    assert drafted(b.s, false) == "stay in this demo"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        b.s.prefs = "/prefs/theme"
+        save_prefs(mut b.s, 0, Layout {}, false, "")
+        assert layout_load(b.s.prefs) == b.s.layout && std.sys.Fs.read_text(b.s.prefs)? == "$BLOOD_RED"
+    }
+}
+
+test "first sign-in has optional preferences, no automatic permission prompt and a direct route to chat" {
+    for choose in [false, true] {
+        let s = setup_fixture("slack")
+        s.prefs = "/user/test"
+        receive(mut s, s.serial, account_reply())
+        assert setup_personalizing(s) && !s.notify.prefs.enabled && !s.notify.ask
+        let b = nav_bench(move s, 1100.0, 760.0)
+        let page = shortcut_page().child("onboarding")
+        if choose {
+            nav_click(mut b, page.child("preferences").child("notifications"))
+            nav_click(mut b, page.child("preferences").child("choices").child("arrows").child("toggle"))
+        }
+        assert b.s.notify.ask == choose && b.s.notify.prefs.enabled == choose && !b.s.notify.prefs.text
+        assert b.s.layout.arrow_edit == choose && !b.s.layout.vim
+        nav_click(mut b, page.child("ready").child("open"))
+        assert b.s.live && !setup_visible(b.s) && current(b.s) == "D1" && pane_writes(b.s).is_empty()
+    }
+}
+
+test "Return on a preview after sign-in controls playback without opening a conversation" {
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, account_reply())
+    let b = nav_bench(move s, 820.0, 520.0)
+    let page = shortcut_page().child("onboarding")
+    let play = page.child("preferences").child("choices").child("vim").child("play")
+    editor_input(mut b, .Focus { id: play })
+    editor_input(mut b, .Key { key: .Enter })
+    assert setup_personalizing(b.s) && b.s.guide.clip == .Vim && b.s.guide.run == .Playing
+    editor_input(mut b, .Key { key: .Space })
+    assert setup_personalizing(b.s) && b.s.guide.run == .Paused && b.s.guide.due == 0
+    editor_input(mut b, .Key { key: .Left })
+    assert b.s.guide.typed == GUIDE_DRAFT.len() && b.s.drafts.is_empty()
+    editor_input(mut b, .Key { key: .Right })
+    assert b.s.guide.step == 0 && b.s.guide.typed == 0
+    assert b.s.work.is_empty() && !b.s.layout.vim && !b.s.notify.ask
+    editor_input(mut b, .Focus { id: page.child("ready").child("open") })
+    editor_input(mut b, .Key { key: .Enter })
+    assert !setup_visible(b.s) && !b.s.settings && b.s.guide.run == .Fresh
+}
+
+test "keyboard previews play once in order, stop offscreen and leave the account untouched" {
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, account_reply())
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let layout = b.s.layout
+    assert !guide_tick(mut b.s, b.scene, false, b.now) && b.s.guide.due == 0
+    assert guide_tick(mut b.s, b.scene, true, b.now)
+    for clip in [KeyClip.Arrows, .Vim] {
+        assert b.s.guide.clip == clip && b.s.guide.step == 0
+        for i in 1..5u64 {
+            b.now = b.s.guide.due
+            assert !guide_tick(mut b.s, b.scene, true, b.now - 1)
+            assert guide_tick(mut b.s, b.scene, true, b.now)
+            assert b.s.guide.step == i && b.s.guide.beat == .Press
+            nav_frame(mut b)
+            b.now = b.s.guide.due
+            assert guide_tick(mut b.s, b.scene, true, b.now) && b.s.guide.beat == .Result
+            b.now = b.s.guide.due
+            assert guide_tick(mut b.s, b.scene, true, b.now) && b.s.guide.beat == .Rest
+            nav_frame(mut b)
+        }
+        if clip == .Vim {
+            for _ in 0..GUIDE_DRAFT.len() {
+                b.now = b.s.guide.due
+                assert guide_tick(mut b.s, b.scene, true, b.now)
+                nav_frame(mut b)
+            }
+            assert b.s.guide.typed == GUIDE_DRAFT.len() && b.s.drafts.is_empty()
+        }
+        assert !guide_tick(mut b.s, b.scene, false, b.now) && b.s.guide.due == 0
+        b.now += 20_000_000_000
+        assert !guide_tick(mut b.s, b.scene, true, b.now) && b.s.guide.step == 4
+        b.now = b.s.guide.due
+        assert guide_tick(mut b.s, b.scene, true, b.now)
+    }
+    assert b.s.guide.run == .Finished && b.s.guide.due == 0
+    assert !guide_tick(mut b.s, b.scene, true, b.now + 60_000_000_000)
+    assert b.s.layout == layout && b.s.work.is_empty() && !b.s.notify.ask
+    assert !actions_visible(b.s) && b.s.drafts.is_empty() && b.s.vim.key.is_empty()
+}
+
+test "keyboard previews follow remapped and removed Vim keys and pause or replay without changing preferences" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    key_store(mut b.s.keys, .VimUp, chord_parse("p"))
+    key_store(mut b.s.keys, .VimInsert, .None)
+    let steps = guide_steps(b.s, .Vim)
+    assert steps.len() == 4 && steps[2].key == "p" && steps[2].row == .Some(1)
+    let original = b.s.layout
+    editor_action(mut b, .Edit("unfinished"))
+    editor_action(mut b, .Shortcuts(true))
+    editor_action(mut b, .Filter("vim"))
+    let preview = key_help_id().child("Preview keys")
+    nav_click(mut b, preview)
+    let choices = shortcut_page().child("guide").child("choices")
+    let arrows = choices.child("arrows").child("play")
+    let vim = choices.child("vim").child("play")
+    assert b.s.guide.page && b.scene.focused() == arrows
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.guide.run == .Playing && !b.s.guide.both
+    nav_click(mut b, vim)
+    assert b.s.guide.clip == .Vim && b.s.guide.run == .Playing
+    nav_click(mut b, vim)
+    assert b.s.guide.run == .Paused && b.s.guide.due == 0
+    editor_input(mut b, .Focus { id: vim })
+    editor_input(mut b, .Key { key: .Right })
+    assert b.s.guide.run == .Paused && b.s.guide.step == 1
+    editor_input(mut b, .Key { key: .Left })
+    assert b.s.guide.step == 0
+    editor_input(mut b, .Key { key: .Escape })
+    assert b.s.settings && !b.s.guide.page && b.scene.focused() == preview && b.s.filter == "vim"
+    nav_click(mut b, preview)
+    nav_click(mut b, arrows)
+    nav_click(mut b, settings_item_id(.Appearance))
+    assert !b.s.guide.page && b.s.guide.due == 0 && b.s.layout == original
+    assert drafted(b.s, false) == "unfinished" && b.s.work.is_empty()
+}
+
+test "Reduce Motion requires a deliberate play and keeps the keys stationary" {
+    let s = demo()
+    s.setup.page = .Customize
+    s.guide.reduced = true
+    let b = nav_bench(move s, 546.6875, 346.6875)
+    let prefs = shortcut_page().child("onboarding").child("preferences")
+    assert !guide_tick(mut b.s, b.scene, true, b.now) && b.s.guide.due == 0
+    nav_click(mut b, prefs.child("choices").child("arrows").child("play"))
+    assert b.s.guide.run == .Playing && b.s.guide.reduced
+    assert !guide_tick(mut b.s, b.scene, true, b.now) && b.s.guide.due > b.now
+    b.now = b.s.guide.due
+    assert guide_tick(mut b.s, b.scene, true, b.now) && b.s.guide.beat == .Rest && b.s.guide.step == 1
+    nav_click(mut b, prefs.child("choices").child("vim").child("play"))
+    assert !guide_tick(mut b.s, b.scene, true, b.now)
+    for i in 1..5u64 {
+        b.now = b.s.guide.due
+        assert guide_tick(mut b.s, b.scene, true, b.now) && b.s.guide.step == i && b.s.guide.beat == .Rest
+        assert b.s.guide.typed == (if i == 4 { GUIDE_DRAFT.len() } else { 0 })
+        nav_frame(mut b)
+    }
+    assert b.s.drafts.is_empty()
+    let view = nav_rect(b, prefs)
+    nav_input(mut b, .Wheel { x: view.x + 80.0, y: view.y + 60.0, dy: 500.0, precise: true })
+    assert !guide_tick(mut b.s, b.scene, true, b.now + 5_000_000_000) && b.s.guide.due == 0
+    nav_click(mut b, prefs.child("zoom").child("stepper").child("Zoom in"))
+    assert b.s.layout.zoom == 110 && !b.s.layout.arrow_edit && !b.s.layout.vim
+    editor_input(mut b, .Key { key: .Escape })
+    assert b.s.setup.page == .Welcome && b.s.guide.due == 0 && b.s.work.is_empty()
+}
+
+test "at high zoom the setup footer reaches both the keyboard demos and the remaining preferences" {
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, account_reply())
+    let b = nav_bench(move s, 546.6875, 346.6875)
+    let prefs = setup_prefs_id()
+    let jump = shortcut_page().child("onboarding").child("ready").child("jump")
+    editor_input(mut b, .Tick { now_ns: b.now })
+    let view = nav_rect(b, prefs)
+    let toggle = prefs.child("notifications")
+    assert b.s.setup.jump == .Options && nav_rect(b, toggle).y > view.y + view.h
+    editor_input(mut b, .Focus { id: jump })
+    assert b.scene.focused() == jump
+    editor_input(mut b, .Key { key: .Enter })
+    assert setup_personalizing(b.s)
+    assert b.s.setup.jump == .Keys
+    assert b.scene.focused() == jump
+    let row = nav_rect(b, toggle)
+    assert row.y >= view.y && row.y + row.h <= view.y + view.h + 0.5
+    nav_click(mut b, prefs.child("themes").child("Latte"))
+    assert b.s.theme == 3 && !b.s.notify.ask && !b.s.notify.prefs.enabled
+    editor_input(mut b, .Activate { id: jump })
+    assert b.s.setup.jump == .Options && b.scene.scroll_of(prefs) == 0.0
+    editor_input(mut b, .Resize { width: 1100.0, height: 760.0 })
+    assert b.s.setup.jump == .Hidden && b.scene.rect_of(jump).is_none()
+    assert setup_personalizing(b.s) && b.s.work.is_empty()
+}
+
+test "zooming in from More options keeps the last preference in view until the user scrolls away" {
+    let s = demo()
+    s.setup.page = .Customize
+    s.layout.zoom = 120
+    let b = nav_bench(move s, 683.3125, 433.3125)
+    let list = setup_prefs_id()
+    let jump = shortcut_page().child("onboarding").child("ready").child("jump")
+    editor_input(mut b, .Tick { now_ns: b.now })
+    editor_input(mut b, .Activate { id: jump })
+    assert b.s.setup.jump == .Keys
+    for _ in 0..3u64 {
+        nav_click(mut b, list.child("zoom").child("stepper").child("Zoom in"))
+        let scale = zoom_scale(b.s)
+        editor_input(mut b, .Resize { width: 820.0 / scale, height: 520.0 / scale })
+        let view = nav_rect(b, list)
+        let row = nav_rect(b, list.child("notifications"))
+        assert row.y >= view.y && row.y + row.h <= view.y + view.h + 0.5
+    }
+    assert b.s.layout.zoom == 150 && !b.s.notify.ask
+    let view = nav_rect(b, list)
+    editor_input(mut b, .Wheel { x: view.x + 40.0, y: view.y + 40.0, dy: -60.0, precise: true })
+    let y = b.scene.scroll_of(list)
+    assert y > 0.0
+    editor_input(mut b, .Resize { width: 547.0, height: 340.0 })
+    assert std.f32.abs(b.scene.scroll_of(list) - y) < 0.5
+}
+
+test "Version opens from a palette alias or a remapped key with no automatic check" {
+    let s = update_live()
+    let b = nav_bench(move s, 820.0, 520.0)
+    editor_action(mut b, .Edit("still here"))
+    command_open(mut b, ">whats new")
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.settings && settings_selected(b.s) == .Version && b.s.updates.queued.is_empty() && !b.s.switching
+    assert b.s.updates.phase == .Idle && b.scene.rect_of(update_id("status").child("actions").child("Install & Restart")).is_some()
+    nav_click(mut b, settings_item_id(.Shortcuts))
+    map_record(mut b, .Version, "version")
+    map_key(mut b, 'y', M_CMD | M_SHIFT)
+    nav_act(mut b, .Close)
+    map_key(mut b, 'y', M_CMD | M_SHIFT)
+    assert b.s.settings && settings_selected(b.s) == .Version && b.s.updates.queued.is_empty()
+    nav_click(mut b, update_id("notes").child("Release notes"))
+    assert b.s.url == "https://github.com/DreamyMemories/splack/releases/tag/v0.3.0"
+    assert drafted(b.s, false) == "still here"
+}
+
+test "Version distinguishes bundled notes from a newer signed release even across workspaces" {
+    provide { std.sys.MemFs } {
+        let path = "/WhatsNew.json"
+        assert version_load(path).version.is_empty()
+        for bad in ["", "invalid", r#"{"version":"../v2","build":4}"#, r#"{"version":"0.2.0","build":0}"#, "x".repeat(8193)] {
+            std.sys.Fs.write_atomic(path, bad)?
+            assert version_load(path) == ReleaseNotes {}
+        }
+        let s = update_live()
+        std.sys.Fs.write_atomic(path, r#"{"version":"0.2.0","build":4,"changes":[{"title":"Files","detail":"Drop a file."}]}"#)?
+        s.updates.installed = version_load(path)
+        assert s.updates.installed.changes.len() == 1
+        s.updates.reply = UpdateReply { current: "0.2.0", configured: false }
+        let offline = version_summary(s.updates)
+        assert offline.installed == "Installed: Splack 0.2.0 (build 4)" && !offline.newer && offline.local && !offline.remote
+        s.updates.reply = std.json.decode<UpdateReply>(r#"{"current":"0.2.0","version":"0.3.0","build":5}"#)?
+        let available = version_summary(s.updates)
+        assert available.available == "0.3.0" && available.heading == "What’s new in 0.2.0" && !available.remote
+        s.updates.reply.changes = [ReleaseChange { title: "Search", detail: "New filters." }]
+        let incoming = version_summary(s.updates)
+        assert incoming.remote && incoming.heading == "What’s new in 0.3.0" && incoming.installed.contains("0.2.0")
+        s.updates.reply.version = "0.2.0"
+        let build = version_summary(s.updates)
+        assert build.available.contains("build 5") && build.installed.contains("build 4")
+        reset_demo(mut s)
+        assert s.updates.installed.build == 4 && s.updates.reply.build == 5 && s.updates.page == .Hidden
+        s.updates.reply = UpdateReply { current: "0.4.0", version: "0.3.0/../invalid" }
+        assert !version_summary(s.updates).local && !version_summary(s.updates).newer
+        update(mut s, .Updates(.Releases))
+        assert s.url == "https://github.com/DreamyMemories/splack/releases"
+    }
+}

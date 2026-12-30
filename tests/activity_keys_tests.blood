@@ -1,0 +1,291 @@
+namespace splack
+
+priv fn activity_key(mut b: NavBench, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { editor_input(mut b, .Key { key, mods }) }
+
+priv fn activity_arrive(mut b: NavBench, from: u64, n: u64) {
+    for i in from..from + n { inbox_arrived(mut b.s, "slack", INBOX_SLACK, b.s.rooms[3].clone(), "", inbox_post_at("${1000 + i}.000001", "m$i")) }
+    nav_frame(mut b)
+}
+
+/// The inbox, open over a conversation with `n` unread direct messages.
+priv fn activity_bench(n: u64) -> NavBench {
+    let s = inbox_pair()
+    s.pending = ""
+    let b = nav_bench(move s, 1100.0, 760.0)
+    activity_arrive(mut b, 0, n)
+    activity_key(mut b, .Char { ch: 'a' }, ui.Mods { cmd: true, shift: true })
+    assert b.s.inbox.open && b.s.inbox.shown.len() == n
+    move b
+}
+
+priv fn activity_part(name: str) -> ui.Id { ui.key("window").child("root").child("main").child("inbox").child(name) }
+
+/// Whether the highlighted row was laid out entirely inside the list.
+priv fn activity_seen(b: NavBench) -> bool {
+    let list = nav_rect(b, activity_part("list"))
+    let row = nav_rect(b, activity_part("list").child("rows").index(b.s.inbox.cursor).child("item"))
+    row.h > 0.0 && row.y >= list.y - 0.5 && row.y + row.h <= list.y + list.h + 0.5
+}
+
+test "Return opens the highlighted inbox row after a filter was clicked or reached with Tab" {
+    for tabbed in [false, true] {
+        for step in [ui.KeyIn.Down, .Right, .PageDown] {
+            let b = activity_bench(5)
+            let filter = activity_part("filters").child("All")
+            if tabbed {
+                for _ in 0..60u64 { if b.scene.focused() == filter { break }; activity_key(mut b, .Tab) }
+                assert b.scene.focused() == filter
+                activity_key(mut b, .Enter)
+                // Return chose the filter, and Tab can go on from there.
+                assert b.s.inbox.open && b.scene.focused() == filter
+            } else { nav_click(mut b, filter) }
+            activity_key(mut b, step)
+            // Right went on to Unread, which shows the same rows.
+            assert b.s.inbox.open && b.scene.focused().is_none()
+            activity_key(mut b, .Enter)
+            assert !b.s.inbox.open && current(b.s) == "D1" && b.scene.focused() == main_focus(b.s)
+        }
+    }
+}
+
+test "paging takes the inbox highlight along, and a key reveals a row the wheel left behind" {
+    let b = activity_bench(60)
+    for key in [ui.KeyIn.PageDown, .PageDown, .PageUp] {
+        let before = b.s.inbox.scroll
+        activity_key(mut b, key)
+        assert b.s.inbox.scroll != before && activity_seen(b)
+    }
+    for _ in 0..12u64 { activity_key(mut b, .PageDown) }
+    activity_key(mut b, .Up)
+    assert activity_seen(b)
+    let chosen = inbox_chosen(b.s)
+    for key in [ui.KeyIn.Char { ch: 'u' }, .Enter] {
+        editor_action(mut b, .Inbox(.Scroll { dy: -9000.0, view: inbox_view(760.0) }))
+        assert !activity_seen(b)
+        // The first press only shows what the next one would act on.
+        activity_key(mut b, key)
+        assert b.s.inbox.open && inbox_chosen(b.s) == chosen && inbox_badge(b.s) == 60 && activity_seen(b)
+    }
+    activity_key(mut b, .Char { ch: 'u' })
+    assert inbox_badge(b.s) == 59
+}
+
+test "messages arriving in an open inbox never move the highlight out of sight" {
+    for steps in [0u64, 30] {
+        let b = activity_bench(60)
+        for _ in 0..steps { activity_key(mut b, .Down) }
+        let chosen = inbox_chosen(b.s)
+        let row = nav_rect(b, activity_part("list").child("rows").index(b.s.inbox.cursor).child("item")).y
+        activity_arrive(mut b, 100, 15)
+        assert inbox_chosen(b.s) == chosen && b.s.inbox.cursor == steps + 15 && activity_seen(b)
+        // Further down, nothing moves at all.
+        if steps > 0 { assert feed_near(nav_rect(b, activity_part("list").child("rows").index(b.s.inbox.cursor).child("item")).y, row) }
+    }
+}
+
+test "opening message search again selects the last query, and an empty palette keeps it" {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    let cmd = ui.Mods { cmd: true }
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    activity_key(mut b, .Char { ch: 'f' }, cmd)
+    editor_input(mut b, .Commit { text: "lens" })
+    let found = b.s.search.hits.len()
+    assert found > 0
+    activity_key(mut b, .Escape)
+    // Through an empty palette, and back to the palette from the search.
+    activity_key(mut b, .Char { ch: 'k' }, cmd)
+    activity_key(mut b, .Char { ch: 'f' }, cmd)
+    assert b.s.search.query == "lens" && b.s.search.hits.len() == found && b.scene.focused() == search_focus()
+    activity_key(mut b, .Char { ch: 'k' }, cmd)
+    assert b.s.switching && !b.s.search.open && b.scene.focused() == switch_focus()
+    editor_input(mut b, .Commit { text: "walk" })
+    activity_key(mut b, .Char { ch: 'f' }, cmd)
+    assert b.s.search.query == "walk"
+    activity_key(mut b, .Escape)
+    activity_key(mut b, .Char { ch: 'f' }, cmd)
+    editor_input(mut b, .Commit { text: "coffee" })
+    assert b.s.search.query == "coffee"
+    // The caret still moves within the query, and one key edits it.
+    activity_key(mut b, .Left)
+    activity_key(mut b, .Backspace)
+    editor_input(mut b, .Commit { text: "x" })
+    assert b.s.search.query == "coffxe"
+    activity_key(mut b, .Escape)
+    assert b.scene.focused() == main_focus(b.s) && b.s.drafts.is_empty()
+}
+
+test "every inbox key still works when the list is barely taller than one row" {
+    // 820 × 520 points at 150% zoom, then heights that can't hold a row together with its date.
+    for (w, h) in [(546.6875f32, 346.6875f32), (546.6875f32, 230.0f32), (546.6875f32, 214.0f32)] {
+        let b = activity_bench(12)
+        editor_input(mut b, .Resize { width: w, height: h })
+        let view = inbox_view(h)
+        assert view < 200.0 && b.s.inbox.tops[1] == INBOX_ROW + INBOX_DAY
+        // The first row is the tall one. One press is enough, there and after paging in both directions.
+        for i in 0..12u64 {
+            let unread = inbox_badge(b.s)
+            activity_key(mut b, .Char { ch: 'u' })
+            assert inbox_badge(b.s) == unread - 1 && b.s.inbox.cursor == i
+            activity_key(mut b, .Down)
+        }
+        for key in [ui.KeyIn.PageUp, .PageDown] {
+            for _ in 0..12u64 {
+                let before = b.s.inbox.cursor
+                activity_key(mut b, key)
+                let at = b.s.inbox.cursor
+                assert if key == .PageUp { at < before || at == 0 } else { at > before || at == 11 }
+                assert inbox_seen(b.s, view)
+            }
+            assert b.s.inbox.cursor == (if key == .PageUp { 0u64 } else { 11 })
+        }
+        // Out of sight the first press reveals the row, and the second one opens it.
+        editor_action(mut b, .Inbox(.Step { down: false, view }))
+        for _ in 0..12u64 { activity_key(mut b, .Up) }
+        editor_action(mut b, .Inbox(.Scroll { dy: 9000.0, view }))
+        activity_key(mut b, .Enter)
+        assert b.s.inbox.open && b.s.inbox.cursor == 0
+        activity_key(mut b, .Enter)
+        assert !b.s.inbox.open && current(b.s) == "D1"
+    }
+}
+
+/// Message search open in the real window, with 30 loaded notes, one reply, and a message of
+/// another room that has the same time as a note.
+priv fn activity_search() -> NavBench {
+    let s = queue_live()
+    s.rooms.push(Room { id: "D1", name: "Ana", dm: true })
+    s.threads = Threads { seeded: true }
+    let posts: Vec<Post> = []
+    for i in 10..40u64 { posts.push(Post { author: "Ana", date: "2026-12-29", time: "09:$i", text: "note $i", ts: "$i.1", thread: "$i.1", room: "C1" }) }
+    s.history.insert("C1", move posts)
+    s.history.insert("D1", [Post { author: "Ana", date: "2026-12-29", time: "09:20", text: "note twin", ts: "20.1", thread: "20.1", room: "D1" }])
+    s.threads.items.push(Thread { id: "15.1", room: "C1", count: 1, root: Post { author: "Ana", date: "2026-12-29", time: "09:15", text: "note 15", ts: "15.1", thread: "15.1" }
+        replies: [Post { author: "Ben", date: "2026-12-29", time: "09:25", text: "note reply", ts: "25.5", thread: "15.1" }] })
+    let b = nav_bench(move s, 1100.0, 760.0)
+    activity_key(mut b, .Char { ch: 'f' }, ui.Mods { cmd: true })
+    editor_input(mut b, .Commit { text: "note" })
+    assert b.s.search.hits.len() == 32 && search_offers(b.s) && b.scene.focused() == search_focus()
+    move b
+}
+
+/// Ask Slack with Return on the first row, and return the request's serial.
+priv fn activity_ask(mut b: NavBench) -> u64 {
+    activity_key(mut b, .Enter)
+    capture_request(mut b.s)
+    assert search_running(b.s)
+    for r in b.s.work { if r.verb == "search" { return r.serial } }
+    0
+}
+
+/// Highlight a loaded message with the arrow keys.
+priv fn activity_pick(mut b: NavBench, room: str, ts: str) {
+    for _ in 0..search_rows(b.s) {
+        activity_key(mut b, .Down)
+        if activity_hit(b) == "$room/$ts" { return }
+    }
+    assert false
+}
+
+priv fn activity_hit(b: NavBench) -> str {
+    let offered: u64 = if search_offers(b.s) { 1 } else { 0 }
+    if b.s.search.cursor < offered || b.s.search.cursor - offered >= b.s.search.hits.len() { return "" }
+    search_key(b.s.search.hits[b.s.search.cursor - offered].post)
+}
+
+/// How far below the top of the list the highlighted result is drawn, if all of it is.
+priv fn activity_offset(b: NavBench) -> f32 {
+    let list = ui.key("window").child("message-search").child("center").child("panel").child("results")
+    let view = nav_rect(b, list)
+    let row = nav_rect(b, list.child("rows").index(b.s.search.cursor))
+    if row.h > 0.0 && row.y >= view.y - 0.5 && row.y + row.h <= view.y + view.h + 0.5 { row.y - view.y } else { -1.0 }
+}
+
+/// Slack's answer: everything loaded, after `newer` messages that were not.
+priv fn activity_answer(s: State, newer: u64) -> Reply {
+    let messages: Vec<Post> = []
+    for i in 0..newer { messages.push(Post { author: "Cy", date: "2026-12-30", time: "10:0$i", text: "note new", ts: "9$i.9", thread: "9$i.9", room: "C2" }) }
+    for hit in s.search.hits { messages.push(hit.post.clone()) }
+    Reply { rooms: s.rooms.clone(), messages: move messages }
+}
+
+test "a late Slack answer keeps the highlight on its message, wherever that is now" {
+    for (room, ts) in [("C1", "38.1"), ("C1", "20.1"), ("D1", "20.1"), ("C1", "25.5"), ("C1", "10.1")] {
+        let b = activity_search()
+        let serial = activity_ask(mut b)
+        activity_pick(mut b, room, ts)
+        let scrolled = b.s.search.scroll > 0.0
+        let y = activity_offset(b)
+        assert y >= 0.0
+        let answer = activity_answer(b.s, 9)
+        // Slack may not say that a message is a reply. Return must still open it in its thread.
+        for i in 0..answer.messages.len() { if answer.messages[i].ts == "25.5" { answer.messages[i].thread = "25.5" } }
+        receive(mut b.s, serial, move answer)
+        nav_frame(mut b)
+        assert b.s.search.remote && b.s.search.hits.len() == 41 && activity_hit(b) == "$room/$ts" && activity_offset(b) >= 0.0
+        // In a list that was scrolled, the row stays under the eye.
+        if scrolled { assert feed_near(activity_offset(b), y) }
+        activity_key(mut b, .Enter)
+        assert !b.s.search.open && current(b.s) == room
+        if ts == "25.5" { assert b.s.threads.selected is .Some(i) && b.s.threads.items[i].id == "15.1" }
+        else {
+            // The message itself is on screen.
+            let posts = b.s.history.lookup(room) ?? []
+            let row = nav_rect(b, feed_row(posts.find_index(|post| post.ts == ts) ?? 99u64))
+            let view = nav_rect(b, vim_list(b.s, .Messages))
+            assert b.s.threads.selected.is_none() && row.h > 0.0 && row.y >= view.y - 0.5 && row.y + row.h <= view.y + view.h + 0.5
+        }
+    }
+}
+
+test "a Slack answer without the highlighted message, or with an error, shows where Return goes" {
+    let b = activity_search()
+    let serial = activity_ask(mut b)
+    activity_pick(mut b, "C1", "12.1")
+    let answer = activity_answer(b.s, 2)
+    answer.messages.retain { post => post.ts != "12.1" }
+    receive(mut b.s, serial, move answer)
+    nav_frame(mut b)
+    assert b.s.search.remote && b.s.search.cursor == 0 && b.s.search.scroll == 0.0 && activity_offset(b) == 0.0
+    // The error takes a row's height from a small window. The highlight stays in what is left.
+    let c = activity_search()
+    editor_input(mut c, .Resize { width: 546.6875, height: 346.6875 })
+    let failed = activity_ask(mut c)
+    for _ in 0..7u64 { activity_key(mut c, .Down) }
+    let chosen = activity_hit(c)
+    receive(mut c.s, failed, Reply { error: "offline" })
+    nav_frame(mut c)
+    assert c.s.search.error == "offline" && !c.s.search.remote && activity_hit(c) == chosen && activity_offset(c) >= 0.0
+}
+
+test "an outdated Slack answer changes neither the results nor the highlight" {
+    // Another query was typed, asked for as well, or another account took over the window.
+    for change in [0u64, 1, 2] {
+        let b = activity_search()
+        let serial = activity_ask(mut b)
+        let answer = activity_answer(b.s, 9)
+        if change < 2 { editor_input(mut b, .Commit { text: " 2" }) }
+        if change == 1 { assert activity_ask(mut b) != serial }
+        if change == 2 { b.s.account = "99992222333344445555666677778888" }
+        activity_pick(mut b, "C1", "22.1")
+        let scroll = b.s.search.scroll
+        let rows = search_rows(b.s)
+        receive(mut b.s, serial, move answer)
+        nav_frame(mut b)
+        assert !b.s.search.remote && search_rows(b.s) == rows && b.s.search.scroll == scroll
+        assert activity_hit(b) == "C1/22.1" && activity_offset(b) >= 0.0
+        assert search_running(b.s) == (change > 0)
+    }
+}
+
+test "messages loading behind an open search leave its highlight in view" {
+    for ts in ["36.1", "14.1"] {
+        let b = activity_search()
+        activity_pick(mut b, "C1", ts)
+        let posts = b.s.history.lookup("C1") ?? []
+        for i in 40..49u64 { posts.push(Post { author: "Ana", date: "2026-12-29", time: "09:$i", text: "note $i", ts: "$i.1", thread: "$i.1", room: "C1" }) }
+        b.s.history.insert("C1", move posts)
+        search_sync(mut b.s)
+        nav_frame(mut b)
+        assert b.s.search.hits.len() == 41 && activity_hit(b) == "C1/$ts" && activity_offset(b) >= 0.0
+    }
+}

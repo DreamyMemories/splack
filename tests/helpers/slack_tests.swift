@@ -9,6 +9,7 @@ final class Stub: URLProtocol, @unchecked Sendable {
         var method: String
         var host: String
         var fields: [String: String]  // query, form or JSON body
+        var broadcast: Bool?
         var authorization: String?
         var isPost: Bool
     }
@@ -43,8 +44,12 @@ final class Stub: URLProtocol, @unchecked Sendable {
         }
         let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
         var fields: [String: String] = [:]
-        if let json = try? JSONDecoder().decode([String: String].self, from: body) {
-            fields = json
+        var broadcast: Bool?
+        if var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            if let flag = json.removeValue(forKey: "reply_broadcast") {
+                broadcast = try? JSONDecoder().decode(Bool.self, from: JSONSerialization.data(withJSONObject: flag, options: .fragmentsAllowed))
+            }
+            fields = json as? [String: String] ?? [:]
         } else {
             var form = URLComponents()
             form.percentEncodedQuery = body.isEmpty ? url.percentEncodedQuery : String(decoding: body, as: UTF8.self)
@@ -52,7 +57,7 @@ final class Stub: URLProtocol, @unchecked Sendable {
         }
         let call = Call(
             method: url.path.replacingOccurrences(of: "/api/", with: ""), host: url.host ?? "", fields: fields,
-            authorization: request.value(forHTTPHeaderField: "Authorization"), isPost: request.httpMethod == "POST")
+            broadcast: broadcast, authorization: request.value(forHTTPHeaderField: "Authorization"), isPost: request.httpMethod == "POST")
         let answer = Self.lock.withLock { Self.recorded.append(call); return Self.handler(call) }
         let delay = Self.latency(call)
         guard delay > 0 else { return respond(answer) }
@@ -111,7 +116,8 @@ func slack(_ arguments: String..., text: String) async -> Output {
     switch arguments.count {
     case 2: return await slack(arguments[0], arguments[1], input: file)
     case 3: return await slack(arguments[0], arguments[1], arguments[2], input: file)
-    default: return await slack(arguments[0], arguments[1], arguments[2], arguments[3], input: file)
+    case 4: return await slack(arguments[0], arguments[1], arguments[2], arguments[3], input: file)
+    default: return await slack(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], input: file)
     }
 }
 
@@ -137,6 +143,8 @@ for arguments in [
     ["history", "C1", "--before=5"], ["history", "C1", "--around=x"], ["history", "C1", "--around= " + ts], ["history", "C1", "--after=" + ts],
     ["history", "C1", "--before=" + ts, "--around=" + ts], ["replies", "C1", "--before=" + ts], ["replies", "C1"], ["replies", "C1", "5"], ["replies", "C1", "1.5"], ["replies", "C1", "1e5.000000"],
     ["send"], ["send", "C1", "hello"], ["reply", "C1"], ["reply", "C1", "--mentions=U1"], ["edit", "C1"],
+    ["send", "C1", "--broadcast"], ["reply", "C1", ts, "--broadcast", "--broadcast"],
+    ["reply", "C1", ts, "--mentions=U1", "--other"], ["reply", "C1", ts, "--broadcast=true"],
     ["edit", "C1", ts, "--mentions=U1"], ["delete", "C1", "١٧١٢٣٤٥٦٧٨.٠٠٠١٠٠"], ["react", "C1", ts], ["react", "C1", ts, ""],
     ["react", "C1", ts, "a b"], ["react", "C1", ts, "::"], ["react", "C1", ts, "tada::skin-tone-9"], ["react", "C1", ts, "<b>"],
     ["login", "abc"], ["login", "1.2.3"], ["login", "1.2", "x"], ["logout", "x"], ["setup", "x"], ["huddle"], ["huddle", "x"],
@@ -195,6 +203,21 @@ Stub.answer { _ in ok() }
 output = await slack("reply", "C1", ts, text: markdown)
 check(output.error.isEmpty && Stub.calls.first?.fields == ["channel": "C1", "thread_ts": ts, "markdown_text": markdown],
       "a formatted reply uses only markdown_text and keeps literal code, tables and ampersands")
+check(Stub.calls.first?.broadcast == nil, "an ordinary reply stays in the thread")
+for room in ["C1", "D1", "G1"] {
+    Stub.answer { _ in ok() }
+    output = await slack("reply", room, ts, "--broadcast", text: markdown)
+    check(output.error.isEmpty && Stub.methods == ["chat.postMessage"] && Stub.calls.first?.broadcast == true &&
+          Stub.calls.first?.fields == ["channel": room, "thread_ts": ts, "markdown_text": markdown],
+          "one broadcast reply, with the original thread and formatting")
+}
+Stub.answer { _ in ok() }
+output = await slack("reply", "D1", ts, "--mentions=U1", "--broadcast", text: "<@U1> and <@U2>")
+check(output.error.isEmpty && Stub.methods == ["chat.postMessage"] && Stub.calls.first?.broadcast == true &&
+      Stub.calls.first?.fields["text"] == "<@U1> and &lt;@U2&gt;", "broadcast respects selected mentions")
+Stub.answer { _ in ok() }
+output = await slack("share", "C1", ts, "--files=" + String(repeating: "a", count: 32), "--broadcast", text: "caption")
+check(output.error.contains("only be sent to the thread") && Stub.calls.isEmpty, "a file share cannot also broadcast")
 for (source, expected) in [
     ("# Changelog\n**Status** <@U2>", "# Changelog\n*Status* &lt;@U2&gt;"),
     ("**Status** @here <!channel> `<@U1>`", "*Status* @here &lt;!channel&gt; `&lt;@U1&gt;`"),
@@ -403,6 +426,8 @@ for preview in [#"{"text":"page","from_url":"https://a.example"}"#, #"{"is_msg_u
 }
 shows(#"{"attachments":[{"fallback":"no preview","blocks":[{"type":"section","text":{"type":"mrkdwn","text":"inside"}}]}]}"#, "inside")
 shows(#"{"text":"see","files":[{"id":"F1","name":"plan","is_external":true}]}"#, "see\n[file: plan]")
+shows(#"{"files":[{"id":"F1","mode":"tombstone"}]}"#, "[File deleted]")
+shows(#"{"text":"see","files":[{"id":"F1","mode":"hidden_by_limit","name":"old.txt"},{"id":"F2","mode":"tombstone"}]}"#, "see\n[File unavailable]\n[File deleted]")
 let long = edits(#"{"text":"\#(String(repeating: "a", count: Limit.textCharacters))","attachments":[\#(share)]}"#)
 check(long.shown.count == Limit.textCharacters + 1 && long.shown.hasSuffix("…") && long.loss == "blocked", "the limit covers quotes too")
 
@@ -872,6 +897,13 @@ check(isEarlier("9007199254740993.000001", "9007199254740993.000002") && later(t
 
 // Replies: pages repeat the root, and the newest are kept.
 Stub.answer { call in
+    guard call.method == "conversations.history" else { return workspace(call) }
+    return ok(#"{"ok":true,"messages":[{"user":"UME","text":"shared reply","ts":"1712345680.000200","subtype":"thread_broadcast","thread_ts":"\#(ts)"},{"user":"UME","text":"root","ts":"\#(ts)","reply_count":1}]}"#)
+}
+output = await slack("history", "C1")
+check(output.messages.map(\.broadcast) == [nil, true] && output.messages.last?.notice == nil &&
+      output.messages.last?.thread == ts, "a broadcast links to the parent and remains a real message")
+Stub.answer { call in
     guard call.method == "conversations.replies" else { return workspace(call) }
     let start = call.fields["cursor"] == "" ? 0 : 150
     let replies = (start..<(start + 150)).map { #"{"user":"UME","text":"r\#($0)","ts":"\#(1_712_345_700 + $0).000000","thread_ts":"\#(ts)"}"# }
@@ -880,6 +912,113 @@ Stub.answer { call in
 output = await slack("replies", "C1", ts)
 check(output.messages.count == Limit.replies && output.messages.first?.text == "root" && output.messages.last?.text == "r299"
     && output.messages[1].text == "r101", "long thread")
+
+// MARK: Sync
+
+setenv("SLACK_TOKEN", "xoxp-sync", 1)
+func syncRun(_ json: String) async -> Output { await slack("sync", input: Data(json.utf8)) }
+let syncMe = #"{"ok":true,"team_id":"T1","user_id":"U1"}"#
+func syncAnswer(_ messages: String, more: Bool = false) -> Stub.Answer { ok(#"{"ok":true,"messages":[\#(messages)],"has_more":\#(more)}"#) }
+
+// A workspace plan travels over a pipe. Its size can exceed the pipe buffer.
+do {
+    let rooms = (0..<1_000).map { #"{"id":"C\#($0)","after":"1712404801.000000","active":""}"# }.joined(separator: ",")
+    let data = Data(#"{"rooms":[\#(rooms)],"take":8}"#.utf8)
+    let pipe = Pipe()
+    let writer = pipe.fileHandleForWriting
+    Thread.detachNewThread {
+        defer { try? writer.close() }
+        for offset in stride(from: 0, to: data.count, by: 2048) {
+            try? writer.write(contentsOf: data[offset..<min(offset + 2048, data.count)])
+        }
+    }
+    let plan = SyncRequest.read(pipe.fileHandleForReading)
+    try? pipe.fileHandleForReading.close()
+    check(plan?.take == 8 && plan?.rooms.last?.id == "C999", "sync reads the entire pipe")
+    let tooLarge = await syncRun("{}" + String(repeating: " ", count: SyncRequest.bytes))
+    check(!tooLarge.error.isEmpty, "sync bounds the entire plan")
+}
+
+for bad in ["", "{", #"{"epoch":"x"}"#, #"{"epoch":"","rooms":[{"id":"C1&x","after":"1.000000","active":""}]}"#,
+            #"{"take":21}"#, #"{"rooms":[{"id":"C1","after":"","active":""}]}"#,
+            #"{"threads":[{"room":"C1","id":"5","after":"1.000000"}]}"#] {
+    Stub.answer { _ in ok() }
+    let refusal = await syncRun(bad)
+    check(!refusal.error.isEmpty && Stub.calls.isEmpty, "refuses the plan \(bad)")
+}
+
+// The first run reads nothing: it only learns from Slack what time it is.
+Stub.answer { _ in (200, syncMe, ["Date": "Sat, 06 Apr 2024 12:00:01 GMT"]) }
+output = await syncRun(#"{"epoch":"","rooms":[{"id":"C1","after":"1.000000","active":""}],"take":5}"#)
+check(output.clock == "1712404801.000000" && output.pages == nil && Stub.methods == ["auth.test"], "baseline: \(output)")
+
+Stub.answer { call in
+    switch call.method {
+    case "auth.test": return ok(syncMe)
+    case "users.info": return ok(#"{"ok":true,"user":{"id":"\#(call.fields["user"]!)","name":"Ana"}}"#)
+    case "users.conversations":
+        return ok(#"{"ok":true,"channels":[{"id":"D1","user":"U2","is_im":true},{"id":"D9","user":"U3","is_im":true}]}"#)
+    case "search.messages" where call.fields["query"] == "to:me": return ok(#"{"ok":true,"messages":{"matches":[]}}"#)
+    case "search.messages":
+        return ok("""
+            {"ok":true,"messages":{"matches":[
+            {"channel":{"id":"C7"},"ts":"300.000000","user":"U2","text":"not shown"},
+            {"channel":{"id":"C8"},"ts":"300.000000","user":"U2","text":"x","permalink":"https://x.slack.com/archives/C8/p1?thread_ts=50.000000"},
+            {"channel":{"id":"C9"},"ts":"300.000000","user":"U2","text":"already read"},
+            {"channel":{"id":"C6"},"ts":"300.000000","user":"U2","text":"not a member"},
+            {"channel":{"id":"C5"},"ts":"300.000000","user":"U1","text":"mine"},
+            {"channel":{"id":"C5"},"ts":"90.000000","user":"U2","text":"before the epoch"}]}}
+            """)
+    case "conversations.history" where call.fields["channel"] == "C2": return refused("not_in_channel")
+    case "conversations.history":
+        return syncAnswer(#"{"ts":"300.000000","user":"U2","text":"new"},{"ts":"299.000000","user":"U2","text":"joined","subtype":"channel_join"},{"ts":"200.000000","user":"U2","text":"old"}"#)
+    case "conversations.replies":
+        return syncAnswer(#"{"ts":"\#(call.fields["ts"]!)","thread_ts":"\#(call.fields["ts"]!)","user":"U1","text":"root","reply_count":2},{"ts":"310.000000","thread_ts":"\#(call.fields["ts"]!)","user":"U2","text":"<@U1> hi"}"#, more: true)
+    default: return refused("unexpected")
+    }
+}
+output = await syncRun("""
+    {"epoch":"100.000000","take":2,"takeThreads":1,"discover":true,"hints":true,"rooms":[
+    {"id":"C1","after":"200.000000","active":""},{"id":"C2","after":"100.000000","active":""},{"id":"D1","after":"100.000000","active":""},
+    {"id":"C5","after":"100.000000","active":""},{"id":"C7","after":"100.000000","active":""},{"id":"C8","after":"100.000000","active":""},
+    {"id":"C9","after":"300.000000","active":""}],
+    "threads":[{"room":"C1","id":"40.000000","after":"250.000000"},{"room":"C1","id":"41.000000","after":"250.000000"}]}
+    """)
+let syncOrder = (output.pages ?? []).map { "\($0.room)/\($0.thread)" }
+check(output.error.isEmpty && syncOrder == ["D9/", "C1/", "C2/", "C7/", "C1/40.000000", "C8/50.000000"], "what is read, in order: \(syncOrder) \(output.error)")
+check(output.rooms.map(\.id) == ["D9"] && output.rooms.first?.name == "Ana" && output.rooms.first?.dm == true, "a new direct message is introduced")
+if let pages = output.pages, pages.count == 6 {
+    check(pages[1].messages.map(\.ts) == ["299.000000", "300.000000"], "only what follows the cursor, oldest first")
+    check(pages[1].messages.map(\.notice) == [true, nil], "joining is not a message")
+    check(pages[2].gone && pages[2].messages.isEmpty && !pages[1].gone, "a lost channel does not stop the others")
+    check(pages[4].more && pages[4].messages.map(\.ts) == ["40.000000", "310.000000"] && pages[4].messages[0].replies == 2, "a thread")
+    check(pages[4].messages[1].mentioned && !pages[1].messages.contains { $0.text == "not shown" }, "search results are never shown")
+}
+check(Stub.calls.first { $0.method == "conversations.history" && $0.fields["channel"] == "C1" }?.fields["oldest"] == "200.000000", "incremental")
+check(Stub.methods.filter { $0 == "search.messages" }.count == 2 && Stub.calls.allSatisfy { $0.host == "slack.com" }, "two searches")
+
+// A quota ends that kind of read, keeps what arrived and leaves the other method alone.
+Stub.answer { call in
+    if call.method == "conversations.history" {
+        return call.fields["channel"] == "C1" ? syncAnswer(#"{"ts":"300.000000","user":"U1","text":"a"}"#) : (429, "", ["Retry-After": "33"])
+    }
+    return call.method == "conversations.replies" ? syncAnswer("") : ok(syncMe)
+}
+let three = #""rooms":[{"id":"C1","after":"1.000000","active":""},{"id":"C2","after":"1.000000","active":""},{"id":"C3","after":"1.000000","active":""}],"threads":[{"room":"C1","id":"4.000000","after":"1.000000"}]"#
+output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,\#(three)}"#)
+check(output.error.contains("conversations.history); retry after 33s") && output.pages?.map(\.room) == ["C1", "C1"], "quota: \(output.error)")
+check(Stub.calls.filter { $0.method == "conversations.history" }.count == 2, "nothing after a refusal")
+Stub.answer { $0.method == "auth.test" ? ok(syncMe) : nil }
+output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,\#(three)}"#)
+check(output.error.hasPrefix("network error") && Stub.calls.filter { $0.method.hasPrefix("conversations") }.count == 1, "offline costs one attempt")
+Stub.answer { $0.method == "search.messages" ? refused("missing_scope") : $0.method == "auth.test" ? ok(syncMe) : syncAnswer("") }
+output = await syncRun(#"{"epoch":"1.000000","take":1,"hints":true,\#(three)}"#)
+check(output.error.isEmpty && output.hintsFailed == true && output.pages?.count == 1, "search is optional")
+check(!KeychainPolicy.interactive(["sync"]) && !KeychainPolicy.interactive(["--account=\(String(repeating: "a", count: 32))", "sync"]), "never asks for access")
+Stub.answer { _ in ok(syncMe) }
+output = await slack("--account=" + String(repeating: "a", count: 32), "sync", text: #"{"epoch":"1.000000","take":1,\#(three)}"#)
+check(output.accountChanged == true && !Stub.methods.contains { $0.hasPrefix("conversations") }, "bound to the account")
+setenv("SLACK_TOKEN", "xoxp-test", 1)
 
 // MARK: Formatting
 

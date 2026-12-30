@@ -14,6 +14,9 @@ priv struct Fonts {
     error: str = ""
 }
 
+priv const FONT_MIN: u64 = 12
+priv const FONT_MAX: u64 = 20
+
 priv enum FontMsg { Show, Close, Filter(str), Step(bool), Hover(u64), Pick(str), Choose, Size(bool), Reset }
 
 priv fn message_font(s: State, size: f32, bold: bool) -> ui.Font {
@@ -43,7 +46,7 @@ priv fn font_restore(mut window: ui.Window, mut s: State) needs { ui.WindowHost,
     let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow("${s.prefs}.font", 1024)) else { return }
     let .Ok(json) = (try data.to_str()) else { return }
     let .Ok(face) = (try std.json.decode<Typeface>(json)) else { return }
-    if face.size < 12 || face.size > 20 { return }
+    if face.size < FONT_MIN || face.size > FONT_MAX { return }
     if !font_bind(mut window, face.family) { face.family = "SF Pro" }
     s.fonts.current = move face
 }
@@ -58,7 +61,7 @@ priv fn font_apply(mut window: ui.Window, mut s: State) needs { ui.WindowHost, s
     }
     let changed = next != s.fonts.current
     s.fonts = Fonts { current: move next }
-    if changed { s.viewport = ThreadWindow {} }
+    if changed { thread_reflow(mut s) }
     if changed && !s.prefs.is_empty() {
         std.sys.Fs.write_atomic("${s.prefs}.font", std.json.encode(s.fonts.current)) catch {
             std.sys.IoError { .. } => s.error = "Couldn’t save the message font."
@@ -99,7 +102,7 @@ priv fn font_update(mut f: Fonts, move msg: FontMsg) {
             if f.cursor < options.len() { f.pending = .Some(Typeface { family: options[f.cursor].clone(), size: f.current.size }) }
         }
         .Size(more) => {
-            let size = if more { std.num.min(20u64, f.current.size + 1) } else { std.num.max(12u64, f.current.size - 1) }
+            let size = if more { std.num.min(FONT_MAX, f.current.size + 1) } else { std.num.max(FONT_MIN, f.current.size - 1) }
             f.pending = .Some(Typeface { family: f.current.family.clone(), size })
         }
         .Reset => f.pending = .Some(Typeface {})
@@ -108,28 +111,35 @@ priv fn font_update(mut f: Fonts, move msg: FontMsg) {
 
 priv fn font_controls(s: State, mut v: ui.View<Msg>, p: Palette) {
     let face = s.fonts.current
+    let width = settings_width(v.width())
+    let family: f32 = if width < 545.0 { 136.0 } else { 176.0 }
     let box = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), hover_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(12.0, 0.0) })
     let label = type_style(mut v, 13.0, p.text, false)
     v.row("font", ui.Box { gap: 10.0, h: .Fixed(38.0), align: .Center }) { mut v =>
-        v.text("label", "Message font", type_style(mut v, 12.0, p.muted, true))
-        v.row("choose", ui.Box { w: .Fixed(176.0), h: .Fixed(34.0), align: .Center, style: box }) { mut v =>
+        v.text_box("label", "Message font", .Fixed(80.0), .Hug, type_style(mut v, 12.0, p.muted, true))
+        v.row("choose", ui.Box { w: .Fixed(family), h: .Fixed(34.0), align: .Center, style: box }) { mut v =>
             v.on_click(.Font(.Show))
             v.describe_label("Message font: ${face.family}")
-            v.text("family", fit_line(mut v, face.family, 13.0, false, 130.0), label)
+            v.text("family", fit_line(mut v, face.family, 13.0, false, family - 46.0), label)
             v.space()
             v.icon("arrow", "chevron.down", ui.Size { w: 11.0, h: 11.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
         }
         let stepper = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), pad: ui.Insets.xy(3.0, 3.0) })
         v.row("stepper", ui.Box { w: .Hug, gap: 4.0, style: stepper, align: .Center }) { mut v =>
-            icon_button(mut v, p, "minus", "Smaller text", .Font(.Size(false)))
+            step_button(mut v, p, "minus", "Smaller text", face.size <= FONT_MIN, face.size >= FONT_MAX, .Font(.Size(false)))
             let value = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, .Center), color: .Some(ink(p.text)) })
             v.text_box("size", "${face.size} pt", .Fixed(38.0), .Hug, value)
-            icon_button(mut v, p, "plus", "Larger text", .Font(.Size(true)))
+            step_button(mut v, p, "plus", "Larger text", face.size >= FONT_MAX, face.size <= FONT_MIN, .Font(.Size(true)))
         }
-        v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
-        let sample = if v.width() < 940.0 { "See you at 11:45." } else { "See you by the river at 11:45." }
-        v.text_box("preview", sample, .Fill, .Hug, message_style(s, mut v, message_size(s), p.text, false))
-        if face != (Typeface {}) { control(mut v, p, "Reset", false, .Font(.Reset)) }
+        let room = width - family - 227.0 - (if face == (Typeface {}) { 0.0 } else { 78.0 })
+        if room > 42.0 {
+            let sample = if room < 165.0 { "Aa" } else if room < 302.0 { "See you at 11:45." } else { "See you by the river at 11:45." }
+            v.text_box("preview", sample, .Fill, .Hug, message_style(s, mut v, message_size(s), p.text, false))
+        } else { v.space() }
+        if face != (Typeface {}) {
+            control(mut v, p, "Reset", false, .Font(.Reset))
+            v.describe_label("Reset message font")
+        }
     }
     v.rect("separator", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
 }
@@ -148,10 +158,15 @@ priv fn font_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     v.stack("fonts", ui.Box { h: .Fill, style: overlay }) { mut v =>
         v.rect("backdrop", ui.Box.fill())
         v.on_click(.Font(.Close))
-        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: 106.0, top: 108.0 } }) { mut v =>
+        let height = 60.0 + options.len().to_f32() * 34.0 + (if f.error.is_empty() { 0.0 } else { 34.0 })
+        let top = std.num.clamp(v.height() - height, 8.0f32, if v.height() < 480.0 { 100.0 } else { 108.0 })
+        let left = std.num.min(v.width() - 350.0, settings_side(v.width()) + settings_margin(v.width()) + 90.0)
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top } }) { mut v =>
             v.col("menu", ui.Box { w: .Fixed(342.0), style: box, gap: 3.0 }) { mut v =>
                 v.describe_dialog()
+                zoom_keys(s, mut v)
                 v.key(.Escape, ui.Mods {}, .Font(.Close))
+                key_bind(s, mut v, .ClosePane, .Font(.Close))
                 v.field("query", "Find or enter an installed font", f.query, ui.FieldSpec { h: .Fixed(34.0), style: field }, |move text| .Font(.Filter(move text)))
                 v.on_key(.Down, ui.Mods {}, .Font(.Step(true)))
                 v.on_key(.Up, ui.Mods {}, .Font(.Step(false)))

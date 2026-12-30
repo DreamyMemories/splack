@@ -48,13 +48,18 @@ priv struct ThreadWindow {
 }
 
 priv fn thread_resizing(s: State) -> bool {
-    s.panel_drag is .Some(drag) && drag.panel == .Thread
+    s.panes.grip.is_some() || (s.panel_drag is .Some(drag) && (drag.panel == .Thread || pane_split(s)))
 }
 
-priv fn thread_gap(s: State, list: ui.Id, width: f32, i: u64) -> f32 {
-    let w = s.viewport
-    if w.list != list || i >= w.gaps.len() || ((w.partial || w.width != width) && !thread_resizing(s)) { 0.0 }
+priv fn thread_gap(w: ThreadWindow, list: ui.Id, width: f32, i: u64, dragging: bool) -> f32 {
+    if w.list != list || i >= w.gaps.len() || ((w.partial || w.width != width) && !dragging) { 0.0 }
     else { w.gaps[i] }
+}
+
+/// Refresh the measurements while keeping the reply that is being read.
+priv fn thread_reflow(mut s: State) {
+    s.viewport.partial = true
+    pane_reflow(mut s.panes)
 }
 
 /// Rewrapping rows above the viewport changes the native scroll offset
@@ -79,8 +84,12 @@ priv fn thread_anchor(w: ThreadWindow, mut scene: ui.Scene<Msg>, view: ui.Rect, 
 priv fn thread_window(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let count = if s.threads.selected is .Some(i) { s.threads.items[i].replies.len() + 1 }
         else if s.threads.inbox { s.threads.items.len() } else { 0u64 }
-    if count == 0 || s.settings || setup_visible(s) {
+    if count == 0 {
         if !s.viewport.gaps.is_empty() { s.viewport = ThreadWindow {} }
+        return false
+    }
+    if s.settings || setup_visible(s) || s.inbox.open {
+        s.viewport.realign = true
         return false
     }
     let pane = if s.threads.inbox { VimPane.Inbox } else { VimPane.Replies }
@@ -95,23 +104,41 @@ priv fn thread_window(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
         scene.invalidate()
         return true
     }
-    let width = panel_sizes(s, scene.slab.v.vw).thread
+    let (redraw, next) = thread_measure(s, mut scene, s.viewport, pane, list, view, count, false)
+    if move next is .Some(w) { s.viewport = move w }
+    redraw
+}
+
+/// The active editor and the read-only panes have separate scroll views. Use
+/// the same row measurements and anchor rules for all of them.
+priv fn thread_measure(s: State, mut scene: ui.Scene<Msg>, w: ThreadWindow, pane: VimPane, list: ui.Id, view: ui.Rect, count: u64, idle: bool) -> (bool, Option<ThreadWindow>) {
+    let width = view.w
     let scroll = scene.eph.scroll_at(list, scene.now_ns).x
-    let same = s.viewport.list == list && s.viewport.gaps.len() == count
+    let same = w.list == list && w.gaps.len() == count
     let dragging = thread_resizing(s)
-    let rewrap = s.viewport.width != width || (s.viewport.partial && !dragging)
-    let resize = rewrap || s.viewport.height != view.h || s.viewport.realign
-    if same && !resize && scroll == s.viewport.scroll { return false }
+    let rewrap = w.width != width || (w.partial && !dragging)
+    let resize = rewrap || w.height != view.h || w.realign
+    if same && !resize && scroll == w.scroll { return (false, .None) }
     let rows = pane_rows(s, scene, pane, list)
-    if same && resize && thread_anchor(s.viewport, mut scene, view, rows, scroll) { return true }
-    let partial = count >= 32 && same && dragging && (rewrap || s.viewport.partial)
+    let adjusted = if same && resize { thread_anchor(w, mut scene, view, rows, scroll) }
+        else if idle && !same && (w.list.is_none() || w.bottom) {
+            thread_anchor(ThreadWindow { list, bottom: true }, mut scene, view, rows, scroll)
+        } else { false }
+    // Scrolling moves every row by the same amount. Reuse their measured
+    // heights on the corrected frame instead of wrapping the entire thread twice.
+    if adjusted {
+        let to = scene.eph.scroll_at(list, scene.now_ns).x
+        for i in 0..rows.len() { rows[i].rect.y -= to - scroll }
+        scroll = to
+    }
+    let partial = count >= 32 && same && dragging && (rewrap || w.partial)
     let gaps = Vec.filled(count, 0.0f32)
-    let redraw = false
+    let redraw = adjusted
     for row in rows {
         if count < 32 || row.at >= count { continue }
         if row.rect.y + row.rect.h < view.y - view.h || row.rect.y > view.y + 2.0 * view.h {
             gaps[row.at] = row.height
-        } else if same && (!rewrap || dragging) && s.viewport.gaps[row.at] > 0.0 { redraw = true }
+        } else if same && (!rewrap || dragging) && w.gaps[row.at] > 0.0 { redraw = true }
     }
     // Revealing a spacer at its new width can move the anchor again.
     let next = ThreadWindow { list, width, height: view.h, scroll, gaps: move gaps, partial, realign: redraw && resize }
@@ -121,7 +148,6 @@ priv fn thread_window(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
         let last = rows[rows.len() - 1].rect
         next.bottom = (scroll > 0.0 || pane == .Replies) && last.y + last.h + PANE_BOTTOM <= view.y + view.h + 1.0
     }
-    s.viewport = move next
     if redraw { scene.invalidate() }
-    redraw
+    (redraw, .Some(move next))
 }

@@ -33,6 +33,8 @@ priv struct Composer {
     naming: bool = false
     /// The name at this colon was dismissed with Escape. Typing more of it stays quiet.
     hushed: Option<u64> = .None
+    /// The same for the person's name at this @, so Return sends what was typed.
+    muted: Option<u64> = .None
     panel: DraftPanel = .Closed
     popover: Popover = Popover {}
     option: u64 = 0
@@ -41,12 +43,13 @@ priv struct Composer {
 priv enum ComposeMsg {
     Change { key: str, reply: bool, edit: ui.FieldChange }
     Draft { key: str, reply: bool, action: DraftAction }
+    Recall { generation: u64, pane: u64, key: str, reply: bool, select: bool }
     Step(bool), Hover(u64), Scroll { dy: f32, y: f32 }, Pick(str), Dismiss, Clear(str)
 }
 
 priv fn compose_key(s: State, reply: bool) -> str {
-    if !reply { return current(s) }
-    if s.threads.selected is .Some(i) { return thread_draft_key(s.threads.items[i]) }
+    if !reply { return lane_here(s, current(s), "") }
+    if s.threads.selected is .Some(i) { return lane_here(s, s.threads.items[i].room, s.threads.items[i].id) }
     ""
 }
 
@@ -79,8 +82,53 @@ priv fn mention_right(text: str, end: u64) -> bool {
     end == text.len() || (text.is_char_boundary(end) && text.byte(end) != '_' && !std.text.is_alphanumeric(std.text.decode_char(text, end).c))
 }
 
+/// A chosen name can also touch style markers, as in `**@Name**`, but never the rest of a word.
+priv fn mention_bounded(text: str, start: u64, end: u64) -> bool {
+    let lo = start
+    while lo > 0 && mention_style(text.byte(lo - 1)) { lo -= 1 }
+    let hi = end
+    while hi < text.len() && mention_style(text.byte(hi)) { hi += 1 }
+    mention_left(text, lo) && mention_right(text, hi)
+}
+
+priv fn mention_style(b: u8) -> bool { b == '*' || b == '_' || b == '~' }
+
+/// Where each chosen name starts before and after a style change. One that the change cuts is left out.
+priv fn mention_moves(people: Vec<Mention>, edits: Vec<StyleEdit>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for m in people {
+        let start = m.start
+        let whole = for edit in edits {
+            if edit.at >= m.end { break true }
+            if edit.at + edit.removed > m.start { break false }
+            start = start + edit.added - edit.removed
+        } else { true }
+        if whole { out.push((m.start, start)) }
+    }
+    move out
+}
+
+/// Move people who are chosen now to the same names after a style change, or its Undo or Redo. Text
+/// that was code and no longer is must not start to notify anyone.
+priv fn mention_carry(mut book: Mentions, key: str, move people: Vec<Mention>, old: str, text: str, moves: Vec<(u64, u64)>) {
+    let keep: Vec<Mention> = []
+    for m in move people {
+        let .Some(i) = moves.find_index(|step| step.0 == m.start) else { continue }
+        let start = moves[i].1
+        let end = start + (m.end - m.start)
+        if m.end > old.len() || end > text.len() || !old.is_char_boundary(m.start) || !old.is_char_boundary(m.end) ||
+           !text.is_char_boundary(start) || !text.is_char_boundary(end) { continue }
+        let name = "@${m.person.name}"
+        if old[m.start..m.end] != name || text[start..end] != name || !mention_bounded(text, start, end) { continue }
+        if md_literal(old, m.start) && !md_literal(text, start) { continue }
+        keep.push(Mention { start, end, person: m.person.clone() })
+    }
+    if !keep.is_empty() { book.marks.insert(key.clone(), move keep) }
+}
+
 /// Rebase only marks entirely outside a verified splice. An edit touching a
-/// mention drops it. Undo/redo never silently restores a notification.
+/// mention drops it. Undo/redo never silently restores a notification; one of
+/// a style change only moves the people who are still chosen.
 priv fn mention_splice(mut book: Mentions, key: str, old: str, text: str, lo: u64, caret: u64) {
     let .Some(previous) = book.marks.remove(key) else { return }
     if lo > old.len() || caret > text.len() || lo > caret || text.len() - caret > old.len() - lo { return }
@@ -92,7 +140,7 @@ priv fn mention_splice(mut book: Mentions, key: str, old: str, text: str, lo: u6
         if mark.start < hi && mark.end > lo { continue }
         let start = if mark.start >= hi { caret + (mark.start - hi) } else { mark.start }
         let end = start + (mark.end - mark.start)
-        if end <= text.len() && mention_left(text, start) && mention_right(text, end) {
+        if end <= text.len() && mention_bounded(text, start, end) {
             keep.push(Mention { start, end, person: mark.person.clone() })
         }
     }
@@ -143,6 +191,7 @@ priv fn mention_matches(s: State, query: str, reply: bool) -> Vec<Person> {
 }
 
 priv fn compose_suggest(mut s: State) {
+    let muted = std.mem.replace(mut s.composer.muted, .None)
     let field = s.composer.field
     if !field.selection.is_empty() || field.selection.caret == 0 { return }
     let caret = field.selection.caret
@@ -156,6 +205,7 @@ priv fn compose_suggest(mut s: State) {
     }
     if field.value.byte(start) != '@' || !mention_left(field.value, start) { return }
     if caret > start + 1 && field.value.byte(start + 1) == ' ' { return }
+    if muted == .Some(start) { s.composer.muted = muted; return }
     if md_literal(field.value, start) { return }
     if s.mentions.marks.get_view(s.composer.key) is .Some(marks) {
         if marks.len() >= 50 || marks.find_index(|m| m.start == start).is_some() { return }
@@ -174,7 +224,7 @@ priv fn compose_store(mut s: State) {
     let key = s.composer.key.clone()
     let value = s.composer.field.value.clone()
     if s.composer.reply {
-        if value.is_empty() { let _ = s.threads.drafts.remove(key) } else { s.threads.drafts.insert(key, value) }
+        if value.is_empty() { s.broadcast = ""; let _ = s.threads.drafts.remove(key) } else { s.threads.drafts.insert(key, value) }
     } else {
         if value.is_empty() { let _ = s.drafts.remove(key) } else { s.drafts.insert(key, value) }
     }
@@ -221,7 +271,10 @@ priv fn compose_change(mut s: State, key: str, reply: bool, edit: ui.FieldChange
     let action = draft_apply(mut s.composer.field, edit)
     if action == .Pass || edit.operation is .Select { return }
     if edit.operation is .Undo || edit.operation is .Redo {
-        if action == .Changed { let _ = s.mentions.marks.remove(key) }
+        if action == .Changed && s.mentions.marks.remove(key) is .Some(people) {
+            let moved = std.mem.take(mut s.composer.field.moved)
+            mention_carry(mut s.mentions, key, move people, old, s.composer.field.value, moved)
+        }
     } else {
         let caret = s.composer.field.selection.caret
         // Pasting the same name can remove a selected identity without
@@ -282,8 +335,11 @@ priv fn compose_update(mut s: State, move msg: ComposeMsg) {
     match move msg {
         .Change { key, reply, edit } => compose_change(mut s, key, reply, edit)
         .Draft { key, reply, action } => draft_action(mut s, key, reply, action)
+        .Recall { generation, pane, key, reply, select } => if generation == s.generation && pane == s.panes.active &&
+            !key.is_empty() && key == compose_key(s, reply) { actions_recall(mut s, key, reply, select) }
         .Dismiss => {
             if s.composer.naming { s.composer.hushed = .Some(s.composer.start) }
+            else if !s.composer.rows.is_empty() { s.composer.muted = .Some(s.composer.start) }
             s.composer.rows = []
             s.composer.naming = false
         }
@@ -339,11 +395,17 @@ priv fn mention_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
     let c = s.composer
     if c.rows.is_empty() || c.key != compose_key(s, c.reply) { return }
     let widths = panel_sizes(s, v.width())
+    if !c.reply && widths.main == 0.0 { return }
     let focus = widths.rooms == 0.0
-    let left: f32 = if c.reply { v.width() - widths.thread - (if focus { 0.0 } else { FRAME }) }
+    let r = if pane_split(s) { pane_frame(s, v.width(), v.height()) } else { ui.Rect.zero() }
+    let left: f32 = if r.w > 0.0 { r.x + (if c.reply && widths.main > 0.0 { widths.main + 1.0 } else { 0.0 }) } else if c.reply { v.width() - widths.thread - (if focus { 0.0 } else { FRAME }) }
         else { widths.rail + widths.rooms }
     // A non-modal overlay keeps keyboard focus and arrow keys in the editor.
-    let bottom = draft_height(s, c.field) + (if focus { 22.0 } else { 32.0 })
+    let above = draft_height(s, c.field) + (if c.reply && thread_broadcastable(s) { BROADCAST_HEIGHT } else { 0.0 }) +
+        (if r.w > 0.0 { v.height() - r.y - r.h + 22.0 } else if focus { 22.0 } else { 32.0 })
+    // A tall draft in a short window may leave less than a full list above it.
+    let height = std.num.min(c.rows.len(), SUGGEST_SHOWN).to_f32() * SUGGEST_ROW + 10.0
+    let bottom = std.num.min(above, std.num.max(POPOVER_EDGE, v.height() - height - POPOVER_EDGE))
     let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: std.num.min(left + 16.0, v.width() - 296.0), bottom } })
     let panel = v.style(ui.Style {
         overlay: true, blocks_input: false, bg: .Some(ink(p.bg)), radius: 12.0

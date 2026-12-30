@@ -13,7 +13,7 @@ priv struct Timeline {
     /// Height of the date and author above the text of message `at`. They can disappear when
     /// older messages are added before it, and its text should then stay where it is.
     head: Option<f32> = .None
-    /// Height of the view when it was last scrolled.
+    /// Last measured height while reading earlier messages.
     view: f32 = 0.0
     hover: Option<u64> = .None
     /// Keys of the long messages shown in full.
@@ -42,6 +42,8 @@ priv struct TimelineChip { at: u64, label: str, art: str = "" }
 /// A measured message. Its parts have fixed heights, so `height` is exact before layout.
 priv struct TimelineRow {
     day: str = ""
+    /// Unread messages start here.
+    fresh: bool = false
     /// Shows the author. False for a message that continues the one above.
     full: bool = true
     /// Space above the author or text, below any date.
@@ -52,6 +54,7 @@ priv struct TimelineRow {
     editing: bool = false
     opened: bool = false
     chips: Vec<Vec<TimelineChip>> = []
+    cards: Vec<CardLink> = []
     /// Height of the date, the author and the space around them.
     head: f32 = 0.0
     height: f32 = 0.0
@@ -134,15 +137,15 @@ priv fn timeline_update(mut s: State, move action: TimelineMsg) {
 }
 
 /// The wanted scroll position. It is not yet limited to the content.
-priv fn timeline_spot(s: State, id: str, posts: Vec<Post>) -> TimelineSpot {
+priv fn timeline_spot(t: Timeline, id: str, posts: Vec<Post>) -> TimelineSpot {
     let n = posts.len()
     let end = TimelineSpot { at: n, lift: TIMELINE_BOTTOM }
-    if s.timeline.room != id || !s.timeline.held { return end }
-    let spot = TimelineSpot { at: s.timeline.at, lift: s.timeline.lift }
-    if s.timeline.ts.is_empty() { return if spot.at < n { spot } else { end } }
-    if spot.at < n && posts[spot.at].ts == s.timeline.ts { return spot }
+    if t.room != id || !t.held { return end }
+    let spot = TimelineSpot { at: t.at, lift: t.lift }
+    if t.ts.is_empty() { return if spot.at < n { spot } else { end } }
+    if spot.at < n && posts[spot.at].ts == t.ts { return spot }
     // Older messages were dropped or loaded, so the index changed.
-    for i in 0..n { if posts[i].ts == s.timeline.ts { return TimelineSpot { at: i, lift: spot.lift } } }
+    for i in 0..n { if posts[i].ts == t.ts { return TimelineSpot { at: i, lift: spot.lift } } }
     end
 }
 
@@ -198,6 +201,8 @@ priv enum RichEmoji { Glyph(str), Image(str), Unknown }
 /// Reuse emoji lookups and character measurements across the messages in one
 /// pane. Each draw starts fresh so a new font or workspace cannot reuse them.
 priv struct RichNames {
+    /// The text is from an account that is not the active one, whose pictures are not loaded.
+    foreign: bool = false
     known: Map<str, RichEmoji> = Map.new()
     font: ui.Font = ui.Font {}
     ascii: [f32; 128] = [-1.0f32; 128]
@@ -269,7 +274,8 @@ priv fn rich_emoji(s: State, mut names: RichNames, code: str) -> RichEmoji {
         let digit = code.byte(at + 12)
         if digit >= '2' && digit <= '6' { tone = digit.to_u64() - 49; name = code[0..at].clone() }
     }
-    if rich_known(s, name, tone) is .Some(found) { return move found }
+    if rich_known(s, name, tone, names.foreign) is .Some(found) { return move found }
+    if names.foreign { return .Unknown }
     if names.known.get_cloned(name) is .Some(found) { return move found }
     let result = RichEmoji.Unknown
     let next = name.clone()
@@ -286,7 +292,11 @@ priv fn rich_emoji(s: State, mut names: RichNames, code: str) -> RichEmoji {
 }
 
 /// The emoji called `name` itself, if it can be found without searching.
-priv fn rich_known(s: State, name: str, tone: u64) -> Option<RichEmoji> {
+priv fn rich_known(s: State, name: str, tone: u64, foreign: bool = false) -> Option<RichEmoji> {
+    if foreign {
+        let .Some(line) = rich_locate(name) else { return .None }
+        return .Some(.Glyph(emoji_glyph(emoji_line(line), tone)))
+    }
     if s.art.images.contains("emoji:$name") { return .Some(.Image(name.clone())) }
     if s.art.aliases.get_cloned(name) is .Some(glyph) { return .Some(.Glyph(move glyph)) }
     let .Some(line) = rich_locate(name) else { return .None }
@@ -762,7 +772,7 @@ priv fn timeline_day(date: str, year: str) -> str {
 }
 
 /// Measure message `i` for a list `width` points wide.
-priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts: Vec<Post>, i: u64, width: f32) -> TimelineRow {
+priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts: Vec<Post>, i: u64, width: f32, opened: bool = false, active: bool = true) -> TimelineRow {
     let post = posts[i]
     let row = TimelineRow {}
     let body = width - TIMELINE_GUTTER
@@ -771,15 +781,17 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         row.day = timeline_day(post.date, if newest.len() < 4 || !newest.is_char_boundary(4) { "" } else { newest[0..4] })
         row.height += TIMELINE_DAY
     }
-    row.editing = actions_editing(s, .Messages) == .Some(i)
-    row.full = i == 0 || row.editing || post.edited || !timeline_joined(posts[i - 1], post)
+    row.fresh = active && !s.inbox.visit.line.is_empty() && inbox_marks(s, current(s), post)
+    if row.fresh { row.height += INBOX_LINE }
+    row.editing = active && actions_editing(s, .Messages) == .Some(i)
+    row.full = i == 0 || row.fresh || row.editing || post.edited || !timeline_joined(posts[i - 1], post)
     if row.full {
         row.lead += TIMELINE_LEAD
         row.height += TIMELINE_META
     } else {
         // Do not let the text run into the reactions of the message above.
         let last = posts[i - 1]
-        if !last.files.is_empty() || !last.reactions.is_empty() || last.replies > 0 { row.lead += TIMELINE_GAP }
+        if (active && !card_links(s, last).is_empty()) || !last.files.is_empty() || !last.reactions.is_empty() || last.replies > 0 || last.broadcast { row.lead += TIMELINE_GAP }
     }
     row.head = row.height + row.lead
     if row.editing {
@@ -788,7 +800,7 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         return move row
     }
     row.height = row.head + TIMELINE_PAD
-    row.opened = s.timeline.room == current(s) && s.timeline.opened.contains(timeline_key(post, i))
+    row.opened = opened
     // Two lines more are shown at once: a button to see them would take as much space.
     let display = if post.formatted.is_empty() { post.text } else { post.formatted }
     row.lines = rich_lines(s, mut v, mut names, display, message_size(s), body, if row.full { 0.0 } else { TIMELINE_TOOLS }, if row.opened { std.u64.MAX } else { TIMELINE_LINES + 2 })
@@ -798,6 +810,8 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         row.height += TIMELINE_MORE
     }
     row.height += row.lines.len().to_f32() * rich_height(message_size(s))
+    if active { row.cards = card_links(s, post) }
+    row.height += cards_height(row.cards.len())
     row.height += post.files.len().to_f32() * (TIMELINE_FILE + TIMELINE_GAP)
     for file in post.files {
         if preview_size(file, body) is .Some(size) { row.height += TIMELINE_GAP + size.h }
@@ -819,7 +833,7 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         x += w + TIMELINE_GAP
     }
     row.height += row.chips.len().to_f32() * (TIMELINE_CHIP + TIMELINE_GAP)
-    if post.replies > 0 { row.height += TIMELINE_REPLIES + TIMELINE_GAP }
+    if post.replies > 0 || post.broadcast { row.height += TIMELINE_REPLIES + TIMELINE_GAP }
     move row
 }
 
@@ -832,23 +846,26 @@ priv fn timeline_width(s: State, window: f32) -> f32 {
 // ---- view
 
 /// Measured messages, filled in as they are needed.
-priv struct TimelineRows { rows: Vec<Option<TimelineRow>>, width: f32, names: RichNames = RichNames {} }
+priv struct TimelineRows { rows: Vec<Option<TimelineRow>>, width: f32, active: bool = true, names: RichNames = RichNames {} }
 
-priv fn timeline_height(s: State, mut v: ui.View<Msg>, posts: Vec<Post>, mut m: TimelineRows, i: u64) -> f32 {
+priv fn timeline_height(s: State, mut v: ui.View<Msg>, t: Timeline, posts: Vec<Post>, mut m: TimelineRows, i: u64) -> f32 {
     if m.rows[i] is .Some(row) { return row.height }
-    let row = timeline_row(s, mut v, mut m.names, posts, i, m.width)
+    let opened = !t.opened.is_empty() && t.opened.contains(timeline_key(posts[i], i))
+    let row = timeline_row(s, mut v, mut m.names, posts, i, m.width, opened, m.active)
     let height = row.height
     m.rows[i] = .Some(move row)
     height
 }
 
 /// The open room's messages: one continuous list that only builds the rows in view.
-priv fn conversation(s: State, mut v: ui.View<Msg>, id: str, p: Palette) {
-    let empty = true
-    if s.history.get_view(id) is .Some(posts) {
-        if !posts.is_empty() { timeline_list(s, mut v, id, posts, timeline_has_older(s, id), p); empty = false }
+priv fn conversation(s: State, mut v: ui.View<Msg>, id: str, p: Palette, focus: bool) {
+    if s.history.get_view(id) is .Some(posts) && !posts.is_empty() {
+        // Skip the rows always hidden by the header and shortest composer.
+        // Focus mode omits the lower frame.
+        let height = pane_height(s, v.width(), v.height()) - TIMELINE_CHROME + (if focus { FRAME } else { 0.0 })
+        timeline_list(s, mut v, id, posts, timeline_has_older(s, id), p, std.num.max(100.0f32, height))
+        return
     }
-    if !empty { return }
     v.col("timeline", ui.Box { h: .Fill, pad: ui.Insets { top: 8.0 } }) { mut v =>
         if s.history.contains(id) || (!s.live && s.pending.is_empty() && s.error.is_empty()) {
             v.text("empty", "No messages yet.", type_style(mut v, 13.0, p.muted, false))
@@ -856,55 +873,81 @@ priv fn conversation(s: State, mut v: ui.View<Msg>, id: str, p: Palette) {
     }
 }
 
-priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, more: bool, p: Palette) {
+/// The rows in view, `first..end`, and those measured for the next scroll, `lo..lo + heights.len()`.
+priv struct TimelineSpan {
+    spot: TimelineSpot, hover: Option<u64>
+    first: u64, end: u64, lo: u64
+    /// The top of row `first`, as a distance above the bottom of the view.
+    top: f32
+    latest: bool
+    heights: Vec<f32>, heads: Vec<f32>
+}
+
+/// Lay out a list whose view is `room` points high, or a little more, but never above `window`.
+priv fn timeline_span(s: State, mut v: ui.View<Msg>, t: Timeline, id: str, posts: Vec<Post>, mut m: TimelineRows, window: f32, room: f32, crown: f32) -> TimelineSpan {
     let n = posts.len()
-    let window = std.num.max(v.height(), 1.0)
-    let width = timeline_width(s, v.width())
-    // A little under the real height of the view, which is not known here. Input uses the real one.
-    let room = std.num.max(100.0, window - TIMELINE_CHROME - (if s.pending.is_empty() && s.error.is_empty() { 0.0 } else { 90.0 }))
-    // Something more may be shown above or below the list.
-    if s.timeline.room == id && s.timeline.view > 0.0 { room = std.num.min(room, s.timeline.view) }
-    let m = TimelineRows { rows: Vec.with_capacity(n), width }
     for _ in 0..n { m.rows.push(.None) }
 
     // Leave no space above the first message, or else below the last.
-    let spot = timeline_spot(s, id, posts)
-    let hover: Option<u64> = if s.timeline.room == id { s.timeline.hover } else { .None }
-    if s.timeline.room == id && s.timeline.held && spot.at < n {
-        let _ = timeline_height(s, mut v, posts, mut m, spot.at)
-        if m.rows[spot.at] is .Some(row) { if s.timeline.head is .Some(head) { spot.lift += row.head - head } }
+    let spot = timeline_spot(t, id, posts)
+    let hover: Option<u64> = if t.room == id { t.hover } else { .None }
+    if t.room == id && t.held && spot.at < n {
+        let _ = timeline_height(s, mut v, t, posts, mut m, spot.at)
+        if m.rows[spot.at] is .Some(row) { if t.head is .Some(head) { spot.lift += row.head - head } }
         // Messages were added or dropped above, and the pointer did not move.
-        if hover is .Some(j) { hover = if j + spot.at >= s.timeline.at { .Some(j + spot.at - s.timeline.at) } else { .None } }
+        if hover is .Some(j) { hover = if j + spot.at >= t.at { .Some(j + spot.at - t.at) } else { .None } }
     }
-    let loading = waiting(s, "earlier", id)
-    let older = loading || more
-    let crown = TIMELINE_TOP + (if older { TIMELINE_EARLIER } else { 0.0 })
     let above = crown
     let i = spot.at
-    while i > 0 && above + spot.lift < room { i -= 1; above += timeline_height(s, mut v, posts, mut m, i) }
+    while i > 0 && above + spot.lift < room { i -= 1; above += timeline_height(s, mut v, t, posts, mut m, i) }
     if above + spot.lift < room { spot.lift = room - above }
     let below = TIMELINE_BOTTOM
     i = spot.at
-    while i < n && below < spot.lift { below += timeline_height(s, mut v, posts, mut m, i); i += 1 }
+    while i < n && below < spot.lift { below += timeline_height(s, mut v, t, posts, mut m, i); i += 1 }
     if below < spot.lift { spot.lift = below }
 
     // The rows in view, and one more window each way for the next scroll.
     let first = spot.at
     let top = spot.lift
-    while first > 0 && top < window { first -= 1; top += timeline_height(s, mut v, posts, mut m, first) }
-    let start = top
+    while first > 0 && top < window { first -= 1; top += timeline_height(s, mut v, t, posts, mut m, first) }
     let lo = first
     let reach = top
-    while lo > 0 && reach < window * 2.0 { lo -= 1; reach += timeline_height(s, mut v, posts, mut m, lo) }
+    while lo > 0 && reach < window * 2.0 { lo -= 1; reach += timeline_height(s, mut v, t, posts, mut m, lo) }
     let end = spot.at
     let left = spot.lift
-    while end < n && left > 0.0 { left -= timeline_height(s, mut v, posts, mut m, end); end += 1 }
+    while end < n && left > 0.0 { left -= timeline_height(s, mut v, t, posts, mut m, end); end += 1 }
     let latest = end == n && left >= TIMELINE_BOTTOM - 1.0
     let hi = end
-    while hi < n && left > -window { left -= timeline_height(s, mut v, posts, mut m, hi); hi += 1 }
+    while hi < n && left > -window { left -= timeline_height(s, mut v, t, posts, mut m, hi); hi += 1 }
     let heights: Vec<f32> = []
     let heads: Vec<f32> = []
     for j in lo..hi { if m.rows[j] is .Some(row) { heights.push(row.height); heads.push(row.head) } }
+    TimelineSpan { spot, hover, first, end, lo, top, latest, heights: move heights, heads: move heads }
+}
+
+/// The draft and notices can change height independently of the window.
+/// Keep the exact viewport for the top scroll limit and page keys.
+priv fn timeline_fit(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if !s.timeline.held || s.timeline.room != current(s) { return false }
+    let .Some(view) = scene.rect_of(vim_list(s, .Messages)) else { return false }
+    if view.h <= 0.0 || s.timeline.view == view.h { return false }
+    s.timeline.view = view.h
+    scene.invalidate()
+    true
+}
+
+priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, more: bool, p: Palette, window: f32) {
+    let n = posts.len()
+    let width = timeline_width(s, v.width())
+    let room = if s.timeline.room == id && s.timeline.held && s.timeline.view > 0.0 { std.num.min(window, s.timeline.view) }
+        else { std.num.max(100.0, window - (if s.pending.is_empty() && s.error.is_empty() { 0.0 } else { 90.0 })) }
+    let m = TimelineRows { rows: Vec.with_capacity(n), width }
+    let loading = waiting(s, "earlier", id)
+    let older = loading || more
+    let crown = TIMELINE_TOP + (if older { TIMELINE_EARLIER } else { 0.0 })
+    let TimelineSpan { spot, hover, first, end, lo, top, latest, heights, heads } = timeline_span(s, mut v, s.timeline, id, posts, mut m, window, room, crown)
+    let hi = lo + heights.len()
+    let start = top
 
     if !emoji_open(s) && !s.switching {
         let page = room * 0.85
@@ -912,19 +955,20 @@ priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, 
         v.key(.PageDown, ui.Mods {}, timeline_scrolled(timeline_shift(heights, lo, n, spot, page, room, crown), heads, lo, room, .None))
     }
     v.stack("timeline", ui.Box { h: .Fill }) { mut v =>
-        let j = actions_editing(s, .Messages) ?? vim_index(s, .Messages) ?? n
+        let j = if s.actions.browsing && s.actions.target is .Some(t) && t.thread.is_empty() { actions_at(s, t) ?? n }
+            else { actions_editing(s, .Messages) ?? vim_index(s, .Messages) ?? n }
         if j >= first && j < end {
             let next = TIMELINE_REACH
             if j + 1 < n {
-                let _ = timeline_height(s, mut v, posts, mut m, j + 1)
+                let _ = timeline_height(s, mut v, s.timeline, posts, mut m, j + 1)
                 if m.rows[j + 1] is .Some(row) { next = row.lead }
             }
             let y = top
             for k in first..j { if m.rows[k] is .Some(row) { y -= row.height } }
             if m.rows[j] is .Some(row) { timeline_outline(mut v, p, row, width, y, next) }
         }
-        // The list is as tall as the window and ends where the view ends, so rows can be placed
-        // from the bottom without knowing the height of the view.
+        // The list ends where the view ends. The header, banners and composer
+        // can make the view shorter, but never taller than this list.
         v.col("feed", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             let at = ui.ListAt { first, end, anchor: spot.at, top: window - spot.lift, sticky: .None, count: n }
             v.list("rows", ui.Box { h: .Fixed(window) }, at) { mut v =>
@@ -946,6 +990,7 @@ priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, 
                 }
             }
         }
+        if inbox_line(s, id, posts) is .Some(line) && line < first { inbox_pill(mut v, p) }
         if !latest {
             v.col("overlay", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
                 let pill = v.style(ui.Style {
@@ -989,32 +1034,34 @@ priv fn timeline_scrolled(spot: Option<TimelineSpot>, heads: Vec<f32>, lo: u64, 
 /// distance of the row's top edge above the bottom of the view and `next` the space the message below
 /// leaves above its text, so the outline never crosses the text of a message in the same group.
 priv fn timeline_outline(mut v: ui.View<Msg>, p: Palette, row: TimelineRow, width: f32, top: f32, next: f32) {
-    let day = if row.day.is_empty() { 0.0f32 } else { TIMELINE_DAY }
+    let day = (if row.day.is_empty() { 0.0f32 } else { TIMELINE_DAY }) + (if row.fresh { INBOX_LINE } else { 0.0 })
     let above = std.num.min(row.lead, TIMELINE_REACH)
     let below = std.num.min(next, TIMELINE_REACH)
-    let height = row.height - day - row.lead + above + below + VIM_GLOW * 2.0
+    let height = row.height - day - row.lead + above + below
     // Placed like the rows, so it can be partly scrolled out of view.
     let window = std.num.max(v.height(), 1.0)
-    let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: window - top + day + row.lead - above - VIM_GLOW, sticky: .None, count: 1 }
+    let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: window - top + day + row.lead - above, sticky: .None, count: 1 }
     let clip = v.style(ui.Style { clip_children: true })
     v.col("selected", ui.Box { h: .Fill, align: .Center }) { mut v =>
         v.col("clip", ui.Box { w: .Fixed(width + TIMELINE_BLEED * 2.0), h: .Fill, justify: .End, style: clip }) { mut v =>
             v.list("rows", ui.Box { h: .Fixed(window) }, at) { mut v =>
-                v.col("glow", ui.Box { h: .Fixed(height), style: vim_glow(mut v, p, row.editing) }) { mut v =>
-                    v.rect("outline", ui.Box { h: .Fill, style: vim_outline(mut v, p, row.editing) })
-                }
+                v.rect("outline", ui.Box { h: .Fixed(height), style: vim_highlight(mut v, p, true) })
             }
         }
     }
 }
 
 /// One message. `top` is the distance of its top edge above the bottom of the view.
-priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, top: f32, hover: bool) {
+/// `reader` names the pane of an inactive conversation. It shows the same content, but nothing in
+/// it acts on a message: those actions are for the active conversation.
+priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, top: f32, hover: bool, reader: Reader = .Active) {
     let small = type_style(mut v, 11.0, p.muted, false)
-    let person = s.host == "slack" && !post.user.is_empty()
-    let selected = !s.vim.key.is_empty() && s.vim.pane == .Messages && vim_post_key(post) == s.vim.key
+    let active = reader == .Active
+    let person = active && s.host == "slack" && !post.user.is_empty()
+    let selected = active && (actions_highlight(s, post, i, false) ||
+        (!s.vim.key.is_empty() && s.vim.pane == .Messages && vim_post_key(post) == s.vim.key))
     v.stack_ix(i, ui.Box { h: .Fixed(row.height) }) { mut v =>
-        v.on_right_click(.More(i))
+        if active && !row.editing { v.on_right_click(.More(i)) }
         v.col("post", ui.Box { h: .Fill }) { mut v =>
             if !row.day.is_empty() {
                 v.row("day", ui.Box { h: .Fixed(TIMELINE_DAY), gap: 14.0, align: .Center }) { mut v =>
@@ -1023,12 +1070,13 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                     thread_rule(mut v, "right", p)
                 }
             }
+            if row.fresh { inbox_rule(mut v, p) }
             v.row("message", ui.Box { pad: ui.Insets { top: row.lead } }) { mut v =>
                 v.col("gutter", ui.Box { w: .Fixed(TIMELINE_GUTTER) }) { mut v =>
                     if row.full {
                         v.col("person", ui.Box { w: .Fixed(TIMELINE_AVATAR), h: .Fixed(TIMELINE_AVATAR) }) { mut v =>
                             if person { v.on_click(.Profile(post.user.clone(), v.scope_id())); v.describe_label("Profile of ${post.author}") }
-                            art_avatar(s, mut v, "avatar", post.user, post.author, TIMELINE_AVATAR, p.bg)
+                            art_avatar(s, mut v, "avatar", if reader == .Foreign { "" } else { post.user }, post.author, TIMELINE_AVATAR, p.bg)
                         }
                     } else if hover {
                         v.row("when", ui.Box { h: .Fixed(rich_height(message_size(s))), align: .Center }) { mut v =>
@@ -1041,7 +1089,8 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                     if row.full {
                         v.row("meta", ui.Box { h: .Fixed(TIMELINE_META), gap: 7.0 }) { mut v =>
                             let color = author_color(p, post.user, post.author)
-                            let name = thread_fit(mut v, post.author, 13.0, true, width - TIMELINE_GUTTER - TIMELINE_TOOLS - (if post.edited { 114.0 } else { 70.0 }))
+                            let tools = if active { TIMELINE_TOOLS } else { 0.0f32 }
+                            let name = fit_line(mut v, post.author, 13.0, true, width - TIMELINE_GUTTER - tools - (if post.edited { 114.0 } else { 70.0 }))
                             v.text_box("name", name, .Hug, .Hug, type_style(mut v, 13.0, color, true))
                             if person { v.on_click(.Profile(post.user.clone(), v.scope_id().child("name"))) }
                             v.row("when", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
@@ -1060,15 +1109,15 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                         let extra = if row.opened { (row.lines.len() - TIMELINE_LINES).to_f32() * rich_height(message_size(s)) } else { 0.0 }
                         v.row("more", ui.Box { h: .Fixed(TIMELINE_MORE), align: .Center }) { mut v =>
                             v.text_box("toggle", if row.opened { "Show less" } else { "Show more" }, .Hug, .Hug, type_style(mut v, 13.0, p.accent, true))
-                            v.on_click(.Timeline(.Expand { at: i, lift: top - extra, head: row.head }))
+                            if active { v.on_click(.Timeline(.Expand { at: i, lift: top - extra, head: row.head })) }
                         }
                     }
-                    timeline_extras(s, mut v, p, post, i, row, width - TIMELINE_GUTTER)
+                    timeline_extras(s, mut v, p, post, i, row, width - TIMELINE_GUTTER, reader)
                 }
             }
         }
-        if row.editing { return }
-        let offset = row.lead - TIMELINE_PAD + (if row.day.is_empty() { 0.0 } else { TIMELINE_DAY })
+        if !active || row.editing { return }
+        let offset = row.lead - TIMELINE_PAD + (if row.day.is_empty() { 0.0 } else { TIMELINE_DAY }) + (if row.fresh { INBOX_LINE } else { 0.0 })
         let menu = if s.actions.target is .Some(t) { t.thread.is_empty() && (if s.live { actions_same(s, t.post, post) } else { t.at == i }) } else { false }
         let reaction = emoji_open(s) && s.picker.thread.is_empty() && !s.picker.target.is_empty() &&
             s.picker.target == (if s.live { post.ts.clone() } else { thread_id(post) })
@@ -1101,9 +1150,11 @@ priv fn timeline_tool(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, 
 }
 
 /// Files, reactions and the reply count.
-priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32) {
+priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, reader: Reader) {
     let above = ui.Insets { top: TIMELINE_GAP }
-    for j in 0..post.files.len() { attachment(s, mut v, p, post.files[j], j, width, TIMELINE_GAP) }
+    let active = reader == .Active
+    if active && !row.cards.is_empty() { cards_view(s, mut v, p, current(s), row.cards, width, TIMELINE_GAP) }
+    for j in 0..post.files.len() { attachment(s, mut v, p, post.files[j], j, width, TIMELINE_GAP, reader) }
     for k in 0..row.chips.len() {
         v.row("reactions$k", ui.Box { gap: TIMELINE_GAP, pad: above }) { mut v =>
             for chip in row.chips[k] {
@@ -1113,19 +1164,19 @@ priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i
                     border: .Some(ink(if mine { p.accent } else { p.border })), border_w: 1.0
                 })
                 v.row_ix(chip.at, ui.Box { w: .Hug, h: .Fixed(TIMELINE_CHIP), gap: TIMELINE_GAP, align: .Center, style }) { mut v =>
-                    v.on_click(.React(i, chip.at))
+                    if active { v.on_click(.React(i, chip.at)) }
                     if !chip.art.is_empty() { let _ = art_emoji(s.art, mut v, "art", chip.art, TIMELINE_ART) }
                     v.text_box("reaction", chip.label, .Hug, .Hug, type_style(mut v, 12.0, if mine { p.text } else { p.emphasis ?? p.text }, false))
                 }
             }
         }
     }
-    if post.replies > 0 {
+    if post.replies > 0 || post.broadcast {
         v.row("replies", ui.Box { pad: above }) { mut v =>
             let style = v.style(ui.Style { radius: 6.0, hover_opacity: .Some(0.75) })
             v.row("open", ui.Box { w: .Hug, h: .Fixed(TIMELINE_REPLIES), align: .Center, style }) { mut v =>
-                v.on_click(.Thread(.Open(i)))
-                v.text_box("count", thread_replies(post.replies), .Hug, .Hug, type_style(mut v, 12.0, p.accent, true))
+                if active { v.on_click(.Thread(.Open(i))) }
+                v.text_box("count", if post.broadcast { "View thread" } else { thread_replies(post.replies) }, .Hug, .Hug, type_style(mut v, 12.0, p.accent, true))
             }
         }
     }

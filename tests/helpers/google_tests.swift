@@ -53,7 +53,8 @@ final class Stub: URLProtocol, @unchecked Sendable {
         let response = HTTPURLResponse(url: request.url!, statusCode: answer.status, httpVersion: nil,
             headerFields: ["Content-Type": answer.json.hasPrefix("<") ? "text/html" : "application/octet-stream"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(answer.json.utf8))
+        let payload = answer.json.hasPrefix("base64:") ? Data(base64Encoded: String(answer.json.dropFirst(7)))! : Data(answer.json.utf8)
+        client?.urlProtocol(self, didLoad: payload)
         client?.urlProtocolDidFinishLoading(self)
     }
 }
@@ -86,6 +87,7 @@ for good in [["reply", "spaces/A", "spaces/A/threads/T.1"], ["replies", "spaces/
              ["edit", "spaces/A", "spaces/A/messages/M.M"], ["delete", "spaces/A", "spaces/A/messages/M.M"],
              ["upload", "spaces/A"], ["upload", "spaces/A", "spaces/A/threads/T"],
              ["download", "spaces/A/messages/M.M/attachments/AAT=="],
+             ["preview", "spaces/A/messages/M.M/attachments/AAT=="],
              ["react", "spaces/A", "spaces/A/messages/M", "👍🏽"], ["unreact", "spaces/A", "spaces/A/messages/M", ":cat-jam:"]] {
     check((try? Command(good)) != nil, "accepts \(good)")
 }
@@ -93,6 +95,7 @@ for bad in [["history", "spaces/A/../B"], ["history", "spaces/A?x"], ["replies",
             ["reply", "spaces/A"], ["replies", "spaces/A", "spaces/A/threads/T OR x"], ["huddle", "spaces/A"], [],
             ["upload", "spaces/A", "spaces/B/threads/T"], ["download", "spaces/A/messages/M"], ["download", "/etc/passwd"],
             ["download", "spaces/A/messages/../attachments/F"], ["download", "spaces/A/messages/M/attachments/a/b"],
+            ["preview", "spaces/A/messages/../attachments/F"], ["preview", "https://untrusted.example"],
             ["edit", "spaces/A", "spaces/B/messages/M"], ["delete", "spaces/A", "spaces/A/messages/M/../N"],
             ["delete", "spaces/A", "spaces/A/threads/T"], ["react", "spaces/A", "spaces/A/messages/M", "a b"],
             ["react", "spaces/A", "spaces/A/messages/M", "👍👎"], ["react", "spaces/A", "spaces/A/messages/M", ""]] {
@@ -423,6 +426,64 @@ Stub.answer { $0.query("pageToken") == nil ? (200, #"{"messages":["# + message("
 result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
 check(result.messages.count == 1 && result.error == "network error (messages.list): connection lost", "partial data with error")
 
+// Sync: one listing, then only the conversations that changed
+func space(_ id: String, _ time: String, type: String = "SPACE") -> String {
+    #"{"name":"spaces/\#(id)","spaceType":"\#(type)"\#(type == "SPACE" ? #","displayName":"\#(id)""# : ""),"lastActiveTime":"2026-01-02T\#(time)Z"}"#
+}
+func syncPlan(_ json: String) -> SyncRequest { try! JSONDecoder().decode(SyncRequest.self, from: Data(json.utf8)) }
+func validPlan(_ plan: SyncRequest) -> Bool {
+    plan.isValid(room: isSpace, thread: { isChild($1, "threads", of: $0) }, time: isGoogleTime)
+}
+check((try? Command(["sync"])) != nil && (try? Command(["sync", "x"])) == nil, "sync takes no arguments")
+check(!KeychainPolicy.interactive(["sync"]), "sync never asks for access")
+for (bad, why) in [(#"{"epoch":"2026-01-02"}"#, "time"), (#"{"take":21}"#, "budget"),
+                   (#"{"rooms":[{"id":"spaces/A","after":"2026-01-02T00:00:00Z\" OR x","active":""}]}"#, "injected filter")] {
+    check(!validPlan(syncPlan(bad)), "refuses a bad \(why)")
+}
+check(precise("2026-01-02T09:00:00Z") < precise("2026-01-02T09:00:00.1Z") && precise("2026-01-02T09:00:00.1Z") == precise("2026-01-02T09:00:00.100Z"), "times compare as text")
+var syncCache = Cache(account: me)
+let spacesNow = [space("A", "09:00:00.500"), space("B", "09:10:00"), space("C", "08:00:00"), space("D", "09:20:00", type: "DIRECT_MESSAGE"),
+                 space("E", "07:00:00"), space("F", "09:15:00")].joined(separator: ",")
+Stub.answer { call in
+    switch call.url.path {
+    case "/v1/spaces": return (200, #"{"spaces":[\#(spacesNow)]}"#)
+    case "/v1/spaces/D/members": return (200, #"{"memberships":[{"member":{"name":"users/1"}},{"member":{"name":"users/2","displayName":"Bea","type":"HUMAN"}}]}"#)
+    case "/v1/spaces/F/messages": return (403, #"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#)
+    case let path where path.hasSuffix("/messages"):
+        let id = path.split(separator: "/")[2]
+        return (200, #"{"messages":[\#((message("M2", "T", reply: true) + "," + message("M1", "T")).replacingOccurrences(of: "spaces/A/", with: "spaces/\(id)/"))]}"#)
+    default: return (404, "{}")
+    }
+}
+let baseline = await sync(SyncRequest(), me: me, client: api, cache: &syncCache)
+check(baseline.clock == "2026-01-02T09:20:00Z" && baseline.pages == nil && Stub.calls.count == 1, "the newest activity is where news begins")
+let knownRooms = #""epoch":"2026-01-02T08:30:00Z","rooms":[{"id":"spaces/A","after":"2026-01-02T08:30:00Z","active":"2026-01-02T09:00:00.500Z"},{"id":"spaces/F","after":"2026-01-02T08:30:00Z","active":""},{"id":"spaces/B","after":"2026-01-02T09:05:00.25Z","active":"2026-01-02T09:05:00.25Z"},{"id":"spaces/C","after":"2026-01-02T08:30:00Z","active":""}]"#
+check(validPlan(syncPlan("{\(knownRooms)}")), "a real plan")
+Stub.answer { call in
+    switch call.url.path {
+    case "/v1/spaces": return (200, #"{"spaces":[\#(spacesNow)]}"#)
+    case "/v1/spaces/D/members": return (200, #"{"memberships":[{"member":{"name":"users/1"}},{"member":{"name":"users/2","displayName":"Bea","type":"HUMAN"}}]}"#)
+    case "/v1/spaces/F/messages": return (403, #"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#)
+    case let path where path.hasSuffix("/messages"):
+        let id = path.split(separator: "/")[2]
+        return (200, #"{"messages":[\#((message("M2", "T", reply: true) + "," + message("M1", "T")).replacingOccurrences(of: "spaces/A/", with: "spaces/\(id)/"))]}"#)
+    default: return (404, "{}")
+    }
+}
+var synced = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, client: api, cache: &syncCache)
+check(synced.error.isEmpty && synced.pages?.map(\.room) == ["spaces/D", "spaces/F", "spaces/B"], "only what changed: \(synced.pages?.map(\.room) ?? []) \(synced.error)")
+check(synced.pages?[1].gone == true && synced.pages?[2].active == "2026-01-02T09:10:00Z", "permission loss and the activity to remember")
+check(synced.pages?[2].messages.map(\.reply) == [nil, true] && synced.pages?[2].messages.first?.ts == "spaces/B/messages/M1", "oldest first, replies marked")
+check(synced.rooms.map(\.id) == ["spaces/D"] && synced.rooms.first?.name == "Bea" && synced.rooms.first?.user == "users/2", "a new direct message has its name")
+check(Stub.calls.first { $0.url.path == "/v1/spaces/B/messages" }?.query("filter") == #"createTime > "2026-01-02T09:05:00.25Z""#, "incremental")
+synced = await sync(syncPlan(#"{\#(knownRooms),"take":1}"#), me: me, client: api, cache: &syncCache)
+check(synced.hasMore == true && synced.pages?.count == 1, "the budget holds and the rest is announced")
+Stub.answer { call in
+    call.url.path == "/v1/spaces" ? (200, #"{"spaces":[\#(spacesNow)]}"#) : (429, #"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}"#)
+}
+synced = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, client: api, cache: &syncCache)
+check(synced.error.hasPrefix("rate limited by Google (messages.list)") && Stub.calls.count == 2 && synced.rooms.isEmpty, "a quota stops the pass: \(synced.error)")
+
 // Replies
 Stub.answer { _ in (200, #"{"messages":["# + [message("2", "T", reply: true), message("1", "T")].joined(separator: ",") + "]}") }
 result = await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, client: api, cache: &cache)
@@ -712,6 +773,22 @@ func content(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .ut
 func downloadServer(_ status: Int, _ body: String, _ file: String = stored) -> (Stub.Call) -> Stub.Answer? {
     { $0.url.path.hasPrefix("/v1/media/") ? (status, body) : (200, #"{"attachment":[\#(file)]}"#) }
 }
+let photoFile = stored.replacingOccurrences(of: "application/pdf", with: "image/png").replacingOccurrences(of: ".pdf", with: ".png")
+let previewPNG = "base64:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+Stub.answer { _ in (200, #"{"messages":[{"name":"spaces/A/messages/1","attachment":[\#(photoFile)]}]}"#) }
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(result.messages.first?.files.first?.image == true, "an uploaded picture can open in the viewer")
+Stub.answer(downloadServer(200, previewPNG, photoFile))
+let openedPhoto = try await previewFile(fileID, client: api)
+check(openedPhoto.thumbnail?.hasPrefix("iVBOR") == true && openedPhoto.shots == nil && content(saved) == "old", "a preview is separate from downloads and drafts")
+check(Stub.calls.count == 2 && Stub.calls.allSatisfy { $0.method == "GET" && $0.url.host == "chat.googleapis.com" && $0.authorization == "Bearer secret-token" } &&
+      Stub.calls.last?.url.percentEncodedPath == "/v1/media/Ab%2B/c%20d%3Fx%3D1%23y", "the preview uses the same trusted media path")
+for (status, body, file, count) in [(200, previewPNG, stored, 1), (200, previewPNG, onDrive, 1),
+                                     (302, previewPNG, photoFile, 2), (200, "<html>", photoFile, 2), (200, "invalid", photoFile, 2)] {
+    Stub.answer(downloadServer(status, body, file))
+    let refusal = try? await previewFile(fileID, client: api)
+    check(refusal == nil && Stub.calls.count == count && content(saved) == "old", "rejects redirects, malformed media and non-images")
+}
 Stub.answer(downloadServer(403, #"{"error":{"status":"PERMISSION_DENIED","message":"private detail"}}"#))
 failure = await fetch()
 check(failure == "Google error (media.download): PERMISSION_DENIED" && content(saved) == "old", "a failed download keeps the old file")
@@ -785,6 +862,44 @@ getrusage(RUSAGE_SELF, &usage)
 check(usage.ru_maxrss < 150 * 1024 * 1024, "copying 200 MB stays in bounded memory: \(usage.ru_maxrss >> 20) MB")
 check(leftovers() == before, "temporary files are removed")
 
+// Several attachments and a caption are one message.
+let second = folder.appending(path: "src")
+try Data("second".utf8).write(to: second)
+@MainActor func shareBoth(_ caption: String = "", thread: String? = nil, mentions: [String]? = []) async -> String {
+    var local = cache
+    do {
+        return try await shareFiles(
+            [(picture, "a.png"), (second, "b.pdf")], room: "spaces/A", thread: thread, caption: caption, mentions: mentions,
+            cache: &local, client: { api }).error
+    } catch { return describe(error) }
+}
+let token: [String: Any] = ["attachmentDataRef": ["attachmentUploadToken": "tok"]]
+Stub.answer(uploadServer)
+failure = await shareBoth("two :tada:", thread: "spaces/A/threads/T")
+check(failure.isEmpty && Stub.calls.map { $0.url.path } == ["/upload/v1/spaces/A/attachments:upload", "/upload/v1/spaces/A/attachments:upload", "/v1/spaces/A/messages"], "one message for two files \(failure)")
+check(Stub.calls[1].body.range(of: Data("{\"filename\":\"b.pdf\"}\r\n".utf8)) != nil && Stub.calls[1].body.range(of: Data("application/pdf".utf8)) != nil, "the shown name and its type")
+check(Stub.calls.last?.json == ["text": "two 🎉", "markupSyntax": chat, "thread": ["name": "spaces/A/threads/T"], "attachment": [token, token]] as NSDictionary, "caption and files together")
+Stub.answer(uploadServer)
+failure = await shareBoth()
+check(failure.isEmpty && Stub.calls.last?.json == ["attachment": [token, token]] as NSDictionary, "no caption")
+Stub.answer(roomServer(namesakes))
+failure = await shareBoth("hi <users/77>", mentions: ["users/77"])
+check(failure.contains("not found") && Stub.calls.allSatisfy { $0.method == "GET" }, "a stranger is refused before any file is sent")
+Stub.answer { call in
+    call.url.path.hasPrefix("/upload/") ? (200, #"{"attachmentDataRef":{"attachmentUploadToken":"tok"}}"#)
+        : (200, #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"},"attachment":[{"name":"x"}]}"#)
+}
+failure = await shareBoth("x")
+check(failure.hasPrefix("message sent, but") && failure.contains("1 of 2"), "a dropped attachment is reported: \(failure)")
+Stub.answer { call in call.url.path.hasPrefix("/upload/") ? nil : (200, "{}") }
+failure = await shareBoth("x")
+check(!failure.contains("may have been") && Stub.calls.count == 1, "a failed upload posts nothing: \(failure)")
+Stub.answer { call in call.url.path.hasPrefix("/upload/") ? (200, #"{"attachmentDataRef":{"attachmentUploadToken":"tok"}}"#) : nil }
+failure = await shareBoth("x")
+let attempts = Stub.calls.filter { $0.url.path.hasSuffix("/messages") }
+check(failure.contains("may have been sent") && attempts.count == 2 && attempts[0].query("requestId") == attempts[1].query("requestId"), "a lost reply is retried once under the same ID: \(failure)")
+check(leftovers() == before, "temporary files are removed after sharing")
+
 // Cache file
 let cacheFile = folder.appending(path: "new/names.json")
 cache.save(to: cacheFile)
@@ -850,8 +965,8 @@ let authorize = URLComponents(url: OAuth.authorizeURL(
 func parameter(_ name: String) -> String? { authorize.queryItems?.first { $0.name == name }?.value }
 check(parameter("code_challenge") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "RFC 7636 example challenge")
 check(parameter("scope") == (OAuth.scopes + [OAuth.readStateScope]).joined(separator: " ") && parameter("redirect_uri") == "http://127.0.0.1:5", "authorize URL")
-func grant(scope: String, aud: String = installed.client_id) throws -> Session {
-    let claims = OAuth.base64URL(Data(#"{"sub":"77","aud":"\#(aud)"}"#.utf8))
+func grant(scope: String, aud: String = installed.client_id, extra: String = "") throws -> Session {
+    let claims = OAuth.base64URL(Data(#"{"sub":"77","aud":"\#(aud)"\#(extra)}"#.utf8))
     return try JSONDecoder().decode(TokenReply.self, from: Data(
         #"{"access_token":"a","refresh_token":"r","expires_in":3600,"scope":"\#(scope)","id_token":"h.\#(claims).s"}"#.utf8))
         .session(client: installed)
@@ -860,6 +975,10 @@ let session = try grant(scope: OAuth.scopes.joined(separator: " "))
 check(session.me == "users/77" && !session.needsRefresh && !session.readState, "session without read state")
 let full = try grant(scope: (OAuth.scopes + [OAuth.readStateScope]).joined(separator: " "))
 check(full.readState, "session with read state")
+let hosted = try grant(scope: OAuth.scopes.joined(separator: " "), extra: #","hd":"acme.example\nx""#)
+check(session.domain == nil && hosted.domain?.hasPrefix("acme.example") == true && hosted.domain?.contains("\n") == false, "the organization is optional and one line")
+let kept = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(session))
+check(kept.domain == nil && kept.me == session.me, "sessions saved without an organization still open")
 check(error { _ = try grant(scope: "openid") }.contains("chat.messages"), "missing permissions")
 check(error { _ = try grant(scope: OAuth.scopes.joined(separator: " "), aud: "other") }.contains("identify"), "wrong audience")
 

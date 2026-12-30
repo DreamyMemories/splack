@@ -1,0 +1,350 @@
+namespace splack
+
+test "switching workspaces retains remapped keys but closes the recorder" {
+    let s = queue_live()
+    key_store(mut s.keys, .Palette, chord_parse("cmd+j"))
+    s.keys.edit = .Some(KeyEdit { act: .Refresh })
+    switch_provider(mut s, "google")
+    assert s.host == "google" && key_label(s, .Palette) == "⌘J"
+    assert s.keys.edit.is_none() && s.keys.revision > s.keys.saved
+}
+
+/// A key as the Mac window reports it: a chord by its base key, a typed character as text.
+priv fn map_key(mut b: NavBench, code: i32, mods: u32 = 0, typed: bool = false) {
+    let ev = ui.engine.HostEvent { kind: if typed { ui.engine.EV_TEXT } else { ui.engine.EV_KEY }, mods, a: if typed { 0 } else { code }, b: if typed { code } else { 0 }, t_ns: 0 }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut b.scene, mut b.s, draw, interact)
+    nav_frame(mut b)
+}
+priv const M_CMD: u32 = 1
+priv const M_SHIFT: u32 = 2
+priv const M_OPT: u32 = 4
+priv const M_CTRL: u32 = 8
+
+priv fn map_bench() -> NavBench {
+    let b = nav_bench(demo(), 1100.0, 760.0)
+    nav_act(mut b, .Shortcuts(true))
+    move b
+}
+
+priv fn nav_act(mut b: NavBench, move msg: Msg) {
+    ui.dispatch_with(mut b.scene, mut b.s, move msg, draw, interact)
+    nav_frame(mut b)
+}
+
+priv fn map_row(b: NavBench, act: KeyAct) -> ui.Id {
+    let .Some(id) = key_row_id(b.s, act) else { assert false; return ui.Id.none() }
+    id
+}
+
+/// Find the action, so its row is on screen, and click its keys.
+priv fn map_record(mut b: NavBench, act: KeyAct, query: str) {
+    nav_act(mut b, .Filter(query.clone()))
+    nav_click(mut b, map_row(b, act).child("keycap"))
+    assert b.s.keys.edit is .Some(edit) && edit.act == act
+    assert b.scene.focused() == map_row(b, act).child("keycap")
+}
+
+test "every default is unique by id, valid where it works and free of conflicts" {
+    let entries = key_entries()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        for j in 0..i { assert entries[j].id != entry.id && entries[j].act != entry.act }
+        if entry.keys.is_empty() {
+            assert !entry.required && key_find(Keymap {}, entry.act).chord.is_none()
+            continue
+        }
+        let .Some(chord) = chord_parse(entry.keys) else { assert false; return }
+        assert chord_problem(chord, entry.context).is_empty()
+        assert chord_text(chord) == chord_text(chord_parse(chord_text(chord)) ?? chord)
+        assert key_find(Keymap {}, entry.act).chord == .Some(chord)
+    }
+    assert !key_changed(Keymap {})
+}
+
+test "optional command bindings can be assigned from scratch then returned to no shortcut" {
+    let b = map_bench()
+    map_record(mut b, .Following, "followed")
+    map_key(mut b, 'y', M_CMD | M_SHIFT)
+    assert key_label(b.s, .Following) == "⇧⌘Y"
+    nav_act(mut b, .Close)
+    map_key(mut b, 'y', M_CMD | M_SHIFT)
+    assert b.s.threads.inbox && b.s.threads.filter == .Following
+    nav_act(mut b, .Shortcuts(true))
+    nav_act(mut b, .Keys(.Reset(.Following)))
+    assert key_label(b.s, .Following).is_empty() && !key_changed(b.s.keys)
+}
+
+test "inbox keys have their own context and cannot take the sidebar or palette shortcut" {
+    let b = map_bench()
+    map_record(mut b, .InboxMark, "inbox item")
+    map_key(mut b, 'k', M_CMD)
+    assert b.s.keys.edit is .Some(edit) && edit.taken is .Some((_, other)) && other == .Palette
+    nav_act(mut b, .Keys(.Cancel))
+    map_record(mut b, .InboxMark, "mark inbox item")
+    map_key(mut b, 'r', 0, true)
+    assert key_label(b.s, .InboxMark) == "r" && key_label(b.s, .VimReply) == "r"
+    nav_act(mut b, .Close)
+    nav_act(mut b, .Inbox(.Toggle))
+    let count = inbox_badge(b.s)
+    map_key(mut b, 'u', 0, true)
+    assert inbox_badge(b.s) == count
+    map_key(mut b, 'r', 0, true)
+    assert inbox_badge(b.s) == count - 1
+    assert key_taken(b.s.keys, .InboxMark, chord_of(.F { n: 10 }, ui.Mods { shift: true })) == .Some(.RoomMenu)
+}
+
+test "recording changes the native key, labels, hints, commands and the directory at once" {
+    let b = map_bench()
+    map_record(mut b, .Palette, "palette")
+    // Settings’ own keys and the old ones are captured, not run.
+    map_key(mut b, 'j', M_CMD | M_SHIFT)
+    assert b.s.keys.edit.is_none() && key_label(b.s, .Palette) == "⇧⌘J"
+    assert b.scene.focused() == map_row(b, .Palette).child("keycap") && b.s.settings
+    let found = shortcut_matches("cmd shift j", shortcuts(b.s.keys))
+    assert !found.is_empty() && shortcuts(b.s.keys)[found[0]].act == .Some(.Palette)
+    map_record(mut b, .Find, "messages")
+    map_key(mut b, ui.engine.HOST_KEY_F1 + 4)
+    nav_act(mut b, .Close)
+    map_key(mut b, 'k', M_CMD)
+    assert !b.s.switching
+    map_key(mut b, 'j', M_CMD | M_SHIFT)
+    assert b.s.switching
+    let command = b.s.quick.commands.find_index(|c| c.entry.name == "Find messages")
+    assert command is .Some(i) && b.s.quick.commands[i].entry.keys == "F5"
+    map_key(mut b, 'j', M_CMD | M_SHIFT)
+    assert !b.s.switching
+    let top = ui.key("window").child("root").child("main").child("top")
+    hint_rest(mut b.s, mut b.scene, top.child("Find messages"))
+    assert b.s.hint.stage == .Shown && b.s.hint.keys == "F5"
+    map_key(mut b, ui.engine.HOST_KEY_F1 + 4)
+    assert b.s.search.open
+}
+
+test "held modifiers show while recording and never count as a shortcut" {
+    let b = map_bench()
+    map_record(mut b, .Rail, "rail")
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: M_CMD | M_SHIFT, a: 0, b: 0, t_ns: 0 }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut b.scene, mut b.s, draw, interact)
+    assert b.s.keys.edit is .Some(edit) && chord_mods(edit.held) == "⇧⌘" && b.s.keys.revision == 0
+    // A key still held from opening the recorder is not an answer.
+    map_key(mut b, 13, ui.engine.MOD_REPEAT)
+    assert b.s.keys.edit is .Some(edit) && edit.refused.is_none()
+}
+
+test "a conflict names the other action and Replace moves the keys" {
+    let b = map_bench()
+    map_record(mut b, .Focus, "focus mode")
+    map_key(mut b, 'k', M_CMD)
+    assert b.s.keys.edit is .Some(edit) && edit.taken is .Some((_, other)) && other == .Palette
+    assert !b.s.switching && key_label(b.s, .Focus) == "⌘."
+    let row = map_row(b, .Focus)
+    assert b.scene.focused() == row.child("Replace")
+    // Escape keeps both and stays in Settings.
+    map_key(mut b, 27)
+    assert b.s.settings && b.s.keys.edit.is_none() && key_label(b.s, .Palette) == "⌘K"
+    map_record(mut b, .Focus, "focus mode")
+    map_key(mut b, 'k', M_CMD)
+    nav_click(mut b, row.child("Replace"))
+    assert key_label(b.s, .Focus) == "⌘K" && key_label(b.s, .Palette).is_empty()
+    nav_act(mut b, .Close)
+    map_key(mut b, 'k', M_CMD)
+    assert b.s.layout.focus && !b.s.switching
+    // Resetting the palette asks for its key back.
+    nav_act(mut b, .Shortcuts(true))
+    nav_act(mut b, .Filter("palette"))
+    nav_click(mut b, map_row(b, .Palette).child("reset"))
+    assert b.s.keys.edit is .Some(edit) && edit.taken is .Some((_, other)) && other == .Focus
+    nav_click(mut b, map_row(b, .Palette).child("Replace"))
+    assert key_label(b.s, .Palette) == "⌘K" && key_label(b.s, .Focus).is_empty()
+}
+
+test "Settings keeps a shortcut and cannot lose it to another action" {
+    let b = map_bench()
+    nav_act(mut b, .Filter("settings"))
+    assert b.scene.rect_of(map_row(b, .Settings).child("clear")).is_none()
+    nav_act(mut b, .Keys(.Clear(.Settings)))
+    assert key_label(b.s, .Settings) == "⌘,"
+    map_record(mut b, .Bold, "bold")
+    map_key(mut b, ',', M_CMD)
+    let row = map_row(b, .Bold)
+    assert b.s.settings && b.scene.rect_of(row.child("Replace")).is_none() && b.scene.focused() == row.child("Cancel")
+    nav_act(mut b, .Keys(.Replace))
+    assert key_label(b.s, .Settings) == "⌘," && key_label(b.s, .Bold) == "⌘B"
+}
+
+test "editing, system, typing and Return keys are refused where they would do harm" {
+    let cmd = ui.Mods { cmd: true }
+    let bare = ui.Mods {}
+    for ch in "acvxzqhm`".chars() { assert !chord_problem(chord_of(.Char { ch }, cmd), .Anywhere).is_empty() }
+    assert !chord_problem(chord_of(.Char { ch: 'w' }, ui.Mods { cmd: true, shift: true }), .Anywhere).is_empty()
+    for key in [ui.KeyIn.Enter, .Escape, .Tab, .Space, .Backspace, .Delete, .Left, .Home] {
+        for mods in [bare, cmd, ui.Mods { cmd: true, shift: true }] { assert !chord_problem(chord_of(key, mods), .Anywhere).is_empty() }
+        assert !chord_problem(chord_of(key, bare), .Vim).is_empty()
+    }
+    assert !chord_problem(chord_of(.Up, cmd), .Anywhere).is_empty() && !chord_problem(chord_of(.PageUp, bare), .Anywhere).is_empty()
+    assert !chord_problem(chord_of(.Char { ch: 'd' }, bare), .Composer).is_empty()
+    assert !chord_problem(chord_of(.Char { ch: 'd' }, ui.Mods { opt: true }), .Anywhere).is_empty()
+    assert !chord_problem(chord_of(.Char { ch: 'k' }, ui.Mods { ctrl: true }), .Anywhere).is_empty()
+    assert !chord_problem(chord_of(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }), .Anywhere).is_empty()
+    assert !chord_problem(chord_of(.Char { ch: '4' }, ui.Mods { cmd: true, shift: true }), .Anywhere).is_empty()
+    assert !chord_problem(chord_of(.Char { ch: 'j' }, cmd), .Vim).is_empty()
+    // Planned pane shortcuts are available.
+    for mods in [cmd, ui.Mods { cmd: true, shift: true }] { assert chord_problem(chord_of(.Char { ch: 'd' }, mods), .Anywhere).is_empty() }
+    let b = map_bench()
+    map_record(mut b, .Palette, "palette")
+    for (code, mods) in [(13i32, 0u32), (32, 0), ('v', M_CMD), ('w', M_CMD | M_SHIFT), (9, M_CMD)] {
+        map_key(mut b, code, mods)
+        assert b.s.keys.edit is .Some(edit) && edit.refused.is_some() && key_label(b.s, .Palette) == "⌘K"
+    }
+    map_key(mut b, 'x', 0, true)
+    assert b.s.keys.edit is .Some(edit) && edit.refused.is_some() && b.s.filter == "palette"
+    map_key(mut b, 27)
+    assert b.s.settings && b.s.keys.edit.is_none() && b.s.keys.revision == 0
+}
+
+test "Vim keys can be remapped, stay out of drafts and drive the sidebar" {
+    let b = map_bench()
+    b.s.layout.vim = true
+    map_record(mut b, .VimDown, "next item")
+    map_key(mut b, 'n', 0, true)
+    map_record(mut b, .VimLast, "last loaded")
+    map_key(mut b, '?', M_SHIFT, true)
+    // A single key can also belong to a chord elsewhere, but not to another Vim action.
+    map_record(mut b, .VimUp, "previous item")
+    map_key(mut b, 'n', 0, true)
+    assert b.s.keys.edit is .Some(edit) && edit.taken is .Some((_, other)) && other == .VimDown
+    map_key(mut b, 27)
+    map_record(mut b, .VimInsert, "focus the composer")
+    map_key(mut b, 'A', M_SHIFT, true)
+    assert key_label(b.s, .VimLast) == "?" && key_label(b.s, .VimInsert) == "A" && vim_summary(b.s).contains("A to type")
+    nav_act(mut b, .Close)
+    nav_input(mut b, .Cancel)
+    nav_act(mut b, .Vim(.Left(648.0)))
+    assert b.scene.focused() == nav_row_id("G")
+    map_key(mut b, 'j', 0, true)
+    assert b.scene.focused() == nav_row_id("G")
+    map_key(mut b, 'n', 0, true)
+    assert b.scene.focused() == nav_row_id("B")
+    map_key(mut b, 'A', M_SHIFT, true)
+    assert current(b.s) == "B" && b.scene.focused() == main_focus(b.s)
+    map_key(mut b, 'n', 0, true)
+    map_key(mut b, '?', M_SHIFT, true)
+    assert b.s.drafts.lookup("B") == .Some("n?") && b.scene.focused() == main_focus(b.s)
+}
+
+test "composer and sidebar shortcuts follow the map" {
+    let b = map_bench()
+    map_record(mut b, .Bold, "bold")
+    map_key(mut b, 'g', M_CMD)
+    map_record(mut b, .RoomDown, "conversation down")
+    map_key(mut b, ui.engine.HOST_KEY_DOWN, M_CMD | M_OPT)
+    assert b.s.keys.edit is .Some(edit) && edit.taken is .Some((_, other)) && other == .PaneDown
+    nav_act(mut b, .Keys(.Replace))
+    nav_act(mut b, .Close)
+    nav_input(mut b, .Focus { id: main_focus(b.s) })
+    nav_input(mut b, .Commit { text: "hi" })
+    nav_input(mut b, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    map_key(mut b, 'b', M_CMD)
+    assert b.s.drafts.lookup("G") == .Some("hi")
+    map_key(mut b, 'g', M_CMD)
+    assert (b.s.drafts.lookup("G") ?? "").contains("*hi*")
+    nav_input(mut b, .Focus { id: nav_row_id("G") })
+    map_key(mut b, ui.engine.HOST_KEY_DOWN, M_OPT)
+    assert nav_order(b.s, .Channels) == "G B D R"
+    map_key(mut b, ui.engine.HOST_KEY_DOWN, M_CMD | M_OPT)
+    assert nav_order(b.s, .Channels) == "B G D R"
+}
+
+test "removing, resetting one and resetting all restore the defaults" {
+    let b = map_bench()
+    nav_act(mut b, .Filter("refresh"))
+    nav_click(mut b, map_row(b, .Refresh).child("clear"))
+    assert key_label(b.s, .Refresh).is_empty() && b.s.keys.prefs == [KeyPref { action: "messages.refresh" }]
+    b.s.storage.warning = "Couldn’t open saved messages. Press ⌘R to retry."
+    assert local_notice(b.s) == "Couldn’t open saved messages. Refresh messages to retry."
+    nav_click(mut b, map_row(b, .Refresh).child("reset"))
+    assert key_label(b.s, .Refresh) == "⌘R" && b.s.keys.prefs.is_empty() && !key_changed(b.s.keys)
+    b.s.keys.prefs.push(KeyPref { action: "future.action", keys: "cmd+9" })
+    map_record(mut b, .Rail, "rail")
+    map_key(mut b, '9', M_CMD)
+    nav_click(mut b, key_help_id().child("Reset all"))
+    assert b.s.keys.asking && key_label(b.s, .Rail) == "⌘9" && b.scene.focused() == key_help_id().child("Reset")
+    map_key(mut b, 27)
+    assert !b.s.keys.asking && b.s.settings
+    nav_click(mut b, key_help_id().child("Reset all"))
+    nav_click(mut b, key_help_id().child("Reset"))
+    assert key_label(b.s, .Rail) == "⌘/" && !key_changed(b.s.keys)
+    assert b.s.keys.prefs.len() == 1 && b.s.keys.prefs[0].action == "future.action"
+}
+
+test "recording stops when focus, the search or the page moves on" {
+    let b = map_bench()
+    map_record(mut b, .Palette, "palette")
+    nav_click(mut b, shortcut_filter_id())
+    assert b.s.keys.edit.is_none()
+    nav_input(mut b, .Commit { text: "k" })
+    assert key_label(b.s, .Palette) == "⌘K"
+    map_record(mut b, .Palette, "palette")
+    nav_click(mut b, shortcut_page().child("header").child("Done"))
+    assert !b.s.settings && b.s.keys.edit.is_none()
+    map_key(mut b, 'k', M_CMD)
+    assert b.s.switching
+}
+
+test "a saved map survives bad entries, unknown actions and new defaults" {
+    let prefs = key_decode(r#"{"version":1,"later":true,"bindings":[{"action":"palette.open","keys":"cmd+j"},{"action":"messages.find","keys":"cmd+v"},{"action":"workspace.focus","keys":"nonsense+q"},{"action":"palette.open","keys":"cmd+u"},{"action":"pane.unknown","keys":"cmd+d"},{"action":"settings.open","keys":""},{"action":"messages.refresh"},{"action":"vim.down","keys":"N"},{"action":"format.bold","keys":"cmd+k"}]}"#)
+    let .Some(saved) = prefs else { assert false; return }
+    let map = Keymap { bound: key_resolve(saved), prefs: move saved }
+    let s = State { keys: move map }
+    assert key_label(s, .Palette) == "⌘J" && key_label(s, .Bold) == "⌘K"
+    assert key_label(s, .Find) == "⌘F" && key_label(s, .Focus) == "⌘." && key_label(s, .Settings) == "⌘,"
+    assert key_label(s, .Refresh).is_empty() && key_label(s, .VimDown) == "N"
+    assert s.keys.prefs.find_index(|pref| pref.action == "pane.unknown").is_some()
+    // A default yields to the user's choice, whether it is new or old.
+    let yielded = State { keys: Keymap { bound: key_resolve([KeyPref { action: "workspace.focus", keys: "cmd+k" }]) } }
+    assert key_label(yielded, .Focus) == "⌘K" && key_label(yielded, .Palette).is_empty()
+    let entries = shortcuts(yielded.keys)
+    let .Some(i) = entries.find_index(|entry| entry.act == .Some(.Palette)) else { assert false; return }
+    let (note, _) = shortcut_note(yielded, entries[i], false)
+    assert note == "⌘K is used by “Toggle focus mode”."
+    assert key_decode("{}").is_none() && key_decode("[") .is_none() && key_decode(r#"{"version":2,"bindings":[]}"#).is_none()
+}
+
+test "shortcuts are saved, reloaded and never written over an unreadable file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("splack-keys")?
+        defer dir.close_quiet()
+        let prefs = std.path.join(dir.path(), "theme")
+        let file = "$prefs.keys"
+        let first = State { prefs: prefs.clone(), settings: true, shortcuts: true }
+        key_load(mut first)
+        key_sync(mut first)
+        // Upgrading writes nothing until something changes.
+        assert !first.keys.damaged && !(std.sys.Fs.exists(file)?)
+        key_update(mut first, .Record(.Palette))
+        key_update(mut first, .Press { act: .Palette, key: .Char { ch: '+' }, mods: ui.Mods { cmd: true } })
+        assert first.keys.edit is .Some(edit) && edit.taken is .Some((_, other)) && other == .ZoomIn
+        key_update(mut first, .Replace)
+        key_sync(mut first)
+        let next = State { prefs: prefs.clone(), settings: true, shortcuts: true }
+        key_load(mut next)
+        assert key_label(next, .Palette) == "⌘+" && next.keys.revision == next.keys.saved
+        assert key_label(next, .ZoomIn).is_empty()
+        let big = "x"
+        while big.len() <= KEYS_BYTES { big = "$big$big" }
+        for body in ["not json", r#"{"version":9,"bindings":[]}"#, big] {
+            std.sys.Fs.write_atomic(file, body)?
+            let s = State { prefs: prefs.clone(), settings: true, shortcuts: true }
+            key_load(mut s)
+            assert s.keys.damaged && key_label(s, .Palette) == "⌘K"
+            key_sync(mut s)
+            assert std.sys.Fs.read_text(file)? == body
+            key_update(mut s, .Clear(.Rail))
+            key_sync(mut s)
+            assert s.error.is_empty() && std.sys.Fs.read_text("$file.bak")? == body
+            let again = State { prefs: prefs.clone() }
+            key_load(mut again)
+            assert !again.keys.damaged && key_label(again, .Rail).is_empty()
+        }
+    }
+}

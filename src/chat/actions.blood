@@ -8,6 +8,8 @@ priv struct PostLink { at: u64, text: str, raw: str }
 /// found again by server ID; demo messages, which have none, by place and content.
 priv struct ActionTarget {
     generation: u64
+    /// Whose message it is. Reconnecting changes the generation, but not this.
+    account: str = ""
     room: str
     /// The open thread, or empty for a message in the timeline.
     thread: str = ""
@@ -19,8 +21,9 @@ priv struct ActionTarget {
 @derive(Copy, Eq)
 priv enum ActionStage { Hidden, Menu, Edit, Delete }
 
-/// A change handed to the helper, or an edit that was not saved.
-priv struct ActionChange { verb: str, target: ActionTarget, text: str = "", links: Vec<PostLink> = [] }
+/// A change handed to the helper, or an edit that was not saved. A kept edit gets a new `serial`
+/// each time, so a button drawn for it can't act on newer text.
+priv struct ActionChange { verb: str, target: ActionTarget, text: str = "", links: Vec<PostLink> = [], serial: u64 = 0 }
 
 priv struct Actions {
     stage: ActionStage = .Hidden
@@ -31,9 +34,11 @@ priv struct Actions {
     links: Vec<PostLink> = []
     line: u64 = 0
     selection: Option<ui.doc.Selection> = .None
-    /// Where to put the caret once the line has focus.
+    /// One caret placement on the next frame, after a split or a change of message.
     caret: Option<u64> = .None
-    /// The keyboard belongs to the editor in the message, not to a composer.
+    /// Only an editor opened from an empty draft can step between messages.
+    browsing: bool = false
+    /// The inline editor can share the pane with a focused composer.
     typing: bool = false
     /// The editor changed size and has to be scrolled into view.
     reveal: bool = false
@@ -41,19 +46,23 @@ priv struct Actions {
     place: Option<u64> = .None
     /// How far the lines are scrolled, when there are more than fit.
     scroll: f32 = 0.0
+    view: f32 = ACTIONS_LINES
     /// The highlighted choice in the menu.
     choice: u64 = 0
     error: str = ""
     popover: Popover = Popover {}
     sent: Option<ActionChange> = .None
-    /// The last unsaved edit, offered again when the same message is edited.
-    kept: Option<ActionChange> = .None
+    /// This account's unsaved edits, one per message, offered again when that message is edited.
+    /// They move with the account when another one opens, and are never written to disk.
+    kept: Vec<ActionChange> = []
     /// Goes up whenever keyboard focus should move to `actions_focus`.
     moves: u64 = 0
 }
 
 priv enum ActionMsg {
     Copy, Edit, Delete
+    /// Unread from this message on, on this Mac only.
+    Unread
     /// Choose an emoji for the edited text.
     Emoji
     /// Carry out the edit or the deletion.
@@ -70,6 +79,8 @@ priv enum ActionMsg {
 
 priv const ACTIONS_LINE: f32 = 32.0
 priv const ACTIONS_LINES: f32 = 256.0
+/// Unsaved edits per account. A new one is refused at the limit, so none is dropped.
+priv const ACTIONS_KEPT: u64 = 20
 priv const ACTIONS_GONE: str = "This message was deleted."
 priv const ACTIONS_BLOCKED: str = "Edit this message in Slack. Saving it here would remove content that Splack can’t keep."
 priv const ACTIONS_FLATTENS: str = "Some formatting, such as lists, dates or special links, becomes plain text when you save."
@@ -81,7 +92,7 @@ priv fn actions_visible(s: State) -> bool {
 }
 
 priv fn actions_here(s: State, t: ActionTarget) -> bool {
-    if t.generation != s.generation || t.room != current(s) { return false }
+    if t.generation != s.generation || t.account != s.account || t.room != current(s) { return false }
     if t.thread.is_empty() { return true }
     if s.threads.selected is .Some(i) { s.threads.items[i].id == t.thread && s.threads.items[i].room == t.room } else { false }
 }
@@ -89,8 +100,14 @@ priv fn actions_here(s: State, t: ActionTarget) -> bool {
 /// Where the message being edited is, when its editor is shown in its place. A message that is no
 /// longer loaded has no place, so its edit moves to a panel.
 priv fn actions_inline(s: State) -> Option<u64> {
-    if s.actions.stage != .Edit || !actions_visible(s) { return .None }
-    if s.actions.target is .Some(t) { actions_at(s, t) } else { .None }
+    // Browsing keeps a stable field even when the next message is offscreen.
+    if s.actions.stage != .Edit || s.actions.browsing || !actions_visible(s) { return .None }
+    let .Some(t) = s.actions.target else { return .None }
+    // Small splits and complex edits need the panel's full window height.
+    if t.thread.is_empty() && main_covered(s) { return .None }
+    let window = pane_window(s)
+    if pane_height(s, window.w, window.h) < 340.0 || t.post.editing == "flattens" { return .None }
+    actions_at(s, t)
 }
 
 /// The same for one pane.
@@ -109,7 +126,7 @@ priv fn actions_root(s: State) -> ui.Id {
     if actions_editing(s, .Messages) is .Some(at) {
         return vim_list(s, .Messages).child("feed").child("rows").index(at).child("post").child("message").child("content").child("edit")
     }
-    if actions_editing(s, .Replies) is .Some(at) { return vim_list(s, .Replies).index(at).child("post").child("content").child("edit") }
+    if actions_editing(s, .Replies) is .Some(at) { return vim_list(s, .Replies).index(at).child("content").child("edit") }
     popover_id("actions")
 }
 
@@ -138,8 +155,8 @@ priv fn actions_settle(mut a: Actions, mut scene: ui.Scene<Msg>, root: ui.Id, id
         a.caret = .None
     }
     a.typing = true
-    if std.mem.replace(mut a.caret, .None) is .Some(to) && scene.eph.caret_to(id, to.to_u32()) {
-        a.selection = .Some(ui.doc.Selection { anchor: to, caret: to })
+    if std.mem.take(mut a.caret) is .Some(at) && scene.eph.caret_to(id, at.to_u32()) {
+        a.selection = .Some(ui.doc.Selection { anchor: at, caret: at })
         scene.invalidate()
         return .Some(true)
     }
@@ -150,6 +167,11 @@ priv fn actions_settle(mut a: Actions, mut scene: ui.Scene<Msg>, root: ui.Id, id
 priv fn actions_same(s: State, a: Post, b: Post) -> bool {
     if s.live { !a.ts.is_empty() && a.ts == b.ts }
     else { a.author == b.author && a.time == b.time && a.text == b.text && a.mine == b.mine }
+}
+
+priv fn actions_highlight(s: State, post: Post, at: u64, reply: bool) -> bool {
+    s.actions.browsing && s.actions.target is .Some(t) && t.thread.is_empty() != reply &&
+        (s.live || t.at == at) && actions_same(s, t.post, post)
 }
 
 /// Where the message is now: its place in the history, or in the thread, where 0 is the first message.
@@ -183,9 +205,31 @@ priv fn actions_attach(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let at = actions_at(s, t) ?? t.at
     let pane = if t.thread.is_empty() { VimPane.Messages } else { VimPane.Replies }
     let list = vim_list(s, pane)
+    if std.mem.replace(mut s.actions.reveal, false) && pane == .Messages && scene.rect_of(list) is .Some(view) {
+        let row = scene.rect_of(list.child("feed").child("rows").index(at))
+        if !(row is .Some(r) && r.y >= view.y && r.y + r.h <= view.y + view.h) {
+            timeline_update(mut s, .Scroll { at, lift: view.h - TIMELINE_TOP, head: .None, view: view.h, hover: .None })
+            scene.invalidate()
+            return true
+        }
+    }
     let trigger = if pane == .Messages { list.child("feed").child("rows").index(at).child("tools").child("bar").child("More actions") }
-        else { list.index(at).child("post").child("content").child("meta").child("more") }
-    popover_settle(mut s.actions.popover, mut scene, "actions", trigger, list)
+        else { list.index(at).child("content").child("meta").child("more") }
+    let moved = popover_settle(mut s.actions.popover, mut scene, "actions", trigger, list)
+    // Keep Save and Cancel below the editor. The space taken by warnings
+    // depends on the provider, the message, and how its links were formatted.
+    if s.actions.stage == .Edit && scene.rect_of(popover_id("actions").child("lines")) is .Some(lines) {
+        let rest = s.actions.popover.height - lines.h
+        let available = scene.slab.v.vh - 2.0 * POPOVER_EDGE - rest
+        let view = std.num.clamp((available / ACTIONS_LINE).floor() * ACTIONS_LINE, ACTIONS_LINE, ACTIONS_LINES)
+        if s.actions.view != view {
+            s.actions.view = view
+            actions_reveal(mut s.actions)
+            scene.invalidate()
+            return true
+        }
+    }
+    moved
 }
 
 /// Split off the notes a helper adds for files, GIFs and cards. They are not part of the message,
@@ -206,11 +250,10 @@ priv fn actions_split(s: State, text: str) -> (str, str) {
 /// Only your own messages can change, and a connected one needs a server ID.
 priv fn actions_own(s: State, post: Post) -> bool { post.mine && (!s.live || !post.ts.is_empty()) }
 
-/// Whether the text of a message can be edited. The helpers cut very long text short, and saving
-/// that would lose the rest.
 priv fn actions_editable(s: State, post: Post) -> bool {
-    let cut = s.live && post.text.len() >= 8000 && post.text.contains("…")
-    actions_own(s, post) && !cut && post.editing != "receipt" && !actions_split(s, post.text).0.trim().is_empty()
+    // Saving text cut short by a helper would lose the rest of the message.
+    !post.notice && post.editing != "receipt" && !(s.live && post.text.len() >= 8000 && post.text.contains("…")) &&
+        !actions_split(s, post.text).0.trim().is_empty()
 }
 
 priv fn actions_choices(s: State) -> Vec<str> {
@@ -218,9 +261,9 @@ priv fn actions_choices(s: State) -> Vec<str> {
     let .Some(t) = s.actions.target else { return move names }
     if !t.post.text.is_empty() { names.push("copy") }
     if actions_own(s, t.post) {
-        if actions_editable(s, t.post) { names.push("edit") }
+        if actions_editable(s, t.post) || actions_kept(s, t).is_some() { names.push("edit") }
         names.push("delete")
-    }
+    } else if !t.post.mine && t.post.text != ACTIONS_GONE { names.push("unread") }
     move names
 }
 
@@ -315,6 +358,8 @@ priv fn actions_saving(s: State) -> bool {
 
 priv fn actions_show(mut s: State, move t: ActionTarget) {
     actions_hide(mut s)
+    if s.actions.sent is .Some(sent) && sent.verb == "edit" && sent.target.account == t.account && sent.target.room == t.room &&
+       actions_same(s, sent.target.post, t.post) { actions_base(mut t.post, sent.target.post) }
     s.actions.target = .Some(move t)
     s.actions.stage = .Menu
     s.actions.popover = Popover {}
@@ -338,7 +383,7 @@ priv fn actions_open(mut s: State, index: u64) {
     if s.history.get_view(room) is .Some(posts) && index < posts.len() { picked = .Some(posts[index].clone()) }
     let .Some(post) = picked else { return }
     if post.text == ACTIONS_GONE && !post.mine { return }
-    actions_show(mut s, ActionTarget { generation: s.generation, room, at: index, post: move post })
+    actions_show(mut s, ActionTarget { generation: s.generation, account: s.account.clone(), room, at: index, post: move post })
 }
 
 /// Open the dialog for a message in the open thread: 0 is the first message, n is reply n - 1.
@@ -347,18 +392,25 @@ priv fn actions_thread(mut s: State, at: u64) {
     if at > s.threads.items[i].replies.len() { return }
     let post = if at == 0 { s.threads.items[i].root.clone() } else { s.threads.items[i].replies[at - 1].clone() }
     if post.text == ACTIONS_GONE && !post.mine { return }
-    let t = ActionTarget { generation: s.generation, room: s.threads.items[i].room.clone(), thread: s.threads.items[i].id.clone(), at, post: move post }
+    let t = ActionTarget { generation: s.generation, account: s.account.clone(), room: s.threads.items[i].room.clone(), thread: s.threads.items[i].id.clone(), at, post: move post }
     if actions_here(s, t) { actions_show(mut s, move t) }
 }
 
 /// Close the dialog. An edit in progress is kept.
 priv fn actions_hide(mut s: State) {
     if s.actions.stage == .Hidden { return }
-    if s.actions.stage == .Edit && !s.actions.lines.is_empty() && s.actions.target is .Some(t) {
+    if s.actions.stage == .Edit && !s.actions.lines.is_empty() && s.actions.target is .Some(open) {
+        let t = open.clone()
         let text = actions_text(s)
-        if text != actions_split(s, t.post.text).0 { s.actions.kept = .Some(ActionChange { verb: "edit", target: t.clone(), text: move text, links: s.actions.links.clone() }) }
+        let links = s.actions.links.clone()
+        // Typing the original text again leaves nothing to keep.
+        if text == actions_split(s, t.post.text).0 { actions_forget(mut s, t) }
+        else { actions_keep(mut s, ActionChange { verb: "edit", target: move t, text: move text, links: move links }) }
     }
     s.actions.stage = .Hidden
+    s.actions.browsing = false
+    s.actions.reveal = false
+    s.actions.caret = .None
     s.actions.target = .None
     s.actions.lines = []
     s.actions.links = []
@@ -366,6 +418,13 @@ priv fn actions_hide(mut s: State) {
     s.actions.typing = false
     s.actions.place = .None
     s.actions.moves += 1
+}
+
+/// Another person can sign in to the same slot. Call it when a list names the account, before that
+/// becomes the open one. An empty name says nothing about who it is.
+priv fn actions_identity(mut s: State, account: str) {
+    actions_hide(mut s)
+    if !account.is_empty() { s.actions.kept.retain { edit => edit.target.account == account } }
 }
 
 /// Close a dialog whose room, thread or account is no longer open, so it cannot come back later.
@@ -376,15 +435,36 @@ priv fn actions_sync(mut s: State) {
     // The fields are named after the place of the message, so focus has to follow it.
     let at = actions_inline(s)
     if at != s.actions.place {
-        if s.actions.place.is_some() && s.actions.typing { s.actions.moves += 1 }
+        if s.actions.typing { s.actions.moves += 1 }
         s.actions.place = at
     }
 }
 
-priv fn actions_kept(s: State, t: ActionTarget) -> Option<ActionChange> {
-    let .Some(kept) = s.actions.kept else { return .None }
-    let same = kept.target.generation == t.generation && kept.target.room == t.room && actions_same(s, kept.target.post, t.post)
-    if same { .Some(kept.clone()) } else { .None }
+/// The kept edit of a message. The generation is left out, because an edit outlives a switch to
+/// another account and back.
+priv fn actions_kept(s: State, t: ActionTarget) -> Option<u64> {
+    s.actions.kept.find_index(|edit| edit.target.account == t.account && edit.target.room == t.room && actions_same(s, edit.target.post, t.post) &&
+        (s.live || (edit.target.thread == t.thread && edit.target.at == t.at)))
+}
+
+/// Go on from the message an edit started from, so that `actions_ready` notices a change made
+/// since then. Everything else about the message is as it is now.
+priv fn actions_base(mut post: Post, old: Post) {
+    post.text = old.text.clone()
+    post.formatted = old.formatted.clone()
+    post.links = old.links.clone()
+    post.editing = old.editing.clone()
+}
+
+priv fn actions_keep(mut s: State, move change: ActionChange) {
+    s.serial += 1
+    change.serial = s.serial
+    if actions_kept(s, change.target) is .Some(i) { s.actions.kept[i] = move change; return }
+    s.actions.kept.push(move change)
+}
+
+priv fn actions_forget(mut s: State, t: ActionTarget) {
+    if actions_kept(s, t) is .Some(i) { let _ = s.actions.kept.try_remove(i) }
 }
 
 /// Check the message once more just before changing it. Returns none, with the reason shown,
@@ -411,6 +491,10 @@ priv fn actions_ready(mut s: State) -> Option<ActionTarget> {
         s.actions.error = ACTIONS_BLOCKED.clone()
         return .None
     }
+    if s.actions.stage == .Edit && !actions_editable(s, now) {
+        s.actions.error = "This message can’t be edited here. Check it in ${provider_name(s.host)}."
+        return .None
+    }
     let old = t.post.clone()
     t.post = move now
     let changed = t.post.text != old.text || t.post.formatted != old.formatted || t.post.links != old.links || t.post.editing != old.editing
@@ -423,8 +507,14 @@ priv fn actions_ready(mut s: State) -> Option<ActionTarget> {
 }
 
 priv fn actions_scroll(mut a: Actions, y: f32) {
-    let most = std.num.max(0.0f32, a.lines.len().to_f32() * ACTIONS_LINE - ACTIONS_LINES)
+    let most = std.num.max(0.0f32, a.lines.len().to_f32() * ACTIONS_LINE - a.view)
     a.scroll = std.num.clamp(y, 0.0f32, most)
+}
+
+priv fn actions_reveal(mut a: Actions) {
+    let top = a.line.to_f32() * ACTIONS_LINE
+    let y = std.num.clamp(a.scroll, top + ACTIONS_LINE - a.view, top)
+    actions_scroll(mut a, y)
 }
 
 /// Move the caret to a line, scrolling just enough to show it.
@@ -435,10 +525,92 @@ priv fn actions_line(mut a: Actions, line: u64) {
     a.typing = true
     a.reveal = true
     a.moves += 1
-    let top = line.to_f32() * ACTIONS_LINE
-    let y = a.scroll
-    if top < y { y = top } else if top + ACTIONS_LINE > y + ACTIONS_LINES { y = top + ACTIONS_LINE - ACTIONS_LINES }
-    actions_scroll(mut a, y)
+    actions_reveal(mut a)
+}
+
+priv fn actions_edit(mut s: State, browsing: bool = false, down: bool = false) {
+    if s.actions.stage != .Menu || !actions_choices(s).contains("edit") { return }
+    let .Some(t) = s.actions.target else { return }
+    // An unsaved edit still opens, so it can be read and given up. Saving checks again.
+    if s.live && t.post.editing == "blocked" && actions_kept(s, t).is_none() {
+        s.actions.error = ACTIONS_BLOCKED.clone()
+        return
+    }
+    if actions_kept(s, t) is .Some(i) {
+        let kept = s.actions.kept[i].clone()
+        let next = t.clone()
+        actions_base(mut next.post, kept.target.post)
+        s.actions.target = .Some(move next)
+        s.actions.lines = kept.text.split("\n")
+        s.actions.links = kept.links.clone()
+    } else if s.actions.kept.len() >= ACTIONS_KEPT {
+        s.actions.error = "You have $ACTIONS_KEPT unsaved edits. Save or cancel one before editing another message. They’re listed in Settings → Version."
+        return
+    } else {
+        s.actions.lines = actions_split(s, t.post.text).0.split("\n")
+        s.actions.links = t.post.links.clone()
+    }
+    s.actions.scroll = 0.0
+    s.actions.stage = .Edit
+    if s.threads.selected.is_some() && !s.threads.drafts.contains(compose_key(s, true)) { s.broadcast = "" }
+    s.actions.popover.above = .None
+    s.actions.error = ""
+    s.actions.browsing = browsing
+    s.actions.view = ACTIONS_LINES
+    let line = if down || (!browsing && actions_inline(s).is_none()) { 0u64 } else { s.actions.lines.len() - 1 }
+    actions_line(mut s.actions, line)
+    s.actions.caret = .Some(s.actions.lines[line].len())
+}
+
+/// Stay in the list the composer belongs to. The parent of a thread belongs
+/// to the room, so the reply composer only walks the replies.
+priv fn actions_neighbor(s: State, posts: Vec<Post>, from: Option<u64>, down: bool) -> Option<u64> {
+    let i = from ?? posts.len()
+    if down { i += 1 }
+    while if down { i < posts.len() } else { i > 0 } {
+        if !down { i -= 1 }
+        let post = posts[i]
+        if actions_own(s, post) && post.editing != "blocked" && actions_editable(s, post) { return .Some(i) }
+        if down { i += 1 }
+    }
+    .None
+}
+
+priv fn actions_browse(mut s: State, reply: bool, from: Option<u64>, down: bool) {
+    if !s.layout.arrow_edit || s.locked || s.expired || s.actions.sent.is_some() { return }
+    let next: Option<u64> = .None
+    if reply {
+        let .Some(i) = s.threads.selected else { return }
+        if s.threads.items[i].room != current(s) { return }
+        next = actions_neighbor(s, s.threads.items[i].replies, from, down)
+    } else if s.history.get_view(current(s)) is .Some(posts) {
+        next = actions_neighbor(s, posts, from, down)
+    }
+    let .Some(at) = next else {
+        if down { actions_hide(mut s) }
+        return
+    }
+    if reply { actions_thread(mut s, at + 1) } else { actions_open(mut s, at) }
+    actions_edit(mut s, true, down)
+    if s.actions.stage != .Edit { return }
+    s.editor = if reply { .Reply } else { .Message }
+    if reply && s.actions.target is .Some(t) {
+        s.threads.reveal = .Some(ThreadReveal { key: vim_thread(s), post: .Some(t.post.clone()) })
+    } else { s.actions.reveal = true }
+}
+
+priv fn actions_recall(mut s: State, key: str, reply: bool, select: bool = false) {
+    if shot_covered(s) || (!reply && main_covered(s)) || draft_sending(s, key) ||
+       shot_scopes(s).contains(shot_scope(s, key)) || !s.composer.rows.is_empty() { return }
+    if (if reply { s.threads.drafts.contains(key) } else { s.drafts.contains(key) }) ||
+       (s.composer.key == key && !s.composer.field.value.is_empty()) { return }
+    if select {
+        if s.locked || s.expired { return }
+        if reply {
+            if s.threads.selected.is_none() { return }
+        } else if !(s.history.get_view(current(s)) is .Some(posts) && !posts.is_empty()) { return }
+        vim_move(mut s, if reply { .Replies } else { .Messages }, .Last)
+    } else { actions_browse(mut s, reply, .None, false) }
 }
 
 /// The selected part of a line, or its end when the caret is elsewhere.
@@ -465,6 +637,7 @@ priv fn actions_insert(mut s: State, added: str) {
 
 priv fn actions_send(mut s: State, move t: ActionTarget, verb: str, move text: str) {
     if !s.live {
+        actions_forget(mut s, t)
         actions_apply(mut s, t, if verb == "edit" { .Some(text.clone()) } else { .None }, [])
         s.actions.lines = []
         actions_hide(mut s)
@@ -485,7 +658,8 @@ priv fn actions_delete(mut s: State, t: ActionTarget) {
         s.actions.reveal = s.actions.stage == .Edit
         return
     }
-    if s.actions.stage == .Edit { s.actions.kept = .None }
+    if s.actions.stage == .Edit { actions_forget(mut s, t) }
+    s.actions.browsing = false
     s.actions.stage = .Delete
     s.actions.lines = []
     s.actions.links = []
@@ -523,23 +697,14 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
     let .Some(t) = picked else { return }
     match move action {
         .Copy => { s.clipboard = t.post.text.clone(); actions_hide(mut s) }
-        .Edit => if s.actions.stage == .Menu && actions_choices(s).contains("edit") {
-            if s.live && t.post.editing == "blocked" {
-                s.actions.error = ACTIONS_BLOCKED.clone()
-                return
-            }
-            let from = actions_kept(s, t) ?? ActionChange { verb: "edit", target: t.clone(), text: actions_split(s, t.post.text).0, links: t.post.links.clone() }
-            s.actions.lines = from.text.split("\n")
-            s.actions.links = from.links.clone()
-            s.actions.scroll = 0.0
-            s.actions.stage = .Edit
-            s.actions.popover.above = .None
-            s.actions.error = ""
-            // Writing goes on where the message ends.
-            let last = s.actions.lines.len() - 1
-            actions_line(mut s.actions, last)
+        .Unread => {
+            // In the thread pane the first message belongs to the conversation.
+            let root = if t.thread.is_empty() || t.at == 0 { "" } else { t.thread.clone() }
+            inbox_from(mut s, t.room, root, t.post)
+            actions_hide(mut s)
         }
-        .Emoji => if s.actions.stage == .Edit {
+        .Edit => actions_edit(mut s)
+        .Emoji => if actions_inline(s).is_some() {
             emoji_show(mut s, "")
             s.picker.edit = true
         }
@@ -579,8 +744,18 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
         }
         .Line { from, down } => {
             let n = s.actions.lines.len()
-            if (down && from + 1 >= n) || (!down && from == 0) { return }
-            actions_line(mut s.actions, if down { from + 1 } else { from - 1 })
+            if s.actions.stage != .Edit || from >= n { return }
+            if (down && from + 1 < n) || (!down && from > 0) {
+                actions_line(mut s.actions, if down { from + 1 } else { from - 1 })
+                return
+            }
+            // At an edge, never step away from an unsaved change or a selection.
+            if !s.actions.browsing || !s.actions.error.is_empty() || (s.actions.selection is .Some(sel) && !sel.is_empty()) ||
+               actions_text(s) != actions_split(s, t.post.text).0 || s.actions.links != t.post.links { return }
+            let .Some(at) = actions_at(s, t) else { return }
+            let reply = !t.thread.is_empty()
+            if reply && at == 0 { return }
+            actions_browse(mut s, reply, .Some(if reply { at - 1 } else { at }), down)
         }
         .Scroll(dy) => { let y = s.actions.scroll + dy; actions_scroll(mut s.actions, y) }
         .Choice { from, down } => {
@@ -590,7 +765,7 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             s.actions.moves += 1
         }
         .Cancel => {
-            if s.actions.stage == .Edit { s.actions.kept = .None }
+            if s.actions.stage == .Edit { actions_forget(mut s, t) }
             s.actions.lines = []
             actions_hide(mut s)
         }
@@ -624,6 +799,7 @@ priv fn actions_edited(mut post: Post, text: str, links: Vec<PostLink>) {
 priv fn actions_apply(mut s: State, t: ActionTarget, text: Option<str>, links: Vec<PostLink>) {
     s.storage.history.changed = true
     s.viewport = ThreadWindow {}
+    pane_reflow(mut s.panes)
     let id = actions_thread_id(t)
     let whole: Option<str> = .None
     if text is .Some(body) {
@@ -684,7 +860,8 @@ priv fn actions_apply(mut s: State, t: ActionTarget, text: Option<str>, links: V
 priv fn actions_reply(mut s: State, verb: str, move reply: Reply) {
     let sent = std.mem.take(mut s.actions.sent)
     let .Some(change) = move sent else { s.error = move reply.error; return }
-    if change.verb != verb || change.target.generation != s.generation { s.error = move reply.error; return }
+    // An answer belongs to the session that sent it. The text of an edit is still among the kept ones.
+    if change.verb != verb || change.target.generation != s.generation || change.target.account != s.account { s.error = move reply.error; return }
     if change.target.room == current(s) { s.error = "" }
     let open = false
     if actions_visible(s) && s.actions.target is .Some(t) { open = t.room == change.target.room && actions_same(s, t.post, change.target.post) }
@@ -694,10 +871,10 @@ priv fn actions_reply(mut s: State, verb: str, move reply: Reply) {
             s.actions.reveal = true
             s.actions.moves += 1
         } else { s.error = move reply.error }
-        if verb == "edit" { s.actions.kept = .Some(move change) }
+        if verb == "edit" { actions_keep(mut s, move change) }
         return
     }
-    if actions_kept(s, change.target).is_some() { s.actions.kept = .None }
+    actions_forget(mut s, change.target)
     if open { s.actions.lines = []; actions_hide(mut s) }
     let t = change.target.clone()
     actions_apply(mut s, t, if verb == "edit" { .Some(change.text.clone()) } else { .None }, change.links)
@@ -823,7 +1000,7 @@ priv fn actions_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
         .Delete => PopoverSpec { width: 248.0, pad: 12.0, gap: 9.0 }
         _ => PopoverSpec { width: 184.0 }
     }
-    popover(mut v, p, "actions", title, a.popover, spec, .Actions(.Close)) { mut v =>
+    popover(s, mut v, p, "actions", title, a.popover, spec, .Actions(.Close)) { mut v =>
         if a.stage == .Menu {
             actions_menu(s, mut v, p)
             if !a.error.is_empty() {
@@ -834,7 +1011,12 @@ priv fn actions_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
             return
         }
-        v.text("title", title, type_style(mut v, 13.0, p.text, true))
+        if a.browsing {
+            v.row("heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("title", title, .Hug, .Hug, type_style(mut v, 13.0, p.text, true))
+                v.text_box("sent", "${t.post.date} ${t.post.time}".trim(), .Fill, .Hug, small)
+            }
+        } else { v.text("title", title, type_style(mut v, 13.0, p.text, true)) }
         if a.stage == .Edit {
             if saving { v.text("body", actions_preview(actions_text(s)), type_style(mut v, 14.0, p.muted, false)) }
             else { actions_editor(s, mut v, p) }
@@ -878,13 +1060,13 @@ priv fn actions_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
         }
         for i in 0..names.len() {
             let name = names[i]
-            let label = match name { "copy" => "Copy text", "edit" => "Edit message", _ => "Delete message" }
+            let label = match name { "copy" => "Copy text", "edit" => "Edit message", "unread" => "Mark unread from here", _ => "Delete message" }
             let last = name == "delete"
             v.row(name, ui.Box { style: if last { risky } else { row }, h: .Fixed(POPOVER_ROW), gap: 9.0, align: .Center }) { mut v =>
-                v.icon("icon", match name { "copy" => "doc.on.doc", "edit" => "pencil", _ => "trash" }, ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(if last { red } else { p.muted })) })
+                v.icon("icon", match name { "copy" => "doc.on.doc", "edit" => "pencil", "unread" => "circle", _ => "trash" }, ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(if last { red } else { p.muted })) })
                 v.text("label", label, type_style(mut v, 13.0, if last { red } else { p.text }, false))
             }
-            v.on_click(.Actions(match name { "copy" => .Copy, "edit" => .Edit, _ => .Delete }))
+            v.on_click(.Actions(match name { "copy" => .Copy, "edit" => .Edit, "unread" => .Unread, _ => .Delete }))
             v.describe_label(label)
             v.on_key(.Down, ui.Mods {}, .Actions(.Choice { from: i, down: true }))
             v.on_key(.Up, ui.Mods {}, .Actions(.Choice { from: i, down: false }))
@@ -902,7 +1084,7 @@ priv fn actions_editor(s: State, mut v: ui.View<Msg>, p: Palette) {
     let surface = v.style(ui.Style { bg: .Some(ink(p.panel)), radius: 8.0, clip_children: true })
     // Every line stays declared, so scrolling the caret out of view does not lose it.
     let all = ui.ListAt { first: 0, end: n, anchor: 0, top: 0.0 - a.scroll, sticky: .None, count: n }
-    v.list("lines", ui.Box { h: .Fixed(std.num.min(ACTIONS_LINES, n.to_f32() * ACTIONS_LINE)), style: surface }, all) { mut v =>
+    v.list("lines", ui.Box { h: .Fixed(std.num.min(a.view, n.to_f32() * ACTIONS_LINE)), style: surface }, all) { mut v =>
         for i in 0..n {
             // The label doubles as a placeholder, which would look like text on an empty line.
             v.field("line$i", if n == 1 { "Message" } else { " " }, a.lines[i], ui.FieldSpec { h: .Fixed(ACTIONS_LINE), style: field }, |move text| .Actions(.Type { line: i, text: move text }))

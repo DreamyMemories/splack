@@ -2,7 +2,7 @@ namespace splack
 
 /// Use the Mac key decoder and the same event loop as a live window. A zero
 /// host handle makes Blood use this scene's private clipboard exclusively.
-priv fn draft_event(mut b: NavBench, code: i32, mods: u32 = 1u32) needs { ui.WindowHost } {
+priv fn draft_event(mut b: NavBench, code: i32, mods: u32 = 1u32) needs { ui.WindowHost, ui.desktop.Host } {
     let win = ui.Window.headless(.Dark)
     assert win.host_handle() == 0
     b.now += 1_000_000
@@ -11,7 +11,7 @@ priv fn draft_event(mut b: NavBench, code: i32, mods: u32 = 1u32) needs { ui.Win
     for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
 }
 
-priv fn draft_paste(mut b: NavBench, text: str) needs { ui.WindowHost } {
+priv fn draft_paste(mut b: NavBench, text: str) needs { ui.WindowHost, ui.desktop.Host } {
     b.scene.clipboard = text.clone()
     draft_event(mut b, 118)
 }
@@ -22,10 +22,10 @@ priv fn drafted(s: State, reply: bool) -> str {
 }
 
 test "native paste preserves Markdown, whitespace and Unicode in both composers" {
-    provide { ui.WindowHost } { check_paste() }
+    provide { ui.WindowHost, ui.desktop.Host.Memory } { check_paste() }
 }
 
-priv fn check_paste() needs { ui.WindowHost } {
+priv fn check_paste() needs { ui.WindowHost, ui.desktop.Host } {
     let source = "## Today\n\n1. **First**\n   - [Guide](https://example.org/a?q=1&b=2)\n\n```swift\n\tlet x = \"🌍 :wave: @all\"\n```\n\n| A | B |\n|---|---|\n| مرحبا | 世界 |\n"
     for reply in [false, true] {
         let b = suggest_bench(reply, 820.0, 520.0)
@@ -35,7 +35,7 @@ priv fn check_paste() needs { ui.WindowHost } {
         assert b.s.composer.rows.is_empty() && b.s.work.is_empty() && !b.s.mentions.marks.contains(key)
         assert drafted(b.s, reply) == source
         assert b.scene.focused() == draft_focus(b.s, key, reply)
-        let box = nav_rect(b, draft_root(reply))
+        let box = nav_rect(b, draft_root(b.s, reply))
         let last = nav_rect(b, b.scene.focused())
         assert box.h > 120.0 && last.y > box.y && last.y + last.h <= box.y + box.h
         draft_event(mut b, 97) // Select All, Copy, Cut
@@ -57,10 +57,10 @@ priv fn check_paste() needs { ui.WindowHost } {
 }
 
 test "Shift Return splits each composer at its live selection and arrows cross lines" {
-    provide { ui.WindowHost } { check_split() }
+    provide { ui.WindowHost, ui.desktop.Host.Memory } { check_split() }
 }
 
-priv fn check_split() needs { ui.WindowHost } {
+priv fn check_split() needs { ui.WindowHost, ui.desktop.Host } {
     for reply in [false, true] {
         let b = suggest_bench(reply)
         editor_input(mut b, .Commit { text: "A🌍BC" })
@@ -90,10 +90,10 @@ priv fn check_split() needs { ui.WindowHost } {
 }
 
 test "a paste between a selected mention and an emoji respects both identities and the original draft" {
-    provide { ui.WindowHost } { check_paste_mention() }
+    provide { ui.WindowHost, ui.desktop.Host.Memory } { check_paste_mention() }
 }
 
-priv fn check_paste_mention() needs { ui.WindowHost } {
+priv fn check_paste_mention() needs { ui.WindowHost, ui.desktop.Host } {
     let b = suggest_bench(false)
     editor_input(mut b, .Commit { text: "@ma" })
     editor_input(mut b, .Key { key: .Enter })
@@ -229,4 +229,112 @@ test "escaped punctuation stays together across styles and links preserve the wh
     assert feed_pieces(State {}, long) == long
     let large = md_runs("[Guide]($long)")
     assert large.len() == 1 && large[0].kind == .Plain && large[0].text == "[Guide]($long)"
+}
+
+test "inline styles wrap only text that can render, line by line, and toggle back" {
+    for (text, bold) in [
+        ("hello ", "**hello** "), (" hello", " **hello**"), ("one\ntwo", "**one**\n**two**"),
+        ("- one\n\n2. two\n", "- **one**\n\n2. **two**\n"), ("a\n```\nb\n```\nc", "**a**\n```\nb\n```\n**c**")
+    ] {
+        let s = demo()
+        compose_insert(mut s, false, text)
+        draft_select(mut s.composer.field, 0, text.len())
+        format_apply(mut s, .Bold)
+        assert drafted(s, false) == bold
+        format_apply(mut s, .Bold)
+        assert drafted(s, false) == text
+        let _ = draft_undo(mut s.composer.field, false)
+        assert s.composer.field.value == bold
+    }
+    let s = demo()
+    compose_insert(mut s, false, "**a** and **b**")
+    draft_select(mut s.composer.field, 0, 15)
+    format_apply(mut s, .Italic)
+    assert drafted(s, false) == "_**a** and **b**_"
+    let empty = demo()
+    draft_action(mut empty, "G", false, .Apply(.Bold))
+    compose_insert(mut empty, false, "x")
+    assert drafted(empty, false) == "**x**"
+}
+
+test "formatting and preview open beside the composer in a pane without a formatting button" {
+    for reply in [false, true] {
+        let b = suggest_bench(false, 820.0, 520.0)
+        editor_action(mut b, .Pane(.Split { down: false }))
+        editor_input(mut b, .Key { key: .Escape })
+        if reply { editor_action(mut b, .Thread(.Open(0))) }
+        editor_input(mut b, .Focus { id: if reply { thread_focus(b.s) } else { main_focus(b.s) } })
+        editor_input(mut b, .Commit { text: "hello" })
+        let root = draft_root(b.s, reply)
+        assert b.scene.rect_of(root.child("format")).is_none()
+        for action in [DraftAction.Menu, DraftAction.Preview] {
+            editor_action(mut b, draft_msg(compose_key(b.s, reply), reply, action))
+            for _ in 0..4u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+            let panel = nav_rect(b, popover_id("format"))
+            let box = nav_rect(b, root)
+            assert panel.h > 0.0 && panel.x + panel.w > box.x && panel.x < box.x + box.w
+            assert panel.y + panel.h <= box.y + box.h && panel.y + panel.h > box.y - 12.0
+            editor_input(mut b, .Key { key: .Escape })
+        }
+        editor_input(mut b, .Commit { text: "!" })
+        assert drafted(b.s, reply) == "hello!"
+    }
+}
+
+test "Escape keeps people suggestions closed for that name but not for the next one" {
+    for reply in [false, true] {
+        let b = suggest_bench(reply)
+        editor_input(mut b, .Commit { text: "@m" })
+        assert !b.s.composer.rows.is_empty()
+        editor_input(mut b, .Key { key: .Escape })
+        editor_input(mut b, .Commit { text: "a" })
+        assert b.s.composer.rows.is_empty() && drafted(b.s, reply) == "@ma"
+        editor_input(mut b, .Commit { text: ", @m" })
+        assert !b.s.composer.rows.is_empty()
+    }
+}
+
+priv fn styled(text: str, from: u64, to: u64, style: Format) -> State {
+    let s = demo()
+    compose_insert(mut s, false, text)
+    draft_select(mut s.composer.field, from, to)
+    format_apply(mut s, style)
+    move s
+}
+
+test "toggling an inline style never doubles markers or marks code" {
+    // A line that already has the style is left alone, and the second toggle covers every line.
+    let s = styled("**one**\ntwo", 0, 11, .Bold)
+    assert drafted(s, false) == "**one**\n**two**"
+    format_apply(mut s, .Bold)
+    assert drafted(s, false) == "one\ntwo"
+    let part = styled("a **b** c\nd", 0, 11, .Bold)
+    assert drafted(part, false) == "a **b** c\n**d**"
+    let snake = styled("a snake_case\nb", 0, 14, .Italic)
+    assert drafted(snake, false) == "_a snake_case_\n_b_"
+    format_apply(mut snake, .Italic)
+    assert drafted(snake, false) == "a snake_case\nb"
+    let block = "```\nlet a = 1\nlet b = 2\n```"
+    for (from, to) in [(0u64, block.len()), (4u64, 13u64), (6u64, 6u64), (0u64, 3u64)] {
+        let code = styled(block, from, to, .Bold)
+        assert drafted(code, false) == block && code.composer.field.selection == ui.doc.Selection { anchor: from, caret: to }
+    }
+    let after = styled("$block\nend", block.len() + 1, block.len() + 4, .Bold)
+    assert drafted(after, false) == "$block\n**end**"
+    assert drafted(styled("a   b", 1, 4, .Bold), false) == "a   b"
+    for at in [0u64, 2u64] {
+        let empty = styled("hi", at, at, .Strike)
+        assert drafted(empty, false).len() == 6 && empty.composer.field.selection == ui.doc.Selection { anchor: at + 2, caret: at + 2 }
+        format_apply(mut empty, .Strike)
+        assert drafted(empty, false) == "hi" && empty.composer.field.selection == ui.doc.Selection { anchor: at, caret: at }
+    }
+}
+
+test "styling a large paste with code stays fast and leaves every code line alone" {
+    let rows: u64 = 4000
+    let source = "```\n${"let x = 1\n".repeat(rows)}```\n${"a line of notes\n".repeat(rows)}"
+    let s = styled(source, 0, source.len(), .Bold)
+    assert drafted(s, false) == "```\n${"let x = 1\n".repeat(rows)}```\n${"**a line of notes**\n".repeat(rows)}"
+    format_apply(mut s, .Bold)
+    assert drafted(s, false) == source
 }

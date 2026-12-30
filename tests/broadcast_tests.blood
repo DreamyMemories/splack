@@ -1,0 +1,123 @@
+namespace splack
+
+priv fn broadcast_choice(s: State) -> Msg {
+    .Thread(.Broadcast { scope: shot_scope(s, compose_key(s, true)), pane: s.panes.active })
+}
+
+test "Slack's audience checkbox focuses the reply and applies only to this send" {
+    for dm in [true, false] {
+        let s = delivery_live(true)
+        s.rooms[0].dm = dm
+        let b = nav_bench(move s, 1100.0, 690.0)
+        let button = pane_scope(b.s).child("thread").child("composeInset").child("broadcast")
+        assert b.s.broadcast.is_empty()
+        assert broadcast_label(b.s.rooms[0]) == (if dm { "Also send as direct message" } else { "Also send to #one" })
+        nav_click(mut b, button)
+        assert b.scene.focused() == thread_focus(b.s) && !b.s.broadcast.is_empty()
+        editor_input(mut b, .Commit { text: "in both places" })
+        editor_input(mut b, .Key { key: .Enter })
+        capture_request(mut b.s)
+        assert shot_request_of(b.s, "reply").ends_with("reply C1 1 --broadcast") && b.s.broadcast.is_empty()
+        let sent = Receipt { room: "C1", ts: "2", thread: "1", user: "U1", time: "12:35", date: "2026-12-30" }
+        queue_answer(mut b.s, "reply", "C1", Reply { sent: .Some(move sent) })
+        let .Some(posts) = b.s.history.get_view("C1") else { assert false; return }
+        assert posts.len() == 2 && posts[1].text == "in both places" && posts[1].thread == "1" && posts[1].broadcast
+        assert b.s.threads.items[0].replies.len() == 1 && b.s.threads.items[0].replies[0].ts == posts[1].ts
+        let page = posts.to_owned()
+        page[1].editing = ""
+        page[1].broadcast = false
+        page[1].text = "canonical"
+        queue_answer(mut b.s, "replies", "C1", Reply { messages: move page })
+        assert drafted(b.s, true).is_empty() && b.s.threads.items[0].replies.len() == 1
+        assert b.s.history.get_view("C1") is .Some(room) && room[1].broadcast && room[1].text == "canonical"
+        queue_do(mut b.s, .Thread(.Edit("thread only")))
+        delivery_send(mut b.s, true)
+        assert shot_request_of(b.s, "reply").ends_with("reply C1 1")
+    }
+}
+
+test "View thread on a Slack broadcast uses the actual parent even outside the loaded page" {
+    for missing in [true, false] {
+        let s = queue_live()
+        let parent = queue_post("1", "original")
+        parent.replies = 2
+        let post = queue_post("2", "shared reply")
+        post.broadcast = true
+        post.thread = "1"
+        let last = queue_post("3", "shared later")
+        last.broadcast = true
+        last.thread = "1"
+        let page: Vec<Post> = []
+        if !missing { page.push(parent.clone()) }
+        let at = page.len()
+        page.push(post.clone())
+        page.push(last.clone())
+        s.history.insert("C1", move page)
+        let b = nav_bench(move s, 1100.0, 760.0)
+        nav_click(mut b, feed_content(at).child("replies").child("open"))
+        capture_request(mut b.s)
+        assert shot_request_of(b.s, "replies").ends_with("replies C1 1")
+        assert b.s.threads.reveal is .Some(goal) && goal.post is .Some(target) && target.ts == "2"
+        queue_answer(mut b.s, "replies", "C1", Reply { messages: [move parent, move post, move last] })
+        let t = b.s.threads.items[b.s.threads.selected ?? 0]
+        assert t.root.ts == "1" && t.root.text == "original" && t.replies.len() == 2 && t.replies[0].ts == "2"
+        assert compose_key(b.s, true) == "C1/1" && b.s.broadcast.is_empty()
+    }
+}
+
+test "a broadcast keeps its pane, allows selected mentions and never repeats a raced receipt" {
+    let s = twin_live(true)
+    let toggle = broadcast_choice(s)
+    queue_do(mut s, toggle.clone())
+    twin_go(mut s, 1)
+    queue_do(mut s, toggle.clone())
+    assert s.broadcast.is_empty()
+    twin_go(mut s, 2)
+    assert s.broadcast.is_empty()
+    mention_type(mut s, "hello @Sam", true)
+    compose_pick(mut s, "W3")
+    queue_do(mut s, move toggle)
+    delivery_send(mut s, true)
+    assert shot_request_of(s, "reply").ends_with("reply C1 1 --mentions=W3 --broadcast")
+    twin_go(mut s, 1)
+    twin_type(mut s, "different draft", true)
+    queue_do(mut s, broadcast_choice(s))
+    let here = shot_scope(s, compose_key(s, true))
+    let copy = queue_post("2", "hello @Sam Lee")
+    copy.thread = "1"
+    copy.mine = true
+    s.history.insert("C1", [queue_post("1", "root"), copy.clone()])
+    s.threads.items[0].replies = [move copy]
+    queue_answer(mut s, "reply", "C1", Reply { sent: .Some(Receipt { room: "C1", ts: "2", thread: "1", user: "U1", time: "12:35", date: "2026-12-30" }) })
+    assert s.history.get_view("C1") is .Some(page) && page.len() == 2
+    assert s.threads.items[0].replies.len() == 1 && drafted(s, true) == "different draft" && s.broadcast == here
+}
+
+test "broadcast is never inherited by another account, an empty draft, a retry or a file reply" {
+    let s = delivery_live(true)
+    let toggle = broadcast_choice(s)
+    s.slot = 2
+    queue_do(mut s, toggle.clone())
+    assert s.broadcast.is_empty()
+    s.slot = 1
+    s.host = "google"
+    queue_do(mut s, toggle.clone())
+    assert !thread_broadcastable(s) && s.broadcast.is_empty()
+    s.host = "slack"
+    queue_do(mut s, toggle.clone())
+    delivery_put(mut s, true, 0, 0, "A")
+    delivery_put(mut s, true, 0, 1, "")
+    assert s.broadcast.is_empty()
+    delivery_put(mut s, true, 0, 0, "draft")
+    queue_do(mut s, toggle.clone())
+    delivery_send(mut s, true)
+    queue_answer(mut s, "reply", "C1", Reply { error: "not sent" })
+    assert s.broadcast.is_empty() && drafted(s, true) == "draft"
+    queue_do(mut s, toggle.clone())
+    assert !s.broadcast.is_empty()
+    shot_put(mut s, compose_key(s, true), ["image"])
+    queue_do(mut s, move toggle)
+    assert s.broadcast.is_empty()
+    delivery_send(mut s, true)
+    assert shot_request_of(s, "reply").ends_with("share C1 1 --files=image")
+}

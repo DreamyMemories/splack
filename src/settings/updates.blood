@@ -1,0 +1,99 @@
+namespace splack
+
+/// `current` is only set after a check verified the signed release and found nothing newer.
+priv struct UpdateSummary { title: str, detail: str = "", current: bool = false }
+
+/// The last check failed. Failing to save the switch below is a different problem.
+priv fn update_failed(u: Updates) -> bool { !u.error.is_empty() && u.error != UPDATE_UNSAVED }
+
+priv fn update_summary(s: State) -> UpdateSummary {
+    let u = s.updates
+    let version = "Splack ${version_summary(u).available}"
+    match u.phase {
+        .Checking => return UpdateSummary { title: "Checking for updates…" }
+        .Downloading => return UpdateSummary { title: "Downloading $version…", detail: "You can keep using Splack." }
+        .Saving => return UpdateSummary { title: "Saving your drafts…", detail: "Splack will restart in a moment." }
+        .Preparing | .Leaving => return UpdateSummary { title: "Getting $version ready…", detail: "Splack will restart in a moment." }
+        .Idle => {}
+    }
+    if update_ready(s) {
+        return UpdateSummary {
+            title: "$version is ready to install"
+            detail: if u.reply.blocked.is_empty() { "Splack saves your drafts, closes and opens again. macOS may ask about Keychain access." } else { u.reply.blocked.clone() }
+        }
+    }
+    if u.helper.is_empty() { return UpdateSummary { title: "Updates are off in the demo" } }
+    if !u.reply.configured { return UpdateSummary { title: "This build can’t update itself", detail: "Download new versions from GitHub." } }
+    if !u.reply.version.is_empty() { return UpdateSummary { title: "$version is available" } }
+    if update_failed(u) { return UpdateSummary { title: "Couldn’t check for updates" } }
+    if u.reply.latest && u.error.is_empty() { return UpdateSummary { title: "Up to date", current: true } }
+    UpdateSummary { title: if u.reply.current.is_empty() { "Splack updates" } else { "Splack ${u.reply.current}" } }
+}
+
+priv fn update_page(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let u = s.updates
+    let summary = update_summary(s)
+    let problem = kept_problem(s)
+    let small = type_style(mut v, 13.0, p.muted, false)
+    let card = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 12.0, pad: ui.Insets.all(18.0) })
+    let idle = u.phase == .Idle
+    let external = !update_ready(s) && (u.helper.is_empty() || !u.reply.configured)
+    v.scroll("updates", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.col("status", ui.Box { style: card, gap: 14.0 }) { mut v =>
+            v.col("summary", ui.Box { gap: 5.0 }) { mut v =>
+                v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if summary.current { v.icon("current", "checkmark.circle", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.green)) }) }
+                    v.text_box("title", summary.title, .Fill, .Hug, type_style(mut v, 17.0, p.text, true))
+                    v.describe_heading()
+                }
+                if !summary.detail.is_empty() { v.text_box("detail", summary.detail, .Fill, .Hug, small) }
+                if !problem.is_empty() { v.text_box("problem", problem, .Fill, .Hug, type_style(mut v, 13.0, p.link, true)) }
+                else if idle && !u.reply.outcome.is_empty() { v.text_box("outcome", u.reply.outcome, .Fill, .Hug, small) }
+            }
+            if idle {
+                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if update_ready(s) {
+                        if u.reply.blocked.is_empty() { control(mut v, p, "Install & Restart", true, .Updates(.Install)) }
+                        control(mut v, p, "Show in Finder", !u.reply.blocked.is_empty(), .Updates(.Reveal))
+                    } else if external {
+                        control(mut v, p, "Open GitHub releases", false, .Updates(.Releases))
+                    } else if !u.reply.version.is_empty() {
+                        control(mut v, p, "Download", true, .Updates(.Download))
+                        if update_failed(u) { control(mut v, p, "Check again", false, .Updates(.Check)) }
+                    } else if update_failed(u) { control(mut v, p, "Retry", true, .Updates(.Check)) }
+                    else { control(mut v, p, "Check for updates", !summary.current, .Updates(.Check)) }
+                }
+            }
+        }
+        kept_view(s, mut v, p)
+        if (!u.helper.is_empty() || update_ready(s)) && u.reply.configured {
+            v.row("automatic", ui.Box { align: .Center, gap: 12.0, h: .Fixed(44.0), pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.on_click(.Updates(.Toggle))
+                v.describe_label("Download updates automatically")
+                v.describe_switch(u.prefs.automatic)
+                v.text("name", "Download updates automatically", type_style(mut v, 14.0, p.text, false))
+                v.text("hint", "Checks GitHub once a day", small)
+                v.space()
+                let track = v.style(ui.Style { radius: 11.0, bg: .Some(ink(if u.prefs.automatic { p.accent } else { p.border })), pad: ui.Insets.all(3.0) })
+                v.row("switch", ui.Box { style: track, w: .Fixed(38.0), h: .Fixed(22.0), align: .Center, justify: if u.prefs.automatic { .End } else { .Start } }) { mut v =>
+                    v.rect("thumb", ui.Box { style: v.style(ui.Style { radius: 8.0, bg: .Some(ink(if u.prefs.automatic { p.bg } else { p.text })) }), w: .Fixed(16.0), h: .Fixed(16.0) })
+                }
+            }
+            if !u.reply.checked.is_empty() { v.text_box("checked", "Last checked: ${u.reply.checked}", .Fill, .Hug, small) }
+        }
+        version_notes(u, mut v, p, !external)
+    }
+}
+
+/// One quiet row under the conversations, only while an update waits to be installed.
+priv fn update_notice(s: State, mut v: ui.View<Msg>, theme: Palette) {
+    if !update_ready(s) { return }
+    let p = readable(theme.clone())
+    let style = v.style(ui.Style { bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)), radius: 8.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("update", ui.Box { style, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(.Updates(.Show))
+        v.describe_label("Splack ${s.updates.reply.version} is ready to install")
+        v.icon("icon", "arrow.down.circle", ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { tint: .Color(ink(p.text)) })
+        v.text("label", "Update ready", type_style(mut v, 13.0, p.text, true))
+    }
+}

@@ -11,6 +11,9 @@ priv struct PreviewRetry { until: u64, failures: u64 }
 priv struct Previews {
     images: Map<str, Preview> = Map.new()
     queue: Vec<PreviewUpload> = []
+    /// A single larger image, owned by the open viewer, separate from the inline cache.
+    viewer: Option<Viewer> = .None
+    full: Option<image.Image> = .None
     /// `inline:ID`, `tiny:ID` or `display:ID`, longest waiting first.
     retry: Map<str, PreviewRetry> = Map.new()
     /// Uploads the window refused. The next scan knows the time and backs off.
@@ -27,6 +30,7 @@ priv const PREVIEW_RETRY: u64 = 120_000_000_000
 priv const PREVIEW_DROP: u64 = 1_000_000_000
 
 priv fn preview_clear(mut c: ArtCache) {
+    if c.previews.viewer is .Some(view) && view.picture is .Some(picture) { c.stale.push(picture.id) }
     for file in c.previews.images.keys_view() {
         if c.previews.images.get_view(file) is .Some(item) { c.stale.push(item.id) }
     }
@@ -148,7 +152,7 @@ priv fn preview_scan(mut s: State, files: Vec<PreviewNeed>, now: u64) {
         if running >= 2 && need.visible && preview_drop(mut s, mut c, files, now) { running -= 1 }
         if running >= 2 || s.work.len() >= MAX_WORKERS - 1 { continue }
         s.serial += 1
-        s.work.push(Request { helper: s.helper.clone(), account: s.account.clone(), verb: "thumbnail"
+        s.work.push(Request { slot: request_slot(s), helper: s.helper.clone(), account: s.account.clone(), verb: "thumbnail"
             id: id.clone(), argument: size, body: "", background: true, serial: s.serial })
         running += 1
     }
@@ -172,6 +176,7 @@ priv fn preview_receive(mut c: Previews, r: Request, error: str, move decoded: O
 }
 
 priv fn preview_sync(mut c: Previews, host: u64) needs { ui.WindowHost } {
+    if c.full.is_some() { viewer_upload(mut c, host) }
     for item in move std.mem.take(mut c.queue) {
         let old = c.images.shift_remove(item.file)
         if old is .Some(image) && image.sharp && !item.sharp {
@@ -204,20 +209,36 @@ priv fn preview_sync(mut c: Previews, host: u64) needs { ui.WindowHost } {
     }
 }
 
-priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j: u64, width: f32, top: f32) {
+/// Older saved pages may have only the filename. This hints at which action to
+/// offer; both helpers still check the provider's metadata and the actual bytes.
+priv fn file_picture(file: FileInfo) -> bool {
+    if file.image || (file.width > 0 && file.height > 0) { return true }
+    let name = std.text.ascii_lower_str(file.name)
+    for suffix in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tif", ".tiff", ".bmp"] {
+        if name.ends_with(suffix) { return true }
+    }
+    false
+}
+
+priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j: u64, width: f32, top: f32, reader: Reader, reply: bool = false) {
     let size = preview_size(file, width)
+    let image = file_picture(file)
+    let active = reader == .Active && s.live && !s.locked && !s.expired
     v.col("file$j", ui.Box { pad: ui.Insets { top }, gap: TIMELINE_GAP }) { mut v =>
         let box = v.style(ui.Style { bg: if size.is_some() { .None } else { .Some(ink(p.panel)) }, hover_bg: .Some(ink(p.selected)), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
         v.row("open", ui.Box { w: .Hug, h: .Fixed(TIMELINE_FILE), gap: 7.0, align: .Center, style: box }) { mut v =>
-            if s.live { v.on_click(.Download(file.id.clone())); v.describe_label("Download ${file.name}") }
-            v.icon("icon", "arrow.down.circle", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+            if active {
+                v.on_click(if image { viewer_action(s, file, reply) } else { .Download(file.id.clone()) })
+                v.describe_label(if image { "Preview ${file.name}" } else { "Download ${file.name}" })
+            }
+            v.icon("icon", if image { "photo" } else { "arrow.down.circle" }, ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             v.text_box("name", thread_fit(mut v, file.name, 13.0, false, std.num.min(360.0, width - 60.0)), .Hug, .Hug, type_style(mut v, 13.0, p.text, false))
         }
         if size is .Some(area) {
             let tile = v.style(ui.Style { radius: 9.0, clip_children: true, bg: .Some(ink(p.panel)) })
             v.col("preview", ui.Box { style: tile, w: .Fixed(area.w), h: .Fixed(area.h), align: .Center, justify: .Center }) { mut v =>
-                if s.live { v.on_click(.Download(file.id.clone())); v.describe_label("Download image ${file.name}") }
-                if s.art.previews.images.get_view(file.id) is .Some(picture) {
+                if active { v.on_click(viewer_action(s, file, reply)); v.describe_label("Preview image ${file.name}") }
+                if reader != .Foreign && s.art.previews.images.get_view(file.id) is .Some(picture) {
                     let scale = std.num.min(area.w / picture.w, area.h / picture.h)
                     let fit = if picture.sharp { ui.Size { w: picture.w * scale, h: picture.h * scale } } else { area }
                     v.image("picture", fit, picture.id)

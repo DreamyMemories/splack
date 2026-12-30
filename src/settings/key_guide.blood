@@ -1,0 +1,276 @@
+namespace splack
+
+extern service MotionHost {
+    fn reduced() -> i32 = "splack_reduce_motion"
+}
+
+@derive(Copy, Eq)
+priv enum KeyClip { Arrows, Vim }
+@derive(Copy, Eq)
+priv enum GuideRun { Fresh, Playing, Paused, Finished }
+@derive(Copy, Eq)
+priv enum GuideBeat { Rest, Press, Result }
+@derive(Copy)
+priv enum GuideMsg { Show, Back, Play(KeyClip), Step { clip: KeyClip, next: bool } }
+
+/// One clock for both clips. No simulated input ever goes to the real editor.
+@derive(Copy)
+priv struct KeyGuide {
+    page: bool = false
+    reduced: bool = false
+    clip: KeyClip = .Arrows
+    run: GuideRun = .Fresh
+    both: bool = true
+    step: u64 = 0
+    beat: GuideBeat = .Rest
+    typed: u64 = 0
+    due: u64 = 0
+}
+
+priv struct GuideStep { key: str = "", caption: str, row: Option<u64> = .None, draft: bool = false }
+priv const GUIDE_DRAFT: str = "See you!"
+
+priv fn guide_steps(s: State, clip: KeyClip) -> Vec<GuideStep> {
+    if clip == .Arrows {
+        return [
+            GuideStep { caption: "Start with an empty draft" },
+            GuideStep { key: "↑", caption: "Edit your last message", row: .Some(2) },
+            GuideStep { key: "↑", caption: "Edit your earlier message", row: .Some(0) },
+            GuideStep { key: "↓", caption: "Move to your next message", row: .Some(2) },
+            GuideStep { key: "Esc", caption: "Return to your draft" }
+        ]
+    }
+    let steps: Vec<GuideStep> = [
+        GuideStep { caption: "Start in the message field" },
+        GuideStep { key: "Esc", caption: "Select the last message", row: .Some(2) }
+    ]
+    let up = key_label(s, .VimUp)
+    let down = key_label(s, .VimDown)
+    let insert = key_label(s, .VimInsert)
+    if !up.is_empty() {
+        steps.push(GuideStep { key: up, caption: "Move up one message", row: .Some(1) })
+        if !down.is_empty() { steps.push(GuideStep { key: down, caption: "Move down one message", row: .Some(2) }) }
+    }
+    if !insert.is_empty() { steps.push(GuideStep { key: insert, caption: "Start typing again", draft: true }) }
+    move steps
+}
+
+priv fn guide_update(mut s: State, action: GuideMsg) {
+    let shortcuts = s.settings && s.shortcuts && !setup_visible(s)
+    match action {
+        .Show => if shortcuts {
+            s.guide = KeyGuide { page: true, reduced: s.guide.reduced }
+            s.keys.focus = .Some(shortcut_page().child("guide").child("choices").child("arrows").child("play"))
+        }
+        .Back => if shortcuts && s.guide.page {
+            s.guide = KeyGuide { reduced: s.guide.reduced }
+            s.keys.focus = .Some(key_help_id().child("Preview keys"))
+        }
+        .Play(clip) | .Step { clip, .. } => if setup_personalizing(s) || (shortcuts && s.guide.page) {
+            let g = s.guide
+            let same = g.clip == clip && (g.run == .Playing || g.run == .Paused)
+            let run: GuideRun = if same && g.run == .Playing { .Paused } else { .Playing }
+            let step = if same { g.step } else { 0u64 }
+            let typed = if same { g.typed } else { 0u64 }
+            if action is .Step { next, .. } {
+                let steps = guide_steps(s, clip)
+                let count = steps.len()
+                if !same { step = guide_poster(s, clip) }
+                step = (step + (if next { 1 } else { count - 1 })) % count
+                typed = if steps[step].draft { GUIDE_DRAFT.len() } else { 0 }
+                run = .Paused
+            }
+            s.guide = KeyGuide { page: g.page, reduced: g.reduced, clip, step, run, both: false, typed }
+            if setup_personalizing(s) && s.setup.jump == .Keys { s.setup.reveal = .Keys }
+        }
+    }
+}
+
+/// A short press followed by time to read its result. Blood animates the key
+/// and selection between changes; the app sleeps until the next press or release.
+priv fn guide_advance(mut g: KeyGuide, steps: Vec<GuideStep>, now: u64) -> bool {
+    let typing = !g.reduced && g.step < steps.len() && steps[g.step].draft
+    if g.due == 0 {
+        let fresh = g.run == .Fresh
+        g.run = .Playing
+        g.due = now + (if g.beat == .Rest { 650_000_000 } else { 100_000_000 })
+        return fresh
+    }
+    if g.beat == .Press {
+        g.beat = .Result
+        g.due = now + 100_000_000
+    } else if g.beat == .Result {
+        g.beat = .Rest
+        g.due = now + (if typing { 160_000_000 } else { 780_000_000 })
+    } else if typing && g.typed < GUIDE_DRAFT.len() {
+        g.typed += 1
+        g.due = now + (if g.typed == GUIDE_DRAFT.len() { 500_000_000 } else { 65_000_000 })
+    } else if g.step + 1 < steps.len() {
+        g.step += 1
+        if g.reduced && steps[g.step].draft { g.typed = GUIDE_DRAFT.len() }
+        g.beat = if g.reduced { .Rest } else { .Press }
+        g.due = now + (if g.reduced { 950_000_000 } else { 70_000_000 })
+    } else if g.both && g.clip == .Arrows {
+        g.clip = .Vim
+        g.step = 0
+        g.due = now + 650_000_000
+    } else {
+        g.run = .Finished
+        g.due = 0
+    }
+    true
+}
+
+priv fn guide_tick(mut s: State, scene: ui.Scene<Msg>, front: bool, now: u64) -> bool {
+    if !setup_personalizing(s) && !s.guide.page { return false }
+    if s.guide.run != .Playing && (s.guide.reduced || s.guide.run != .Fresh) { return false }
+    let area = if s.guide.page { shortcut_page().child("guide") } else { setup_prefs_id() }
+    let visible = front && scene.rect_of(area) is .Some(view) && scene.rect_of(area.child("choices")) is .Some(box) &&
+        box.y + box.h > view.y + box.h * 0.75 && box.y < view.y + view.h - box.h * 0.75
+    if !visible || s.guide.due > now {
+        if !visible { s.guide.due = 0 }
+        return false
+    }
+    let steps = guide_steps(s, s.guide.clip)
+    guide_advance(mut s.guide, steps, now)
+}
+
+priv fn guide_width(width: f32) -> f32 { std.num.min(settings_width(width), 620.0f32) }
+
+priv const GUIDE_HINT: str = "Preview the keys, then turn on either option or both."
+
+priv fn guide_page(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.row("back", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        control(mut v, p, "Back to shortcuts", false, .Guide(.Back))
+        v.text_box("hint", GUIDE_HINT, .Fill, .Hug, type_style(mut v, 13.0, p.muted, false))
+    }
+    v.scroll("guide", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: if v.height() < 480.0 { 2.0 } else { 16.0 }, bottom: 8.0 } }) { mut v =>
+        guide_choices(s, mut v, p)
+    }
+}
+
+priv fn guide_choices(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let width = guide_width(v.width())
+    let short = v.height() < 630.0
+    v.row("choices", ui.Box { w: .Fixed(width), gap: 14.0 }) { mut v =>
+        for clip in [KeyClip.Arrows, .Vim] {
+            let arrows = clip == .Arrows
+            let bright = ((p.bg >> 8) & 255) >= 48
+            let color: u32 = if arrows { if !thread_dark(p) { 0x114f9e } else if bright { 0xabd5ff } else { 0x8fbfff } }
+                else if !thread_dark(p) { 0x9f203c } else if bright { 0xffb2b7 } else { 0xff959e }
+            let on = if arrows { s.layout.arrow_edit } else { s.layout.vim }
+            let label = if arrows { "Edit with arrow keys" } else { "Vim navigation" }
+            v.col(if arrows { "arrows" } else { "vim" }, ui.Box { gap: if short { 6.0 } else { 9.0 } }) { mut v =>
+                let pill = v.style(ui.Style {
+                    radius: 18.0, bg: .Some(ink(color).with_alpha(if on { 1.0 } else { 0.055 }))
+                    border_w: 1.0, border: .Some(ui.Color.clear()), hover_border: .Some(ink(if on { p.text } else { color })), pressed_opacity: .Some(0.8)
+                    pad: ui.Insets { left: 14.0, right: 10.0 }
+                })
+                v.row("toggle", ui.Box { style: pill, h: .Fixed(if short { 32.0 } else { 36.0 }), align: .Center, gap: 6.0 }) { mut v =>
+                    v.on_click(if arrows { .Keys(.ArrowEdit) } else { .Vim(.Toggle) })
+                    v.describe_label(label)
+                    v.describe_switch(on)
+                    v.text_box("label", label, .Fill, .Hug, type_style(mut v, 13.0, if on { p.bg } else { color }, true))
+                    let track = v.style(ui.Style { radius: 10.0, bg: .Some(ink(p.bg)), pad: ui.Insets.all(3.0) })
+                    v.row("switch", ui.Box { style: track, w: .Fixed(34.0), h: .Fixed(20.0), align: .Center, justify: if on { .End } else { .Start } }) { mut v =>
+                        let thumb = v.style(ui.Style { radius: 7.0, bg: .Some(ink(if on { color } else { p.muted })), animate: !s.guide.reduced })
+                        v.rect("thumb", ui.Box { style: thumb, w: .Fixed(14.0), h: .Fixed(14.0) })
+                    }
+                }
+                guide_clip(s, mut v, p, clip, color)
+            }
+        }
+    }
+}
+
+priv fn guide_poster(s: State, clip: KeyClip) -> u64 {
+    if clip == .Arrows || key_label(s, .VimUp).is_empty() { 1 } else { 2 }
+}
+
+priv fn guide_clip(s: State, mut v: ui.View<Msg>, p: Palette, clip: KeyClip, color: u32) {
+    let g = s.guide
+    let short = v.height() < 630.0
+    let arrows = clip == .Arrows
+    let active = clip == g.clip && (g.run == .Playing || g.run == .Paused)
+    let playing = active && g.run == .Playing
+    let steps = guide_steps(s, clip)
+    let index = if active && g.step < steps.len() { g.step } else { guide_poster(s, clip) }
+    // Let the key go down just before the chat responds.
+    let frame = steps[if active && g.beat == .Press && index > 0 { index - 1 } else { index }]
+    let title = if arrows { "arrow editing" } else { "Vim navigation" }
+    let action = if playing { "Pause" } else if active { "Resume" } else { "Play" }
+    let surface = v.style(ui.Style {
+        radius: 12.0, bg: .Some(ink(p.sidebar)), border_w: 1.0
+        border: .Some(ink(if playing { color } else { p.border }).with_alpha(if playing { 0.65 } else { 1.0 }))
+        hover_border: .Some(ink(color)), pad: ui.Insets.all(if short { 7.0 } else { 10.0 })
+    })
+    v.col("play", ui.Box { style: surface, gap: if short { 4.0 } else { 7.0 } }) { mut v =>
+        v.on_click(.Guide(.Play(clip)))
+        v.on_key(.Enter, ui.Mods {}, .Guide(.Play(clip)))
+        v.on_key(.Left, ui.Mods {}, .Guide(.Step { clip, next: false }))
+        v.on_key(.Right, ui.Mods {}, .Guide(.Step { clip, next: true }))
+        let caption = if frame.key.is_empty() { frame.caption.clone() } else { "${frame.key} ${frame.caption}" }
+        v.describe_label("$action $title preview. $caption")
+        let typed = if active && !arrows { GUIDE_DRAFT[0..g.typed].clone() } else { "" }
+        guide_chat(mut v, p, frame.row, arrows, color, !g.reduced, typed)
+        v.row("keys", ui.Box { gap: 5.0, h: .Fixed(29.0), align: .Center, justify: .Center }) { mut v =>
+            let symbol = if playing { "pause.fill" } else { "play.fill" }
+            v.icon("playback", symbol, ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(color)) })
+            v.spacer("gap", .Fixed(2.0), .Fixed(1.0))
+            for i in 1..steps.len() {
+                let selected = i == index
+                let held = selected && playing && g.beat != .Rest
+                let key = steps[i].key
+                let press = v.style(ui.Style { scale: if held { 0.90 } else { 1.0 }, animate: !g.reduced })
+                let cap = v.style(ui.Style {
+                    radius: 6.0, border: .Some(ink(if selected { color } else { p.border })), border_w: 1.0
+                    bg: .Some(ink(if selected { color } else { p.bg }))
+                })
+                v.row_ix(i, ui.Box { style: press, w: .Fixed(if key == "Esc" { 37.0 } else { 27.0 }), h: .Fixed(25.0) }) { mut v =>
+                    // Text and fill change together, so the glyph stays readable throughout the press.
+                    v.row("cap", ui.Box { style: cap, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("key", key, type_style(mut v, if key == "Esc" { 12.0 } else if arrows { 16.0 } else { 14.0 }, if selected { p.bg } else { p.text }, true))
+                    }
+                }
+            }
+        }
+        v.row("caption", ui.Box { h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+            v.text("step", frame.caption, type_style(mut v, 12.0, p.text, false))
+        }
+    }
+}
+
+priv fn guide_chat(mut v: ui.View<Msg>, p: Palette, selected: Option<u64>, arrows: bool, color: u32, motion: bool, typed: str) {
+    let messages = ["Coffee at 3?", "Same spot?", "By the river."]
+    let short = v.height() < 630.0
+    v.col("chat", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..messages.len() {
+            let active = selected == .Some(i)
+            let mine = i != 1
+            let text = if active { if thread_dark(p) { 0xffffff } else { 0x222334 } } else { p.text }
+            let style = v.style(ui.Style { radius: 6.0, bg: .Some(ink(color).with_alpha(if active { 0.10 } else { 0.0 })),
+                pad: ui.Insets.xy(8.0, 0.0), animate: motion })
+            v.row_ix(i, ui.Box { style, h: .Fixed(if short { 20.0 } else { 25.0 }), gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("who", if mine { "You" } else { "Mia" }, .Fixed(28.0), .Hug, type_style(mut v, 12.0, if mine || active { text } else { p.green }, true))
+                v.text("body", messages[i], type_style(mut v, 12.0, text, false))
+                if active {
+                    v.space()
+                    v.icon("cursor", if arrows { "pencil" } else { "chevron.left" }, ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(color)) })
+                }
+            }
+        }
+    }
+    let editing = arrows && selected.is_some()
+    let focused = editing || selected.is_none()
+    let field = v.style(ui.Style { radius: 7.0, border_w: 1.0, border: .Some(ink(if focused { color } else { p.border })),
+        bg: .Some(ink(p.bg)), pad: ui.Insets.xy(9.0, 0.0), animate: motion })
+    v.row("field", ui.Box { style: field, h: .Fixed(if short { 25.0 } else { 30.0 }), align: .Center }) { mut v =>
+        if editing && selected is .Some(row) {
+            v.icon("pencil", "pencil", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(color)) })
+            v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+            v.text("text", messages[row], type_style(mut v, 12.0, p.text, false))
+        } else if !typed.is_empty() { v.text("draft", typed, type_style(mut v, 12.0, p.text, false)) }
+        if focused { v.rect("caret", ui.Box { w: .Fixed(1.5), h: .Fixed(15.0), style: v.style(ui.Style { bg: .Some(ink(color)) }) }) }
+        if !editing && typed.is_empty() { v.text("empty", "Message #coffee", type_style(mut v, 12.0, p.muted, false)) }
+    }
+}

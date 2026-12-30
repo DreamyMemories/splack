@@ -6,13 +6,18 @@ priv struct Room {
     user: str = "", unread: bool = false
     /// Comparable Google timestamps for the last activity and the last read in Splack.
     active: str = "", seen: str = ""
+    /// Where Google says reading stopped, comparable with `active`.
+    read: str = ""
+    /// Missing from the last complete list. It only stays for what is unsent in it, or until its
+    /// account opens.
+    gone: bool = false
 }
 @derive(Eq, std.Json)
 priv struct Reaction { name: str, count: u64, glyph: str = "", mine: bool = false }
 @derive(Eq, std.Json)
 priv struct FileInfo {
     id: str, name: str, size: u64 = 0
-    width: u64 = 0, height: u64 = 0, tiny: str = ""
+    width: u64 = 0, height: u64 = 0, tiny: str = "", image: bool = false
 }
 @derive(Eq, std.Json)
 priv struct Post {
@@ -24,6 +29,10 @@ priv struct Post {
     ts: str = "", thread: str = "", date: str = "", created: str = "", mine: bool = false, mentioned: bool = false
     createTime: str = ""
     user: str = "", room: str = "", files: Vec<FileInfo> = [], participating: bool = false
+    /// A Google Chat thread reply, and a line such as "joined the channel" that nobody wrote.
+    reply: bool = false, notice: bool = false
+    /// A Slack thread reply also shown in the parent conversation.
+    broadcast: bool = false
 }
 @derive(std.Json)
 priv struct Profile {
@@ -38,7 +47,7 @@ priv struct Reply {
     art: Vec<Art> = []
     presence: Vec<Presence> = []
     thumbnail: str = ""
-    account: str = ""
+    account: str = "", accountName: str = ""
     people: Vec<Person> = []
     hasMore: bool = false
     needsApproval: bool = false
@@ -47,34 +56,56 @@ priv struct Reply {
     savedDrafts: str = "", savedHistory: str = ""
     draftsRevision: str = "", historyRevision: str = ""
     stateConflict: bool = false
+    /// From `sync`: messages after each cursor, the time of the first pass, and whether search worked.
+    pages: Vec<SyncPage> = [], clock: str = "", hintsFailed: bool = false
+    shots: Vec<Shot> = []
 }
 priv struct Request {
     helper: str, verb: str, id: str, body: str, argument: str = "", extra: str = ""
     account: str = ""
+    /// Which sign-in issued this request. For first-slot foreground work, empty is the legacy default.
+    slot: str = ""
     wire: str = ""
     serial: u64 = 0, started: bool = false, background: bool = false, thread: str = ""
+    /// The key of the draft being sent, if it isn’t the ordinary one of its conversation.
+    draft: str = ""
+    broadcast: bool = false
     prefetch: bool = false
     /// Load the two local documents after this list confirms the account.
     restore: bool = false
     /// How the draft changed since a message or reply was sent.
     trail: Vec<DraftStep> = []
+    /// Attachments sent with a message, or the files being attached.
+    files: Vec<str> = []
+    /// A pasted picture for the helper. Moved to the worker, never copied.
+    blob: Vec<u8> = []
 }
 priv enum Msg {
+    NoticeProblem { serial: u64, copy: bool }
     Open(u64), Edit(str), Filter(str), Send, Refresh, Compose(ComposeMsg), Vim(VimMsg), DismissFailure(str)
     Huddle(bool), Settings, Shortcuts(bool), ToggleSidebar, ShowSidebar, Focus, AccountMenu, AccountStep { from: u64, down: bool }, Pick(u64), Font(FontMsg)
     Emoji, Picker(EmojiMsg), Channels, Switch, Step(bool), SwitchHover(u64), SwitchScroll { dy: f32, y: f32 }, Choose, Close, Thread(ThreadMsg), Search(SearchMsg)
     SwitchTab(SwitchTab), SwitchPick { index: u64, revision: u64 }
+    SwitchEdit(ui.FieldChange), SwitchAccept { index: u64, revision: u64 }, SwitchSave, SwitchForget { index: u64, revision: u64 }
+    Inbox(InboxMsg)
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str, ui.Id), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg), Panel(PanelMsg)
+    Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg), Viewer(ViewerMsg)
+    Updates(UpdateMsg), Zoom(ZoomMsg), ZoomRestore, SettingsStep(SettingsSection), Guide(GuideMsg)
 }
 @derive(Copy, Eq, std.Json)
 priv struct Layout {
-    expanded: bool = false, focus: bool = false, vim: bool = false
-    rooms: u64 = 0, thread: u64 = 0
+    expanded: bool = false, focus: bool = false, vim: bool = false, arrow_edit: bool = false
+    rooms: u64 = 0, thread: u64 = 0, zoom: u64 = 100
 }
 priv struct State {
     helper: str = ""
+    /// A command-line preview may use the local image tools, never a saved sign-in.
+    demo_only: bool = false
     host: str = "demo"
+    /// Which of the provider's sign-ins is open. See `active_slot`.
+    slot: u64 = 1
+    book: Accounts = Accounts {}
     destination: str = ""
     prefill: str = ""
     setup: Setup = Setup {}
@@ -94,6 +125,8 @@ priv struct State {
     before: str = ""
     actions: Actions = Actions {}
     threads: Threads = Threads {}
+    /// One explicit Slack reply choice, scoped to the open draft. Never saved.
+    broadcast: str = ""
     viewport: ThreadWindow = ThreadWindow {}
     search: Search = Search {}
     found: Option<Post> = .None
@@ -113,12 +146,16 @@ priv struct State {
     retry: HistoryRetry = HistoryRetry {}
     history_error: str = ""
     prefetch: Prefetch = Prefetch {}
+    inbox: Inbox = Inbox {}
     storage: LocalStorage = LocalStorage {}
+    notify: Notify = Notify {}
     saves: Vec<LocalSave> = []
     accounts: Map<str, Account> = Map.new()
     /// Restored lazily. A previous conversation is a hint, never proof of a sign-in.
     recent: Map<str, str> = Map.new()
     rosters: Map<str, RosterClock> = Map.new()
+    arrivals: Arrivals = Arrivals {}
+    sync: SyncState = SyncState {}
     /// A refreshed list waits for any menu or dialog referring to the old one.
     roster: Option<Reply> = .None
     live: bool = false
@@ -130,13 +167,29 @@ priv struct State {
     prefs: str = ""
     settings: bool = false
     shortcuts: bool = false
+    keys: Keymap = Keymap {}
+    guide: KeyGuide = KeyGuide {}
+    updates: Updates = Updates {}
     layout: Layout = Layout {}
+    zoom_until: u64 = 0
     panel_drag: Option<PanelDrag> = .None
+    panes: Panes = Panes {}
     vim: Vim = Vim {}
     vim_view: VimView = VimView {}
+    /// A keyboard-focused control takes Return before the page's default action.
+    control_focused: bool = false
+    /// The zoom or font size button that had the keyboard in the last frame.
+    stepper: ui.Id = ui.Id.none()
+    /// Appearance has already brought the theme in use into view.
+    themes_shown: bool = false
     account_menu: bool = false
     switching: bool = false
     quick: SwitchResults = SwitchResults {}
+    /// The switcher's own field, so a completion can place the caret. `filter` has the same text.
+    switch_field: ui.TextField = ui.TextField {}
+    /// The local date, `YYYY-MM-DD`, and when to look at the clock again.
+    today: str = ""
+    today_due: u64 = 0
     cursor: u64 = 0
     /// How far the switcher's results are scrolled.
     switch_scroll: f32 = 0.0
@@ -146,6 +199,8 @@ priv struct State {
     failures: Map<str, SendFailure> = Map.new()
     mentions: Mentions = Mentions {}
     composer: Composer = Composer {}
+    cards: Cards = Cards {}
+    shots: Shots = Shots {}
     editor: Editor = .Default
     history: Map<str, Vec<Post>> = Map.new()
     filter: str = ""
@@ -173,6 +228,7 @@ priv fn demo() -> State {
     s.history.insert("B", [Post { author: "Jon Bell", time: "08:56", text: "The Mac build is ready for a spin." }])
     s.history.insert("D", [Post { author: "Maya Chen", time: "08:42", text: "I’ve updated the icon set. Let me know how it looks at 16px." }])
     thread_sync(mut s)
+    inbox_demo(mut s)
     move s
 }
 
@@ -190,6 +246,7 @@ priv fn current(s: State) -> str {
 }
 
 priv fn apply_reply(mut s: State, move reply: Reply) {
+    if s.pending == "forget" { s.pending = ""; account_forgotten(mut s); return }
     if reply.needsApproval {
         let verb = std.mem.take(mut s.pending)
         s.paused = true
@@ -281,25 +338,31 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
     }
     if verb == "upload" { s.pending = "history"; return }
     if verb == "logout" {
+        if reply.error.is_empty() || reply.error.starts_with("signed out on this Mac") { shot_forget(mut s) }
         setup_logged_out(mut s, reply.error)
     } else if verb == "login" {
+        forget_arrivals(mut s)
         s.locked = false
         s.setup.signed_in = true
         s.setup.google_file = ""
         s.setup.client_id = ""
         // Reads that began with the old session say nothing about the new one.
-        s.work.retain { r => changes_server(r.verb) }
+        s.work.retain { r => changes_server(r.verb) || r.verb == "shots" }
         for i in 0..s.threads.items.len() { s.threads.items[i].asked = false }
         s.search.submitted = ""
         s.pending = "list"
     } else if verb == "list" && setup_resume(mut s, mut reply) {
         // The same account is open again with its drafts.
     } else if verb == "list" {
-        if s.live && reply.account != s.account { setup_replace(mut s) }
+        if s.live && reply.account != s.account { shot_forget(mut s); setup_replace(mut s) }
+        actions_identity(mut s, reply.account)
         s.live = !reply.rooms.is_empty()
         s.locked = false
         s.expired = false
         s.account = move reply.account
+        // Also without a replaced session, for example after a list that was empty.
+        let slot = active_slot(s)
+        s.arrivals.failures.retain { f => f.slot != slot || f.account == s.account }
         s.retry = HistoryRetry {}
         s.history_error = ""
         s.roster = .None
@@ -311,6 +374,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.mentions = Mentions { people: move reply.people }
         s.composer = Composer {}
         s.threads = Threads {}
+        s.broadcast = ""
         s.generation += 1
         s.paused = false
         s.active = 0
@@ -318,6 +382,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.quick = SwitchResults {}
         s.filter = ""
         s.rooms = move reply.rooms
+        if s.inbox.books.get_view(active_slot(s)) is .Some(book) && book.account != s.account { inbox_drop(mut s, active_slot(s)) }
         // An empty list says nothing about the destination, so a retry can still open it.
         if !s.destination.is_empty() && !s.rooms.is_empty() {
             let target = std.mem.take(mut s.destination)
@@ -337,14 +402,17 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
             if setup_visible(s) { s.setup.page = .Problem }
         } else if s.setup.page == .Waiting {
             s.setup.page = .Ready
+            if setup_personalizing(s) { s.notify.refresh = true }
         } else {
             s.setup = Setup {}
             s.settings = false
             s.pending = "history"
         }
+        inbox_enter(mut s)
     } else if verb == "send" {
-        timeline_update(mut s, .Latest)
+        if !background { timeline_update(mut s, .Latest) }
         s.pending = "history"
+        s.background_sync = background
     }
     thread_sync(mut s)
 }
@@ -391,7 +459,11 @@ priv fn reveal_match(mut s: State) {
 }
 
 priv fn open_room(mut s: State, i: u64) {
-    if (!s.pending.is_empty() && s.pending != "history") || i >= s.rooms.len() { return }
+    if i >= s.rooms.len() { return }
+    if !s.pending.is_empty() && s.pending != "history" {
+        if i != s.active { pane_refused(mut s) }
+        return
+    }
     remember_position(mut s)
     leave_context(mut s)
     if thread_open(s) { thread_update(mut s, .Close) }
@@ -402,6 +474,8 @@ priv fn open_room(mut s: State, i: u64) {
     roster_seen(mut s, i, latest)
     s.found = .None
     s.active = i
+    s.inbox.open = false
+    inbox_enter(mut s)
     s.editor = .Default
     s.vim = Vim {}
     s.settings = false
@@ -412,16 +486,38 @@ priv fn open_room(mut s: State, i: u64) {
     s.timeline.hover = .None
     s.work.retain { r => r.verb != "profile" }
     s.profile = .None
-    if s.live { s.pending = if prefetch_open(mut s) { "" } else { "history" } }
+    if s.live {
+        s.pending = if prefetch_open(mut s) { "" } else { "history" }
+        if s.pending.is_empty() { s.inbox.visit.fresh = false }
+    }
 }
 
 priv fn update(mut s: State, move msg: Msg) {
+    if update_closing(s) { return }
+    if viewer_open(s) && !(msg is .Sync(_)) {
+        match msg {
+            .Close | .Thread(.Back) => viewer_close(mut s)
+            .Viewer(action) => viewer_update(mut s, action.clone())
+            .Zoom(action) => viewer_update(mut s, .Zoom(action))
+            _ => {}
+        }
+        return
+    }
+    // The image editor covers the window. Nothing under it may move, or its image could be left behind.
+    if s.shots.editor.is_some() && !(msg is .Shot(_)) && !(msg is .Sync(_)) && !(msg is .Zoom(_)) {
+        if msg is .Close || msg is .Thread(.Back) { shot_editor_update(mut s, .Cancel) }
+        return
+    }
     if setup_holds(mut s, msg) { return }
+    lane_settle(mut s)
     if (s.locked || s.expired) && (msg is .Send || msg is .Thread(.Send) || msg is .Upload || msg is .Thread(.Upload)) { return }
     let id = current(s)
     let switching = s.switching
-    let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_))
+    let other = msg is .Shortcuts(_) || msg is .Notify(.Show) || msg is .Updates(.Show) || msg is .Updates(.Version) || msg is .Updates(.Find)
+    if msg is .Card(.Page) || msg is .Notify(.Show) { s.updates.page = .Hidden }
+    let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_)) || msg is .Pane(.Scroll { .. }) || msg is .Zoom(_)
     if !passive && !(msg is .Panel(_)) { s.panel_drag = .None }
+    if !passive && !(msg is .Timeline(_)) && !(msg is .Actions(.Focus)) && !(msg is .Nav(.Scroll { .. })) && !(msg is .Nav(.Tick)) { s.vim.held = false }
     if msg is .Close || msg is .Channels || msg is .Switch || msg is .Search(.Open) || msg is .Settings ||
        msg is .Compose(.Change { .. }) || msg is .Edit(_) || msg is .Thread(.Edit(_)) ||
        msg is .AccountMenu || msg is .Nav(.Menu { .. }) || msg is .Thread(.Jump(_)) {
@@ -434,25 +530,42 @@ priv fn update(mut s: State, move msg: Msg) {
     if !passive && !(msg is .AccountMenu) && !(msg is .AccountStep { .. }) { s.account_menu = false }
     if !passive && !(msg is .Compose(_)) && !s.composer.rows.is_empty() { s.composer.rows = [] }
     if !passive && !(msg is .Compose(.Draft { .. })) { s.composer.panel = .Closed }
+    if !passive && !(msg is .Keys(_)) { key_stop(mut s.keys) }
     match move msg {
+        .NoticeProblem { serial, copy } => notice_problem(mut s, serial, copy)
+        .Keys(action) => key_update(mut s, action)
+        .Guide(action) => guide_update(mut s, action)
         .DismissFailure(key) => {
             if s.failures.remove(key) is .Some(failure) && failure.reason == s.error { s.error = "" }
+            shot_settled(mut s, key)
             s.storage.drafts.changed = true
         }
         .Vim(action) => vim_update(mut s, move action)
         .Compose(action) => compose_update(mut s, move action)
         .Nav(action) => room_nav_update(mut s, move action)
         .Panel(action) => panel_update(mut s, action)
+        .Zoom(action) => zoom_change(mut s, action)
+        .ZoomRestore => {
+            zoom_change(mut s, .Reset)
+            s.keys.focus = .Some(zoom_focus(s))
+        }
+        .Card(action) => cards_update(mut s, move action)
+        .Notify(action) => notification_update(mut s, move action)
+        .Pane(action) => pane_update(mut s, move action)
+        .Shot(action) => shot_update(mut s, move action)
         .Earlier => request_earlier(mut s)
         .Timeline(action) => timeline_update(mut s, move action)
         .More(i) => actions_open(mut s, i)
         .ThreadMore(i) => actions_thread(mut s, i)
         .Actions(action) => actions_update(mut s, move action)
-        .Thread(action) => { s.settings = false; thread_update(mut s, move action) }
+        .Inbox(action) => inbox_update(mut s, move action)
+        .Thread(action) => { s.settings = false; s.inbox.open = false; thread_update(mut s, move action) }
         .Search(action) => {
             let carry = switching && action is .Open
             search_update(mut s, move action)
-            if carry { search_update(mut s, .Edit(std.mem.take(mut s.filter))) }
+            // An empty palette has nothing to look for, so the last search stays.
+            let text = if carry { std.mem.take(mut s.filter) } else { "" }
+            if !text.trim().is_empty() { search_update(mut s, .Edit(move text)) }
         }
         .ReactTo(i) => {
             let target = ""
@@ -461,10 +574,21 @@ priv fn update(mut s: State, move msg: Msg) {
             }
                 if !target.is_empty() { emoji_show(mut s, target) }
         }
-        .Provider(host) => if setup_available(s, host) { setup_connect(mut s, host) }
+        .Provider(slot) => if setup_available(s, slot) {
+            s.inbox.open = false
+            setup_connect(mut s, slot)
+            if active_slot(s) != slot { pane_refused(mut s) }
+        }
         .Setup(action) => setup_update(mut s, move action)
+        .Updates(action) => update_update(mut s, action)
+        .SettingsStep(tab) => if s.settings || setup_visible(s) { update(mut s, settings_action(tab)) }
         .Link(url) => if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { s.url = move url }
         .Sync(generation) => if s.generation == generation {
+            // On macOS a permission banner can be answered after the request callback,
+            // without making Splack active again. Recheck on the existing sync tick.
+            if s.notify.prefs.enabled && s.notify.attached && (notify_page_open(s) || s.notify.access != .Allowed) {
+                s.notify.refresh = true
+            }
             history_tick(mut s)
             thread_tick(mut s)
             roster_tick(mut s)
@@ -482,6 +606,7 @@ priv fn update(mut s: State, move msg: Msg) {
             s.pending = "upload"
         }
         .Download(file) => if s.live && s.pending.is_empty() { s.pending = "download"; s.action_ts = move file }
+        .Viewer(action) => viewer_update(mut s, move action)
         .Profile(user, button) => if s.live {
             profile_open(mut s, user, button)
             if s.pending.is_empty() {
@@ -503,6 +628,7 @@ priv fn update(mut s: State, move msg: Msg) {
             }
         }
         .Channels | .Close => {
+            if !s.settings && !setup_visible(s) { s.inbox.open = false }
             if s.found.is_some() && !s.context.is_empty() {
                 s.work.retain { r => r.verb != "around" }
                 s.context = ""
@@ -528,6 +654,10 @@ priv fn update(mut s: State, move msg: Msg) {
         .SwitchHover(i) => if i < s.quick.rows.len() { s.cursor = i }
         .SwitchScroll { dy, y } => switch_wheel(mut s, dy, y)
         .SwitchPick { index, revision } => if revision == s.quick.revision { switch_choose(mut s, index) }
+        .SwitchEdit(change) => switch_edit(mut s, change)
+        .SwitchAccept { index, revision } => if revision == s.quick.revision { switch_accept(mut s, index) }
+        .SwitchSave => switch_save(mut s)
+        .SwitchForget { index, revision } => if revision == s.quick.revision { switch_forget(mut s, index) }
         .Choose => switch_choose(mut s, s.cursor)
         .Settings => {
             let closing = s.settings || setup_visible(s)
@@ -541,8 +671,11 @@ priv fn update(mut s: State, move msg: Msg) {
         }
         .Shortcuts(show) => {
             if setup_visible(s) { setup_leave(mut s) }
+            s.guide = KeyGuide { reduced: s.guide.reduced }
             s.settings = true
+            s.updates.page = .Hidden
             s.shortcuts = show
+            s.notify.page = false
             s.filter = ""
         }
         .ToggleSidebar => {
@@ -557,9 +690,13 @@ priv fn update(mut s: State, move msg: Msg) {
         .AccountMenu => s.account_menu = !s.account_menu
         .AccountStep { .. } => {}
         .Pick(i) => s.theme = i
-        .Font(action) => font_update(mut s.fonts, move action)
+        .Font(action) => {
+            // Reset disappears with the custom font, so the keyboard moves to the control beside it.
+            if action is .Reset { s.keys.focus = .Some(shortcut_page().child("font").child("choose")) }
+            font_update(mut s.fonts, move action)
+        }
         .Huddle(web) => if s.live && !id.is_empty() && s.pending.is_empty() { s.pending = if web { "web-huddle" } else { "huddle" } }
-        .Emoji => emoji_show(mut s, "")
+        .Emoji => { s.inbox.open = false; emoji_show(mut s, "") }
         .Picker(action) => {
             let room = s.picker.room.clone()
             let key = s.picker.thread.clone()
@@ -584,9 +721,10 @@ priv fn update(mut s: State, move msg: Msg) {
         .Filter(text) => switch_filter(mut s, move text)
         .Edit(text) => if !id.is_empty() {
             s.storage.drafts.changed = true
-            compose_forget(mut s, id)
-            if text.is_empty() { let _ = s.drafts.remove(id) }
-            else { s.drafts.insert(id, move text) }
+            let key = compose_key(s, false)
+            compose_forget(mut s, key)
+            if text.is_empty() { let _ = s.drafts.remove(key) }
+            else { s.drafts.insert(key, move text) }
         }
         .Open(i) => open_room(mut s, i)
         .Refresh => {
@@ -599,15 +737,17 @@ priv fn update(mut s: State, move msg: Msg) {
             }
         }
         .Send => {
-            let body = s.drafts.lookup(id) ?? ""
-            if id.is_empty() || !s.pending.is_empty() || body.trim().is_empty() || waiting(s, "send", id) { return }
+            let key = compose_key(s, false)
+            let body = s.drafts.lookup(key) ?? ""
+            if id.is_empty() || !s.pending.is_empty() || (body.trim().is_empty() && shot_files(s, key).is_empty()) || draft_sending(s, key) || !shot_ready(mut s, key) { return }
             if !s.live {
+                let files = shot_demo(mut s, key)
                 let posts = s.history.remove(id) ?? []
-                posts.push(Post { author: "You", time: "Now", text: body, mine: true })
+                posts.push(Post { author: "You", time: "Now", text: body, mine: true, files: move files })
                 if posts.len() > 40 { posts = posts.slice(1, posts.len()) }
                 s.history.insert(id.clone(), move posts)
-                let _ = s.drafts.remove(id)
-                compose_forget(mut s, id)
+                let _ = s.drafts.remove(key)
+                compose_forget(mut s, key)
                 timeline_update(mut s, .Latest)
             } else {
                 s.submitted = body
@@ -615,16 +755,42 @@ priv fn update(mut s: State, move msg: Msg) {
             }
         }
     }
-    if switching && !s.switching { s.quick = SwitchResults {} }
-    if s.fonts.open && (!s.settings || setup_visible(s) || s.shortcuts) { font_update(mut s.fonts, .Close) }
+    lane_settle(mut s)
+    if s.inbox.visit.due { inbox_watch(mut s) }
+    if switching && !s.switching { s.quick = SwitchResults {}; s.switch_field = ui.TextField {} }
+    cards_settle(mut s, other)
+    if !s.settings || setup_visible(s) { s.updates.page = .Hidden }
+    if !s.settings || setup_visible(s) || s.cards.page || s.shortcuts || s.updates.page != .Hidden { s.notify.page = false }
+    if (s.guide.page || s.guide.run != .Fresh) && !setup_personalizing(s) && !(s.settings && s.shortcuts && !setup_visible(s) && s.guide.page) {
+        s.guide = KeyGuide { reduced: s.guide.reduced }
+    }
+    if !s.notify.page { s.notify.menu = .None }
+    if s.fonts.open && (!s.settings || setup_visible(s) || s.shortcuts || s.notify.page || s.cards.page || s.updates.page != .Hidden) { font_update(mut s.fonts, .Close) }
+}
+
+/// Whether something outside `interact`, such as a notification, moved the keyboard since `moves`.
+/// The window then sends `.Actions(.Focus)` before it takes more input.
+priv fn focus_due(s: State, moves: u64) -> bool { moves != s.actions.moves || s.vim.focus.is_some() }
+
+/// Whether a temporary panel has the keyboard. A finished save or a moved editor must not take it.
+priv fn focus_layered(s: State) -> bool {
+    s.switching || s.search.open || emoji_open(s) || s.profile.is_some() || s.account_menu ||
+        s.nav.menu.is_some() || format_open(s) || s.shots.editor.is_some() || viewer_open(s)
 }
 
 priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if viewer_open(s) {
+        update(mut s, move msg)
+        if !viewer_open(s) { cmds.focus(editor_focus(s)) }
+        return move cmds
+    }
     let moves = s.actions.moves
+    let was_layered = focus_layered(s)
     let was_switching = s.switching
     let was_settings = s.settings || setup_visible(s)
     let was_profile = s.profile.is_some()
     let was_menu = s.account_menu
+    let was_shot = s.shots.editor.is_some()
     let menu_step = msg is .AccountStep { .. }
     let menu_item = if s.account_menu && msg is .AccountStep { from, down } {
         let n = account_options(s).len()
@@ -634,30 +800,44 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     let previous_generation = s.generation
     let previous_thread = s.threads.selected
     let was_inbox = s.threads.inbox
+    let was_unified = s.inbox.open
     let was_picker = emoji_open(s)
     let searching = s.search.open
     let search_shortcuts = msg is .Shortcuts(true)
-    let palette_tab = msg is .SwitchTab(_)
+    let settings_step = msg is .SettingsStep(_)
+    let kept: Option<(u64, KeptAct, Option<u64>)> = .None
+    let install = msg is .Updates(.Install)
+    if msg is .Updates(.Edit { serial, act }) { kept = .Some((serial, act, kept_rows(s).find_index(|row| row.serial == serial))) }
+    let palette_tab = msg is .SwitchTab(_) || msg is .SwitchPick { .. } || msg is .SwitchAccept { .. } || msg is .SwitchSave || msg is .SwitchForget { .. }
     let font_picker = msg is .Font(.Show)
     let picker_click = msg is .Picker(.Tone(_)) || msg is .Picker(.Jump(_))
     let editor = editor_target(s, msg)
     let resized = msg is .Panel(.End(_)) || msg is .Panel(.Cancel) || msg is .Panel(.Reset(_))
     let open = msg is .Open(_) || msg is .Nav(.Open(_))
+    let paned = pane_acts(msg)
+    let scope = pane_scope(s)
+    let listing = inbox_takes_keys(s, msg)
     if msg is .Vim(.Toggle) { s.editor = .Default }
     if msg is .Compose(.Change { reply, .. }) { s.editor = if reply { .Reply } else { .Message } }
-    else if !(msg is .Timeline(_)) && !(msg is .Sync(_)) { compose_remember(mut s.composer) }
+    else if !(msg is .Timeline(_)) && !(msg is .Sync(_)) && !(msg is .Pane(.Scroll { .. })) && !(msg is .Zoom(_)) { compose_remember(mut s.composer) }
     update(mut s, move msg)
     actions_sync(mut s)
     let changed = previous_generation != s.generation || previous_room != s.active
+    let covered = was_unified != s.inbox.open
+    let moved = scope != pane_scope(s)
     let thread_changed = previous_thread != s.threads.selected || was_inbox != s.threads.inbox
     if std.mem.replace(mut s.vim.focus, .None) is .Some(target) {
         // Without Vim navigation, closing a panel returns to the composer next to the selection.
         s.editor = if target.is_none() { if s.layout.vim { .Default } else if s.vim.pane == .Replies { .Reply } else { .Message } } else if s.threads.selected.is_some() && target == thread_focus(s) { .Reply } else { .Message }
         cmds.focus(target)
-    } else if moves != s.actions.moves && !s.settings && !setup_visible(s) {
+    } else if (moves != s.actions.moves || (was_layered && actions_modal(s))) && !focus_layered(s) && !s.settings && !setup_visible(s) {
         cmds.focus(actions_focus(s))
     } else if !was_profile && s.profile.is_some() {
         cmds.focus(profile_focus())
+    } else if viewer_open(s) {
+        cmds.focus(viewer_focus())
+    } else if s.shots.editor.is_some() {
+        if !was_shot { cmds.focus(shot_focus()) }
     } else if format_open(s) {
         s.editor = if s.composer.reply { .Reply } else { .Message }
         cmds.focus(format_focus(s))
@@ -670,21 +850,30 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         if !was_picker && s.host == "slack" && s.live && !s.emoji_loaded && s.pending.is_empty() { s.pending = "emoji" }
     } else if font_picker && s.fonts.open {
         cmds.focus(font_focus())
+    } else if kept is .Some((serial, act, at)) {
+        if kept_focus(s, serial, act, at) is .Some(target) { s.updates.goal = target; cmds.focus(target) }
+    } else if install && kept_refused(s) is .Some(target) {
+        s.updates.goal = target
+        cmds.focus(target)
+    } else if settings_step && (s.settings || setup_visible(s)) {
+        cmds.focus(settings_item_id(settings_selected(s)))
     } else if (search_shortcuts || was_switching) && s.settings && s.shortcuts && !setup_visible(s) {
-        cmds.focus(ui.key("window").child("root").child("settings").child("shortcut-filter"))
-    } else if was_switching && s.settings && !setup_visible(s) {
+        cmds.focus(shortcut_filter_id())
+    } else if was_switching && s.settings && settings_selected(s) == .Appearance {
         cmds.focus(ui.key("window").child("root").child("settings").child("filter"))
     } else if s.switching && (!was_switching || palette_tab) {
         cmds.focus(switch_focus())
     } else if !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !emoji_open(s) && !actions_modal(s) && s.profile.is_none() {
-        if changed || thread_changed || open {
+        // A pane brings back the editor it was left with.
+        if !moved && (changed || thread_changed || open) {
             s.editor = if s.threads.selected.is_some() && !s.layout.vim { .Reply } else { .Default }
-        } else if editor is .Some(target) { s.editor = target; s.actions.typing = false }
-        if changed || thread_changed || open || was_picker || was_switching || searching || was_settings || was_profile || was_menu || editor.is_some() || resized {
+        } else if !moved && editor is .Some(target) { s.editor = target; s.actions.typing = false }
+        if moved || paned || changed || covered || thread_changed || open || was_picker || was_switching || searching || was_settings || was_profile || was_menu || was_shot || editor.is_some() || resized || (listing && s.inbox.open) {
             cmds.focus(editor_focus(s))
         }
     }
     room_nav_cmds(mut s, mut cmds)
+    key_cmds(mut s, mut cmds)
     move cmds
 }
 
@@ -734,25 +923,67 @@ priv fn icon_button(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, mo
     icon_action(mut v, p, IconAction { key: label.clone(), label: label.clone(), symbol: symbol.clone(), size, tint: p.muted, pressed: p.border }, move msg)
 }
 
+/// The accounts to switch between, and whatever is open now.
+priv fn rail_slots(s: State) -> Vec<str> {
+    let slots = saved_slots(s)
+    if s.host == "demo" { slots.push("demo") } else { slot_add(mut slots, active_slot(s)) }
+    move slots
+}
+
+priv fn rail_tiles(s: State, mut v: ui.View<Msg>, p: Palette, slots: Vec<str>) {
+    for slot in slots {
+        let host = slot_host(slot)
+        let selected = slot == active_slot(s)
+        let (locked, expired) = account_stopped(s, slot)
+        let stopped = locked || expired
+        let shared = slot_shared(s, host)
+        let tile = v.style(ui.Style {
+            bg: .Some(ink(if selected { p.accent } else { p.bg })), radius: 14.0
+            hover_bg: .Some(ink(if selected { p.accent } else { p.selected }))
+        })
+        v.stack("workspace$slot", ui.Box { style: tile, w: .Fixed(40.0), h: .Fixed(40.0) }) { mut v =>
+            v.on_click(if selected && !stopped { .Channels } else { .Provider(slot.clone()) })
+            v.on_right_click(.Setup(.Show))
+            v.describe_label(if stopped { "Reconnect ${slot_title(s, slot)}" } else { slot_title(s, slot) })
+            v.col("face", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("initial", slot_initials(s, slot), type_style(mut v, if shared { 13.0 } else { 18.0 }, if selected { p.on_accent } else { p.text }, true))
+            }
+            // Say which service it is once letters alone no longer do, and whether it needs attention.
+            if shared || stopped {
+                v.row("corner", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .End, justify: .End }) { mut v =>
+                    let badge = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 8.0 })
+                    v.col("badge", ui.Box { style: badge, w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+                        v.icon("service", if stopped { "exclamationmark" } else { slot_symbol(host) }, ui.Size { w: 9.0, h: 9.0 }, ui.IconSpec { tint: .Color(ink(if stopped { p.accent } else { p.muted })) })
+                    }
+                }
+            }
+        }
+        v.spacer("gap$slot", .Fill, .Fixed(12.0))
+    }
+}
+
+priv fn slot_symbol(host: str) -> str { if host == "slack" { "number" } else { "bubble.left.and.bubble.right.fill" } }
+
 priv fn rail(s: State, mut v: ui.View<Msg>, p: Palette) {
     let inset = (RAIL_WIDTH - 40.0) * 0.5
     let rail_style = v.style(ui.Style { pad: ui.Insets { top: 44.0, bottom: inset - FRAME, left: inset, right: inset } })
     v.col("rail", ui.Box { w: .Fixed(RAIL_WIDTH), h: .Fill, style: rail_style, align: .Center }) { mut v =>
-        for host in ["slack", "google", "demo"] {
-            if s.host != host && !setup_available(s, host) { continue }
-            let selected = host == s.host
-            let tile = v.style(ui.Style {
-                bg: .Some(ink(if selected { p.accent } else { p.bg })), radius: 14.0
-                hover_bg: .Some(ink(if selected { p.accent } else { p.selected }))
-            })
-            v.col("workspace$host", ui.Box { style: tile, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
-                v.on_click(if selected { .Channels } else { .Provider(host.clone()) })
-                v.describe_label(provider_name(host))
-                v.text("initial", match host { "slack" => "S", "google" => "G", _ => "D" }, type_style(mut v, 18.0, if selected { p.on_accent } else { p.text }, true))
-            }
-            v.spacer("gap$host", .Fill, .Fixed(12.0))
+        let slots = rail_slots(s)
+        // Room for the settings and add buttons, and the space around them.
+        if slots.len().to_f32() * 52.0 > v.height() - 170.0 {
+            v.scroll("workspaces", ui.Box { h: .Fill }) { mut v => rail_tiles(s, mut v, p, slots) }
+        } else {
+            rail_tiles(s, mut v, p, slots)
+            v.space()
         }
-        v.space()
+        if s.live && slots.len() < ACCOUNT_LIMIT {
+            let add = v.style(ui.Style { radius: 20.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)) })
+            v.col("add", ui.Box { style: add, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Setup(.Show))
+                v.describe_label("Add or manage accounts")
+                v.icon(HINT_MARK, "plus", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+            }
+        }
         let gear = v.style(ui.Style { radius: 20.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)) })
         v.col("settings", ui.Box { style: gear, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
             v.on_click(.Settings)
@@ -779,23 +1010,32 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
     v.col("side", ui.Box { style: surface, w: .Fixed(width), h: .Fill, gap: 8.0 }) { mut v =>
         v.row("brand", ui.Box { h: .Fixed(HEADER), align: .Center }) { mut v =>
             // Keep the toolbar fixed even though the rail is narrower than the traffic lights.
-            v.spacer("traffic", .Fixed(if s.layout.expanded { 84.0 - RAIL_WIDTH } else { 85.0 }), .Fixed(1.0))
+            let taken = std.num.min(width - 96.0, zoom_inset(s) + (if s.layout.expanded { 84.0 - RAIL_WIDTH } else { 85.0 }))
+            v.spacer("traffic", .Fixed(taken), .Fixed(1.0))
             sidebar_toggle(s, mut v, p)
             v.spacer("beside", .Fixed(4.0), .Fixed(1.0))
-            let short = !s.layout.expanded && width < 234.0
+            let short = width - taken < 149.0
             let menu = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(if short { 3.0 } else { 6.0 }, 5.0), hover_bg: .Some(ink(p.selected)) })
             v.row("account", ui.Box { w: .Hug, align: .Center, style: menu, gap: 4.0 }) { mut v =>
                 v.on_click(.AccountMenu)
-                v.describe_label("${provider_name(s.host)} account menu")
-                let name = if short { match s.host { "google" => "G", "slack" => "S", _ => "D" } }
-                    else if s.host == "google" { "Chat" } else { provider_name(s.host) }
-                v.text("name", name, title)
+                v.describe_label("${slot_title(s, active_slot(s))} account menu")
+                let label = slot_label(s, active_slot(s))
+                let name = if label == provider_name(s.host) {
+                    if short { match s.host { "google" => "G", "slack" => "S", _ => "D" } }
+                    else if s.host == "google" { "Chat" } else { label }
+                } else if short { slot_initials(s, active_slot(s)) }
+                else {
+                    // Between the button that toggles the rail and the search button.
+                    fit_line(mut v, label, 13.0, true, std.num.max(24.0f32, width - taken - 108.0))
+                }
+                if width - taken >= 115.0 { v.text("name", name, title) }
                 v.icon("menu", "chevron.down", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             }
             v.space()
             search_button(mut v, p)
         }
         room_nav(s, mut v, p)
+        update_notice(s, mut v, p)
         if !s.layout.expanded && !s.live && s.pending.is_empty() && !changing_account(s) {
             icon_action(mut v, p, IconAction { key: "Settings", label: "Settings", symbol: "gearshape", icon: 18.0, tint: p.muted, pressed: p.border }, .Settings)
         }
@@ -809,9 +1049,8 @@ priv fn sidebar_shown(s: State, window: f32) -> bool {
 
 priv fn account_options(s: State) -> Vec<(str, Msg)> {
     let items: Vec<(str, Msg)> = []
-    for host in ["slack", "google"] {
-        if host != s.host && setup_available(s, host) { items.push((provider_name(host), .Provider(host.clone()))) }
-    }
+    let here = active_slot(s)
+    for slot in saved_slots(s) { if slot != here { items.push((slot_label(s, slot), .Provider(slot.clone()))) } }
     items.push((if s.layout.expanded { "Hide workspaces" } else { "Show workspaces" }, .ToggleSidebar))
     items.push(("Settings", .Settings))
     items.push(("Focus mode", .Focus))
@@ -826,6 +1065,8 @@ priv fn account_item_id(at: u64) -> ui.Id {
 priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     if !s.account_menu || !sidebar_shown(s, v.width()) { return }
     let items = account_options(s)
+    let top = FRAME + HEADER + 2.0
+    let row = std.num.min(30.0f32, ((v.height() - top - 20.0) / items.len().to_f32()).floor())
     let layer = v.style(ui.Style { overlay: true, blocks_input: true })
     let panel = v.style(ui.Style {
         overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: 1.0, radius: 10.0
@@ -837,86 +1078,25 @@ priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
         v.on_right_click(.AccountMenu)
         v.describe_label("Close menu")
         // The button is in the same place in both sidebar widths.
-        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: 125.0, top: FRAME + HEADER + 2.0 } }) { mut v =>
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: 125.0 + zoom_inset(s), top } }) { mut v =>
             v.col("panel", ui.Box { style: panel, w: .Fixed(212.0) }) { mut v =>
                 v.describe_dialog()
+                zoom_keys(s, mut v)
                 v.key(.Escape, ui.Mods {}, .AccountMenu)
+                key_bind(s, mut v, .ClosePane, .AccountMenu)
                 for i in 0..items.len() {
                     let (label, msg) = items[i]
                     let item = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(10.0, 0.0) })
-                    v.row_ix(i, ui.Box { style: item, h: .Fixed(30.0), align: .Center }) { mut v =>
+                    v.row_ix(i, ui.Box { style: item, h: .Fixed(row), align: .Center }) { mut v =>
                         v.on_click(msg.clone())
                         v.describe_label(label)
-                        v.text("label", label, type_style(mut v, 13.0, p.text, false))
+                        v.text("label", fit_line(mut v, label, 13.0, false, 180.0), type_style(mut v, 13.0, p.text, false))
                     }
                     v.on_key(.Down, ui.Mods {}, .AccountStep { from: i, down: true })
                     v.on_key(.Up, ui.Mods {}, .AccountStep { from: i, down: false })
                 }
             }
         }
-    }
-}
-
-priv fn settings_page(s: State, mut v: ui.View<Msg>, theme: Palette, surface: ui.StyleId) {
-    let p = readable(theme.clone())
-    let normal = type_style(mut v, 14.0, p.text, false)
-    let small = type_style(mut v, 13.0, p.muted, false)
-    let field = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), color: .Some(ink(p.text)), pad: ui.Insets.xy(12.0, 8.0), caret_ink: .Some(ink(p.accent)) })
-    v.col("settings", ui.Box { style: surface, h: .Fill, gap: 12.0 }) { mut v =>
-        v.row("header", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 8.0 }) { mut v =>
-            v.spacer("controls", .Fixed(76.0), .Fixed(1.0))
-            v.text("title", "Settings", type_style(mut v, 13.0, p.text, true))
-            v.space()
-            control(mut v, p, "Accounts", setup_visible(s), .Setup(.Show))
-            control(mut v, p, "Appearance", !s.shortcuts && !setup_visible(s), .Shortcuts(false))
-            control(mut v, p, "Keyboard shortcuts", s.shortcuts && !setup_visible(s), .Shortcuts(true))
-            v.space()
-            v.spacer("balance", .Fixed(72.0), .Fixed(1.0))
-            control(mut v, p, "Done", false, .Close)
-        }
-        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
-        if setup_visible(s) {
-            setup_view(s, mut v, p)
-        } else if s.shortcuts {
-            shortcut_list(s, mut v, p, field)
-        } else {
-        font_controls(s, mut v, p)
-        v.row("active", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.text("heading", "Theme", type_style(mut v, 12.0, p.muted, true))
-            v.space()
-            v.text("current", p.name, small)
-        }
-        v.field("filter", "Find a theme", s.filter, ui.FieldSpec { style: field, h: .Fixed(38.0) }, |move text| .Filter(move text))
-        let query = std.text.ascii_lower_str(s.filter.trim())
-        let options: Vec<u64> = []
-        for i in 0..THEME_COUNT {
-            if std.text.ascii_lower_str(palette(i).name).contains(query) { options.push(i) }
-        }
-        if options.is_empty() { v.text("empty", "No matching themes", small) }
-        v.scroll("themes$query", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
-            for i in options {
-                let option = palette(i)
-                let row = v.style(ui.Style {
-                    radius: 9.0, pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(ink(p.sidebar))
-                    bg: .Some(if i == s.theme { ink(p.selected) } else { ui.Color.clear() })
-                })
-                v.row_ix(i, ui.Box { style: row, align: .Center, gap: 12.0, h: .Fixed(48.0) }) { mut v =>
-                    v.on_click(.Pick(i))
-                    let preview = v.style(ui.Style { bg: .Some(ink(option.bg)), border: .Some(ink(option.border)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
-                    v.row("colors", ui.Box { style: preview, w: .Hug, h: .Fixed(30.0), align: .Center, gap: 5.0 }) { mut v =>
-                        let colors = [option.text, option.emphasis ?? option.muted, option.accent, option.green]
-                        for j in 0..4u64 {
-                            v.rect("color$j", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(ink(colors[j])), radius: 6.0 }) })
-                        }
-                    }
-                    v.text("name", option.name, normal)
-                    v.space()
-                    if i == s.theme { v.text("selected", "✓", type_style(mut v, 16.0, p.text, true)) }
-                }
-            }
-        }
-        }
-        if !setup_visible(s) && !s.error.is_empty() { v.text("error", s.error, small) }
     }
 }
 
@@ -957,6 +1137,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         panel_handles(s, mut v, palette(s.theme))
         if s.fonts.open { font_menu(s, mut v, readable(palette(s.theme))) }
         if !s.settings && !setup_visible(s) && !s.composer.rows.is_empty() { mention_panel(s, mut v, palette(s.theme)) }
+        if notify_menu_open(s) { notify_menu(s, mut v, readable(palette(s.theme))) }
         if format_open(s) { format_panel(s, mut v, palette(s.theme)) }
         if !s.settings && !setup_visible(s) && s.nav.menu.is_some() { room_menu(s, mut v, palette(s.theme)) }
         account_menu(s, mut v, palette(s.theme))
@@ -965,7 +1146,10 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         if emoji_open(s) { emoji_panel(s, mut v, palette(s.theme)) }
         if s.profile is .Some(person) { profile_panel(s, person, mut v, palette(s.theme)) }
         if actions_modal(s) { actions_panel(s, mut v, palette(s.theme)) }
+        if s.shots.editor.is_some() { shot_editor(s, mut v, palette(s.theme)) }
+        if viewer_open(s) { viewer_panel(s, mut v, palette(s.theme)) }
         hint_view(s, mut v, palette(s.theme))
+        if s.zoom_until != 0 { zoom_status(s, mut v, palette(s.theme)) }
     }
 }
 
@@ -974,40 +1158,66 @@ priv fn title_width(s: State, mut v: ui.View<Msg>, focus: bool) -> f32 {
     let button = TOOLBAR_BUTTON + 4.0
     // The pane's padding, and the gap after the space that pushes the buttons right.
     let used: f32 = 32.0 + 4.0
-    if focus { used += 77.0 + 4.0 + button * 2.0 }
+    if focus { used += 77.0 + zoom_inset(s) + 4.0 + button * 2.0 }
     if !s.rooms.is_empty() { used += button }
     if s.live { used += if !current(s).is_empty() && s.host == "slack" { button * 3.0 } else { button } }
     else if s.host == "demo" && !thread_open(s) { used += v.measure_text("Local demo", ui.Font.sized(11.0, ui.FACE_REGULAR)) + 4.0 }
-    if !current(s).is_empty() { used += button }
+    if !current(s).is_empty() { used += button * 3.0 }
     std.num.max(0.0f32, panel_sizes(s, v.width()).main - used - 1.0)
+}
+
+priv fn room_title(s: State) -> str {
+    if s.rooms.is_empty() { slot_label(s, active_slot(s)) } else { room_label(s.rooms[s.active], s.host) }
+}
+
+priv fn room_label(room: Room, host: str) -> str {
+    if room.dm || host == "google" { room.name.clone() } else { "# ${room.name}" }
 }
 
 priv fn workspace(s: State, mut v: ui.View<Msg>) {
     let id = current(s)
-    let title = if id.is_empty() { provider_name(s.host) } else if s.rooms[s.active].dm || s.host == "google" { s.rooms[s.active].name.clone() } else { "# ${s.rooms[s.active].name}" }
     let p = palette(s.theme)
-    let heading = type_style(mut v, 13.0, p.text, true)
-    let hint = type_style(mut v, 13.0, p.accent, false)
     let narrow = panel_narrow(s, v.width()) && !s.settings
     let settings = s.settings || setup_visible(s)
     let focus = s.layout.focus || narrow || settings
-    let frame = v.style(ui.Style { bg: .Some(ink(if focus { p.bg } else { p.sidebar })), pad: ui.Insets { top: FRAME, right: if focus { 0.0 } else { FRAME }, bottom: if focus { 0.0 } else { FRAME }, left: 0.0 } })
+    // Panes keep their frames in focus mode.
+    let split = pane_split(s) && !settings && !s.inbox.open
+    let bare = focus && !split
+    let frame = v.style(ui.Style { bg: .Some(ink(if bare && !settings { p.bg } else { p.sidebar })), pad: ui.Insets { top: if settings { 0.0 } else { FRAME }, right: if bare { 0.0 } else { FRAME }, bottom: if bare { 0.0 } else { FRAME }, left: if split && focus { FRAME } else { 0.0 } } })
     let surface = v.style(ui.Style {
         bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: if focus { 0.0 } else { 1.0 }, radius: if focus { 0.0 } else { 12.0 }, clip_children: true
         pad: ui.Insets { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 }
     })
-    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Settings)
+    key_bind(s, mut v, .Settings, .Settings)
+    zoom_keys(s, mut v)
     if !settings {
+        command_keys(s, mut v)
         vim_keys(s, mut v)
+        inbox_keys(s, mut v)
         let list = nav_view(s, v.height())
         if s.nav.menu.is_none() { nav_keys(s, mut v, id, false, list) }
-        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Switch)
-        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search(.Open))
-        v.key(.Char { ch: '/' }, ui.Mods { cmd: true }, if narrow { .ShowSidebar } else { .ToggleSidebar })
-        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, if narrow { .ShowSidebar } else { .Focus })
-        v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
+        key_bind(s, mut v, .Palette, .Switch)
+        key_bind(s, mut v, .Find, .Search(.Open))
+        key_bind(s, mut v, .Rail, if narrow { .ShowSidebar } else { .ToggleSidebar })
+        key_bind(s, mut v, .Focus, if narrow { .ShowSidebar } else { .Focus })
+        key_bind(s, mut v, .Refresh, .Refresh)
+        if actions_inline(s).is_some() { key_bind(s, mut v, .ClosePane, .Actions(.Close)) }
+        else { pane_keys(s, mut v) }
+    } else if s.keys.edit.is_none() && !s.keys.asking {
+        key_bind(s, mut v, .ClosePane, .Settings)
     }
-    v.key(.Escape, ui.Mods {}, if s.panel_drag.is_some() { .Panel(.Cancel) } else if !settings && actions_inline(s).is_some() { .Actions(.Close) } else if !settings && !s.layout.vim && vim_active(s) { .Vim(.Insert) } else if thread_open(s) && !settings && !(s.account_menu && !focus) { .Thread(.Back) } else { .Close })
+    let escape: Msg = if s.setup.page == .Customize { .Setup(.Back) }
+        else if s.guide.page { .Guide(.Back) }
+        else if s.keys.edit.is_some() || s.keys.asking { .Keys(.Cancel) }
+        else if s.panel_drag.is_some() { .Panel(.Cancel) }
+        else if s.panes.grip.is_some() || s.panes.lift.is_some() { .Pane(.Cancel) }
+        else if s.inbox.open && !settings && !s.account_menu { .Inbox(.Close) }
+        else if !settings && actions_inline(s).is_some() { .Actions(.Close) }
+        else if s.vim.held && !settings && !s.account_menu { .Vim(.Resume) }
+        else if !s.layout.vim && message_selected(s) { .Vim(.Insert) }
+        else if thread_open(s) && !settings && !(s.account_menu && !focus) { .Thread(.Back) }
+        else { .Close }
+    v.key(.Escape, ui.Mods {}, move escape)
     v.row("root", ui.Box { style: frame, h: .Fill }) { mut v =>
         if !focus && s.layout.expanded {
             rail(s, mut v, p)
@@ -1018,81 +1228,113 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
         }
         if !focus { sidebar(s, mut v, p) }
         if settings {
-            settings_page(s, mut v, p, surface)
+            settings_page(s, mut v, p)
+        } else if split {
+            pane_stage(s, mut v, p)
         } else {
-        v.col("main", ui.Box { style: surface, h: .Fill, gap: 10.0 }) { mut v =>
-            v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
-                if focus {
-                    v.spacer("controls", .Fixed(77.0), .Fixed(1.0))
-                    sidebar_toggle(s, mut v, p, narrow)
-                }
-                let room = title_width(s, mut v, focus)
-                v.text("title", fit_line(mut v, title, 13.0, true, room), heading)
+            if !thread_covers(s, v.width()) && !pane_solo(s) { main_column(s, mut v, p, surface, focus) }
+            if !s.inbox.open { thread_panel(s, mut v, p) }
+        }
+    }
+}
+
+priv fn main_header(s: State, mut v: ui.View<Msg>, p: Palette, title: str, focus: bool, narrow: bool) {
+    let id = current(s)
+    let heading = type_style(mut v, 13.0, p.text, true)
+    v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
+        if focus {
+            v.spacer("controls", .Fixed(77.0 + zoom_inset(s)), .Fixed(1.0))
+            sidebar_toggle(s, mut v, p, narrow)
+        }
+        let room = title_width(s, mut v, focus)
+        v.text("title", fit_line(mut v, title, 13.0, true, room), heading)
+        v.space()
+        if focus { search_button(mut v, p) }
+        if s.inbox.open { icon_button(mut v, p, "xmark", "Close inbox", .Inbox(.Close), TOOLBAR_BUTTON); return }
+        if !s.rooms.is_empty() { icon_button(mut v, p, "text.magnifyingglass", "Find messages", .Search(.Open), TOOLBAR_BUTTON) }
+        if s.live {
+            if !id.is_empty() && s.host == "slack" {
+                icon_button(mut v, p, "headphones", "Open Huddle", .Huddle(false), TOOLBAR_BUTTON)
+                icon_button(mut v, p, "safari", "Open Huddle in browser", .Huddle(true), TOOLBAR_BUTTON)
+            }
+            icon_button(mut v, p, "arrow.clockwise", "Refresh messages", .Refresh, TOOLBAR_BUTTON)
+        } else if s.host == "demo" && !thread_open(s) { v.text("mode", "Local demo", type_style(mut v, 11.0, p.muted, false)) }
+        if !id.is_empty() {
+            icon_button(mut v, p, "bubble.left.and.bubble.right", "Browse threads", .Thread(.Inbox), TOOLBAR_BUTTON)
+            icon_button(mut v, p, "plus.square.on.square", "New tab", .Pane(.NewTab), TOOLBAR_BUTTON)
+            icon_button(mut v, p, "rectangle.split.2x1", "Split right", .Pane(.Split { down: false }), TOOLBAR_BUTTON)
+        }
+    }
+}
+
+/// The active conversation: its header, messages and composer.
+priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.StyleId, focus: bool) {
+    let id = current(s)
+    let title = room_title(s)
+    let narrow = panel_narrow(s, v.width())
+    let hint = type_style(mut v, 13.0, p.accent, false)
+    v.col("main", ui.Box { style: surface, h: .Fill, gap: 10.0 }) { mut v =>
+        if s.inbox.open {
+            main_header(s, mut v, p, "Inbox", focus, narrow)
+            inbox_pane(s, mut v, p)
+            return
+        }
+        if pane_split(s) { pane_header(s, mut v, p, title) }
+        else { main_header(s, mut v, p, title, focus, narrow) }
+        if !s.context.is_empty() {
+            v.row("context", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("status", if waiting(s, "around", id) { "Finding message…" } else { "Viewing earlier messages" }, hint)
                 v.space()
-                if focus { search_button(mut v, p) }
-                if !s.rooms.is_empty() { icon_button(mut v, p, "text.magnifyingglass", "Find messages", .Search(.Open), TOOLBAR_BUTTON) }
-                if s.live {
-                    if !id.is_empty() && s.host == "slack" {
-                        icon_button(mut v, p, "headphones", "Open Huddle", .Huddle(false), TOOLBAR_BUTTON)
-                        icon_button(mut v, p, "safari", "Open Huddle in browser", .Huddle(true), TOOLBAR_BUTTON)
-                    }
-                    icon_button(mut v, p, "arrow.clockwise", "Refresh messages", .Refresh, TOOLBAR_BUTTON)
-                } else if s.host == "demo" && !thread_open(s) { v.text("mode", "Local demo", type_style(mut v, 11.0, p.muted, false)) }
-                if !id.is_empty() { icon_button(mut v, p, "bubble.left.and.bubble.right", "Browse threads", .Thread(.Inbox), TOOLBAR_BUTTON) }
+                control(mut v, p, "Back to latest", false, .Refresh)
             }
-            if !s.context.is_empty() {
-                v.row("context", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    v.text("status", if waiting(s, "around", id) { "Finding message…" } else { "Viewing earlier messages" }, hint)
-                    v.space()
-                    control(mut v, p, "Back to latest", false, .Refresh)
+        } else if s.found is .Some(hit) {
+            let hit_style = v.style(ui.Style { bg: .Some(ink(p.selected)), pad: ui.Insets.xy(12.0, 10.0), radius: 9.0 })
+            v.row("found", ui.Box { style: hit_style, gap: 10.0, align: .Center }) { mut v =>
+                v.col("result", ui.Box { gap: 5.0 }) { mut v =>
+                    v.text("author", "${hit.author}  ${hit.date} ${hit.time}", type_style(mut v, 12.0, p.muted, true))
+                    v.text("body", thread_cut(hit.text, 210), type_style(mut v, 14.0, p.text, false))
                 }
-            } else if s.found is .Some(hit) {
-                let hit_style = v.style(ui.Style { bg: .Some(ink(p.selected)), pad: ui.Insets.xy(12.0, 10.0), radius: 9.0 })
-                v.row("found", ui.Box { style: hit_style, gap: 10.0, align: .Center }) { mut v =>
-                    v.col("result", ui.Box { gap: 5.0 }) { mut v =>
-                        v.text("author", "${hit.author}  ${hit.date} ${hit.time}", type_style(mut v, 12.0, p.muted, true))
-                        v.text("body", thread_cut(hit.text, 210), type_style(mut v, 14.0, p.text, false))
-                    }
-                    icon_button(mut v, p, "xmark", "Dismiss match", .Close)
-                }
-            }
-            conversation(s, mut v, id, p)
-            if s.locked || s.expired {
-                v.row("paused", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                    v.text("note", if s.locked { "Sync paused. Keychain access is needed." } else { "Your sign-in expired. Reconnect in Settings → Accounts." }, hint)
-                    v.space()
-                    control(mut v, p, "Settings", false, .Setup(.Show))
-                }
-            } else if send_failure(s, id) is .Some(key) && s.failures.get_view(key) is .Some(failure) {
-                v.row("failure", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                    let what = if failure.file { if failure.reply { "Thread attachment" } else { "Attachment" } }
-                        else if failure.reply { "Thread reply" } else { "Message" }
-                    v.text_box("reason", "$what: ${thread_cut(failure.reason, 180)}", .Fill, .Hug, hint)
-                    control(mut v, p, "Dismiss", false, .DismissFailure(key.clone()))
-                }
-            } else if s.paused && s.retry.failures > 0 && (s.error.is_empty() || s.error == s.history_error) {
-                v.text("retry", if s.retry.limited { "Refresh limit reached. Splack will retry automatically." } else { "Couldn’t refresh. Splack will retry automatically." }, hint)
-            } else if !s.error.is_empty() { v.text_box("error", s.error, .Fill, .Hug, hint) }
-            let notice = local_notice(s)
-            if !notice.is_empty() { v.text_box("storage", notice, .Fill, .Hug, hint) }
-            let busy = activity(s, id)
-            if !busy.is_empty() {
-                v.text("pending", busy, hint)
-            }
-            if !id.is_empty() {
-                compose_field(s, mut v, p, id, "Message $title", false)
+                icon_button(mut v, p, "xmark", "Dismiss match", .Close)
             }
         }
-        thread_panel(s, mut v, p)
+        conversation(s, mut v, id, p, focus)
+        notice_failure_view(s, mut v, p)
+        if s.locked || s.expired {
+            v.row("paused", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text("note", if s.locked { "Sync paused. Keychain access is needed." } else { "Your sign-in expired. Reconnect in Settings → Accounts." }, hint)
+                v.space()
+                control(mut v, p, "Settings", false, .Setup(.Show))
+            }
+        } else if send_failure(s, id) is .Some(key) && s.failures.get_view(key) is .Some(failure) {
+            v.row("failure", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                let what = if failure.file { if failure.reply { "Thread attachment" } else { "Attachment" } }
+                    else if failure.reply { "Thread reply" } else { "Message" }
+                v.text_box("reason", "$what: ${thread_cut(failure.reason, 180)}", .Fill, .Hug, hint)
+                control(mut v, p, "Dismiss", false, .DismissFailure(key.clone()))
+            }
+        } else if s.paused && s.retry.failures > 0 && (s.error.is_empty() || s.error == s.history_error) {
+            v.text("retry", if s.retry.limited { "Refresh limit reached. Splack will retry automatically." } else { "Couldn’t refresh. Splack will retry automatically." }, hint)
+        } else if !s.error.is_empty() { v.text_box("error", s.error, .Fill, .Hug, hint) }
+        let notice = local_notice(s)
+        if !notice.is_empty() { v.text_box("storage", notice, .Fill, .Hug, hint) }
+        let busy = activity(s, id)
+        if !busy.is_empty() {
+            v.text("pending", busy, hint)
+        }
+        if !id.is_empty() {
+            let width = panel_sizes(s, v.width()).main - 32.0
+            let key = compose_key(s, false)
+            shot_tray(s, mut v, p, key, false, width)
+            compose_field(s, mut v, p, key, "Message $title", false)
         }
     }
 }
 
 pub fn main() -> u8 {
-    let s = provide { std.sys.Host } {
+    let (s, resources) = provide { std.sys.Host } {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") {
-            std.sys.Stdio.write_out("Splack [--welcome | --demo [--blood-red] [--thread] [--expanded] | --compose slack|google ROOM < draft.txt]\n") catch { std.sys.IoError { .. } => return 1 }
+            std.sys.Stdio.write_out("Splack [--welcome | --demo [--welcome | --customize | --shortcuts | --version-page] [--blood-red] [--thread] [--expanded] [--panes] [--unified-inbox] [--cards] [--shots | --shot-editor] | --compose slack[:N]|google[:N] ROOM < draft.txt]\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         let preview = args.contains("--headless-render") || args.contains("--demo")
@@ -1101,12 +1343,11 @@ pub fn main() -> u8 {
         if !preview && std.sys.Env.var("HOME") is .Some(home) {
             state.prefs = std.path.join(home, "Library/Preferences/local.splack.theme")
             let local = std.path.join(home, "Library/Application Support/Splack")
+            state.updates.restart_file = "$local/updates/.restart"
             state.slack_client = slack_client_load(state.prefs, "$local/slack-client-id")
             state.google_config = std.sys.Fs.exists("$local/google.json") ?? false
-            let stored: Option<str> = try std.sys.Fs.read_text("${state.prefs}.layout")
-            if stored is .Some(json) {
-                if (try std.json.decode<Layout>(json)) is .Ok(layout) { state.layout = layout }
-            }
+            state.layout = layout_load(state.prefs)
+            key_load(mut state)
             let pref: Option<str> = try std.sys.Fs.read_text(state.prefs)
             if pref is .Some(saved) {
                 let index: Option<u64> = try std.num.parse_u64(saved)
@@ -1114,51 +1355,88 @@ pub fn main() -> u8 {
             }
         }
         state.helper = std.path.join(std.path.parent(exe) ?? ".", "slack")
+        if !preview && !state.prefs.is_empty() {
+            notification_load(mut state)
+            state.updates.helper = std.path.join(std.path.parent(exe) ?? ".", "updater")
+            if (try std.sys.Fs.read_regular_bounded_nofollow("${state.prefs}.updates", 1024)) is .Ok(data) &&
+               (try data.to_str()) is .Ok(json) && (try std.json.decode<UpdatePrefs>(json)) is .Ok(prefs) {
+                state.updates.prefs = prefs
+                state.updates.saved = prefs
+            }
+        }
         if preview {
+            state.demo_only = true
             state.prefs = ""
             state.slack_client = ""
             state.layout = Layout { expanded: args.contains("--expanded") }
             state.theme = 0
+            if args.contains("--cards") { cards_demo(mut state) }
             if args.contains("--thread") { thread_update(mut state, .Open(0)) }
             if args.contains("--mentions") {
                 let reply = state.threads.selected.is_some()
                 compose_change(mut state, compose_key(state, reply), reply, ui.FieldChange { operation: .Commit, selection: ui.doc.Selection {}, text: "Morning @" })
             }
+            if args.contains("--shots") || args.contains("--shot-editor") { shot_sample(mut state, args.contains("--shot-editor")) }
             if args.contains("--inbox") { thread_update(mut state, .Inbox) }
+            if args.contains("--panes") { pane_demo(mut state) }
+            if args.contains("--unified-inbox") { update(mut state, .Inbox(.Toggle)) }
             if args.contains("--light") { state.theme = 3 }
             if args.contains("--blood-red") { state.theme = BLOOD_RED }
+            for arg in args {
+                if !arg.starts_with("--query=") { continue }
+                state.today = "2026-12-30"
+                update(mut state, .Switch)
+                update(mut state, .Filter(arg[8..arg.len()].clone()))
+            }
             if args.contains("--switch") { update(mut state, .Switch) }
             if args.contains("--settings") { update(mut state, .Settings) }
+            if args.contains("--cards") && args.contains("--settings") { update(mut state, .Card(.Page)) }
+            if args.contains("--notifications") { update(mut state, .Notify(.Show)) }
+            if args.contains("--sounds") { update(mut state, .Notify(.Show)); update(mut state, .Notify(.Menu(.Mention))) }
             if args.contains("--shortcuts") { update(mut state, .Shortcuts(true)) }
+            if args.contains("--update-ready") { state.updates.reply = UpdateReply { current: "0.2.0", version: "0.3.0", build: 5, ready: true } }
+            if args.contains("--updates") { update(mut state, .Updates(.Show)) }
+            if args.contains("--version-page") { update(mut state, .Updates(.Version)) }
             if args.contains("--vim") { state.layout.vim = true }
             if args.contains("--emoji") { emoji_show(mut state, "") }
+            if args.contains("--accounts") { demo_accounts(mut state) }
             if args.contains("--welcome") { state.setup.page = .Welcome }
+            if args.contains("--customize") { state.setup.page = .Customize }
             if args.contains("--setup-slack") { state.setup.page = .Slack; state.host = "slack" }
             if args.contains("--setup-google") { state.setup.page = .Google; state.host = "google"; state.google_config = false }
             if args.contains("--locked") { state.setup.page = .Keychain; state.host = "slack"; state.locked = true }
         } else {
             state.setup.page = .Welcome
             let compose = args.len() >= 1 && args[0] == "--compose"
+            state.panes.frozen = compose || args.contains("--welcome")
+            let saved: Option<Place> = .None
             if !state.prefs.is_empty() && (try std.sys.Fs.read_regular_bounded_nofollow("${state.prefs}.place", 4096)) is .Ok(data) &&
                (try data.to_str()) is .Ok(json) && (try std.json.decode<Place>(json)) is .Ok(place) {
                 remember_places(mut state, place)
-                if !compose && !args.contains("--welcome") { start_account(mut state, place, "") }
+                saved = .Some(move place)
+            }
+            let last = accounts_load(mut state)
+            if !compose && !args.contains("--welcome") {
+                if saved_place(state, last, saved) is .Some(place) { start_account(mut state, place, ""); pane_load(mut state) }
             }
             if compose {
-                if args.len() != 3 || (args[1] != "slack" && args[1] != "google") || args[2].is_empty() || std.sys.Stdio.is_tty(0) { return 2 }
+                if args.len() != 3 || !slot_connects(args[1]) || args[2].is_empty() || std.sys.Stdio.is_tty(0) { return 2 }
                 let bytes = std.sys.Stdio.read_all_bytes(32000) catch { std.sys.IoError { .. } => return 2 }
                 let body = bytes.to_str() catch { std.Malformed { .. } => return 2 }
                 start_account(mut state, Place { host: args[1].clone(), room: args[2].clone() }, move body)
             }
             if state.pending == "list" { state.setup.page = .Restoring }
         }
-        move state
+        let resources = std.path.join(std.path.parent(std.path.parent(exe) ?? "") ?? "", "Resources")
+        (move state, resources)
     }
-    provide { ui.WindowHost, WindowInbox, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
-        let window = ui.Window.open(1100.0, 760.0, "Splack", .Dark, .Standard { unified_toolbar: true, min_w_pt: 820.0, min_h_pt: 520.0 })
+    provide { ui.WindowHost, WindowInbox, NotifySys, DropHost, MotionHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+        if s.notify.prefs.enabled { notification_attach(mut s) }
+        let window = ui.Window.open(1100.0, 760.0, "Splack", .Dark, .Standard { unified_toolbar: true, tabbed: true, min_w_pt: 820.0, min_h_pt: 520.0 })
         if window.is_open() {
             defer window.close()
-            run_window(mut window, mut s)
+            run_window(mut window, mut s, resources)
+            shot_clear(s)
             0u8
         } else { 2u8 }
     }

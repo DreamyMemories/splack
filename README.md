@@ -3,73 +3,63 @@
   Splack
 </h1>
 
-Slack and Google Chat in one native Mac app. Because I'm so sick of the extra features and ram that slack eats.
+Slack and Google Chat in one native Mac app. Because I'm so sick of the extra features and ram that slack eats and the separation of 2 apps for work.
 
 https://github.com/user-attachments/assets/f96112a9-e56b-4358-948e-a68e69c8d95f
 
-Was a fun experiment to try out [Blood](https://github.com/anomalyco/blood). It draws the window, lays out the messages and handles the keyboard. Full native ;)
+Was a fun experiment to try out [Blood](https://github.com/anomalyco/blood). Full native ;). Completely slopped up with only features in my mind to be built.
 
 The 40-second tour shows **Splack 0.1.0** in [Blood Red](docs/THEMES.md#blood-red) with fictional conversations. [Watch the MP4](https://raw.githubusercontent.com/DreamyMemories/splack/main/docs/media/splack.mp4) · [View a screenshot](docs/media/splack.png)
 
-**[Download Splack 0.1.0 (DMG)](https://github.com/DreamyMemories/splack/releases/download/v0.1.0/Splack-0.1.0-macos-arm64.dmg)** · [ZIP](https://github.com/DreamyMemories/splack/releases/download/v0.1.0/Splack-0.1.0-macos-arm64.zip) · [Release notes](https://github.com/DreamyMemories/splack/releases/tag/v0.1.0)
+**[Download Splack 0.2.0 (DMG)](https://github.com/DreamyMemories/splack/releases/download/v0.2.0/Splack-0.2.0-macos-arm64.dmg)** · [ZIP](https://github.com/DreamyMemories/splack/releases/download/v0.2.0/Splack-0.2.0-macos-arm64.zip) · [Release notes](https://github.com/DreamyMemories/splack/releases/tag/v0.2.0)
 
-Early preview for **Apple silicon · macOS 15 or later**. [DMG checksum](https://github.com/DreamyMemories/splack/releases/download/v0.1.0/Splack-0.1.0-macos-arm64.dmg.sha256) · [ZIP checksum](https://github.com/DreamyMemories/splack/releases/download/v0.1.0/Splack-0.1.0-macos-arm64.zip.sha256) · [Build from source](#build-from-source)
+Early preview for **Apple silicon · macOS 15 or later**. [DMG checksum](https://github.com/DreamyMemories/splack/releases/download/v0.2.0/Splack-0.2.0-macos-arm64.dmg.sha256) · [ZIP checksum](https://github.com/DreamyMemories/splack/releases/download/v0.2.0/Splack-0.2.0-macos-arm64.zip.sha256) · [Build from source](#build-from-source)
 
 ## Try it
 
-1. Open the disk image, drag **Splack** to **Applications** and eject the disk image. If you chose the ZIP, unzip it first.
-2. Open Splack. This preview is **ad-hoc signed and unnotarized**. If macOS can’t verify the developer, check the download. If you trust it, go to **System Settings → Privacy & Security → Open Anyway**. [Apple’s first-open instructions](https://support.apple.com/en-us/102445#openanyway)
-3. Choose **Try the local demo** or connect an account. You can add the other service later in **Settings → Accounts** (`⌘,`).
+1. Open the DMG or unzip the ZIP, then drag **Splack** to **Applications**.
+2. Open Splack. This preview is ad-hoc signed and unnotarized. If macOS blocks it, verify the download and follow [Apple’s first-open instructions](https://support.apple.com/en-us/102445#openanyway).
+3. Choose **Try the local demo** or sign in with your team’s [Slack Client ID](docs/SLACK.md#setup) or [Google Chat OAuth JSON](docs/GOOGLE.md#setup).
 
-For **Slack**, ask a teammate for the workspace’s public Client ID or [create a Slack app](docs/SLACK.md#setup). For **Google Chat**, ask your Workspace admin to share the [Desktop OAuth JSON](docs/GOOGLE.md#setup) privately. Sign in with your own account in your browser. Tokens stay in your Mac’s Keychain.
-
-## What’s new in 0.1.0
-
-- **One command palette.** Press **⌘K** to find a conversation, jump to a loaded message or run an action. Try `>follow` in a thread or `>shortcuts` to see the keyboard controls.
-- **Faster switching.** Hover over a conversation, move to it with the keyboard or highlight it in ⌘K. Splack starts fetching its first page while you decide. A click reuses that request. Cached conversations open immediately and refresh in place.
-- **Pick up where you left off.** Splack remembers room and thread drafts, recent messages, followed threads and reading positions. It checks your account and conversation access before restoring anything, so reopening still needs a connection.
-- **Multiline drafts.** Paste Markdown, including numbered lists, code blocks and tables. Choose **Aa** to format a selection or **⇧⌘E** to preview it. Splack sends [suitable tables](docs/PARITY.md#writing-messages) as aligned code blocks so people reading in other clients can see the columns.
-- **Emoji as you type.** Try `:la`, use the arrow keys and press Return or Tab to insert a match. The same keys pick a person after `@`. Accepting a suggestion leaves the message in your draft.
-- **Resizable panels.** Drag either divider or double-click to reset it. The thread pane keeps the reply you’re reading in view. Use the bookmark to find a thread later in **My threads → Following**.
-- **Actions beside the message.** Hover for rounded controls and shortcut hints. Click **…** or right-click to copy, edit or delete your own messages. Reactions, profiles, edits and delete confirmations open beside the conversation. You can attach a file directly to a thread.
-- **Slack details.** Active and away indicators, workspace emoji, inline image previews and edited labels. Small previews sharpen in place as you scroll.
-- **64 themes.** Catppuccin Mocha is still the default. Choose **Blood Red** in **Settings → Appearance**, pick an installed font and adjust message size from 12 to 20 pt.
+Tokens stay in Keychain. Signing out clears that account’s saved drafts and history. [Storage and recovery](docs/STORAGE.md) · [Feature coverage and limits](docs/PARITY.md)
 
 ## Getting around
 
+These are the defaults in 0.2.0. Change them in **Settings → Keyboard shortcuts**. Choose **Preview keys** there or **Customize Splack** on the welcome screen to see arrow editing and Vim in action.
+
 | Shortcut | Action |
 | --- | --- |
-| **⌘K** | Open the palette. Start with `@` for people and groups, `#` for channels and spaces, or `>` for actions. |
-| **Tab** · **⇧Tab** | Cycle through All, Conversations, Messages and Actions in the palette. |
-| **⌘F** | Find messages, including the query you started in ⌘K. |
-| **↑** | From an empty message field, select the newest message. **↑** / **↓** move the selection and **Esc** returns to the field. |
-| **E** · **D** · **R** · **T** | With a message selected, edit it or delete it if it’s yours · Add a reaction · Reply in its thread. Saving an edit with no text also offers to delete the message. |
-| **⇧Return** · **⇧⌘E** | Add a line or continue a list · Preview the draft. |
-| **⌘B** · **⌘I** · **⇧⌘C** | Bold · Italic · Inline code. |
-| **⌘⇧P** · **⌘⇧H** | Pin or unpin · Hide or restore a conversation. |
-| **⌥↑** · **⌥↓** | Move the focused conversation within its section. |
-| **⌘/** · **⌘.** | Toggle the workspace rail · Hide both sidebars for focus mode. |
-| **⌘R** · **⌘,** | Refresh · Open Settings. |
+| **⌘K** | Open the palette. Use `@` for people and groups, `#` for channels and spaces, or `>` for actions. |
+| **Tab** · **⇧Tab** | Complete a suggestion or move to the next section · Previous section |
+| **⌘F** · **⌘S** | Find messages · Save or remove a search in the palette |
+| **⇧⌘A** · **⌘J** | Open Inbox · Jump to the first unread message |
+| **⌥↑** | In an empty draft, select the newest message or reply. Move with ↑ and ↓. Esc returns to the draft. |
+| **E** · **D** · **R** · **T** | With a message selected: edit yours · Ask to delete yours · React · Reply in thread |
+| **⌘U** · **⌘V** | Attach files · Paste text, files or a screenshot |
+| **⇧Return** · **⇧⌘E** | Add a line or continue a list · Preview the draft |
+| **⌘B** · **⌘I** · **⇧⌘C** | Bold · Italic · Inline code |
+| **⇧⌘P** · **⇧⌘H** | Pin or unpin · Hide or restore a conversation |
+| **⌥↑** · **⌥↓** | Move a conversation within its section |
+| **⌘/** · **⌘.** | Toggle the workspace rail · Toggle focus mode |
+| **⌘T** · **⌥⌘T** | Open a new tab. Type a conversation name or press Tab for threads · Open the current thread in a tab |
+| **⌘1–6** · **⌃Tab** | Go to a tab by number · Next tab |
+| **⌘D** · **⌘\\** | Split right · Split down |
+| **⌘[** · **⌘]** · **⌥⌘ arrows** | Previous pane · Next pane · Focus a pane by direction |
+| **⌘E** · **⌘W** | Maximize or restore a pane · Close the focused pane and keep Splack open |
+| **⌘+** · **⌘−** · **⌘0** | Zoom the whole app in, out or back to 100%. **⌘=** also zooms in. |
+| **⌘R** · **⌘,** | Refresh · Open Settings |
 
-Drag conversations to reorder them or click a section heading to collapse it. To restore a hidden conversation, expand **Hidden**, right-click the row and choose **Show in sidebar**.
+Drag a pane by its title to move it, or drag a divider to resize it. Right-click a conversation to open it in a new tab or split. Drag conversations to reorder them or click a section heading to collapse it.
 
-Turn on **Settings → Keyboard shortcuts → Vim navigation**. Press `Esc` to navigate, `h` / `l` to change panes, `j` / `k` to move, `g` / `G` to jump to the first or last loaded message, `i` to type, `r` to reply, `t` for My threads and `/` to search.
+With **Edit with arrow keys** on, press `↑` in an empty draft to edit your last message. Use `↑` and `↓` to browse your messages, `Return` to save or `Esc` to go back. `Esc` keeps unfinished changes until you quit or sign out.
+
+In Vim mode, press `Esc` to navigate, `h` / `l` to move between the sidebar, messages and thread, `j` / `k` to go down or up, `g` / `G` to jump to the first or last loaded message, `i` to type, `a` to react, `r` to reply, `t` for My threads and `/` to search.
 
 ## How much RAM?
 
 ![Splack used 81 MiB of memory at rest and 7.9 MiB on disk. Slack used 621 MiB and 273 MiB respectively.](docs/media/macos.svg)
 
-The chart and video use a locked-screen comparison of the 0.0.2 development build and Slack for Mac on the same Apple M4 Mac and workspace. In a separate test with **0.1.0 hidden**, Splack used **65 MiB** and its main process averaged **0.15% of one core** over a minute. [Measurements, limitations and navigation benchmarks](docs/PERFORMANCE.md)
-
-## What stays on your Mac
-
-Splack encrypts drafts and recent history with Apple CryptoKit (AES-256-GCM). Each provider’s key lives in its Keychain session. Signing out removes that key and the saved conversations. If a rebuild needs approval, sync pauses until you choose **Settings → Accounts → Reconnect → Review Keychain access**.
-
-Preferences, conversation IDs and caches of names, avatars and emoji are stored separately. Private Slack image previews stay in memory. [Storage details and recovery](docs/STORAGE.md)
-
-## Preview limits
-
-We tested sign-in, channels or spaces, DMs, groups, threads and local drafts on both services. We also sent a Slack DM. Google writes, Slack thread replies, edits, reactions and full file transfers have offline tests only. Splack refreshes the active conversation about every 20 seconds. Slack unread badges and desktop notifications aren’t available yet. Huddles open in Slack or your browser. [Feature coverage and limits](docs/PARITY.md)
+Splack 0.0.2 and Slack for Mac, connected to the same workspace on an Apple M4 Mac with the screen locked. [Benchmarks and methodology](docs/PERFORMANCE.md)
 
 ## Build from source
 
@@ -81,10 +71,6 @@ cd splack
 sh build.sh
 open Splack.app
 ```
-
-To try the tour’s colors without signing in, run `open -n Splack.app --args --demo --blood-red --expanded --thread`.
-
-Run `blood test` for quick checks and `sh scripts/test-helpers.sh` for the offline Slack and Google fixtures. We run [GitHub Actions](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml) manually when preparing a release. See [AGENTS.md](AGENTS.md) for packaging instructions.
 
 ## Credits
 

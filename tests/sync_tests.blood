@@ -1,0 +1,459 @@
+namespace splack
+
+priv const SYNC_ME: str = "11112222333344445555666677778888"
+priv const SYNC_OTHER: str = "88887777666655554444333322221111"
+priv const T0: u64 = 1_000_000_000_000
+
+/// Look at the clocks, with both of them running.
+priv fn sync_look(mut s: State, at: u64, focus: WindowFocus = .Active) -> u64 { sync_scan(mut s, at, at.to_i64(), focus) }
+
+priv fn sync_count(s: State, slot: str = "") -> u64 {
+    let n: u64 = 0
+    for r in s.work { if sync_work(r) && (slot.is_empty() || r.slot == slot) { n += 1 } }
+    n
+}
+
+/// Answer the pass of a slot and return what it asked for.
+priv fn sync_answer(mut s: State, slot: str, now: u64, move reply: Reply) -> SyncAsk {
+    let .Some(i) = s.work.find_index(|r| sync_work(r) && r.slot == slot) else { assert false; return SyncAsk { epoch: "" } }
+    let r = s.work[i].clone()
+    let ask = if r.body.is_empty() { SyncAsk { epoch: "list" } } else { std.json.decode<SyncAsk>(r.body) catch { std.json.Bad { .. } => { assert false; return SyncAsk { epoch: "" } } } }
+    receive(mut s, r.serial, move reply, now)
+    move ask
+}
+
+/// `queue_live` after its first pass, which set the epoch to 100.
+priv fn sync_ready() -> State {
+    let s = queue_live()
+    let _ = sync_look(mut s, T0)
+    assert s.work.is_empty()
+    let _ = sync_look(mut s, T0 + 5 * SYNC_SECOND)
+    let ask = sync_answer(mut s, "slack", T0 + 5 * SYNC_SECOND, Reply { clock: "100.000000" })
+    assert ask.epoch.is_empty() && ask.rooms.is_empty()
+    move s
+}
+
+/// Google open, with Slack from `sync_ready` connected behind it.
+priv fn sync_two() -> State {
+    let s = sync_ready()
+    switch_provider(mut s, "google")
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account: SYNC_OTHER, rooms: [Room { id: "spaces/A", name: "a" }, Room { id: "spaces/D", name: "Bea", dm: true }] })
+    queue_answer(mut s, "history", "spaces/A", Reply {})
+    s.work = []
+    let _ = sync_look(mut s, T0 + 6 * SYNC_SECOND)
+    let _ = sync_look(mut s, T0 + 11 * SYNC_SECOND)
+    let _ = sync_answer(mut s, "google", T0 + 11 * SYNC_SECOND, Reply { account: SYNC_OTHER, clock: "2026-01-02T09:00:00.5Z" })
+    move s
+}
+
+priv fn sync_post(ts: str, text: str, thread: str = "") -> Post {
+    let post = queue_post(ts, text)
+    if !thread.is_empty() { post.thread = thread.clone() }
+    move post
+}
+
+/// What a room's first pass or refresh would announce, as "root:text;".
+priv fn sync_told(news: Vec<SyncNews>) -> str {
+    let out = ""
+    for item in news { out.push("${item.root}:${item.post.text};") }
+    move out
+}
+
+/// Merge pages into the open account and return the news.
+priv fn sync_apply(mut s: State, pages: Vec<SyncPage>, now: u64 = 1_030_000_000_000) -> str {
+    let slot = active_slot(s)
+    let .Some(rec) = s.sync.slots.remove(slot) else { return "none" }
+    let news: Vec<SyncNews> = []
+    let view = SyncView { host: s.host.clone(), here: current(s), frozen: !s.context.is_empty(), thread: "", panes: [], now }
+    for page in pages { sync_merge(mut rec, view, page, mut s.rooms, mut s.history, mut s.threads, mut news) }
+    s.sync.slots.insert(slot, move rec)
+    sync_told(news)
+}
+
+/// What an answer for the open conversation would announce.
+priv fn sync_refresh(mut s: State, move reply: Reply, verb: str = "history", id: str = "C1", thread: str = "") -> str {
+    let r = Request { helper: "", verb: verb.clone(), id: id.clone(), body: "", account: s.account.clone(), thread: thread.clone() }
+    sync_told(sync_note(mut s, r, reply, T0))
+}
+
+test "sync preserves the open replies of other panes and threads holding only files" {
+    let s = sync_ready()
+    s.panes.items = [Pane { id: 1 }, Pane { id: 2, slot: "slack", account: SYNC_ME, room: "C1", thread: "1" }]
+    s.panes.active = 1
+    let t = Thread { id: "1", room: "C1", root: queue_post("1", "open"), loaded: true }
+    for i in 0..40u64 { t.replies.push(sync_post("${i + 2}.0", "reply", "1")) }
+    s.threads.items.push(move t)
+    for i in 2..THREADS_KEPT + 1 {
+        s.threads.items.push(Thread { id: "$i", room: "C2", root: queue_post("$i", "waiting") })
+        if i > 2 { s.threads.drafts.insert("C2/$i", "draft") }
+    }
+    shot_put(mut s, "C2#2/2", ["file"])
+    let away = sync_view(s, "slack:2", SYNC_ME, T0)
+    assert away.open.is_empty() && away.attached.is_empty()
+    let other = sync_view(s, "slack", SYNC_OTHER, T0)
+    assert other.open.is_empty() && other.attached.is_empty()
+    let view = sync_view(s, "slack", SYNC_ME, T0)
+    let new = Thread { room: "C1", id: "500", root: queue_post("500", "new") }
+    assert sync_thread_add(mut s.threads, view, new.clone()).is_none()
+    sync_thread(mut s.threads, mut s.history, view, "C1", "1", [sync_post("101.0", "new reply", "1")], false)
+    assert s.threads.items[0].replies.len() == 41 && s.threads.items[0].loaded && s.threads.items[0].fresh
+    shot_discard(mut s, shot_scope(s, "C2#2/2"), ["file"])
+    let next = sync_view(s, "slack", SYNC_ME, T0)
+    assert sync_thread_add(mut s.threads, next, move new) == .Some(1)
+}
+
+test "times compare exactly, at any precision" {
+    assert sync_later("100.000001", "100.000000") && !sync_later("100.000000", "100.000000") && sync_later("1000.0", "999.9")
+    assert sync_later("2026-01-02T09:00:00.1Z", "2026-01-02T09:00:00Z") && !sync_later("2026-01-02T09:00:00.100Z", "2026-01-02T09:00:00.1Z")
+    assert sync_later("2026-01-02T09:00:01Z", "2026-01-02T09:00:00.999999Z") && sync_later("5", "") && !sync_later("", "")
+}
+
+test "the first pass only learns the time, and nothing older is ever announced" {
+    let s = queue_live()
+    // The first answer belongs to a history that was already there.
+    assert sync_refresh(mut s, Reply { messages: [sync_post("50.0", "old")] }) == ""
+    s = sync_ready()
+    assert sync_refresh(mut s, Reply { messages: [sync_post("50.0", "old"), sync_post("100.000000", "at"), sync_post("101.0", "new")] }) == ":new;"
+    assert sync_apply(mut s, [SyncPage { room: "C2", messages: [sync_post("99.0", "old"), sync_post("102.0", "two")] }]) == ":two;"
+}
+
+test "a message is announced once, whichever read finds it first" {
+    let s = sync_ready()
+    let mine = sync_post("104.0", "mine")
+    mine.mine = true
+    let joined = sync_post("105.0", "has joined")
+    joined.notice = true
+    let page = Reply { messages: [sync_post("101.0", "one"), mine.clone(), joined.clone()] }
+    assert sync_refresh(mut s, page.clone()) == ":one;"
+    assert sync_refresh(mut s, page.clone()) == ""
+    assert sync_apply(mut s, [SyncPage { room: "C1", messages: page.messages.clone() }]) == ""
+    // The same time in another room is another message.
+    assert sync_apply(mut s, [SyncPage { room: "C2", messages: [sync_post("101.0", "other")] }]) == ":other;"
+    assert sync_apply(mut s, [SyncPage { room: "C1", messages: [sync_post("106.0", "next")] }]) == ":next;"
+    assert sync_refresh(mut s, Reply { messages: [sync_post("106.0", "next")] }) == ""
+    // Edits come back with the same time.
+    assert sync_apply(mut s, [SyncPage { room: "C1", messages: [sync_post("106.0", "edited")] }]) == ""
+    assert sync_apply(mut s, [SyncPage { room: "NOPE", messages: [sync_post("107.0", "x")] }]) == ""
+}
+
+test "failed, partial and foreign answers announce only what they carry for this account" {
+    let s = sync_ready()
+    let news: Vec<Post> = [sync_post("101.0", "one")]
+    assert sync_refresh(mut s, Reply { error: "offline" }) == ""
+    assert sync_refresh(mut s, Reply { messages: news.clone(), accountChanged: true, error: "changed" }) == ""
+    s.account = SYNC_OTHER
+    assert sync_refresh(mut s, Reply { messages: news.clone() }) == ""
+    s.account = SYNC_ME
+    assert sync_refresh(mut s, Reply { messages: news.clone(), error: "missing name" }) == ":one;"
+}
+
+test "a channel joined later is not news, but a new direct message is" {
+    let s = sync_ready()
+    let page = Reply { account: SYNC_ME, rooms: [Room { id: "D9", name: "Bea", dm: true }], pages: [
+        SyncPage { room: "D9", messages: [sync_post("101.0", "hello")] }
+    ] }
+    let _ = sync_look(mut s, T0 + 30 * SYNC_SECOND)
+    let ask = sync_answer(mut s, "slack", T0 + 30 * SYNC_SECOND, move page)
+    assert ask.discover && ask.hints && ask.epoch == "100.000000"
+    let .Some(at) = nav_find(s, "D9") else { assert false; return }
+    assert s.rooms[at].unread && current(s) == "C1"
+    assert if s.sync.slots.get_view("slack") is .Some(rec) { rec.seen.contains("D9|101.0") && rec.quiet == 0 } else { false }
+    s.rooms.push(Room { id: "C9", name: "joined" })
+    assert sync_apply(mut s, [SyncPage { room: "C9", messages: [sync_post("101.0", "before"), sync_post("102.0", "you")] }]) == ""
+    assert !s.rooms[s.rooms.len() - 1].unread
+    assert sync_apply(mut s, [SyncPage { room: "C9", messages: [sync_post("103.0", "after")] }]) == ":after;"
+}
+
+test "history grows without gaps or repeats, and a page with a gap leaves it alone" {
+    let s = sync_ready()
+    // Restored from disk: nobody knows what is missing after it.
+    s.history.insert("C2", [sync_post("50.0", "saved")])
+    let _ = sync_apply(mut s, [SyncPage { room: "C2", messages: [sync_post("101.0", "one")] }])
+    assert queue_text(s, "C2") == "saved;" && s.rooms[1].unread
+    let _ = sync_refresh(mut s, Reply { messages: [sync_post("101.0", "one")] }, "history", "C2")
+    s.history.insert("C2", [sync_post("101.0", "one")])
+    let _ = sync_apply(mut s, [SyncPage { room: "C2", messages: [sync_post("102.0", "two")] }])
+    let _ = sync_apply(mut s, [SyncPage { room: "C2", messages: [sync_post("102.0", "two"), sync_post("103.0", "three")] }])
+    assert queue_text(s, "C2") == "one;two;three;"
+    // Evicted, then restored from an older copy: the end is missing again.
+    let kept = s.history.get_cloned("C2") ?? []
+    s.history.insert("C2", [sync_post("50.0", "saved")])
+    let _ = sync_apply(mut s, [SyncPage { room: "C2", messages: [sync_post("104.0", "four")] }])
+    assert queue_text(s, "C2") == "saved;"
+    s.history.insert("C2", kept)
+    let _ = sync_refresh(mut s, Reply { messages: [sync_post("103.0", "three")] }, "history", "C2")
+    let _ = sync_apply(mut s, [SyncPage { room: "C2", more: true, messages: [sync_post("200.0", "far")] }])
+    let _ = sync_apply(mut s, [SyncPage { room: "C2", messages: [sync_post("201.0", "farther")] }])
+    assert queue_text(s, "C2") == "one;two;three;"
+    // A search result's surroundings are not the end of the conversation.
+    let _ = sync_refresh(mut s, Reply { messages: [sync_post("101.0", "one")] })
+    s.history.insert("C1", [sync_post("5.0", "context")])
+    s.context = "5.0"
+    assert sync_apply(mut s, [SyncPage { room: "C1", messages: [sync_post("102.0", "two")] }]) == ":two;"
+    assert queue_text(s, "C1") == "context;"
+}
+
+test "an old followed thread is read from its own cursor and only relevant replies are announced" {
+    let s = sync_ready()
+    let i = thread_add(mut s, Thread { room: "C2", id: "9.0", root: sync_post("9.0", "root"), following: true, count: 1, replies: [sync_post("10.0", "first", "9.0")] })
+    let _ = thread_add(mut s, Thread { room: "C3", id: "8.0", root: sync_post("8.0", "not mine"), count: 1 })
+    let _ = sync_look(mut s, T0 + 30 * SYNC_SECOND)
+    let ask = sync_answer(mut s, "slack", T0 + 30 * SYNC_SECOND, Reply { account: SYNC_ME })
+    assert ask.takeThreads == 1 && ask.threads.len() == 1 && ask.threads[0].id == "9.0" && ask.threads[0].after == "100.000000"
+    let root = sync_post("9.0", "root edited")
+    root.replies = 2
+    let page = SyncPage { room: "C2", thread: "9.0", messages: [move root, sync_post("101.0", "reply", "9.0")] }
+    assert sync_apply(mut s, [page.clone()]) == "9.0:reply;" && sync_apply(mut s, [page.clone()]) == ""
+    assert s.threads.items[i].count == 2 && s.threads.items[i].replies.len() == 2 && s.threads.items[i].fresh && !s.threads.items[i].ping
+    assert s.threads.items[i].root.text == "root edited" && !s.rooms[1].unread
+    // The open thread's own refresh finds the same reply.
+    assert sync_refresh(mut s, Reply { messages: page.messages.clone() }, "replies", "C2", "9.0") == ""
+    // Search found a mention in a thread the app has never seen.
+    let named = sync_post("102.0", "you", "7.0")
+    named.mentioned = true
+    assert sync_apply(mut s, [SyncPage { room: "C3", thread: "7.0", messages: [sync_post("7.0", "parent"), sync_post("101.5", "aside", "7.0"), move named] }]) == "7.0:aside;7.0:you;"
+    let .Some(at) = thread_find(s, "C3", "7.0") else { assert false; return }
+    assert s.threads.items[at].ping && s.threads.items[at].named && s.rooms[2].unread
+}
+
+test "Google replies arrive with the room, and a room refresh never hides one" {
+    let s = sync_two()
+    let top = Post { author: "Ana", time: "", text: "top", ts: "spaces/A/messages/2", thread: "spaces/A/threads/2", createTime: "2026-01-02T09:00:02Z", created: "2026-01-02T09:00:02.000" }
+    let reply = Post { author: "Ana", time: "", text: "reply", ts: "spaces/A/messages/1", thread: "spaces/A/threads/0", createTime: "2026-01-02T09:00:01Z", created: "2026-01-02T09:00:01.000", reply: true, mentioned: true }
+    let noise = Post { author: "Ana", time: "", text: "noise", ts: "spaces/A/messages/3", thread: "spaces/A/threads/9", createTime: "2026-01-02T09:00:03Z", created: "2026-01-02T09:00:03.000", reply: true }
+    assert sync_refresh(mut s, Reply { messages: [top.clone()] }, "history", "spaces/A") == ":top;"
+    let page = SyncPage { room: "spaces/A", active: "2026-01-02T09:00:03Z", messages: [reply.clone(), top, noise] }
+    assert sync_apply(mut s, [page.clone()]) == "spaces/A/threads/0:reply;"
+    assert sync_apply(mut s, [move page]) == ""
+    assert s.threads.items.len() == 1 && s.threads.items[0].ping && s.threads.items[0].root.ts.is_empty()
+    let _ = sync_look(mut s, T0 + 60 * SYNC_SECOND)
+    let ask = sync_answer(mut s, "google", T0 + 60 * SYNC_SECOND, Reply { account: SYNC_OTHER })
+    let .Some(i) = ask.rooms.find_index(|r| r.id == "spaces/A") else { assert false; return }
+    assert ask.rooms[i].after == "2026-01-02T09:00:03Z" && ask.rooms[i].active == "2026-01-02T09:00:03Z"
+    // Opening the thread finds its first message.
+    s.threads.selected = .Some(0)
+    thread_request(mut s, 0, "replies")
+    capture_request(mut s)
+    let root = Post { author: "Bea", time: "", text: "root", ts: "spaces/A/messages/0", thread: "spaces/A/threads/0" }
+    queue_answer(mut s, "replies", "spaces/A", Reply { messages: [move root, reply.clone()] })
+    assert s.threads.items[0].root.text == "root" && s.threads.items[0].replies.len() == 1
+}
+
+test "Slack conversations take turns: panes and direct messages first, nobody waits forever" {
+    let s = sync_ready()
+    for i in 0..40u64 { s.rooms.push(Room { id: "X$i", name: "x" }) }
+    for i in 0..6u64 { s.rooms.push(Room { id: "D$i", name: "d", dm: true }) }
+    let polled: Map<str, u64> = Map.new()
+    let now = T0 + 30 * SYNC_SECOND
+    let total: u64 = 0
+    for _ in 0..40u64 {
+        let _ = sync_look(mut s, now)
+        let pages: Vec<SyncPage> = []
+        let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME })
+        assert ask.take <= SYNC_ROOMS
+        for i in 0..ask.take {
+            // The open conversation has its own refresh.
+            assert ask.rooms[i].id != "C1"
+            polled.insert(ask.rooms[i].id.clone(), (polled.lookup(ask.rooms[i].id) ?? 0) + 1)
+            pages.push(SyncPage { room: ask.rooms[i].id.clone() })
+            total += 1
+        }
+        let _ = sync_apply(mut s, pages, now)
+        now += SYNC_INTERVAL
+    }
+    assert total == 40 * SYNC_ROOMS && polled.len() == 48
+    assert (polled.lookup("D0") ?? 0) >= 2 * (polled.lookup("X0") ?? 0) && (polled.lookup("X39") ?? 0) >= 2
+    // Settings covers the open conversation, so its own refresh stops and the pass takes over.
+    s.settings = true
+    let _ = sync_look(mut s, now)
+    let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME })
+    assert ask.rooms[0].id == "C1" && ask.take == SYNC_ROOMS
+}
+
+test "a lost conversation is left alone for a while and does not stop the others" {
+    let s = sync_ready()
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, pages: [SyncPage { room: "C2", gone: true }, SyncPage { room: "C3", messages: [sync_post("101.0", "hi")] }] })
+    assert s.rooms[2].unread && s.rooms.len() == 3 && !s.expired && s.error.is_empty()
+    let _ = sync_look(mut s, now + SYNC_INTERVAL)
+    let ask = sync_answer(mut s, "slack", now + SYNC_INTERVAL, Reply { account: SYNC_ME })
+    assert ask.take == 1 && ask.rooms[0].id == "C3" && ask.rooms.len() == 3
+    // A gap this long looks like sleep, after which the network gets a moment.
+    let _ = sync_look(mut s, now + SYNC_GONE + 16 * SYNC_SECOND)
+    let _ = sync_look(mut s, now + SYNC_GONE + SYNC_INTERVAL)
+    let later = sync_answer(mut s, "slack", now + SYNC_GONE + SYNC_INTERVAL, Reply { account: SYNC_ME })
+    assert later.take == 2
+}
+
+test "a quota pauses both kinds of reads for as long as asked, then goes slower" {
+    let s = sync_ready()
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, error: "rate limited by Slack (conversations.history); retry after 90s", pages: [SyncPage { room: "C2", messages: [sync_post("101.0", "kept")] }] })
+    // What arrived before the limit still counts.
+    assert s.rooms[1].unread && s.retry.limited && s.paused
+    queue_do(mut s, .Refresh)
+    assert s.work.is_empty()
+    for after in [10u64, 40, 87, 89] { assert sync_look(mut s, now + after * SYNC_SECOND) > now + after * SYNC_SECOND && sync_count(s) == 0 }
+    // Neither waking nor returning to the window shortens a limit.
+    let _ = sync_look(mut s, now + 60 * SYNC_SECOND, .Inactive)
+    let _ = sync_look(mut s, now + 61 * SYNC_SECOND, .Active)
+    assert sync_count(s) == 0
+    s.retry = HistoryRetry {}
+    let _ = sync_look(mut s, now + 90 * SYNC_SECOND)
+    let ask = sync_answer(mut s, "slack", now + 90 * SYNC_SECOND, Reply { account: SYNC_ME })
+    assert ask.take <= SYNC_ROOMS / 2
+    assert sync_look(mut s, now + 91 * SYNC_SECOND) == now + 130 * SYNC_SECOND
+    // A limit the open conversation ran into holds for passes as well.
+    s.retry = history_retry("rate limited by Slack (conversations.history); retry after 200s", s.retry)
+    let _ = sync_look(mut s, now + 130 * SYNC_SECOND)
+    assert sync_count(s) == 0 && sync_look(mut s, now + 300 * SYNC_SECOND) > 0 && sync_count(s) == 0
+}
+
+test "other quotas leave the open conversation alone" {
+    for (method, replies) in [("search.messages", false), ("users.conversations", false), ("conversations.replies", true)] {
+        let s = sync_ready()
+        let now = T0 + 30 * SYNC_SECOND
+        let _ = sync_look(mut s, now)
+        let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, error: "rate limited by Slack ($method); retry after 30s" })
+        assert !s.paused && !s.retry.limited && s.error.is_empty() && (s.threads.limited > 0) == replies
+    }
+}
+
+test "being offline backs off, and waking or a working refresh ends the wait" {
+    let s = sync_ready()
+    let now = T0 + 30 * SYNC_SECOND
+    for _ in 0..6u64 {
+        let _ = sync_look(mut s, now)
+        let _ = sync_answer(mut s, "slack", now, Reply { error: "network error (conversations.history): timed out" })
+        let due = sync_look(mut s, now)
+        // The window wakes at least this often.
+        while now + SYNC_INTERVAL < due { now += SYNC_INTERVAL; let _ = sync_look(mut s, now); assert sync_count(s) == 0 || now + SYNC_SLACK >= due }
+        now = due
+    }
+    let _ = sync_look(mut s, now)
+    let _ = sync_answer(mut s, "slack", now, Reply { error: "network error (conversations.history): timed out" })
+    assert sync_look(mut s, now) == now + SYNC_BACKOFF && s.error.is_empty() && !s.paused
+    // The Mac slept for an hour. The monotonic clock stood still meanwhile.
+    let wall = (now + 3600 * SYNC_SECOND).to_i64()
+    assert sync_scan(mut s, now + SYNC_SECOND, wall, .Active) == now + 4 * SYNC_SECOND
+    assert sync_scan(mut s, now + 2 * SYNC_SECOND, wall + SYNC_SECOND.to_i64(), .Active) == 0 && sync_count(s) == 1
+    let _ = sync_answer(mut s, "slack", now + 2 * SYNC_SECOND, Reply { error: "network error (conversations.history): timed out" })
+    let _ = sync_refresh(mut s, Reply { messages: [sync_post("101.0", "back")] })
+    assert if s.sync.slots.get_view("slack") is .Some(rec) { rec.failures == 0 && rec.due == T0 } else { false }
+}
+
+test "a locked, expired or replaced account is never asked for anything" {
+    for reply in [Reply { needsApproval: true, error: "needs access" }, Reply { accountChanged: true, error: "changed" }, Reply { error: "Slack error (auth.test): token_revoked" }] {
+        // Open.
+        let s = sync_ready()
+        let now = T0 + 30 * SYNC_SECOND
+        let _ = sync_look(mut s, now)
+        let _ = sync_answer(mut s, "slack", now, reply.clone())
+        assert s.locked == reply.needsApproval && s.expired == !reply.needsApproval && s.paused && !s.settings && s.setup.page == .Hidden
+        for i in 1..50u64 { let _ = sync_look(mut s, now + i * SYNC_BACKGROUND) }
+        assert s.work.is_empty()
+        // Behind another account, whose state must not change.
+        s = sync_two()
+        now = T0 + 80 * SYNC_SECOND
+        s.work = []
+        let _ = sync_look(mut s, now)
+        let _ = sync_answer(mut s, "slack", now, reply.clone())
+        assert !s.locked && !s.expired && !s.paused && s.error.is_empty() && !s.settings
+        assert if s.accounts.get_view("slack") is .Some(a) { a.locked == reply.needsApproval && a.expired == !reply.needsApproval } else { false }
+        for i in 1..50u64 { let _ = sync_look(mut s, now + i * SYNC_BACKGROUND) }
+        assert sync_count(s, "slack") == 0 && sync_count(s, "google") == 1
+    }
+    let s = queue_live()
+    s.account = ""
+    for i in 0..5u64 { let _ = sync_look(mut s, T0 + i * SYNC_BACKGROUND) }
+    assert s.work.is_empty()
+}
+
+test "an account behind the open one keeps its own messages, also across a switch" {
+    let s = sync_two()
+    let now = T0 + 80 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    assert sync_count(s, "slack") == 1 && sync_count(s, "google") == 1
+    for r in s.work { assert r.account == (if r.slot == "slack" { SYNC_ME } else { SYNC_OTHER }) && r.helper.ends_with(r.slot) && r.background }
+    let page = Reply { account: SYNC_ME, pages: [SyncPage { room: "C2", messages: [sync_post("101.0", "for slack")] }, SyncPage { room: "spaces/A", messages: [sync_post("102.0", "stray")] }] }
+    let _ = sync_answer(mut s, "slack", now, page.clone())
+    assert !s.rooms[0].unread && !s.rooms[1].unread && s.history.len() <= 1
+    assert if s.accounts.get_view("slack") is .Some(a) { a.rooms[1].unread && !a.rooms[0].unread } else { false }
+    // The pass survives a switch and lands in the account it was made for.
+    s.sync.slots.modify("slack", { mut rec => rec.due = now })
+    let _ = sync_look(mut s, now + SYNC_SECOND)
+    queue_do(mut s, .Provider("slack"))
+    assert s.host == "slack" && sync_count(s, "slack") == 1 && sync_count(s, "google") == 1
+    let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, pages: [SyncPage { room: "C3", messages: [sync_post("103.0", "three")] }] })
+    assert s.rooms[1].unread && s.rooms[2].unread
+    // Another person signed in meanwhile: the late answer is dropped and the first pass starts over.
+    let _ = sync_look(mut s, now + 90 * SYNC_SECOND)
+    s.account = "99998888777766665555444433332222"
+    let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, rooms: [Room { id: "D8", name: "x", dm: true }], accountChanged: true })
+    assert nav_find(s, "D8").is_none() && !s.expired
+    let _ = sync_look(mut s, now + 100 * SYNC_SECOND)
+    assert if s.sync.slots.get_view("slack") is .Some(rec) { rec.epoch.is_empty() && rec.account == s.account } else { false }
+}
+
+test "people go first: passes wait for their reads and leave a worker free" {
+    let s = sync_ready()
+    let now = T0 + 30 * SYNC_SECOND
+    queue_do(mut s, .Refresh)
+    let _ = sync_look(mut s, now)
+    assert sync_count(s) == 0
+    queue_answer(mut s, "history", "C1", Reply {})
+    let _ = sync_look(mut s, now)
+    assert sync_count(s) == 1 && next_work(s, 2) == .Some(0) && next_work(s, 3).is_none()
+    queue_do(mut s, .Open(1))
+    assert next_work(s, 3) == .Some(1)
+    // One pass at a time, whatever the number of accounts.
+    let two = sync_two()
+    let _ = sync_look(mut two, T0 + 80 * SYNC_SECOND)
+    assert sync_count(two) == 2 && next_work(two, 0) == .Some(0)
+    two.work[0].started = true
+    assert next_work(two, 1).is_none()
+}
+
+test "a quiet window behind others is refreshed less often, never in a tight loop" {
+    let s = sync_ready()
+    let passes: u64 = 0
+    let now = T0 + 30 * SYNC_SECOND
+    let end = now + 3600 * SYNC_SECOND
+    while now < end {
+        let next = sync_look(mut s, now, .Inactive)
+        if sync_count(s) > 0 {
+            passes += 1
+            let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME })
+            next = sync_look(mut s, now, .Inactive)
+        }
+        assert next > now + SYNC_SLACK
+        now = next
+    }
+    assert passes > 30 && passes < 60
+    // Coming back asks right away.
+    assert sync_look(mut s, now, .Active) <= now + SYNC_SECOND
+    assert sync_count(s) == 1
+}
+
+test "signing out forgets the cursors" {
+    let s = sync_two()
+    let _ = s.accounts.remove("slack")
+    let _ = sync_look(mut s, T0 + 20 * SYNC_SECOND)
+    assert !s.sync.slots.contains("slack") && s.sync.slots.contains("google")
+}
+
+test "a list for an account behind the open one adds and renames but never removes" {
+    let s = sync_two()
+    s.sync.slots.modify("slack", { mut rec => rec.list = 0; rec.due = 0 })
+    let now = T0 + 80 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let .Some(i) = s.work.find_index(|r| r.verb == "sync-list") else { assert false; return }
+    assert s.work[i].argument == LIST_REFRESH && s.work[i].account == SYNC_ME && s.work[i].body.is_empty()
+    let _ = sync_answer(mut s, "slack", now, roster_reply(["C1", "C7"]))
+    assert roster_ids(s) == "spaces/A spaces/D"
+    let .Some(a) = s.accounts.get_view("slack") else { assert false; return }
+    assert a.rooms.len() == 4 && a.rooms[0].name == "new C1" && a.rooms[1].name == "two" && a.rooms[3].id == "C7"
+}

@@ -1,12 +1,15 @@
 namespace splack
 
 /// A message that matched, with one line of its text split around the first match.
-priv struct SearchHit { post: Post, reply: bool = false, before: str = "", found: str = "", after: str = "" }
+/// A hit from another account names its slot, and the identity that slot had when it was found.
+priv struct SearchHit { post: Post, reply: bool = false, before: str = "", found: str = "", after: str = "", slot: str = "", account: str = "" }
 
 /// Message search. Loaded messages match while typing; Slack itself is asked only on request.
 priv struct Search {
     open: bool = false
     query: str = ""
+    /// The query's field, with the same text. Opening again selects it, so typing starts a new search.
+    field: ui.TextField = ui.TextField {}
     /// The query Slack was last asked for, until it answers or the query changes.
     submitted: str = ""
     hits: Vec<SearchHit> = []
@@ -23,14 +26,20 @@ priv struct Search {
     generation: u64 = 0
 }
 
-priv enum SearchMsg { Open, Close, Edit(str), Step(bool), Hover(u64), Scroll { dy: f32, y: f32 }, Pick(u64), Choose }
+priv enum SearchMsg { Open, Close, Edit(str), Change(ui.FieldChange), Step(bool), Hover(u64), Scroll { dy: f32, y: f32 }, Pick(u64), Choose }
 
 priv const SEARCH_KEPT: u64 = 50
 priv const SEARCH_ROW: f32 = 54.0
 priv const SEARCH_VIEW: f32 = 324.0
 priv const SEARCH_WIDTH: f32 = 640.0
-/// Room for one line of text inside a row.
-priv const SEARCH_LINE: f32 = 592.0
+
+priv fn search_width(window: f32) -> f32 { std.num.min(SEARCH_WIDTH, window - 28.0) }
+
+/// Keep whole rows under the search field even at the largest window zoom.
+priv fn search_view(s: State) -> f32 {
+    let room = pane_window(s).h - (if s.search.error.is_empty() { 168.0f32 } else { 204.0 })
+    std.num.clamp((room / SEARCH_ROW).floor() * SEARCH_ROW, SEARCH_ROW * 2.0, SEARCH_VIEW)
+}
 
 /// The query field, for `cmds.focus` after opening.
 priv fn search_focus() -> ui.Id {
@@ -42,7 +51,7 @@ priv fn search_covers(s: State) -> bool { s.live && s.host == "slack" }
 
 /// The first row offers a workspace search until its results replace the loaded ones.
 priv fn search_offers(s: State) -> bool {
-    search_covers(s) && !s.search.remote && !s.search.query.trim().is_empty()
+    search_covers(s) && !s.search.remote && !s.search.query.trim().is_empty() && !query_wire(s, s.search.query).is_empty()
 }
 
 priv fn search_rows(s: State) -> u64 { s.search.hits.len() + (if search_offers(s) { 1u64 } else { 0u64 }) }
@@ -146,17 +155,53 @@ priv fn search_key_in(room: str, post: Post) -> str {
 
 priv fn search_key(post: Post) -> str { search_key_in(post.room, post) }
 
-/// Where a loaded message that matched is: in `State.threads`, with the root after the replies, or
-/// in `State.history`.
+/// Where a loaded message that matched is: in a thread, with the root after the replies, or in the
+/// history. Source 0 is the open account and the others follow in the order of `State.accounts`.
 @derive(Copy)
-priv struct SearchSpot { thread: bool, at: u64, post: u64 }
+priv struct SearchSpot { source: u64 = 0, thread: bool, at: u64, post: u64 }
+
+priv fn search_threads(s: State, source: u64) -> view Vec<Thread> from { s } {
+    if source == 0 { return s.threads.items }
+    let cached: [Account] = s.accounts.values_view()
+    cached[source - 1].threads.items
+}
+
+priv fn search_history(s: State, source: u64) -> view Map<str, Vec<Post>> from { s } {
+    if source == 0 { return s.history }
+    let cached: [Account] = s.accounts.values_view()
+    cached[source - 1].history
+}
+
+priv fn search_roster(s: State, source: u64) -> view Vec<Room> from { s } {
+    if source == 0 { return s.rooms }
+    let cached: [Account] = s.accounts.values_view()
+    cached[source - 1].rooms
+}
+
+priv fn search_slot(s: State, source: u64) -> str { if source == 0 { "" } else { s.accounts.keys_view()[source - 1].clone() } }
+
+priv fn search_identity(s: State, source: u64) -> str {
+    if source == 0 { return s.account.clone() }
+    let cached: [Account] = s.accounts.values_view()
+    cached[source - 1].account.clone()
+}
+
+/// The accounts to search. A locked one stays closed until its Keychain access returns.
+priv fn search_sources(s: State, away: bool) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    if !away || !s.live { return move out }
+    let cached: [Account] = s.accounts.values_view()
+    for i in 0..cached.len() { if !cached[i].locked && !cached[i].expired { out.push(i + 1) } }
+    move out
+}
 
 priv fn search_post(s: State, spot: SearchSpot) -> view Post from { s } {
     if spot.thread {
-        if spot.post < s.threads.items[spot.at].replies.len() { return s.threads.items[spot.at].replies[spot.post] }
-        return s.threads.items[spot.at].root
+        let threads = search_threads(s, spot.source)
+        if spot.post < threads[spot.at].replies.len() { return threads[spot.at].replies[spot.post] }
+        return threads[spot.at].root
     }
-    let rooms: [Vec<Post>] = s.history.values_view()
+    let rooms: [Vec<Post>] = search_history(s, spot.source).values_view()
     std.buf.get(rooms[spot.at].items, spot.post)
 }
 
@@ -164,87 +209,182 @@ priv fn search_take(s: State, spot: SearchSpot, words: Vec<str>) -> SearchHit {
     let one = search_post(s, spot).to_owned()
     let reply = false
     if spot.thread {
-        one.room = s.threads.items[spot.at].room.clone()
-        reply = spot.post < s.threads.items[spot.at].replies.len()
-        if reply { one.thread = s.threads.items[spot.at].id.clone() }
+        let t = search_threads(s, spot.source)[spot.at]
+        one.room = t.room.clone()
+        reply = spot.post < t.replies.len()
+        if reply { one.thread = t.id.clone() }
     } else {
-        one.room = s.history.keys_view()[spot.at].clone()
+        one.room = search_history(s, spot.source).keys_view()[spot.at].clone()
         // Google lists replies in the room, after the message that started the thread.
         for i in 0..spot.post {
             if one.thread.is_empty() || reply { break }
-            reply = search_post(s, SearchSpot { thread: false, at: spot.at, post: i }).thread == one.thread
+            reply = search_post(s, SearchSpot { source: spot.source, thread: false, at: spot.at, post: i }).thread == one.thread
         }
     }
-    search_hit(move one, reply, words)
+    let hit = search_hit(move one, reply, words)
+    if spot.source > 0 { hit.slot = search_slot(s, spot.source); hit.account = search_identity(s, spot.source) }
+    move hit
+}
+
+/// Look every loaded conversation up in one pass over the list, not one pass each.
+priv fn search_places(s: State, source: u64) -> Map<str, u64> {
+    let rooms = search_roster(s, source)
+    let places: Map<str, u64> = Map.new()
+    for room in search_history(s, source).keys_view() { places.insert(room.clone(), rooms.len()) }
+    for t in search_threads(s, source) { places.insert(t.room.clone(), rooms.len()) }
+    let left = places.len()
+    for i in 0..rooms.len() {
+        if left == 0 { break }
+        if places.get_view(rooms[i].id) is .Some(at) && at == rooms.len() { places.insert(rooms[i].id.clone(), i); left -= 1 }
+    }
+    move places
+}
+
+priv fn search_scan(s: State, source: u64, q: Query, mut found: Vec<SearchSpot>, mut miss: u64) {
+    let rooms = search_roster(s, source)
+    let threads = search_threads(s, source)
+    let history = search_history(s, source)
+    let places = if q.filtered { search_places(s, source) } else { Map.new() }
+    let slot = search_slot(s, source)
+    let owner = if slot.is_empty() { active_slot(s) } else { slot.clone() }
+    let seen: Set<str> = Set.new()
+    for at in 0..threads.len() {
+        let t = threads[at]
+        let scene = search_scene(q, rooms, places, slot, t.room) ?? QueryScene {}
+        if q.inside && !q.places.contains(query_place_key(slot, t.room)) { continue }
+        if t.fresh { scene.unread = true }
+        scene.thread = t.count > 0 || !t.replies.is_empty()
+        let fallback = scene.unread
+        for i in 0..t.replies.len() {
+            if q.unread { scene.unread = search_unread(s, owner, t.room, t.id, t.replies[i], fallback) }
+            if query_matches(q, t.replies[i], scene, mut miss) && seen.insert(search_key_in(t.room, t.replies[i])) { found.push(SearchSpot { source, thread: true, at, post: i }) }
+        }
+        if q.unread { scene.unread = search_unread(s, owner, t.room, "", t.root, fallback) }
+        if query_matches(q, t.root, scene, mut miss) && seen.insert(search_key_in(t.room, t.root)) { found.push(SearchSpot { source, thread: true, at, post: t.replies.len() }) }
+    }
+    for at in 0..history.len() {
+        let room = history.keys_view()[at]
+        let .Some(posts) = history.get_view(room) else { continue }
+        if q.inside && !q.places.contains(query_place_key(slot, room)) { continue }
+        let scene = search_scene(q, rooms, places, slot, room) ?? QueryScene {}
+        let fallback = scene.unread
+        for i in 0..posts.len() {
+            if q.unread {
+                let root = if sync_reply(slot_host(owner), posts[i]) { posts[i].thread.clone() } else { "" }
+                scene.unread = search_unread(s, owner, room, root, posts[i], fallback)
+            }
+            if query_matches(q, posts[i], scene, mut miss) && seen.insert(search_key_in(room, posts[i])) { found.push(SearchSpot { source, thread: false, at, post: i }) }
+        }
+    }
+}
+
+/// Once a read position is known, an unread conversation must not make its entire history match.
+priv fn search_unread(s: State, slot: str, room: str, root: str, post: Post, fallback: bool) -> bool {
+    let .Some(book) = s.inbox.books.get_view(slot) else { return fallback }
+    if !book.flags.is_empty() && book.flags.get_view(search_key_in(room, post)) is .Some(flag) { return flag.unread }
+    let .Some(mark) = inbox_reached(book, slot_host(slot), room, root) else { return fallback }
+    !post.mine && inbox_at(post) > mark
+}
+
+priv fn search_scene(q: Query, rooms: Vec<Room>, places: Map<str, u64>, slot: str, room: str) -> Option<QueryScene> {
+    if !q.filtered { return .None }
+    let i = places.lookup(room) ?? rooms.len()
+    if i >= rooms.len() { return .None }
+    .Some(QueryScene { unread: rooms[i].unread, dm: rooms[i].dm || rooms[i].group })
+}
+
+/// Creation times compare only within one provider. Between accounts, use the local date and time.
+priv fn search_order(a: Post, b: Post, same: bool) -> Ordering {
+    if same { return post_order(a, b) }
+    if a.date != b.date { return std.text.cmp(a.date, b.date) }
+    std.text.cmp(a.time, b.time)
 }
 
 /// The newest matches in every loaded room and thread, and how many there are. Only those kept are copied.
-priv fn search_loaded(s: State, words: Vec<str>) -> (Vec<SearchHit>, u64) {
+priv fn search_loaded(s: State, q: Query, away: bool) -> (Vec<SearchHit>, u64) {
     let found: Vec<SearchSpot> = []
-    let seen: Set<str> = Set.new()
     let miss: u64 = 0
-    if !words.is_empty() {
-        for at in 0..s.threads.items.len() {
-            let t = s.threads.items[at]
-            for i in 0..t.replies.len() {
-                if search_matches(t.replies[i], words, mut miss) && seen.insert(search_key_in(t.room, t.replies[i])) { found.push(SearchSpot { thread: true, at, post: i }) }
-            }
-            if search_matches(t.root, words, mut miss) && seen.insert(search_key_in(t.room, t.root)) { found.push(SearchSpot { thread: true, at, post: t.replies.len() }) }
-        }
-        for at in 0..s.history.len() {
-            let room = s.history.keys_view()[at]
-            let .Some(posts) = s.history.get_view(room) else { continue }
-            for i in 0..posts.len() {
-                if search_matches(posts[i], words, mut miss) && seen.insert(search_key_in(room, posts[i])) { found.push(SearchSpot { thread: false, at, post: i }) }
-            }
-        }
+    if !q.never && (q.filtered || !q.words.is_empty()) {
+        for source in search_sources(s, away) { search_scan(s, source, q, mut found, mut miss) }
     }
     found.sort_by { a, b =>
         let x = search_post(s, a)
         let y = search_post(s, b)
-        post_order(y, x)
+        search_order(y, x, a.source == b.source)
     }
     let hits: Vec<SearchHit> = []
     for spot in found {
         if hits.len() == SEARCH_KEPT { break }
-        hits.push(search_take(s, spot, words))
+        hits.push(search_take(s, spot, q.words))
     }
     (move hits, found.len())
 }
 
 /// Search every loaded room and thread of this account, newest first.
 priv fn search_local(mut s: State) {
-    let (hits, total) = search_loaded(s, search_words(s.search.query, false))
+    let q = search_query(s, s.search.query)
+    let (hits, total) = search_loaded(s, q, false)
     s.search.hits = move hits
     s.search.total = total
 }
 
+priv fn search_query(s: State, text: str) -> Query {
+    let tokens = query_tokens(text)
+    let names = if query_needs_names(tokens) { query_names(s, false) } else { QueryNames {} }
+    query_parse(tokens, names, s.today)
+}
+
 priv fn search_scroll(mut s: State, y: f32) {
-    let most = std.num.max(0.0f32, search_rows(s).to_f32() * SEARCH_ROW - SEARCH_VIEW)
+    let most = std.num.max(0.0f32, search_rows(s).to_f32() * SEARCH_ROW - search_view(s))
     s.search.scroll = std.num.clamp(y, 0.0f32, most)
+}
+
+priv fn search_reveal(mut s: State) {
+    let top = s.search.cursor.to_f32() * SEARCH_ROW
+    let y = std.num.clamp(s.search.scroll, top + SEARCH_ROW - search_view(s), top)
+    search_scroll(mut s, y)
+}
+
+/// The highlighted message, and how far below the top of the list it is.
+priv struct SearchPlace { key: str, thread: str = "", offset: f32 }
+
+priv fn search_chosen(s: State) -> Option<SearchPlace> {
+    let offered: u64 = if search_offers(s) { 1 } else { 0 }
+    if s.search.cursor < offered || s.search.cursor - offered >= s.search.hits.len() { return .None }
+    let hit = s.search.hits[s.search.cursor - offered]
+    .Some(SearchPlace {
+        key: search_key(hit.post), thread: if hit.reply { hit.post.thread.clone() } else { "" }
+        offset: s.search.cursor.to_f32() * SEARCH_ROW - s.search.scroll
+    })
+}
+
+/// Put the highlight back on that message among new results, or on the first row if it is gone.
+/// Either way it is in view, so Return never opens something out of sight.
+priv fn search_keep(mut s: State, chosen: Option<SearchPlace>) {
+    s.search.cursor = 0
+    if chosen is .Some(place) && s.search.hits.find_index(|hit| search_key(hit.post) == place.key) is .Some(i) {
+        s.search.cursor = i + (if search_offers(s) { 1u64 } else { 0u64 })
+        // Slack can leave out that a message is a reply. It still opens in the thread it was found in.
+        if !place.thread.is_empty() && !s.search.hits[i].reply {
+            s.search.hits[i].reply = true
+            s.search.hits[i].post.thread = place.thread.clone()
+        }
+        if s.search.scroll > 0.0 { s.search.scroll = s.search.cursor.to_f32() * SEARCH_ROW - place.offset }
+    }
+    search_reveal(mut s)
 }
 
 /// Repeat the search of loaded messages, keeping the highlight on the same message.
 priv fn search_refresh(mut s: State) {
-    let offered: u64 = if search_offers(s) { 1 } else { 0 }
-    let chosen = ""
-    if s.search.cursor >= offered && s.search.cursor - offered < s.search.hits.len() {
-        chosen = search_key(s.search.hits[s.search.cursor - offered].post)
-    }
+    let chosen = search_chosen(s)
     search_local(mut s)
-    s.search.cursor = 0
-    if !chosen.is_empty() {
-        let now: u64 = if search_offers(s) { 1 } else { 0 }
-        for i in 0..s.search.hits.len() { if search_key(s.search.hits[i].post) == chosen { s.search.cursor = i + now } }
-    }
-    let y = s.search.scroll
-    search_scroll(mut s, y)
+    search_keep(mut s, chosen)
 }
 
 /// Results never outlive the account they came from. Returns whether they were still current.
 priv fn search_check(mut s: State) -> bool {
     if s.search.generation == s.generation { return true }
-    s.search = Search { open: s.search.open, query: s.search.query.clone(), generation: s.generation }
+    s.search = Search { open: s.search.open, query: s.search.query.clone(), field: std.mem.replace(mut s.search.field, ui.TextField {}), generation: s.generation }
     search_local(mut s)
     false
 }
@@ -291,21 +431,31 @@ priv fn search_reply(mut s: State, move reply: Reply) {
     let asked = std.mem.take(mut s.search.submitted)
     // The query changed while Slack was looking, so this answers a different question.
     if !asked.is_empty() && asked == s.search.query.trim() && search_covers(s) {
+        // The highlight can have moved to a loaded match while Slack was looking.
+        let chosen = search_chosen(s)
         s.search.error = reply.error.clone()
         if reply.error.is_empty() || !reply.messages.is_empty() {
             let words = search_words(asked, true)
+            let q = search_query(s, asked)
             s.search.remote = true
             s.search.rooms = move reply.rooms
-            s.search.total = reply.messages.len()
+            s.search.total = 0
             s.search.hits = []
             for post in reply.messages {
-                if s.search.hits.len() == SEARCH_KEPT { break }
                 let threaded = !post.thread.is_empty() && post.thread != post.ts
+                // Slack has no word for some filters, so they are applied here.
+                if q.mention || q.unread || q.image {
+                    let known = search_room(s, post.room)
+                    let fallback = if known is .Some(room) { room.unread } else { false }
+                    let unread = q.unread && search_unread(s, active_slot(s), post.room, if threaded { post.thread } else { "" }, post, fallback)
+                    if !query_flags(Query { mention: q.mention, unread: q.unread, image: q.image }, post, QueryScene { unread, thread: threaded }) { continue }
+                }
+                s.search.total += 1
+                if s.search.hits.len() == SEARCH_KEPT { continue }
                 s.search.hits.push(search_hit(post.clone(), threaded, words))
             }
-            s.search.cursor = 0
-            s.search.scroll = 0.0
-        }
+            search_keep(mut s, chosen)
+        } else { search_reveal(mut s) }
     }
 }
 
@@ -317,6 +467,9 @@ priv fn search_update(mut s: State, move action: SearchMsg) {
             if s.search.open { return }
             s.search.open = true
             s.search.error = ""
+            s.search.field.set(s.search.query)
+            let n = s.search.field.value.len()
+            s.search.field.select(0, n)
             s.switching = false
             s.account_menu = false
             s.profile = .None
@@ -324,7 +477,14 @@ priv fn search_update(mut s: State, move action: SearchMsg) {
             if !s.search.remote { search_refresh(mut s) }
         }
         .Close => s.search.open = false
+        .Change(change) => {
+            if change.operation is .Select { let n = s.search.field.value.len(); s.search.field.select(0, n); return }
+            if !(s.search.field.apply_change(change) is .Changed) { return }
+            let next = s.search.field.value.clone()
+            search_update(mut s, .Edit(move next))
+        }
         .Edit(text) => {
+            if s.search.field.value != text { s.search.field.set(text); text = s.search.field.value.clone() }
             if text == s.search.query { return }
             s.search.query = move text
             s.search.error = ""
@@ -339,15 +499,13 @@ priv fn search_update(mut s: State, move action: SearchMsg) {
             let n = search_rows(s)
             if n == 0 { return }
             s.search.cursor = if down { (s.search.cursor + 1) % n } else { (s.search.cursor + n - 1) % n }
-            let top = s.search.cursor.to_f32() * SEARCH_ROW
-            if top < s.search.scroll { search_scroll(mut s, top) }
-            else if top + SEARCH_ROW > s.search.scroll + SEARCH_VIEW { search_scroll(mut s, top + SEARCH_ROW - SEARCH_VIEW) }
+            search_reveal(mut s)
         }
         .Hover(i) => if i < search_rows(s) { s.search.cursor = i }
         .Scroll { dy, y } => if std.f32.is_finite(dy) && std.f32.is_finite(y) && search_rows(s) > 0 {
             let top = s.search.scroll + dy
             search_scroll(mut s, top)
-            let at = s.search.scroll + std.num.clamp(y, 0.0f32, SEARCH_VIEW - 1.0)
+            let at = s.search.scroll + std.num.clamp(y, 0.0f32, search_view(s) - 1.0)
             s.search.cursor = std.num.min(search_rows(s) - 1, (at / SEARCH_ROW).to_u64())
         }
         .Pick(i) => search_pick(mut s, i)
@@ -397,13 +555,16 @@ priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
         v.rect("backdrop", ui.Box.fill())
         v.on_click(.Search(.Close))
         v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("panel", ui.Box { style: panel, w: .Fixed(SEARCH_WIDTH), gap: 8.0 }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(search_width(v.width())), gap: 8.0 }) { mut v =>
                 v.describe_dialog()
                 v.describe_label("Search messages")
+                zoom_keys(s, mut v)
                 v.key(.Escape, ui.Mods {}, .Search(.Close))
+                key_bind(s, mut v, .ClosePane, .Search(.Close))
+                key_bind(s, mut v, .Palette, .Switch)
                 v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(42.0) }) { mut v =>
                     v.spacer("left", .Fixed(4.0), .Fixed(1.0))
-                    v.field("filter", "Search messages", s.search.query, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move text| .Search(.Edit(move text)))
+                    v.text_field("filter", "Search messages", s.search.field, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move change| .Search(.Change(move change)))
                     v.on_key(.Down, ui.Mods {}, .Search(.Step(true)))
                     v.on_key(.Up, ui.Mods {}, .Search(.Step(false)))
                     v.on_key(.Enter, ui.Mods {}, .Search(.Choose))
@@ -411,7 +572,7 @@ priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
                 }
                 v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
                 if search_rows(s) == 0 {
-                    v.col("none", ui.Box { h: .Fixed(SEARCH_VIEW), align: .Center, justify: .Center }) { mut v =>
+                    v.col("none", ui.Box { h: .Fixed(search_view(s)), align: .Center, justify: .Center }) { mut v =>
                         v.text_box("text", if s.search.query.trim().is_empty() { "Find messages by word, person or file name" } else { "No matching messages" }, .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
                     }
                 } else { search_results(s, mut v, p) }
@@ -438,11 +599,12 @@ priv fn search_results(s: State, mut v: ui.View<Msg>, p: Palette) {
     let n = search_rows(s)
     let offered: u64 = if search_offers(s) { 1 } else { 0 }
     let first = (s.search.scroll / SEARCH_ROW).to_u64()
-    let end = std.num.min(n, first + (SEARCH_VIEW / SEARCH_ROW).to_u64() + 1)
+    let view = search_view(s)
+    let end = std.num.min(n, first + (view / SEARCH_ROW).to_u64() + 1)
     let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * SEARCH_ROW - s.search.scroll, sticky: .None, count: n }
     let plain = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
     let chosen = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), bg: .Some(ink(p.selected)) })
-    v.col("results", ui.Box { h: .Fixed(SEARCH_VIEW) }) { mut v =>
+    v.col("results", ui.Box { h: .Fixed(view) }) { mut v =>
         v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
             for i in first..end {
                 v.col_ix(i, ui.Box { style: if i == s.search.cursor { chosen } else { plain }, h: .Fixed(SEARCH_ROW), justify: .Center, gap: 3.0 }) { mut v =>
@@ -467,7 +629,7 @@ priv fn search_offer(s: State, mut v: ui.View<Msg>, p: Palette) {
     v.describe_label(label)
     v.row("offer", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
         v.icon("icon", "magnifyingglass", ui.Size { w: 15.0, h: 15.0 }, ui.IconSpec { tint: .Color(ink(p.accent)) })
-        v.text_box("label", thread_fit(mut v, label, 14.0, true, SEARCH_LINE - 30.0), .Hug, .Hug, type_style(mut v, 14.0, p.text, true))
+        v.text_box("label", thread_fit(mut v, label, 14.0, true, search_width(v.width()) - 78.0), .Hug, .Hug, type_style(mut v, 14.0, p.text, true))
     }
 }
 
@@ -481,17 +643,19 @@ priv fn search_row(s: State, hit: SearchHit, chosen: bool, mut v: ui.View<Msg>, 
     let body = type_style(mut v, 13.0, strong, false)
     let when = search_when(hit.post)
     let note = if !known { "Not in your list" } else if hit.reply { "Thread" } else { "" }
+    let line = search_width(v.width()) - 48.0
+    let room = std.num.min(170.0f32, (line - 252.0) * 0.5)
     v.describe_label("${hit.post.author}, $place, $when. ${hit.before}${hit.found}${hit.after}. $note")
     v.row("meta", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        v.text_box("author", thread_fit(mut v, hit.post.author, 13.0, true, 170.0), .Hug, .Hug, type_style(mut v, 13.0, strong, true))
-        v.text_box("place", thread_fit(mut v, place, 12.0, false, 170.0), .Hug, .Hug, muted)
+        v.text_box("author", thread_fit(mut v, hit.post.author, 13.0, true, room), .Hug, .Hug, type_style(mut v, 13.0, strong, true))
+        v.text_box("place", thread_fit(mut v, place, 12.0, false, room), .Hug, .Hug, muted)
         if !note.is_empty() { v.text_box("note", note, .Hug, .Hug, type_style(mut v, 11.0, if known { p.accent } else { quiet }, true)) }
         v.space()
         v.text_box("when", when, .Hug, .Hug, muted)
     }
     v.row("text", ui.Box { align: .Center }) { mut v =>
         let plain = ui.Font.sized(13.0, ui.FACE_REGULAR)
-        let left = SEARCH_LINE - v.measure_text(hit.before, plain)
+        let left = line - v.measure_text(hit.before, plain)
         if !hit.before.is_empty() { v.text_box("before", hit.before, .Hug, .Hug, body) }
         if !hit.found.is_empty() {
             let found = thread_fit(mut v, hit.found, 13.0, true, left)

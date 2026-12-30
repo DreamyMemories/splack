@@ -1,0 +1,1013 @@
+namespace splack
+
+// Direct messages, mentions and thread replies of every connected workspace. Read state is
+// local: nothing here reaches a provider. Items are collected when a page or a message arrives,
+// never while drawing.
+
+/// Something worth coming back to. It outlives the page it was on, so an evicted conversation
+/// stays reachable. `post` keeps only what a row and a jump need.
+@derive(std.Json)
+priv struct InboxItem {
+    room: str
+    /// The thread of a reply, or empty for a message in the conversation itself.
+    root: str = ""
+    post: Post
+    dm: bool = false
+    /// Microseconds since 1970, comparable between providers.
+    at: u64
+}
+
+/// Everything up to `at` is read. `key` names a conversation, or a thread within one.
+@derive(std.Json)
+priv struct InboxMark { key: str, at: u64 }
+
+/// One message, or a whole conversation, set by hand. It wins over the marks.
+@derive(std.Json)
+priv struct InboxFlag { key: str, root: str = "", at: u64 = 0, unread: bool }
+
+/// The part of the encrypted history file that belongs to the inbox.
+@derive(std.Default, std.Json)
+priv struct SavedInbox { items: Vec<InboxItem> = [], marks: Vec<InboxMark> = [], flags: Vec<InboxFlag> = [] }
+
+/// One workspace. `account` is the confirmed identity its contents belong to.
+priv struct InboxBook {
+    account: str = ""
+    items: Vec<InboxItem> = []
+    marks: Map<str, u64> = Map.new()
+    flags: Map<str, InboxFlag> = Map.new()
+    /// The items are not the ones the rows were made from.
+    changed: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum InboxFilter { All, Unread, Mentions, Direct, Threads }
+
+/// A row, prepared once per change. It names its item, so a click can never reach another one.
+priv struct InboxRow {
+    slot: str, key: str, place: str, excerpt: str, day: str = ""
+    author: str, user: str, when: str, at: u64
+    unread: bool, mention: bool, dm: bool, reply: bool
+    /// Where its item is: a position in `Inbox.sources`, and in the items of that book.
+    source: u64, item: u64
+}
+
+/// What the rows of one workspace were made from. While it still holds, only read state can differ.
+priv struct InboxSource {
+    slot: str, account: str, label: str
+    /// The conversations that have items, as they were listed.
+    places: Vec<InboxPlace> = []
+    /// Some items have no row, because their conversation isn't listed.
+    hidden: bool = false
+}
+priv struct InboxPlace { room: str, at: u64, name: str, dm: bool, group: bool }
+
+/// A message of a loaded page that belongs in the inbox.
+priv struct InboxFound { post: u64, root: str, at: u64 }
+
+/// The conversation on screen, and what was unread when it was opened.
+priv struct InboxVisit {
+    slot: str = "", room: str = ""
+    /// Where reading had stopped, if that is known.
+    from: Option<u64> = .None
+    /// The first page after opening can still reveal messages that came while it was closed.
+    fresh: bool = false
+    /// Marked unread by hand, so it stays that way until it is opened again.
+    held: bool = false
+    /// Something arrived while nobody was looking.
+    due: bool = false
+    /// Key of the message below the "New" line.
+    line: str = ""
+}
+
+priv struct Inbox {
+    open: bool = false
+    filter: InboxFilter = .All
+    books: Map<str, InboxBook> = Map.new()
+    /// All rows, newest first, and the ones the filter shows with their positions.
+    rows: Vec<InboxRow> = []
+    sources: Vec<InboxSource> = []
+    shown: Vec<u64> = []
+    tops: Vec<f32> = [0.0]
+    unread: u64 = 0
+    cursor: u64 = 0
+    scroll: f32 = 0.0
+    visit: InboxVisit = InboxVisit {}
+    /// The window is in the background.
+    away: bool = false
+}
+
+/// Limits per workspace.
+priv const INBOX_KEPT: u64 = 200
+priv const INBOX_MARKS: u64 = 2000
+priv const INBOX_FLAGS: u64 = 400
+priv const INBOX_TEXT: u64 = 400
+
+// ---- time and identity
+
+priv fn inbox_digits(text: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to || to > text.len() { return .None }
+    let n: u64 = 0
+    for i in from..to {
+        let b = text.byte(i)
+        if b < '0' || b > '9' || n > 1_000_000_000_000_000 { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// The first six digits after a decimal point, as microseconds.
+priv fn inbox_fraction(text: str, from: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..6u64 {
+        let digit: Option<u64> = if from + i < text.len() { inbox_digits(text, from + i, from + i + 1) } else { .None }
+        if digit is .None { for _ in i..6u64 { n *= 10 }; return n }
+        n = n * 10 + (digit ?? 0)
+    }
+    n
+}
+
+/// Days since 1970 of `2026-12-30`.
+priv fn inbox_days(date: str) -> Option<u64> {
+    if date.len() < 10 { return .None }
+    let .Some(y) = inbox_digits(date, 0, 4) else { return .None }
+    let .Some(m) = inbox_digits(date, 5, 7) else { return .None }
+    let .Some(d) = inbox_digits(date, 8, 10) else { return .None }
+    if y < 1970 || m == 0 || m > 12 || d == 0 || d > 31 { return .None }
+    // Count years from March, so a leap day is the last one.
+    let year = if m > 2 { y } else { y - 1 }
+    let month = if m > 2 { m - 3 } else { m + 9 }
+    .Some(year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + d - 719469)
+}
+
+/// `2026-12-30T10:20:30.123456`, or 0.
+priv fn inbox_moment(text: str) -> u64 {
+    let .Some(days) = inbox_days(text) else { return 0 }
+    let .Some(h) = inbox_digits(text, 11, 13) else { return 0 }
+    let .Some(m) = inbox_digits(text, 14, 16) else { return 0 }
+    let .Some(sec) = inbox_digits(text, 17, 19) else { return 0 }
+    let part = if text.len() > 20 && text.byte(19) == '.' { inbox_fraction(text, 20) } else { 0 }
+    (days * 86400 + h * 3600 + m * 60 + sec) * 1_000_000 + part
+}
+
+/// When a message was posted. Slack puts it in the ID and Google next to it. Demo messages only
+/// have a local time. 0 is unknown.
+priv fn inbox_at(post: Post) -> u64 {
+    if !post.created.is_empty() {
+        let at = inbox_moment(post.created)
+        if at > 0 { return at }
+    }
+    let dot = post.ts.find(".") ?? post.ts.len()
+    if inbox_digits(post.ts, 0, dot) is .Some(seconds) {
+        return seconds * 1_000_000 + inbox_fraction(post.ts, dot + 1)
+    }
+    let .Some(minutes) = timeline_minutes(post.time) else { return 0 }
+    ((inbox_days(post.date) ?? 0) * 1440 + minutes) * 60_000_000
+}
+
+priv fn inbox_thread_key(room: str, root: str) -> str { "$room/$root" }
+
+/// The flag of a whole conversation. No message or thread has this key.
+priv fn inbox_room_key(room: str) -> str { "$room/" }
+
+priv fn inbox_excerpt(post: Post) -> str {
+    let text = post.text.trim()
+    if text.is_empty() && !post.files.is_empty() { return post.files[0].name.clone() }
+    if text.contains("\n") || text.contains("\r") || text.contains("\t") { return thread_cut(text.replace("\r", " ").replace("\n", " ").replace("\t", " "), 240) }
+    thread_cut(text, 240)
+}
+
+/// Keep what a row and a jump need. Demo messages are found by their text, so it stays whole.
+priv fn inbox_post(post: Post, room: str) -> Post {
+    let files: Vec<FileInfo> = []
+    if post.text.trim().is_empty() && !post.files.is_empty() { files.push(FileInfo { id: post.files[0].id.clone(), name: post.files[0].name.clone() }) }
+    Post {
+        author: post.author.clone(), user: post.user.clone(), time: post.time.clone(), date: post.date.clone()
+        text: if post.ts.is_empty() { post.text.clone() } else { thread_cut(post.text, INBOX_TEXT) }
+        ts: post.ts.clone(), thread: post.thread.clone(), created: post.created.clone(), createTime: post.createTime.clone()
+        mentioned: post.mentioned, room: room.clone(), files: move files
+    }
+}
+
+// ---- read state
+
+priv fn inbox_item_key(item: InboxItem) -> str { search_key_in(item.room, item.post) }
+
+/// Whether `key` names this item, without building its key when it has an ID.
+priv fn inbox_named(item: InboxItem, key: str) -> bool {
+    let ts = item.post.ts
+    if ts.is_empty() { return inbox_item_key(item) == key }
+    key.len() == item.room.len() + 1 + ts.len() && key.starts_with(item.room) && key.ends_with(ts) && key.byte(item.room.len()) == '/'
+}
+
+priv fn inbox_reached(book: InboxBook, host: str, room: str, root: str) -> Option<u64> {
+    let whole = book.marks.get_cloned(room)
+    if root.is_empty() { return whole }
+    let thread = book.marks.get_cloned(inbox_thread_key(room, root))
+    // Google shows replies in the conversation too, so reading it reads them.
+    if host != "google" { return thread }
+    if whole is .Some(a) && thread is .Some(b) { return .Some(std.num.max(a, b)) }
+    if whole.is_some() { whole } else { thread }
+}
+
+/// Whether a message is unread. Without a mark nothing is: old messages are not news.
+priv fn inbox_fresh(book: InboxBook, host: str, room: str, root: str, post: Post, at: u64) -> bool {
+    let key = if book.flags.is_empty() { "" } else { search_key_in(room, post) }
+    inbox_news(book, host, room, root, post, at, key)
+}
+
+/// The same for a message whose key is known.
+priv fn inbox_news(book: InboxBook, host: str, room: str, root: str, post: Post, at: u64, key: str) -> bool {
+    if !book.flags.is_empty() && book.flags.get_view(key) is .Some(flag) { return flag.unread }
+    if post.mine || at == 0 { return false }
+    if inbox_reached(book, host, room, root) is .Some(mark) { at > mark } else { false }
+}
+
+/// Whether `post` is unread here. `root` is empty for a message in the conversation itself.
+priv fn inbox_unread(s: State, slot: str, room: str, root: str, post: Post) -> bool {
+    let .Some(book) = s.inbox.books.get_view(slot) else { return false }
+    inbox_fresh(book, slot_host(slot), room, root, post, inbox_at(post))
+}
+
+/// Unread direct messages, mentions and replies in the workspaces the inbox shows.
+priv fn inbox_badge(s: State) -> u64 { s.inbox.unread }
+
+/// Take a book out to change it. One of another account is never reused.
+priv fn inbox_take(mut s: State, slot: str, account: str) -> InboxBook {
+    if s.inbox.books.remove(slot) is .Some(book) && book.account == account { return move book }
+    InboxBook { account: account.clone() }
+}
+
+/// Put a book back. Unless `quiet`, its workspace is saved soon.
+priv fn inbox_put(mut s: State, slot: str, move book: InboxBook, quiet: bool = false) {
+    if book.marks.len() > INBOX_MARKS {
+        // Losing a mark makes a conversation quiet, so let go of the oldest ones.
+        let ages: Vec<u64> = []
+        for key in book.marks.keys_view() { ages.push(book.marks.get_cloned(key) ?? 0) }
+        ages.sort()
+        let least = ages[ages.len() - INBOX_MARKS + INBOX_MARKS / 10]
+        book.marks.retain { _, at => at >= least }
+        while book.marks.len() > INBOX_MARKS { let _ = book.marks.shift_remove(book.marks.keys_view()[0].clone()) }
+    }
+    while book.flags.len() > INBOX_FLAGS { let _ = book.flags.shift_remove(book.flags.keys_view()[0].clone()) }
+    s.inbox.books.insert(slot.clone(), move book)
+    if quiet { return }
+    if slot == active_slot(s) { s.storage.history.changed = true }
+    else if (try s.accounts.index_of(slot)) is .Ok(i) {
+        s.accounts.with_value_mut(i) { mut account => account.storage.history.changed = true }
+    }
+}
+
+priv fn inbox_advance(mut book: InboxBook, key: str, at: u64) {
+    if at > (book.marks.get_cloned(key) ?? 0) || !book.marks.contains(key) { book.marks.insert(key.clone(), at) }
+}
+
+/// Google replies are read with their conversation; elsewhere only with their thread.
+priv fn inbox_within(host: str, root: str, item: str) -> bool { root == item || (root.is_empty() && host == "google") }
+
+/// Read a conversation, or one thread of it, up to `at` and everything known to be in it.
+priv fn inbox_read(mut book: InboxBook, host: str, room: str, root: str, at: u64) {
+    let last = at
+    for item in book.items { if item.room == room && inbox_within(host, root, item.root) { last = std.num.max(last, item.at) } }
+    // A thread that is still loading has nothing to mark yet. A mark at 0 would make all of it news.
+    if last > 0 || root.is_empty() { inbox_advance(mut book, if root.is_empty() { room.clone() } else { inbox_thread_key(room, root) }, last) }
+    let prefix = inbox_room_key(room)
+    if !book.flags.is_empty() { book.flags.retain { key, flag => !key.starts_with(prefix) || !inbox_within(host, root, flag.root) } }
+}
+
+// ---- collecting
+
+priv fn inbox_order(a: InboxItem, b: InboxItem) -> Ordering {
+    if a.at == b.at { std.text.cmp(b.post.ts, a.post.ts) } else { b.at.cmp(a.at) }
+}
+
+priv fn inbox_trim(mut items: Vec<InboxItem>) {
+    items.sort_by { a, b => inbox_order(a, b) }
+    if items.len() > INBOX_KEPT { items = items.slice(0, INBOX_KEPT) }
+}
+
+/// Whether a message belongs in the inbox at all.
+priv fn inbox_wants(room: Room, post: Post, reply: bool, involved: bool) -> bool {
+    !post.mine && post.text != ACTIONS_GONE && (room.dm || room.group || post.mentioned || (reply && involved))
+}
+
+priv fn inbox_item(room: Room, root: str, post: Post, at: u64) -> InboxItem {
+    InboxItem { room: room.id.clone(), root: root.clone(), post: inbox_post(post, room.id), dm: room.dm || room.group, at }
+}
+
+/// Whether an item already says what this message would.
+priv fn inbox_same(item: InboxItem, room: Room, found: InboxFound, post: Post) -> bool {
+    let old = item.post
+    if item.at != found.at || old.ts != post.ts || item.root != found.root || item.dm != (room.dm || room.group) || old.mentioned != post.mentioned { return false }
+    if old.author != post.author || old.user != post.user || old.time != post.time || old.date != post.date { return false }
+    if old.thread != post.thread || old.created != post.created || old.createTime != post.createTime { return false }
+    if post.ts.is_empty() || post.text.len() <= INBOX_TEXT { if old.text != post.text { return false } }
+    else if old.text != thread_cut(post.text, INBOX_TEXT) { return false }
+    if post.files.is_empty() || !post.text.trim().is_empty() { return old.files.is_empty() }
+    old.files.len() == 1 && old.files[0].id == post.files[0].id && old.files[0].name == post.files[0].name
+}
+
+/// Replace the items between `first` and `last` with what a page has there, oldest first. A page
+/// of a conversation has no `thread`. Most pages bring nothing new, and then nothing is copied.
+priv fn inbox_replace(mut book: InboxBook, host: str, room: Room, thread: str, posts: Vec<Post>, found: Vec<InboxFound>, first: u64, last: u64) {
+    let left = found.len()
+    let same = for item in book.items {
+        if !inbox_covers(item, host, room.id, thread, first, last) { continue }
+        if left == 0 || !inbox_same(item, room, found[left - 1], posts[found[left - 1].post]) { break false }
+        left -= 1
+    } else { true }
+    // Older ones than a full inbox keeps are missing on purpose.
+    if same && left > 0 { same = book.items.len() == INBOX_KEPT && found[..left].all(|f| f.at > 0 && f.at < book.items[INBOX_KEPT - 1].at) }
+    if same { return }
+    let timeless: Set<str> = Set.new()
+    for f in found { if f.at == 0 { let _ = timeless.insert(search_key_in(room.id, posts[f.post])) } }
+    book.items.retain { item => !inbox_covers(item, host, room.id, thread, first, last) && (item.at > 0 || !timeless.contains(inbox_item_key(item))) }
+    for f in found { book.items.push(inbox_item(room, f.root, posts[f.post], f.at)) }
+    inbox_trim(mut book.items)
+    book.changed = true
+}
+
+priv fn inbox_covers(item: InboxItem, host: str, room: str, thread: str, first: u64, last: u64) -> bool {
+    item.at >= first && item.at <= last && item.room == room && (if thread.is_empty() { inbox_within(host, "", item.root) } else { item.root == thread })
+}
+
+/// Whether the open conversation is being read right now.
+priv fn inbox_watching(s: State) -> bool {
+    !s.inbox.away && !s.inbox.open && !s.panes.solo && !s.inbox.visit.held && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !image_modal(s) && s.context.is_empty() &&
+        !(s.timeline.held && s.timeline.room == current(s))
+}
+
+/// The key of the first unread message of a loaded page, going by `from` and the flags.
+priv fn inbox_first(book: InboxBook, posts: Vec<Post>, room: str, from: Option<u64>) -> str {
+    let prefix = inbox_room_key(room)
+    let flagged = book.flags.keys_view().find_index(|key| key.starts_with(prefix)).is_some()
+    if !flagged && from.is_none() { return "" }
+    for post in posts {
+        if flagged && book.flags.get_view(search_key_in(room, post)) is .Some(flag) {
+            if flag.unread { return search_key_in(room, post) }
+            continue
+        }
+        if from is .Some(mark) && !post.mine && inbox_at(post) > mark { return search_key_in(room, post) }
+    }
+    ""
+}
+
+/// The active account's name for itself. The demo has none.
+priv fn inbox_account(s: State) -> str { if s.live { s.account.clone() } else { "" } }
+
+/// Take in the loaded page of a conversation of the active workspace. Call it when the page changes.
+priv fn inbox_scan(mut s: State, id: str) {
+    let slot = active_slot(s)
+    let .Some(at) = nav_find(s, id) else { return }
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    let unread = inbox_collect(s, mut book, slot_host(slot), s.rooms[at])
+    if id == current(s) && s.inbox.visit.room == id && s.inbox.visit.slot == slot {
+        let watching = inbox_watching(s)
+        if s.inbox.visit.fresh && s.history.get_view(id) is .Some(posts) {
+            let line = inbox_first(book, posts, id, s.inbox.visit.from)
+            if !line.is_empty() { s.inbox.visit.line = move line }
+        }
+        if watching {
+            inbox_read(mut book, slot_host(slot), id, "", 0)
+            inbox_reach(s, mut book, id)
+            unread = false
+        } else if unread { s.inbox.visit.due = true }
+    }
+    if unread { s.rooms[at].unread = true }
+    inbox_put(mut s, slot, move book)
+    inbox_index(mut s)
+}
+
+/// Move the mark to the newest message of the loaded page.
+priv fn inbox_reach(s: State, mut book: InboxBook, id: str) {
+    let last: u64 = 0
+    if s.history.get_view(id) is .Some(posts) { for post in posts { last = std.num.max(last, inbox_at(post)) } }
+    if last > 0 { inbox_advance(mut book, id, last) }
+}
+
+/// Replace what the inbox knows of the page's span. Returns whether anything in it is unread.
+priv fn inbox_collect(s: State, mut book: InboxBook, host: str, room: Room) -> bool {
+    let .Some(posts) = s.history.get_view(room.id) else { return false }
+    if posts.is_empty() { return false }
+    let roots: Map<str, str> = Map.new()
+    let involved: Map<str, bool> = Map.new()
+    if host == "google" {
+        for t in s.threads.items {
+            if t.room != room.id { continue }
+            roots.insert(t.id.clone(), t.root.ts.clone())
+            involved.insert(t.id.clone(), thread_involved(t))
+        }
+    }
+    let first = std.u64.MAX
+    let last: u64 = 0
+    for post in posts {
+        let at = inbox_at(post)
+        if at > 0 { first = std.num.min(first, at); last = std.num.max(last, at) }
+    }
+    if !book.marks.contains(room.id) {
+        // The first page of a new conversation is not news, unless the provider says where
+        // reading stopped.
+        let mark = inbox_moment(room.read)
+        book.marks.insert(room.id.clone(), if mark > 0 { mark } else { last })
+    }
+    let found: Vec<InboxFound> = []
+    let unread = false
+    for i in 0..posts.len() {
+        let post = posts[i]
+        let at = inbox_at(post)
+        let root = ""
+        if post.reply && !post.thread.is_empty() { root = post.thread.clone() }
+        else if host == "google" && !post.thread.is_empty() {
+            if roots.get_view(post.thread) is .Some(parent) { if parent != post.ts { root = post.thread.clone() } }
+            else { roots.insert(post.thread.clone(), post.ts.clone()) }
+        }
+        if inbox_fresh(book, host, room.id, root, post, at) { unread = true }
+        if inbox_wants(room, post, !root.is_empty(), involved.get_cloned(post.thread) ?? post.participating) { found.push(InboxFound { post: i, root: move root, at }) }
+    }
+    inbox_replace(mut book, host, room, "", posts, found, first, last)
+    unread
+}
+
+/// Take in the loaded replies of a thread of the active workspace.
+priv fn inbox_scan_thread(mut s: State, i: u64) {
+    if i >= s.threads.items.len() { return }
+    let t = s.threads.items[i]
+    let slot = active_slot(s)
+    let host = slot_host(slot)
+    let .Some(at) = nav_find(s, t.room) else { return }
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    let room = s.rooms[at]
+    let involved = thread_involved(t)
+    let first = std.u64.MAX
+    let last: u64 = 0
+    let found: Vec<InboxFound> = []
+    for j in 0..t.replies.len() {
+        let post = t.replies[j]
+        let when = inbox_at(post)
+        if when > 0 { first = std.num.min(first, when); last = std.num.max(last, when) }
+        if inbox_wants(room, post, true, involved) { found.push(InboxFound { post: j, root: t.id.clone(), at: when }) }
+    }
+    if last > 0 {
+        let key = inbox_thread_key(t.room, t.id)
+        if host != "google" && !book.marks.contains(key) { book.marks.insert(key, last) }
+        inbox_replace(mut book, host, room, t.id, t.replies, found, first, last)
+    }
+    // An open thread is read even while the conversation beside it is scrolled away.
+    if s.threads.selected == .Some(i) && !s.inbox.away && !s.inbox.open && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !image_modal(s) {
+        inbox_read(mut book, host, t.room, t.id, last)
+    }
+    inbox_put(mut s, slot, move book)
+    inbox_index(mut s)
+}
+
+/// A new message of a connected workspace, active or not. `root` is its thread for a reply, and
+/// empty otherwise. The caller has checked that it belongs to `account`. Repeating a message is
+/// harmless, and one from an account that is no longer connected is dropped.
+priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: str, post: Post, index: bool = true) {
+    let here = slot == active_slot(s)
+    if inbox_owner(s, slot) != .Some(account.clone()) || (post.ts.is_empty() && s.live) { return }
+    let host = slot_host(slot)
+    let at = inbox_at(post)
+    let book = inbox_take(mut s, slot, account)
+    let key = search_key_in(room.id, post)
+    let reply = !root.is_empty()
+    let mark = if reply { inbox_thread_key(room.id, root) } else { room.id.clone() }
+    // The first thing ever heard from a conversation is news, whatever came before it.
+    if inbox_reached(book, host, room.id, root).is_none() { book.marks.insert(mark, if at > 0 { at - 1 } else { 0 }) }
+    let involved = post.participating
+    if reply && !involved {
+        if here { involved = inbox_involved(s.threads.items, room.id, root) }
+        else if s.accounts.get_view(slot) is .Some(a) { involved = inbox_involved(a.threads.items, room.id, root) }
+    }
+    if inbox_wants(room, post, reply, involved) {
+        book.items.retain { item => !inbox_named(item, key) }
+        book.items.push(inbox_item(room, root, post, at))
+        inbox_trim(mut book.items)
+        book.changed = true
+    }
+    if here && room.id == current(s) && s.inbox.visit.room == room.id {
+        let shown = !reply || host == "google"
+        let open = reply && s.threads.selected is .Some(i) && s.threads.items[i].room == room.id && s.threads.items[i].id == root
+        if inbox_watching(s) && (shown || open) { inbox_read(mut book, host, room.id, if open { root } else { "" }, at) }
+        else if shown && inbox_fresh(book, host, room.id, root, post, at) { s.inbox.visit.due = true }
+    }
+    let unread = inbox_fresh(book, host, room.id, root, post, at) && (!reply || host == "google")
+    inbox_put(mut s, slot, move book)
+    if unread { inbox_bold(mut s, slot, room.id, true) }
+    if index { inbox_index(mut s) }
+}
+
+priv fn inbox_involved(threads: Vec<Thread>, room: str, root: str) -> bool {
+    if threads.find_index(|t| t.room == room && t.id == root) is .Some(i) { thread_involved(threads[i]) } else { false }
+}
+
+/// The confirmed identity behind a slot, if it is connected.
+priv fn inbox_owner(s: State, slot: str) -> Option<str> {
+    if slot == active_slot(s) { return if (s.live && !s.locked && !s.expired) || slot == "demo" { .Some(inbox_account(s)) } else { .None } }
+    if s.accounts.get_view(slot) is .Some(a) && !a.locked && !a.expired { .Some(a.account.clone()) } else { .None }
+}
+
+/// Show or clear the unread dot of a conversation in the sidebar.
+priv fn inbox_bold(mut s: State, slot: str, room: str, unread: bool) {
+    if slot == active_slot(s) {
+        if nav_find(s, room) is .Some(i) { s.rooms[i].unread = unread }
+    } else if (try s.accounts.index_of(slot)) is .Ok(at) {
+        s.accounts.with_value_mut(at) { mut account =>
+            if account.rooms.find_index(|r| r.id == room) is .Some(i) { account.rooms[i].unread = unread }
+        }
+    }
+}
+
+/// Whether anything known in the conversation is unread, leaving out replies its page doesn't show.
+priv fn inbox_room_unread(s: State, slot: str, room: str) -> bool {
+    let .Some(book) = s.inbox.books.get_view(slot) else { return false }
+    let host = slot_host(slot)
+    if book.flags.get_view(inbox_room_key(room)) is .Some(flag) && flag.unread { return true }
+    for item in book.items {
+        if item.room == room && inbox_within(host, "", item.root) && inbox_fresh(book, host, room, item.root, item.post, item.at) { return true }
+    }
+    if slot == active_slot(s) {
+        if s.history.get_view(room) is .Some(posts) { return inbox_any(book, host, room, posts) }
+    } else if s.accounts.get_view(slot) is .Some(a) && a.history.get_view(room) is .Some(posts) { return inbox_any(book, host, room, posts) }
+    false
+}
+
+priv fn inbox_any(book: InboxBook, host: str, room: str, posts: Vec<Post>) -> bool {
+    for post in posts { if inbox_fresh(book, host, room, "", post, inbox_at(post)) { return true } }
+    false
+}
+
+/// The read positions that a provider's list came with. Slack's has none.
+priv fn inbox_reads(rooms: Vec<Room>) -> Map<str, str> {
+    let reads: Map<str, str> = Map.new()
+    for room in rooms { if !room.read.is_empty() { reads.insert(room.id.clone(), room.read.clone()) } }
+    move reads
+}
+
+/// A refreshed list knows nothing of local marks, but may know about reading on another device.
+priv fn inbox_listed(mut s: State, before: Map<str, str>) { inbox_relisted(mut s, active_slot(s), before) }
+
+/// The same for any connected account. `before` is what `inbox_reads` said of its previous list.
+priv fn inbox_relisted(mut s: State, slot: str, before: Map<str, str>) {
+    if !s.inbox.books.contains(slot) { return }
+    let host = slot_host(slot)
+    if slot == active_slot(s) {
+        let book = inbox_take(mut s, slot, inbox_account(s))
+        let (quiet, fresh) = inbox_reconcile(mut book, host, s.rooms, s.history, before)
+        inbox_put(mut s, slot, move book, quiet)
+        inbox_embolden(mut s.rooms, fresh)
+    } else if (try s.accounts.index_of(slot)) is .Ok(at) {
+        let account = if s.accounts.get_view(slot) is .Some(a) { a.account.clone() } else { "" }
+        let book = inbox_take(mut s, slot, account)
+        let quiet = true
+        s.accounts.with_value_mut(at) { mut a =>
+            let (same, fresh) = inbox_reconcile(mut book, host, a.rooms, a.history, before)
+            quiet = same
+            inbox_embolden(mut a.rooms, fresh)
+        }
+        inbox_put(mut s, slot, move book, quiet)
+    }
+    inbox_index(mut s)
+}
+
+/// Take over newer read positions. Returns whether there were none, and what is still unread here.
+priv fn inbox_reconcile(mut book: InboxBook, host: str, rooms: Vec<Room>, history: Map<str, Vec<Post>>, before: Map<str, str>) -> (bool, Set<str>) {
+    let quiet = true
+    for room in rooms {
+        if room.read.is_empty() || !book.marks.contains(room.id) || (before.get_view(room.id) is .Some(read) && read == room.read) { continue }
+        inbox_advance(mut book, room.id, inbox_moment(room.read))
+        quiet = false
+    }
+    // The same as asking `inbox_room_unread` of every conversation, in one pass.
+    let fresh: Set<str> = Set.new()
+    for key in book.flags.keys_view() { if key.ends_with("/") && book.flags.get_view(key) is .Some(flag) && flag.unread { let _ = fresh.insert(key[0..key.len() - 1].clone()) } }
+    for item in book.items {
+        if inbox_within(host, "", item.root) && !fresh.contains(item.room) && inbox_fresh(book, host, item.room, item.root, item.post, item.at) { let _ = fresh.insert(item.room.clone()) }
+    }
+    for id in history.keys_view() {
+        if !fresh.contains(id) && history.get_view(id) is .Some(posts) && inbox_any(book, host, id, posts) { let _ = fresh.insert(id.clone()) }
+    }
+    (quiet, move fresh)
+}
+
+priv fn inbox_embolden(mut rooms: Vec<Room>, fresh: Set<str>) {
+    if fresh.is_empty() { return }
+    for i in 0..rooms.len() { if !rooms[i].unread && fresh.contains(rooms[i].id) { rooms[i].unread = true } }
+}
+
+/// Forget conversations this account can no longer see.
+priv fn inbox_gone(mut s: State, gone: Map<str, bool>) {
+    let slot = active_slot(s)
+    if !s.inbox.books.contains(slot) { return }
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    book.items.retain { item => !gone.contains(item.room) }
+    book.changed = true
+    for id in gone.keys_view() {
+        let prefix = inbox_room_key(id)
+        book.marks.retain { key, _ => key != id && !key.starts_with(prefix) }
+        book.flags.retain { key, _ => !key.starts_with(prefix) }
+    }
+    inbox_put(mut s, slot, move book)
+    inbox_index(mut s)
+}
+
+/// The provider says this message no longer exists.
+priv fn inbox_missing(mut s: State, room: str, ts: str) {
+    let slot = active_slot(s)
+    if ts.is_empty() || !s.inbox.books.contains(slot) { return }
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    book.items.retain { item => item.room != room || item.post.ts != ts }
+    book.changed = true
+    inbox_put(mut s, slot, move book)
+    inbox_index(mut s)
+}
+
+priv fn inbox_drop(mut s: State, slot: str) {
+    let _ = s.inbox.books.remove(slot)
+    if slot == s.inbox.visit.slot { s.inbox.visit = InboxVisit {} }
+    inbox_index(mut s)
+}
+
+// ---- reading
+
+/// Call after the open conversation changed. Opening reads it, and remembers where to draw the line.
+priv fn inbox_enter(mut s: State) {
+    let slot = active_slot(s)
+    let id = current(s)
+    s.inbox.visit = InboxVisit { slot: slot.clone(), room: id.clone(), fresh: true }
+    let .Some(owner) = inbox_owner(s, slot) else { return }
+    if id.is_empty() { return }
+    let book = inbox_take(mut s, slot, owner)
+    s.inbox.visit.from = book.marks.get_cloned(id)
+    if s.inbox.visit.from.is_none() {
+        let read = inbox_moment(s.rooms[s.active].read)
+        if read > 0 { s.inbox.visit.from = .Some(read) }
+    }
+    if s.history.get_view(id) is .Some(posts) { s.inbox.visit.line = inbox_first(book, posts, id, s.inbox.visit.from) }
+    // A full-width thread hasn't exposed the room behind it. Read that room
+    // only when it becomes visible; inbox_scan_thread handles the replies.
+    if s.panes.solo { s.inbox.visit.due = true }
+    else if s.inbox.visit.from.is_some() || s.history.contains(id) {
+        inbox_read(mut book, slot_host(slot), id, "", s.inbox.visit.from ?? 0)
+        inbox_reach(s, mut book, id)
+    }
+    inbox_put(mut s, slot, move book)
+    inbox_index(mut s)
+}
+
+/// Read what arrived meanwhile, now that the conversation is in front of someone again.
+priv fn inbox_watch(mut s: State) {
+    if !s.inbox.visit.due || !inbox_watching(s) || s.rooms.is_empty() || s.inbox.visit.room != current(s) { return }
+    let slot = active_slot(s)
+    let id = current(s)
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    if s.history.get_view(id) is .Some(posts) {
+        let line = inbox_first(book, posts, id, book.marks.get_cloned(id))
+        if !line.is_empty() { s.inbox.visit.line = move line }
+    }
+    inbox_read(mut book, slot_host(slot), id, "", 0)
+    inbox_reach(s, mut book, id)
+    inbox_put(mut s, slot, move book)
+    s.inbox.visit.due = false
+    let latest = s.rooms[s.active].active.clone()
+    roster_seen(mut s, s.active, latest)
+    inbox_index(mut s)
+}
+
+/// Returns whether the screen changed.
+priv fn inbox_attend(mut s: State, away: bool) -> bool {
+    if s.inbox.away == away { return false }
+    s.inbox.away = away
+    if away { return false }
+    let due = s.inbox.visit.due
+    inbox_watch(mut s)
+    if s.threads.selected is .Some(i) { inbox_scan_thread(mut s, i) }
+    due || s.threads.selected.is_some()
+}
+
+/// Read or unread one inbox item, wherever its workspace is.
+priv fn inbox_set(mut s: State, slot: str, key: str, unread: bool) {
+    let .Some(owner) = inbox_owner(s, slot) else { return }
+    let book = inbox_take(mut s, slot, owner)
+    let room = ""
+    let root = ""
+    let host = slot_host(slot)
+    if book.items.find_index(|item| inbox_named(item, key)) is .Some(i) {
+        room = book.items[i].room.clone()
+        root = book.items[i].root.clone()
+        let at = book.items[i].at
+        let _ = book.flags.shift_remove(key)
+        if inbox_fresh(book, host, room, root, book.items[i].post, at) != unread {
+            book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread })
+        }
+        if !unread { let _ = book.flags.shift_remove(inbox_room_key(room)) }
+    }
+    inbox_put(mut s, slot, move book)
+    if room.is_empty() { return }
+    if slot == active_slot(s) && room == s.inbox.visit.room && unread { s.inbox.visit.held = true }
+    let bold = inbox_room_unread(s, slot, room)
+    inbox_bold(mut s, slot, room, bold)
+    if !unread && !root.is_empty() && slot == active_slot(s) && thread_find(s, room, root) is .Some(t) && !inbox_thread_unread(s, slot, room, root) {
+        s.threads.items[t].ping = false
+        s.threads.items[t].fresh = false
+    }
+}
+
+priv fn inbox_thread_unread(s: State, slot: str, room: str, root: str) -> bool {
+    let .Some(book) = s.inbox.books.get_view(slot) else { return false }
+    for item in book.items {
+        if item.room == room && item.root == root && inbox_fresh(book, slot_host(slot), room, root, item.post, item.at) { return true }
+    }
+    false
+}
+
+/// Mark a whole conversation of the active workspace. Unread starts at its newest message from
+/// someone else, or is only a dot when no such message is loaded.
+priv fn inbox_mark_room(mut s: State, id: str, unread: bool) {
+    let .Some(i) = nav_find(s, id) else { return }
+    if unread {
+        let last: Option<Post> = .None
+        if s.history.get_view(id) is .Some(posts) { for post in posts { if !post.mine { last = .Some(post.clone()) } } }
+        if last is .Some(post) { inbox_from(mut s, id, "", post); return }
+    }
+    let slot = active_slot(s)
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    if unread { book.flags.insert(inbox_room_key(id), InboxFlag { key: inbox_room_key(id), unread }) }
+    else {
+        inbox_read(mut book, slot_host(slot), id, "", 0)
+        inbox_reach(s, mut book, id)
+    }
+    if id == s.inbox.visit.room { s.inbox.visit.held = unread; s.inbox.visit.due = false; if !unread { s.inbox.visit.line = "" } }
+    inbox_put(mut s, slot, move book)
+    if unread { s.rooms[i].unread = true }
+    else {
+        let latest = s.rooms[i].active.clone()
+        roster_seen(mut s, i, latest)
+    }
+    inbox_index(mut s)
+}
+
+/// Unread from `post` on, in its conversation or thread.
+priv fn inbox_from(mut s: State, room: str, root: str, post: Post) {
+    let slot = active_slot(s)
+    let host = slot_host(slot)
+    let at = inbox_at(post)
+    let key = search_key_in(room, post)
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    book.flags.retain { _, flag => flag.unread || flag.at < at || !flag.key.starts_with(inbox_room_key(room)) || !inbox_within(host, root, flag.root) }
+    if at > 0 {
+        for mark in [if root.is_empty() { room.clone() } else { inbox_thread_key(room, root) }, if host == "google" { room.clone() } else { "" }] {
+            if book.marks.get_cloned(mark) is .Some(old) && old >= at { book.marks.insert(mark.clone(), at - 1) }
+        }
+    }
+    // Also for a message that has no usable time, or a thread that has no mark yet.
+    book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread: true })
+    inbox_put(mut s, slot, move book)
+    if root.is_empty() || host == "google" {
+        inbox_bold(mut s, slot, room, true)
+        if room == s.inbox.visit.room { s.inbox.visit.held = true; s.inbox.visit.due = false; s.inbox.visit.line = move key }
+    }
+    inbox_index(mut s)
+}
+
+// ---- the list
+
+priv fn inbox_matches(row: InboxRow, filter: InboxFilter) -> bool {
+    match filter { .All => true, .Unread => row.unread, .Mentions => row.mention, .Direct => row.dm, .Threads => row.reply }
+}
+
+/// The demo is fictional and never mixes with connected workspaces.
+priv fn inbox_slots(s: State) -> Vec<str> {
+    if active_slot(s) == "demo" { return ["demo"] }
+    let slots: Vec<str> = []
+    for slot in s.inbox.books.keys_view() {
+        if slot != "demo" && s.inbox.books.get_view(slot) is .Some(book) && inbox_owner(s, slot) == .Some(book.account.clone()) { slots.push(slot.clone()) }
+    }
+    move slots
+}
+
+priv fn inbox_place(room: Room, host: str, reply: bool) -> str {
+    let name = if room.group || host == "google" { room.name.clone() } else { "#${room.name}" }
+    if room.dm && !room.group { return if reply { "Thread · Direct message" } else { "Direct message" } }
+    if reply { "Thread · $name" } else { name }
+}
+
+/// The conversations of a slot from `inbox_slots`, which is open or among the accounts. Lending
+/// them matters: choosing between the two in an expression copies the whole list.
+priv fn inbox_rooms(s: State, slot: str) -> view Vec<Room> from { s } {
+    if slot == active_slot(s) { return s.rooms }
+    let parked: [Account] = s.accounts.values_view()
+    parked[(try s.accounts.index_of(slot)).ok() ?? parked.len()].rooms
+}
+
+/// Whether the rows still show the right items, workspaces and conversations.
+priv fn inbox_current(s: State, slots: Vec<str>) -> bool {
+    if slots.len() != s.inbox.sources.len() { return false }
+    for source in s.inbox.sources {
+        let .Some(book) = s.inbox.books.get_view(source.slot) else { return false }
+        if book.changed || source.hidden || book.account != source.account || !slots.contains(source.slot) { return false }
+        if slots.len() > 1 && slot_label(s, source.slot) != source.label { return false }
+        let rooms = inbox_rooms(s, source.slot)
+        for p in source.places {
+            if p.at >= rooms.len() { return false }
+            let r = rooms[p.at]
+            if r.id != p.room || r.name != p.name || r.dm != p.dm || r.group != p.group { return false }
+        }
+    }
+    true
+}
+
+/// Bring the rows and the count up to date. Everything that changes the books ends here, so
+/// frames only read the result. Rows are made again only when more than read state changed.
+priv fn inbox_index(mut s: State) {
+    let slots = inbox_slots(s)
+    if inbox_current(s, slots) { inbox_recount(mut s) } else { inbox_rebuild(mut s, slots) }
+}
+
+priv fn inbox_recount(mut s: State) {
+    let changed = false
+    for k in 0..s.inbox.sources.len() {
+        let slot = s.inbox.sources[k].slot
+        let host = slot_host(slot)
+        let .Some(book) = s.inbox.books.get_view(slot) else { continue }
+        for i in 0..s.inbox.rows.len() {
+            if s.inbox.rows[i].source != k { continue }
+            let item = book.items[s.inbox.rows[i].item]
+            let unread = inbox_news(book, host, item.room, item.root, item.post, item.at, s.inbox.rows[i].key)
+            if unread == s.inbox.rows[i].unread { continue }
+            s.inbox.rows[i].unread = unread
+            if unread { s.inbox.unread += 1 } else { s.inbox.unread -= 1 }
+            changed = true
+        }
+    }
+    if changed && s.inbox.filter == .Unread { let chosen = inbox_highlight(s); inbox_filter(mut s, chosen) }
+}
+
+/// The message under the highlight.
+priv fn inbox_highlight(s: State) -> Option<(str, str)> {
+    if s.inbox.cursor >= s.inbox.shown.len() { return .None }
+    let row = s.inbox.rows[s.inbox.shown[s.inbox.cursor]]
+    .Some((row.slot.clone(), row.key.clone()))
+}
+
+priv fn inbox_rebuild(mut s: State, slots: Vec<str>) {
+    let chosen = inbox_highlight(s)
+    let rows: Vec<InboxRow> = []
+    let sources: Vec<InboxSource> = []
+    let count: u64 = 0
+    for slot in slots {
+        let .Some(book) = s.inbox.books.get_view(slot) else { continue }
+        let host = slot_host(slot)
+        let source = InboxSource { slot: slot.clone(), account: book.account.clone(), label: if slots.len() > 1 { slot_label(s, slot) } else { "" } }
+        let rooms = inbox_rooms(s, slot)
+        // Only the conversations that have items matter, out of possibly a thousand.
+        let places: Map<str, u64> = Map.new()
+        for item in book.items { if !places.contains(item.room) { places.insert(item.room.clone(), std.u64.MAX) } }
+        for i in 0..rooms.len() {
+            if source.places.len() == places.len() { break }
+            let r = rooms[i]
+            if places.get_cloned(r.id) != .Some(std.u64.MAX) { continue }
+            places.insert(r.id.clone(), i)
+            source.places.push(InboxPlace { room: r.id.clone(), at: i, name: r.name.clone(), dm: r.dm, group: r.group })
+        }
+        source.hidden = source.places.len() < places.len()
+        for n in 0..book.items.len() {
+            let item = book.items[n]
+            // A conversation that isn't listed can't be opened.
+            let at = places.get_cloned(item.room) ?? std.u64.MAX
+            if at == std.u64.MAX { continue }
+            let key = inbox_item_key(item)
+            let unread = inbox_news(book, host, item.room, item.root, item.post, item.at, key)
+            if unread { count += 1 }
+            let reply = !item.root.is_empty()
+            let place = inbox_place(rooms[at], host, reply)
+            rows.push(InboxRow {
+                slot: slot.clone(), key: move key, excerpt: inbox_excerpt(item.post), day: item.post.date.clone()
+                place: if slots.len() > 1 { "${source.label} · $place" } else { place }
+                author: item.post.author.clone(), user: item.post.user.clone(), when: item.post.time.clone(), at: item.at
+                unread, mention: item.post.mentioned, dm: item.dm, reply, source: sources.len(), item: n
+            })
+        }
+        sources.push(move source)
+    }
+    if slots.len() > 1 { rows.sort_by { a, b => if a.at == b.at { std.text.cmp(a.key, b.key) } else { b.at.cmp(a.at) } } }
+    for source in sources { let _ = s.inbox.books.modify(source.slot, { mut book => book.changed = false }) }
+    s.inbox.rows = move rows
+    s.inbox.sources = move sources
+    s.inbox.unread = count
+    inbox_filter(mut s, chosen)
+}
+
+/// Choose the rows to show. The highlight stays on its message, or moves to the next one when
+/// that is gone.
+priv fn inbox_filter(mut s: State, chosen: Option<(str, str)>) {
+    let shown: Vec<u64> = []
+    let tops: Vec<f32> = []
+    let y: f32 = 0.0
+    let day = ""
+    let cursor = s.inbox.cursor
+    let view = inbox_view(pane_window(s).h)
+    let seen = s.inbox.open && chosen.is_some() && inbox_seen(s, view)
+    let before = if seen { s.inbox.tops[cursor + 1] } else { 0.0 }
+    for i in 0..s.inbox.rows.len() {
+        let row = s.inbox.rows[i]
+        if !inbox_matches(row, s.inbox.filter) { continue }
+        if chosen is .Some((slot, key)) && row.slot == slot && row.key == key { cursor = shown.len() }
+        tops.push(y)
+        y += INBOX_ROW
+        if row.day != day { y += INBOX_DAY; day = row.day.clone() }
+        shown.push(i)
+    }
+    tops.push(y)
+    s.inbox.cursor = std.num.min(cursor, shown.len() - std.num.min(1u64, shown.len()))
+    s.inbox.shown = move shown
+    s.inbox.tops = move tops
+    if !seen || s.inbox.shown.is_empty() { return }
+    // New messages go above the highlight. Keep it where it was, unless the list is at its top.
+    if s.inbox.scroll > 0.0 { let y = s.inbox.scroll + s.inbox.tops[s.inbox.cursor + 1] - before; inbox_scroll(mut s, y, view) }
+    inbox_reveal(mut s, view)
+}
+
+// ---- saving
+
+priv fn inbox_save(s: State, slot: str) -> SavedInbox {
+    let saved = SavedInbox {}
+    let .Some(book) = s.inbox.books.get_view(slot) else { return move saved }
+    saved.items = book.items.clone()
+    for key in book.marks.keys_view() { saved.marks.push(InboxMark { key: key.clone(), at: book.marks.get_cloned(key) ?? 0 }) }
+    for key in book.flags.keys_view() { if book.flags.get_view(key) is .Some(flag) { saved.flags.push(flag.to_owned()) } }
+    move saved
+}
+
+/// Add what an earlier launch saved. Later marks win, so reading is never undone.
+priv fn inbox_restore(mut s: State, move saved: SavedInbox, allowed: Set<str>) {
+    let slot = active_slot(s)
+    let book = inbox_take(mut s, slot, inbox_account(s))
+    let have: Set<str> = Set.new()
+    for item in book.items { let _ = have.insert(inbox_item_key(item)) }
+    for item in move saved.items {
+        if !allowed.contains(item.room) || item.post.room != item.room || have.contains(inbox_item_key(item)) { continue }
+        book.items.push(move item)
+    }
+    inbox_trim(mut book.items)
+    book.changed = true
+    for mark in saved.marks { inbox_advance(mut book, mark.key, mark.at) }
+    for flag in move saved.flags { if !book.flags.contains(flag.key) { book.flags.insert(flag.key.clone(), move flag) } }
+    inbox_put(mut s, slot, move book)
+}
+
+/// A workspace in the background is saved the same way as the open one, under its own account and
+/// revision, when something in it was marked or arrived.
+priv fn inbox_flush(mut s: State, now: u64, force: bool) {
+    if s.prefs.is_empty() || s.accounts.len() == 0 { return }
+    for i in 0..s.accounts.len() {
+        let slot = s.accounts.keys_view()[i].clone()
+        let due = false
+        s.accounts.with_value_mut(i) { mut account =>
+            due = !account.locked && local_account(account.account) && local_due(mut account.storage.history, now, 2_500_000_000, force)
+        }
+        if !due { continue }
+        let .Some(a) = s.accounts.get_view(slot) else { continue }
+        let room = if a.active < a.rooms.len() { a.rooms[a.active].id.clone() } else { "" }
+        let book = history_book(a.account, room, "", a.history, a.more, a.threads, a.storage)
+        book.activity = inbox_save(s, slot)
+        let helper = workspace_helper(s, slot)
+        let save = LocalSave { host: slot.clone(), helper: move helper, account: a.account.clone(), revision: a.storage.history.revision.clone(), document: .History(move book) }
+        s.saves.retain { old => old.retry_at != 0 || old.host != slot || old.document is .Drafts(_) }
+        s.saves.push(move save)
+    }
+}
+
+/// How long until a background workspace has to be saved.
+priv fn inbox_wait(s: State, now: u64, wait: u64) -> u64 {
+    let ms = wait
+    if s.prefs.is_empty() { return ms }
+    for slot in s.accounts.keys_view() {
+        let .Some(a) = s.accounts.get_view(slot) else { continue }
+        if a.locked || a.storage.history.revision.is_empty() { continue }
+        if a.storage.history.changed { return 0 }
+        let due = a.storage.history.due
+        if due > 0 { ms = std.num.min(ms, if due > now { (due - now + 999_999) / 1_000_000 } else { 0 }) }
+    }
+    ms
+}
+
+// ---- demo
+
+/// A few unread things, so every filter has something to show.
+priv fn inbox_demo(mut s: State) {
+    for id in s.history.keys_view().to_vec() { inbox_scan(mut s, id) }
+    for i in 0..s.threads.items.len() { inbox_scan_thread(mut s, i) }
+    let account = inbox_account(s)
+    let book = inbox_take(mut s, "demo", account)
+    for item in book.items.clone() {
+        if item.post.text.contains("spare lens") || item.post.text.contains("13-inch") {
+            let key = if item.root.is_empty() { item.room.clone() } else { inbox_thread_key(item.room, item.root) }
+            book.marks.insert(key, item.at - 1)
+        }
+    }
+    inbox_put(mut s, "demo", move book)
+    inbox_bold(mut s, "demo", "M", true)
+    s.storage.history.changed = false
+    inbox_enter(mut s)
+    s.storage.history.changed = false
+}

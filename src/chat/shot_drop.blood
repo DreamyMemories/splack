@@ -1,0 +1,246 @@
+namespace splack
+
+/// The dragging half of src/native/drop_mac.m. Main thread only.
+extern service DropHost {
+    fn attach(host: u64, wake: u64) -> u64 = "splack_drop_attach"
+    /// Whether something acceptable is over the window. Only then are zones wanted.
+    fn over() -> u64 = "splack_drop_over"
+    fn window(w: u64, h: u64) = "splack_drop_window"
+    fn zone(token: u64, x: u64, y: u64, w: u64, h: u64) = "splack_drop_zone"
+    /// The token under the pointer, or zero.
+    fn hover() -> u64 = "splack_drop_hover"
+    /// The token of a drop since the last call, before its files have arrived.
+    fn landed() -> u64 = "splack_drop_landed"
+    fn held(token: u64) -> u64 = "splack_drop_held"
+    /// The token of the oldest delivery, or zero.
+    fn next() -> u64 = "splack_drop_next"
+    fn kind() -> u64 = "splack_drop_kind"
+    fn size() -> u64 = "splack_drop_size"
+    fn take(mut out: [u8]) -> u64 = "splack_drop_take"
+    fn close() = "splack_drop_close"
+}
+
+priv const DROP_FILES: u64 = 0
+priv const DROP_PICTURE: u64 = 1
+
+/// One composer as it was on screen during a drag. macOS only ever sees the token, which is never
+/// used again, so files that arrive late cannot reach whatever has taken its place since.
+@derive(Eq)
+priv struct ShotGoal { token: u64 = 0, pane: u64, slot: str, account: str, room: str, thread: str = ""
+    /// The draft that had the composer.
+    draft: str = ""
+    /// The drop was accepted, but its source app is still preparing the files.
+    promised: bool = false
+    /// When that promise was made, to tell it from one made after another file was lost.
+    since: u64 = 0
+}
+
+priv fn shot_goal_scope(g: ShotGoal) -> str { shot_place(g.slot, g.account, g.draft) }
+
+@derive(Copy)
+priv struct ShotZone { token: u64, rect: ui.Rect }
+
+/// Something is in front of the conversations, or a pane is being moved.
+priv fn shot_covered(s: State) -> bool {
+    !nav_ready(s) || update_closing(s) || s.inbox.open || s.nav.menu.is_some() || s.shots.editor.is_some() || s.fonts.open || format_open(s) ||
+        s.panel_drag.is_some() || pane_dragging(s)
+}
+
+/// The same token for as long as the same composer stays in the same pane.
+priv fn shot_mint(mut s: State, move goal: ShotGoal) -> u64 {
+    for old in s.shots.goals {
+        goal.token = old.token
+        goal.promised = old.promised
+        goal.since = old.since
+        if goal == old { return old.token }
+    }
+    s.shots.minted += 1
+    goal.promised = false
+    goal.since = 0
+    goal.token = s.shots.minted
+    s.shots.goals.push(move goal)
+    s.shots.minted
+}
+
+/// A column takes a drop anywhere, if its composer is on screen.
+priv fn shot_zone(mut s: State, scene: ui.Scene<Msg>, column: ui.Id, compose: ui.Id, move goal: ShotGoal, mut out: Vec<ShotZone>) {
+    if scene.rect_of(compose).is_none() { return }
+    let .Some(rect) = scene.rect_of(column) else { return }
+    if rect.w > 0.0 && rect.h > 0.0 { out.push(ShotZone { token: shot_mint(mut s, move goal), rect }) }
+}
+
+/// Every composer that would take a drop, where the last frame shows it. An inactive pane counts
+/// if a click would open it now, because a drop does the same.
+priv fn shot_zones(mut s: State, scene: ui.Scene<Msg>) -> Vec<ShotZone> {
+    let out: Vec<ShotZone> = []
+    if shot_covered(s) { return move out }
+    let slot = active_slot(s)
+    let here = Pane { id: s.panes.active, slot: slot.clone(), account: s.account.clone(), room: current(s) }
+    if s.threads.selected is .Some(i) { here.thread = s.threads.items[i].id.clone() }
+    if pane_room(s, here).is_some() {
+        let body = pane_scope(s)
+        // The open thread can belong to another room than the one beside it.
+        let room = if s.threads.selected is .Some(i) { s.threads.items[i].room.clone() } else { "" }
+        shot_zone(mut s, scene, body.child("main"), draft_root(s, false), ShotGoal { pane: here.id, slot: slot.clone(), account: here.account.clone(), room: here.room.clone(), draft: compose_key(s, false) }, mut out)
+        if !room.is_empty() { shot_zone(mut s, scene, body.child("thread"), draft_root(s, true), ShotGoal { pane: here.id, slot: slot.clone(), account: here.account.clone(), room, thread: here.thread.clone(), draft: compose_key(s, true) }, mut out) }
+    }
+    if !pane_split(s) || !s.pending.is_empty() { return move out }
+    let away = changing_account(s) || writes_pending(s)
+    for i in 0..s.panes.items.len() {
+        let id = s.panes.items[i].id
+        if id == here.id || (away && s.panes.items[i].slot != slot) || pane_room(s, s.panes.items[i]).is_none() { continue }
+        let body = pane_body(id)
+        let goal = ShotGoal { pane: id, slot: s.panes.items[i].slot.clone(), account: s.panes.items[i].account.clone(), room: s.panes.items[i].room.clone(), draft: pane_key_of(s, s.panes.items[i], false) }
+        let thread = s.panes.items[i].thread.clone()
+        shot_zone(mut s, scene, body.child("main"), body.child("main").child("compose"), goal.clone(), mut out)
+        if !thread.is_empty() { goal.thread = move thread; goal.draft = pane_key_of(s, s.panes.items[i], true); shot_zone(mut s, scene, body.child("thread"), body.child("thread").child("composeInset").child("compose"), move goal, mut out) }
+    }
+    move out
+}
+
+/// AppKit receives window points. Convert from Blood's logical coordinates
+/// before rounding either edge, so that neighbouring zones never overlap.
+priv fn shot_edge(value: f32, scale: f32) -> u64 {
+    (std.num.max(0.0f32, value) * scale).round().to_u64()
+}
+
+/// Just before waiting for input, so macOS has exactly what is on screen. Without a drag this is one
+/// call, plus a check on files that are still on their way.
+priv fn shot_offer(mut s: State, scene: ui.Scene<Msg>) needs { DropHost } {
+    let over = DropHost.over() != 0
+    if !over && s.shots.goals.is_empty() { return }
+    let zones: Vec<ShotZone> = if over { shot_zones(mut s, scene) } else { [] }
+    if over {
+        let scale = zoom_scale(s)
+        DropHost.window(shot_edge(scene.slab.v.vw, scale), shot_edge(scene.slab.v.vh, scale))
+        for z in zones {
+            let x = shot_edge(z.rect.x, scale)
+            let y = shot_edge(z.rect.y, scale)
+            let right = shot_edge(z.rect.x + z.rect.w, scale)
+            let bottom = shot_edge(z.rect.y + z.rect.h, scale)
+            if right > x && bottom > y { DropHost.zone(z.token, x, y, right - x, bottom - y) }
+        }
+    }
+    let kept: Vec<ShotGoal> = []
+    for goal in move std.mem.take(mut s.shots.goals) {
+        if zones.find_index(|z| z.token == goal.token).is_some() || DropHost.held(goal.token) != 0 { kept.push(move goal) }
+    }
+    s.shots.goals = move kept
+}
+
+priv fn shot_goal(s: State, token: u64) -> Option<u64> {
+    if token == 0 { return .None }
+    s.shots.goals.find_index(|g| g.token == token)
+}
+
+priv fn shot_promised(s: State, scope: str) -> bool {
+    for goal in s.shots.goals { if goal.promised && shot_goal_scope(goal) == scope { return true } }
+    false
+}
+
+/// Highlight the composer under the pointer, in whichever pane it is.
+priv fn shot_follow(mut s: State, token: u64) -> bool {
+    if token == s.shots.over { return false }
+    s.shots.over = token
+    s.shots.hover = if shot_goal(s, token) is .Some(i) && s.shots.goals[i].pane == s.panes.active { .Some(!s.shots.goals[i].thread.is_empty()) } else { .None }
+    true
+}
+
+priv fn shot_over(s: State, pane: u64, reply: bool) -> bool {
+    if shot_goal(s, s.shots.over) is .Some(i) { s.shots.goals[i].pane == pane && s.shots.goals[i].thread.is_empty() != reply } else { false }
+}
+
+/// A drop in an inactive pane opens it, like a click there. Nothing happens if the pane has moved on
+/// or something has opened in front: the files still go to the composer they were dropped on.
+priv fn shot_landed(s: State, token: u64) -> Option<Msg> {
+    let .Some(g) = shot_goal(s, token) else { return .None }
+    let goal = s.shots.goals[g]
+    if goal.pane == s.panes.active || shot_covered(s) { return .None }
+    let .Some(i) = pane_index(s, goal.pane) else { return .None }
+    let pane = s.panes.items[i]
+    if pane.slot != goal.slot || pane.account != goal.account || pane.room != goal.room || (!goal.thread.is_empty() && pane.thread != goal.thread) { return .None }
+    .Some(.Pane(.Focus { id: goal.pane, editor: if goal.thread.is_empty() { .Message } else { .Reply } }))
+}
+
+/// Whether a drop may still go where it was aimed. A room that left the list stays while it holds a
+/// draft, so being there is not enough. The latest complete list may still be waiting to be shown.
+priv fn shot_reachable(s: State, goal: ShotGoal) -> bool {
+    let place = Pane { id: goal.pane, slot: goal.slot.clone(), account: goal.account.clone(), room: goal.room.clone() }
+    let .Some(room) = pane_room(s, place) else { return false }
+    if goal.slot == active_slot(s) && s.roster is .Some(next) && next.account == s.account && next.error.is_empty() && !next.rooms.is_empty() {
+        return next.rooms.find_index(|r| r.id == goal.room).is_some()
+    }
+    !room.gone
+}
+
+/// Add what arrived to the composer it was dropped on, even if that is no longer on screen. Its
+/// account must still be signed in as the same person, and must still list the room.
+priv fn shot_deliver(mut s: State, token: u64, move source: Option<ShotSource>) {
+    let .Some(g) = shot_goal(s, token) else { return }
+    let goal = s.shots.goals[g].clone()
+    if !shot_reachable(s, goal) {
+        // Another account that is open now has nothing to do with it.
+        if goal.slot == active_slot(s) && goal.account == s.account { s.error = "The files you dropped weren’t attached, because that conversation is no longer available." }
+        // Its caption is kept, and could be sent if the conversation comes back.
+        if goal.promised { let scope = shot_goal_scope(goal); shot_lose(mut s, scope, "The files you dropped weren’t attached.") }
+        return
+    }
+    let scope = shot_goal_scope(goal)
+    match move source {
+        .Some(found) => {
+            let earlier = if s.shots.trays.get_view(scope) is .Some(tray) { !tray.lost.is_empty() && goal.since < tray.since } else { false }
+            let begun = shot_add_to(mut s, scope, move found)
+            if s.shots.trays.remove(scope) is .Some(tray) {
+                let reason = tray.error.clone()
+                // This one was on its way before the other was lost, so it does not replace it.
+                if begun && goal.promised && earlier { tray.since = s.serial }
+                s.shots.trays.insert(scope.clone(), move tray)
+                if !begun && goal.promised { shot_lose(mut s, scope, reason) }
+            }
+        }
+        .None => shot_lose(mut s, scope, "Couldn’t get the files you dropped. Save them on your Mac first, then attach them.")
+    }
+}
+
+priv fn shot_paths(bytes: Vec<u8>) -> Option<ShotSource> {
+    let text: Option<str> = try bytes.view_of().to_str()
+    let paths = std.json.decode<Vec<str>>(text ?? "") catch { std.json.Bad { .. } => return .None }
+    if paths.is_empty() { .None } else { .Some(.Files(move paths)) }
+}
+
+priv fn shot_promise(mut s: State, i: u64, held: bool) -> bool {
+    if s.shots.goals[i].promised == held { return false }
+    s.shots.goals[i].promised = held
+    s.shots.goals[i].since = s.serial
+    true
+}
+
+/// Just after input: follow the pointer, open the pane of a new drop, and take what has arrived.
+priv fn shot_drops(mut s: State, mut scene: ui.Scene<Msg>) -> bool needs { DropHost } {
+    let changed = shot_follow(mut s, DropHost.hover())
+    let landed = DropHost.landed()
+    if landed != 0 && shot_landed(s, landed) is .Some(msg) {
+        ui.dispatch_with(mut scene, mut s, msg, draw, on)
+        changed = true
+    }
+    loop {
+        let token = DropHost.next()
+        if token == 0 { break }
+        let kind = DropHost.kind()
+        let size = DropHost.size()
+        let raw = std.bytes.Bytes.zeroed(size)
+        let into: [u8] = raw.slice_mut(0, size)
+        let whole = DropHost.take(mut into) == size && size > 0
+        let bytes = raw.into_vec()
+        let source: Option<ShotSource> = if !whole { .None } else if kind == DROP_PICTURE { .Some(.Picture(move bytes)) } else if kind == DROP_FILES { shot_paths(bytes) } else { .None }
+        shot_deliver(mut s, token, move source)
+        changed = true
+    }
+    // A promise has no file path yet. It must still hold its own draft, or
+    // Return could send the caption before the other app finishes writing.
+    for i in 0..s.shots.goals.len() {
+        let held = DropHost.held(s.shots.goals[i].token) != 0
+        if shot_promise(mut s, i, held) { changed = true }
+    }
+    changed
+}

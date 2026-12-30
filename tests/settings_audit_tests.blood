@@ -1,0 +1,151 @@
+namespace splack
+
+test "Close pane leaves the account pages like every other Settings page, but not a pending sign-in" {
+    for page in [SetupPage.Welcome, .Customize] {
+        let b = nav_bench(demo(), 820.0, 520.0)
+        nav_act(mut b, .Edit("keep this"))
+        nav_act(mut b, .Setup(.Show))
+        b.s.setup.page = page
+        nav_frame(mut b)
+        map_key(mut b, 'w', M_CMD)
+        assert !setup_visible(b.s) && !b.s.settings && drafted(b.s, false) == "keep this"
+    }
+    let s = setup_fixture("slack")
+    let b = nav_bench(move s, 820.0, 520.0)
+    assert setup_busy(b.s)
+    map_key(mut b, 'w', M_CMD)
+    assert setup_busy(b.s) && b.s.error.contains("Cancel")
+}
+
+test "Close pane closes the font menu before Settings" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    nav_act(mut b, .Shortcuts(false))
+    nav_act(mut b, .Font(.Show))
+    map_key(mut b, 'w', M_CMD)
+    assert !b.s.fonts.open && b.s.settings
+    map_key(mut b, 'w', M_CMD)
+    assert !b.s.settings
+}
+
+test "a Reset that disappears hands the keyboard to the control it reset" {
+    for customize in [false, true] {
+        let b = nav_bench(demo(), 820.0, 520.0)
+        if customize { b.s.setup.page = .Customize; nav_frame(mut b) } else { nav_act(mut b, .Shortcuts(false)) }
+        let zoom = (if customize { setup_prefs_id() } else { shortcut_page() }).child("zoom")
+        nav_act(mut b, .Zoom(.In))
+        editor_input(mut b, .Focus { id: zoom.child("Reset") })
+        editor_input(mut b, .Key { key: .Enter })
+        assert b.s.layout.zoom == 100 && b.scene.rect_of(zoom.child("Reset")).is_none()
+        assert b.scene.focused() == zoom.child("stepper").child("Zoom in")
+    }
+    // The shortcut leaves the keyboard where it was.
+    let b = nav_bench(demo(), 820.0, 520.0)
+    nav_act(mut b, .Shortcuts(false))
+    nav_act(mut b, .Zoom(.In))
+    let filter = shortcut_page().child("filter")
+    editor_input(mut b, .Focus { id: filter })
+    map_key(mut b, '0', M_CMD)
+    assert b.s.layout.zoom == 100 && b.scene.focused() == filter
+    let font = shortcut_page().child("font")
+    b.s.fonts.current.size = 16
+    nav_frame(mut b)
+    editor_input(mut b, .Focus { id: font.child("Reset") })
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.fonts.pending == .Some(Typeface {}) && b.scene.focused() == font.child("choose")
+}
+
+test "repeated Settings buttons say what they act on" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    nav_act(mut b, .Shortcuts(false))
+    b.s.fonts.current.size = 16
+    nav_act(mut b, .Zoom(.In))
+    let page = shortcut_page()
+    assert hint_label(b.scene, page.child("font").child("Reset")) == "Reset message font"
+    assert hint_label(b.scene, page.child("zoom").child("Reset")) == "Reset app zoom"
+    nav_act(mut b, .Card(.Page))
+    let services = page.child("cards").child("page").child("services")
+    for (service, name) in [("github", "GitHub"), ("linear", "Linear")] {
+        assert hint_label(b.scene, services.child(service).child("Connect")) == "Connect $name"
+        assert hint_label(b.scene, services.child(service).child("Create a key")) == "Create a key for $name"
+    }
+}
+
+priv fn audit_dimmed(b: NavBench, id: ui.Id) -> bool {
+    let .Some(node) = b.scene.a11y.node(id) else { assert false; return false }
+    assert node.role == ui.engine.Role.Button
+    (node.flags & ui.DISABLED) != 0
+}
+
+test "zoom and font size buttons are disabled at their limits and hand on the keyboard" {
+    for (customize, size) in [(false, false), (true, false), (false, true)] {
+        let b = nav_bench(demo(), 820.0, 520.0)
+        if customize { b.s.setup.page = .Customize } else { nav_act(mut b, .Shortcuts(false)) }
+        nav_frame(mut b)
+        let page = if customize { setup_prefs_id() } else { shortcut_page() }
+        let stepper = page.child(if size { "font" } else { "zoom" }).child("stepper")
+        let less = stepper.child(if size { "Smaller text" } else { "Zoom out" })
+        let more = stepper.child(if size { "Larger text" } else { "Zoom in" })
+        assert !audit_dimmed(b, less) && !audit_dimmed(b, more)
+        for (end, other) in [(more, less), (less, more)] {
+            editor_input(mut b, .Focus { id: end })
+            let last: u64 = 0
+            for _ in 0..12u64 {
+                if b.scene.focused() != end { break }
+                editor_input(mut b, .Key { key: .Enter })
+                if b.s.fonts.pending is .Some(face) { b.s.fonts = Fonts { current: face.clone() } }
+                editor_input(mut b, .Tick { now_ns: b.now })
+                last = if size { b.s.fonts.current.size } else { b.s.layout.zoom }
+            }
+            assert last == (if size { if end == more { FONT_MAX } else { FONT_MIN } } else if end == more { ZOOM_MAX } else { ZOOM_MIN })
+            assert audit_dimmed(b, end) && !audit_dimmed(b, other) && b.scene.focused() == other
+            // Return and Space still held from the other button do nothing.
+            for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] { map_key(mut b, key, ui.engine.MOD_REPEAT) }
+            assert (if size { b.s.fonts.current.size } else { b.s.layout.zoom }) == last && b.s.fonts.pending.is_none()
+        }
+    }
+}
+
+test "reaching the zoom limit from elsewhere or with the mouse leaves the keyboard alone" {
+    let b = nav_bench(demo(), 820.0, 520.0)
+    nav_act(mut b, .Shortcuts(false))
+    b.s.layout.zoom = 140
+    let filter = shortcut_page().child("filter")
+    editor_input(mut b, .Focus { id: filter })
+    map_key(mut b, '=', M_CMD)
+    assert b.s.layout.zoom == ZOOM_MAX && !view_settle(mut b.s, mut b.scene) && b.scene.focused() == filter
+    map_key(mut b, '-', M_CMD)
+    let stepper = shortcut_page().child("zoom").child("stepper")
+    nav_click(mut b, stepper.child("Zoom in"))
+    let _ = view_settle(mut b.s, mut b.scene)
+    assert b.s.layout.zoom == ZOOM_MAX && b.scene.focused() != stepper.child("Zoom out")
+}
+
+test "Appearance opens at the theme in use and picking another one does not move the list" {
+    for (width, height) in [(1100.0f32, 760.0f32), (546.6875, 346.6875)] {
+        let s = demo()
+        s.theme = BLOOD_RED
+        let b = nav_bench(move s, width, height)
+        let list = shortcut_page().child("themes")
+        for open in [Msg.Settings, .Shortcuts(false)] {
+            editor_action(mut b, open.clone())
+            let view = nav_rect(b, list)
+            let row = nav_rect(b, list.index(BLOOD_RED))
+            assert row.y >= view.y && row.y + row.h <= view.y + view.h + 0.5
+            editor_action(mut b, .Close)
+        }
+        b.s.theme = 30
+        editor_action(mut b, .Settings)
+        let y = b.scene.scroll_of(list)
+        let view = nav_rect(b, list)
+        let row = nav_rect(b, list.index(30))
+        assert y > 0.0 && row.y >= view.y && row.y + row.h <= view.y + view.h + 0.5
+        editor_action(mut b, .Pick(31))
+        editor_action(mut b, .Pick(0))
+        editor_action(mut b, .Shortcuts(false))
+        assert b.scene.scroll_of(list) == y
+        // Moving through the other pages comes back to the choice.
+        editor_action(mut b, .Shortcuts(true))
+        editor_action(mut b, .Shortcuts(false))
+        assert b.scene.scroll_of(list) == 0.0
+    }
+}

@@ -1,0 +1,112 @@
+namespace splack
+
+@derive(Copy, Eq)
+priv enum SetupJump { Hidden, Options, Keys }
+
+priv fn setup_prefs_id() -> ui.Id { shortcut_page().child("onboarding").child("preferences") }
+
+/// At high zoom the two clips can fill the entire viewport. Keep a way to reach
+/// the other controls beside the continue button, including with the keyboard.
+priv fn setup_fit(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let list = setup_prefs_id()
+    let .Some(view) = scene.rect_of(list) else { return false }
+    let .Some(end) = scene.rect_of(list.child(if s.notify.error.is_empty() { "notifications" } else { "error" })) else { return false }
+    let y = scene.eph.scroll_at(list, scene.now_ns).x
+    let bottom = std.num.max(0.0f32, y + end.y + end.h - view.y - view.h)
+    let previous = std.mem.replace(mut s.setup.options_end, bottom)
+    let to = std.mem.replace(mut s.setup.reveal, SetupJump.Hidden)
+    // Keep the end in view through a zoom or a longer permission message.
+    // Leave the scroll position alone once someone moves back up the list.
+    if to == .Hidden && previous >= 1.0 && y >= previous - 0.5 && bottom > previous + 0.5 { to = .Options }
+    if to != .Hidden && scene.eph.scroll_by(list, if to == .Keys { -y } else { bottom - y }, bottom, scene.now_ns) {
+        scene.invalidate()
+        return true
+    }
+    let jump: SetupJump = if bottom < 1.0 { .Hidden } else if y < bottom / 2.0 { .Options } else { .Keys }
+    if jump == s.setup.jump { return false }
+    s.setup.jump = jump
+    scene.invalidate()
+    true
+}
+
+/// A few starting points from Appearance. Preserve any other selected theme.
+priv fn setup_themes(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let compact = v.height() < 630.0
+    v.row("themes", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        for (index, name) in [(0u64, "Mocha"), (BLOOD_RED, "Blood Red"), (3, "Latte")] {
+            let theme = palette(index)
+            let active = s.theme == index
+            let style = v.style(ui.Style {
+                radius: 10.0, bg: .Some(ink(theme.bg)), border: .Some(ink(if active { p.link } else { p.border }))
+                border_w: if active { 2.0 } else { 1.0 }, pressed_opacity: .Some(0.8), hover_bg: .Some(ink(theme.panel))
+            })
+            v.col(name, ui.Box { h: .Fixed(if compact { 38.0 } else { 64.0 }), gap: 7.0, align: .Center, justify: .Center, style }) { mut v =>
+                v.on_click(.Pick(index))
+                v.describe_label(theme.name)
+                v.describe_radio(active)
+                if !compact { v.row("swatches", ui.Box { gap: 5.0, justify: .Center }) { mut v =>
+                    let colors = [theme.text, theme.accent, theme.emphasis ?? theme.muted, theme.green]
+                    for j in 0..colors.len() {
+                        v.rect("dot$j", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(ink(colors[j])) }) })
+                    }
+                } }
+                v.row("choice", ui.Box { gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+                    if active { v.icon("selected", "checkmark", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(theme.label)) }) }
+                    v.text("label", name, type_style(mut v, 13.0, theme.label, active))
+                }
+            }
+        }
+    }
+}
+
+priv fn setup_preferences(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let ready = s.setup.page == .Ready
+    let width = guide_width(v.width())
+    let title = if ready { "${provider_name(s.host)} is connected" } else { "Make Splack yours" }
+    let next: SetupMsg = if ready { .Continue } else { .Back }
+    let small = v.height() < 630.0
+    v.col("onboarding", ui.Box { align: .Center, h: .Fill, gap: if small { 8.0 } else { 16.0 } }) { mut v =>
+        if ready {
+            if !s.control_focused { v.key(.Enter, ui.Mods {}, .Setup(.Continue)) }
+            key_bind(s, mut v, .Palette, .Setup(.Find))
+        }
+        v.scroll("preferences", ui.Box { w: .Fixed(width), h: .Fill, gap: if small { 8.0 } else { 18.0 },
+            pad: ui.Insets { top: if small { 0.0 } else { 22.0 }, bottom: if small { 2.0 } else { 10.0 } } }) { mut v =>
+            v.col("heading", ui.Box { gap: if small { 2.0 } else { 6.0 } }) { mut v =>
+                v.text("title", title, type_style(mut v, if small { 19.0 } else { 23.0 }, p.text, true))
+                v.describe_heading()
+                if v.height() >= 425.0 { v.text_box("info", GUIDE_HINT, .Fill, .Hug, type_style(mut v, 13.0, p.muted, false)) }
+            }
+            guide_choices(s, mut v, p)
+            setup_themes(s, mut v, p)
+            zoom_controls(s, mut v, p, !small)
+            let privacy = if s.notify.prefs.enabled { notify_status(s) }
+                else if s.prefs.is_empty() { "The demo doesn’t send notifications." }
+                else { "Get Mac alerts for DMs, mentions and replies." }
+            shortcut_toggle(mut v, p, "notifications", "Notifications", privacy, s.notify.prefs.enabled, .Notify(.Enable))
+            if !s.notify.error.is_empty() {
+                v.text_box("error", s.notify.error, .Fill, .Hug, type_style(mut v, 12.0, p.link, false))
+            }
+        }
+        v.row("ready", ui.Box { w: .Fixed(width), align: .Center, gap: 10.0, h: .Fixed(42.0) }) { mut v =>
+            if s.setup.jump != .Hidden {
+                let below = s.setup.jump == .Options
+                let style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(8.0, 7.0) })
+                v.row("jump", ui.Box { w: .Hug, style, gap: 6.0, align: .Center }) { mut v =>
+                    v.on_click(.Setup(.Jump(s.setup.jump)))
+                    v.describe_label(if below { "Show theme, zoom and notifications" } else { "Show keyboard previews" })
+                    v.icon("direction", if below { "chevron.down" } else { "chevron.up" }, ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(p.link)) })
+                    v.text("label", if below { "More options" } else { "Keyboard" }, type_style(mut v, 13.0, p.link, true))
+                }
+            } else if ready {
+                let jump = key_label(s, .Palette)
+                if !jump.is_empty() && width > 530.0 {
+                    v.text("hint", "$jump to find a conversation", type_style(mut v, 12.0, p.muted, false))
+                }
+            }
+            v.space()
+            if ready { setup_button(mut v, p, "more", "Manage accounts", false, .Show) }
+            setup_button(mut v, p, "open", if ready { "Open Splack" } else { "Back to accounts" }, true, next)
+        }
+    }
+}

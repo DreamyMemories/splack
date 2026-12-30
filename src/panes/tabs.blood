@@ -1,0 +1,198 @@
+namespace splack
+
+/// A parked tab contains only the arrangement and the last focused pane. Its
+/// editors and reading positions live in the same pool as visible split panes.
+/// While a tab is active its slot is empty and Panes holds its tree directly.
+priv struct PaneTab {
+    nodes: Vec<PaneNode> = []
+    active: u64 = 0
+    zoom: bool = false
+}
+
+priv fn tabbed(s: State) -> bool { s.panes.tabs.len() > 1 }
+
+priv fn tab_active(p: Panes, at: u64) -> u64 {
+    if at == p.tab { p.active } else { p.tabs[at].active }
+}
+
+priv fn tab_nodes(p: Panes, at: u64) -> view Vec<PaneNode> from { p } {
+    if at == p.tab { return p.nodes }
+    p.tabs[at].nodes
+}
+
+/// Change trees only after pane_focus has checked the room and pending writes.
+/// This also works when a cancelled sign-in returns to the previous pane.
+priv fn tab_activate(mut p: Panes, id: u64) {
+    if !p.tabs.is_empty() && tree_find(p.nodes, id).is_none() {
+        let .Some(at) = p.tabs.find_index(|t| tree_find(t.nodes, id).is_some()) else { return }
+        let next = std.mem.replace(mut p.tabs[at], PaneTab {})
+        p.tabs[p.tab] = PaneTab { nodes: std.mem.take(mut p.nodes), active: p.active, zoom: p.zoom }
+        p.nodes = move next.nodes
+        p.zoom = next.zoom
+        p.tab = at
+        p.grip = .None
+        p.lift = .None
+    }
+    p.active = id
+}
+
+/// Only remove an inactive pane. A background tab can lose individual panes
+/// when a workspace is disconnected or a different identity takes its slot.
+priv fn tab_remove(mut p: Panes, id: u64) -> bool {
+    if tree_remove(mut p.nodes, id) {
+        if p.nodes.len() == 1 { p.zoom = false }
+        return true
+    }
+    let .Some(at) = p.tabs.find_index(|t| tree_find(t.nodes, id).is_some()) else { return false }
+    if p.tabs[at].nodes.len() == 1 {
+        let _ = p.tabs.try_remove(at)
+        if at < p.tab { p.tab -= 1 }
+        if p.tabs.len() == 1 { p.tabs = []; p.tab = 0 }
+        return true
+    }
+    if !tree_remove(mut p.tabs[at].nodes, id) { return false }
+    if p.tabs[at].active == id { p.tabs[at].active = tree_leaves(p.tabs[at].nodes)[0] }
+    if p.tabs[at].nodes.len() == 1 { p.tabs[at].zoom = false }
+    true
+}
+
+priv fn tab_neighbours(s: State) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for distance in 1..s.panes.tabs.len() {
+        for next in [true, false] {
+            if next && s.panes.tab + distance >= s.panes.tabs.len() { continue }
+            if !next && s.panes.tab < distance { continue }
+            let at = if next { s.panes.tab + distance } else { s.panes.tab - distance }
+            let t = s.panes.tabs[at]
+            order.push(t.active)
+            for id in tree_leaves(t.nodes) { if id != t.active { order.push(id) } }
+        }
+    }
+    move order
+}
+
+priv fn tab_select(mut s: State, at: u64) {
+    if at >= s.panes.tabs.len() || pane_dragging(s) { return }
+    let id = tab_active(s.panes, at)
+    if pane_choose(mut s, id) { s.inbox.open = false }
+}
+
+priv struct TabTarget { slot: str, account: str, room: str, thread: str = "", inbox: bool = false }
+
+priv fn tab_here(mut s: State, room: str, thread: str = "", inbox: bool = false) {
+    tab_open(mut s, TabTarget { slot: active_slot(s), account: s.account.clone(), room: room.clone(), thread: thread.clone(), inbox })
+}
+
+/// A cancelled picker never creates a tab. Use the exact account and IDs that
+/// produced a result, even if sync changed the order of the threads meanwhile.
+priv fn tab_open(mut s: State, move target: TabTarget) {
+    if !pane_can_add(mut s) { return }
+    let solo = target.inbox || !target.thread.is_empty()
+    let editor = if !target.thread.is_empty() && !s.layout.vim { Editor.Reply } else { Editor.Default }
+    let pane = Pane { id: 0, slot: move target.slot, account: move target.account, room: move target.room,
+        thread: move target.thread, inbox: target.inbox, solo, editor }
+    if pane_room(s, pane).is_none() {
+        s.error = "That conversation is no longer available."
+        pane_refused(mut s)
+        return
+    }
+    if pane.slot != active_slot(s) && (writes_pending(s) || changing_account(s)) {
+        s.error = "Wait for your changes to finish before switching accounts."
+        return
+    }
+    pane_begin(mut s)
+    let id = s.panes.next
+    s.panes.next += 1
+    pane.id = id
+    pane.lane = lane_new(s, pane.room)
+    s.panes.items.push(move pane)
+    if s.panes.tabs.is_empty() { s.panes.tabs.push(PaneTab {}) }
+    s.panes.tabs.push(PaneTab { nodes: [.Leaf(id)], active: id })
+    if !pane_focus(mut s, id) { pane_drop_item(mut s, id) }
+}
+
+priv fn tab_picker(mut s: State, thread: bool) {
+    if !pane_can_add(mut s) { return }
+    if thread && !s.inbox.open && s.threads.selected is .Some(i) {
+        let room = s.threads.items[i].room.clone()
+        let root = s.threads.items[i].id.clone()
+        tab_here(mut s, room, root)
+        return
+    }
+    s.search.open = false
+    s.switching = true
+    s.quick = SwitchResults { new_tab: true, tab: if thread { .Threads } else { .Conversations } }
+    s.switch_field = ui.TextField {}
+    switch_filter(mut s, "")
+}
+
+/// Don't duplicate large inline images or entire reply lists in the picker.
+priv fn tab_hit(s: State, mut out: SwitchResults, source: u64, post: Post, room: str, id: str, words: Vec<str>) {
+    let text = if post.text.is_empty() && !post.files.is_empty() { post.files[0].name.clone() } else { thread_cut(post.text, 300) }
+    let root = Post { room: room.clone(), thread: id.clone(), ts: post.ts.clone(), author: post.author.clone(),
+        time: post.time.clone(), date: post.date.clone(), text }
+    let hit = search_hit(move root, true, words)
+    hit.slot = search_slot(s, source)
+    hit.account = search_identity(s, source)
+    let index = out.messages.len()
+    out.messages.push(move hit)
+    switch_push(mut out, .Message(index))
+}
+
+/// Thread results lead to the parent. Surface the open thread first, then
+/// unread and recent discussions from this and the other connected accounts.
+priv fn tab_threads(s: State, mut out: SwitchResults, query: str) {
+    let words = search_words(std.text.lower(query), false)
+    for source in search_sources(s, true) {
+        if source == 0 && (s.locked || s.expired) { continue }
+        let threads = search_threads(s, source)
+        let rooms = search_roster(s, source)
+        let places = search_places(s, source)
+        let hits: Vec<u64> = []
+        for i in 0..threads.len() {
+            let t = threads[i]
+            let .Some(room) = places.lookup(t.room) else { continue }
+            if room >= rooms.len() { continue }
+            let missed = for word in words {
+                if search_has(t.root, word) || search_at(rooms[room].name, word).is_some() { continue }
+                if t.replies.find_index(|p| search_has(p, word)).is_none() { break true }
+            } else { false }
+            if !missed { hits.push(i) }
+        }
+        hits.sort_by { a, b =>
+            if source == 0 && a != b && s.threads.selected == .Some(a) { .Less }
+            else if source == 0 && a != b && s.threads.selected == .Some(b) { .Greater }
+            else { thread_order(threads[a], threads[b]) }
+        }
+        for i in hits {
+            let t = threads[i]
+            tab_hit(s, mut out, source, t.root, t.room, t.id, words)
+        }
+        // A conversation also contains discussions you haven't joined or
+        // followed. Those parents don't enter My threads until you open them.
+        let history = search_history(s, source)
+        let keys = history.keys_view()
+        let remaining = THREADS_KEPT - std.num.min(THREADS_KEPT, hits.len())
+        for k in 0..keys.len() {
+            if remaining == 0 { break }
+            let room = keys[keys.len() - k - 1]
+            let .Some(at) = places.lookup(room) else { continue }
+            if at >= rooms.len() { continue }
+            let .Some(posts) = history.get_view(room) else { continue }
+            for j in 0..posts.len() {
+                let post = posts[posts.len() - j - 1]
+                if post.replies == 0 || post.broadcast || post.reply || post.notice { continue }
+                let id = thread_id(post)
+                if threads.find_index(|t| t.room == room && t.id == id).is_some() { continue }
+                if words.find_index(|word| !search_has(post, word) && search_at(rooms[at].name, word).is_none()).is_some() { continue }
+                tab_hit(s, mut out, source, post, room, id, words)
+                remaining -= 1
+                if remaining == 0 { break }
+            }
+        }
+    }
+    if query.is_empty() {
+        out.commands = [switch_command("My threads", "bubble.left.and.bubble.right", .Pane(.ThreadList))]
+        switch_push(mut out, .Command(0))
+    }
+}

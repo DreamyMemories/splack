@@ -1,0 +1,368 @@
+namespace splack
+
+/// Several sign-ins per provider. A slot names one of them: "slack" is the first Slack workspace, as
+/// it always was, and "slack:2" the next. The helpers give each slot its own Keychain item, caches and
+/// encrypted files. `State.host` stays the provider, whatever the slot.
+priv const ACCOUNT_LIMIT: u64 = 8
+priv const ACCOUNT_NAME: u64 = 40
+
+/// What Splack remembers about a sign-in, in the user's order. The account key is the opaque one from
+/// the helper. Nothing here is a credential.
+@derive(Eq, std.Json)
+priv struct SavedAccount {
+    slot: str
+    /// From the provider.
+    name: str = ""
+    /// Chosen by the user.
+    title: str = ""
+    account: str = ""
+    /// The public Slack Client ID this workspace signed in with. The first slot has its own file.
+    client: str = ""
+    /// The last conversation. The first slots keep theirs in `Place`, which older versions read.
+    room: str = ""
+}
+
+@derive(std.Json)
+priv struct AccountBook { version: u64, active: str = "", items: Vec<SavedAccount> = [] }
+
+priv struct Accounts {
+    items: Vec<SavedAccount> = []
+    changed: bool = false
+    /// The slot to open next time, while nothing is open.
+    last: str = ""
+    /// What the file holds, and the place it was checked at.
+    written: str = ""
+    place: str = ""
+    /// A newer version wrote the file, so leave it alone.
+    newer: bool = false
+}
+
+/// 1 for a provider's first slot, and 0 for anything that is not a slot. Only exact spellings count,
+/// because slots end up in helper arguments.
+priv fn slot_number(slot: str) -> u64 {
+    if slot == "slack" || slot == "google" || slot == "demo" { return 1 }
+    for host in ["slack", "google"] {
+        for n in 2..ACCOUNT_LIMIT + 1 { if slot == "$host:$n" { return n } }
+    }
+    0
+}
+
+/// The provider of a slot, or nothing for an unknown one.
+priv fn slot_host(slot: str) -> str {
+    if slot_number(slot) == 0 { return "" }
+    if slot.starts_with("slack") { "slack" } else if slot.starts_with("google") { "google" } else { "demo" }
+}
+
+priv fn slot_connects(slot: str) -> bool { slot != "demo" && slot_number(slot) != 0 }
+
+priv fn active_slot(s: State) -> str {
+    if s.slot > 1 && s.host != "demo" { "${s.host}:${s.slot}" } else { s.host.clone() }
+}
+
+/// What a request carries. The first slot carries nothing, exactly as before there were slots.
+priv fn slot_option(slot: str) -> str { if slot_number(slot) > 1 { slot.clone() } else { "" } }
+
+priv fn request_slot(s: State) -> str { slot_option(active_slot(s)) }
+
+priv fn saved_account(s: State, slot: str) -> Option<u64> { s.book.items.find_index(|item| item.slot == slot) }
+
+/// Where a slot goes that has no place yet: after its provider's others, with Slack before Google.
+priv fn slot_spot(slots: Vec<str>, slot: str) -> u64 {
+    let host = slot_host(slot)
+    let after: u64 = 0
+    for i in 0..slots.len() { if slot_host(slots[i]) == host { after = i + 1 } }
+    if after > 0 || host == "slack" { after } else { slots.len() }
+}
+
+priv fn slot_add(mut slots: Vec<str>, slot: str) {
+    if !slot_connects(slot) || slots.contains(slot) { return }
+    let at = slot_spot(slots, slot)
+    slots.insert(at, slot.clone()) catch { std.NotFound { .. } => slots.push(slot.clone()) }
+}
+
+/// Every sign-in Splack knows about, even one whose session has ended.
+priv fn known_slots(s: State) -> Vec<str> {
+    let slots: Vec<str> = []
+    for item in s.book.items { slots.push(item.slot.clone()) }
+    for slot in s.accounts.keys_view() { slot_add(mut slots, slot) }
+    for slot in s.recent.keys_view() { slot_add(mut slots, slot) }
+    if s.live { slot_add(mut slots, active_slot(s)) }
+    move slots
+}
+
+/// The sign-ins that can be opened, in the user's order.
+priv fn saved_slots(s: State) -> Vec<str> {
+    let slots = known_slots(s)
+    slots.retain { slot => setup_available(s, slot) }
+    move slots
+}
+
+/// The rows of Settings → Accounts. Both providers are always there, connected or not.
+priv fn account_rows(s: State) -> Vec<str> {
+    let slots = known_slots(s)
+    slot_add(mut slots, "slack")
+    slot_add(mut slots, "google")
+    move slots
+}
+
+/// The slot for another sign-in, unless there are too many.
+priv fn free_slot(s: State, host: str) -> Option<str> {
+    let slots = known_slots(s)
+    if slots.len() >= ACCOUNT_LIMIT { return .None }
+    for n in 1..ACCOUNT_LIMIT + 1 {
+        let slot = if n == 1 { host.clone() } else { "$host:$n" }
+        if slot_connects(slot) && !slots.contains(slot) { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn slot_name(s: State, slot: str) -> str {
+    if saved_account(s, slot) is .Some(i) {
+        let item = s.book.items[i]
+        if !item.title.is_empty() { return item.title.clone() }
+        return item.name.clone()
+    }
+    ""
+}
+
+/// Whether a provider's own name could mean more than one sign-in.
+priv fn slot_shared(s: State, host: str) -> bool {
+    let count: u64 = 0
+    for slot in known_slots(s) { if slot_host(slot) == host { count += 1 } }
+    count > 1
+}
+
+/// What to call a sign-in: the user's title, the provider's name while that is enough, or else the
+/// workspace. Two sign-ins of one provider never look the same.
+priv fn slot_label(s: State, slot: str) -> str {
+    let host = slot_host(slot)
+    if host.is_empty() { return "" }
+    let provider = provider_name(host)
+    if saved_account(s, slot) is .Some(i) && !s.book.items[i].title.is_empty() { return s.book.items[i].title.clone() }
+    let n = slot_number(slot)
+    if !slot_shared(s, host) && n == 1 { return provider }
+    let name = slot_name(s, slot)
+    if name.is_empty() { return if n == 1 { provider } else { "$provider $n" } }
+    for other in known_slots(s) {
+        if other != slot && slot_host(other) == host && slot_name(s, other) == name { return "$name ($n)" }
+    }
+    move name
+}
+
+/// For VoiceOver and menus that mix providers.
+priv fn slot_title(s: State, slot: str) -> str {
+    let label = slot_label(s, slot)
+    let provider = provider_name(slot_host(slot))
+    if label.starts_with(provider) { label } else { "$label, $provider" }
+}
+
+/// One letter where the provider says enough, and two to tell its workspaces apart.
+priv fn slot_initials(s: State, slot: str) -> str {
+    let label = slot_label(s, slot)
+    let wanted: u64 = if slot_shared(s, slot_host(slot)) { 2 } else { 1 }
+    let words: Vec<str> = []
+    for word in label.split(" ") { if !word.trim().is_empty() { words.push(word.trim()) } }
+    if words.is_empty() { return "•" }
+    let first = rich_next(words[0], 0)
+    let head = initial_upper(words[0][0..first].clone())
+    if wanted < 2 { return move head }
+    if words.len() > 1 { return "$head${initial_upper(words[1][0..rich_next(words[1], 0)].clone())}" }
+    if first < words[0].len() { return "$head${words[0][first..rich_next(words[0], first)]}" }
+    move head
+}
+
+priv fn initial_upper(move letter: str) -> str {
+    if letter.byte(0) < 128 { std.text.ascii_upper_str(letter) } else { move letter }
+}
+
+priv fn account_stopped(s: State, slot: str) -> (bool, bool) {
+    if active_slot(s) == slot { return (s.locked, s.expired) }
+    if s.accounts.get_view(slot) is .Some(saved) { return (saved.locked, saved.expired) }
+    // Reopening it in the background was refused for good. Whatever the reason, sync is paused.
+    (s.arrivals.retry.lookup(slot) == .Some(std.u64.MAX), false)
+}
+
+/// A single short line. Names come from providers and from a text field.
+priv fn account_text(text: str) -> str {
+    let line = text.replace("\n", " ").replace("\t", " ").trim()
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < line.len() && count < ACCOUNT_NAME { at = rich_next(line, at); count += 1 }
+    line[0..at].trim()
+}
+
+/// The slot's entry, added in its usual place if there is none.
+priv fn account_entry(mut s: State, slot: str) -> u64 {
+    if saved_account(s, slot) is .Some(i) { return i }
+    let slots: Vec<str> = []
+    for item in s.book.items { slots.push(item.slot.clone()) }
+    let at = slot_spot(slots, slot)
+    s.book.items.insert(at, SavedAccount { slot: slot.clone() }) catch { std.NotFound { .. } => return 0 }
+    at
+}
+
+/// Remember who signed in here. A different account does not inherit the previous one's title.
+priv fn account_note(mut s: State, account: str, name: str) {
+    let slot = active_slot(s)
+    account_record(mut s, slot, account, name)
+}
+
+priv fn account_record(mut s: State, slot: str, account: str, name: str) {
+    if !slot_connects(slot) || !local_account(account) { return }
+    let at = account_entry(mut s, slot)
+    let next = s.book.items[at].clone()
+    if next.account != account {
+        if !next.account.is_empty() { next.title = ""; next.name = "" }
+        next.account = account.clone()
+    }
+    let clean = account_text(name)
+    if !clean.is_empty() { next.name = move clean }
+    if s.slot > 1 && slot == active_slot(s) && !s.setup.used_client.is_empty() { next.client = s.setup.used_client.clone() }
+    if next != s.book.items[at] { s.book.items[at] = move next; s.book.changed = true }
+}
+
+priv fn account_drop(mut s: State, slot: str) {
+    let _ = s.recent.remove(slot)
+    let _ = s.rosters.remove(slot)
+    let _ = s.arrivals.retry.remove(slot)
+    notice_forget(mut s, slot)
+    s.work.retain { r => !(r.slot == slot && (sync_work(r) || r.verb == "resume-slot")) }
+    s.book.items.retain { item => item.slot != slot }
+    s.book.changed = true
+}
+
+/// Another slot that is signed in as the same person.
+priv fn account_twin(s: State, account: str) -> Option<str> {
+    let here = active_slot(s)
+    for slot in known_slots(s) {
+        if slot == here || slot_host(slot) != s.host { continue }
+        let known = if s.accounts.get_view(slot) is .Some(open) { open.account.clone() }
+            else if saved_account(s, slot) is .Some(i) { s.book.items[i].account.clone() } else { "" }
+        if known == account { return .Some(slot.clone()) }
+    }
+    .None
+}
+
+/// Look at a new list before anything uses it. Returns true for a new sign-in that repeats another slot:
+/// keeping both would split its drafts, so the new session is dropped. An account that opened
+/// from its own saved session is always left alone.
+priv fn account_repeats(mut s: State, reply: Reply) -> bool {
+    if reply.rooms.is_empty() || !local_account(reply.account) { return false }
+    let fresh = s.setup.signed_in || (s.slot > 1 && saved_account(s, active_slot(s)).is_none())
+    if fresh && account_twin(s, reply.account) is .Some(twin) {
+        s.setup.twin = twin
+        s.setup.page = .Waiting
+        s.settings = true
+        s.pending = "forget"
+        return true
+    }
+    account_note(mut s, reply.account, reply.accountName)
+    false
+}
+
+/// The repeated session is gone, or could not be removed and will be found again next time.
+priv fn account_forgotten(mut s: State) {
+    let name = slot_label(s, s.setup.twin)
+    s.setup.twin = ""
+    s.setup.signed_in = false
+    if s.live {
+        // The account that was here still has its drafts in memory.
+        s.expired = true
+        s.paused = true
+        s.setup.page = setup_form(s)
+        s.error = "That’s $name, which is already connected. Sign in to the original account here."
+        return
+    }
+    setup_back(mut s)
+    s.error = "$name is already connected. To add another, choose a different account in your browser."
+}
+
+/// Move a sign-in one row up or down in Settings, the rail and the menus.
+priv fn account_move(mut s: State, slot: str, up: bool) {
+    // The first move gives every row a place of its own.
+    let slots = known_slots(s)
+    let .Some(from) = slots.find_index(|item| item == slot) else { return }
+    if (up && from == 0) || (!up && from + 1 >= slots.len()) { return }
+    let to = if up { from - 1 } else { from + 1 }
+    let other = slots[to].clone()
+    slots[to] = slot.clone()
+    slots[from] = move other
+    let items: Vec<SavedAccount> = []
+    for key in slots {
+        items.push(if saved_account(s, key) is .Some(i) { s.book.items[i].clone() } else { SavedAccount { slot: key.clone() } })
+    }
+    s.book.items = move items
+    s.book.changed = true
+}
+
+/// An empty title goes back to the provider's name.
+priv fn account_rename(mut s: State, slot: str, title: str) {
+    if !known_slots(s).contains(slot) { return }
+    let clean = account_text(title)
+    let at = account_entry(mut s, slot)
+    s.book.items[at].title = move clean
+    s.book.changed = true
+}
+
+/// Take over what an earlier launch saved, and return the slot it had open. Damaged entries are
+/// skipped: their sessions stay in the Keychain, and adding an account finds them again.
+priv fn accounts_restore(mut s: State, move book: AccountBook) -> str {
+    if book.version != 1 { s.book.newer = book.version > 1; return "" }
+    for item in move book.items {
+        if s.book.items.len() >= ACCOUNT_LIMIT { break }
+        if !slot_connects(item.slot) || saved_account(s, item.slot).is_some() { continue }
+        if !item.account.is_empty() && !local_account(item.account) { continue }
+        item.name = account_text(item.name)
+        item.title = account_text(item.title)
+        if !slack_client_id(item.client) { item.client = "" }
+        let room = std.mem.take(mut item.room)
+        if slot_number(item.slot) > 1 && !room.is_empty() && room.len() <= 512 { s.recent.insert(item.slot.clone(), move room) }
+        s.book.items.push(move item)
+    }
+    s.book.last = if saved_account(s, book.active).is_some() { move book.active } else { "" }
+    s.book.last.clone()
+}
+
+priv fn accounts_load(mut s: State) -> str needs { std.sys.Fs } {
+    if s.prefs.is_empty() { return "" }
+    let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow("${s.prefs}.accounts", 65536)) else { return "" }
+    let .Ok(json) = (try data.to_str()) else { return "" }
+    let .Ok(book) = (try std.json.decode<AccountBook>(json)) else { return "" }
+    accounts_restore(mut s, move book)
+}
+
+priv fn accounts_book(s: State) -> AccountBook {
+    let open = saved_slots(s)
+    let book = AccountBook { version: 1, items: s.book.items.clone() }
+    book.active = if s.live { active_slot(s) } else if open.contains(s.book.last) { s.book.last.clone() } else if !open.is_empty() { open[0].clone() } else { "" }
+    for i in 0..book.items.len() {
+        let slot = book.items[i].slot.clone()
+        if slot_number(slot) < 2 { continue }
+        book.items[i].room = if s.live && slot == active_slot(s) { current(s) } else { s.recent.lookup(slot) ?? "" }
+    }
+    move book
+}
+
+/// Runs every turn of the event loop, so look for a change before encoding anything.
+priv fn accounts_sync(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() || s.book.newer { return }
+    let place = if s.live { "${active_slot(s)} ${current(s)}" } else { s.book.place.clone() }
+    if !s.book.changed && place == s.book.place { return }
+    s.book.changed = false
+    s.book.place = move place
+    let book = accounts_book(s)
+    s.book.last = book.active.clone()
+    let json = std.json.encode(book)
+    if json == s.book.written { return }
+    std.sys.Fs.write_atomic("${s.prefs}.accounts", json) catch { std.sys.IoError { .. } => { s.error = "Couldn’t save your accounts."; return } }
+    s.book.written = move json
+}
+
+/// Fictional accounts for screenshots. Their helper does not exist, so choosing one does nothing.
+priv fn demo_accounts(mut s: State) {
+    s.helper = "/var/empty/slack"
+    for (slot, name, account) in [("slack", "Harbor Studio", "1"), ("slack:2", "Northwind Labs", "2"), ("google", "harbor.example", "3"), ("google:2", "northwind.example", "4")] {
+        s.recent.insert(slot.clone(), "C$account")
+        s.book.items.push(SavedAccount { slot: slot.clone(), name: name.clone() })
+    }
+}

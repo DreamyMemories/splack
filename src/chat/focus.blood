@@ -5,10 +5,16 @@ namespace splack
 @derive(Copy, Eq)
 priv enum Editor { Default, Message, Reply }
 
+/// In a narrow split or a zoomed window the thread can take the whole conversation area.
+priv fn main_covered(s: State) -> bool {
+    thread_open(s) && panel_sizes(s, pane_window(s).w).main == 0.0
+}
+
 priv fn editor_focus(s: State) -> ui.Id {
     if s.actions.typing && actions_inline(s).is_some() { return actions_focus(s) }
-    if s.rooms.is_empty() || (s.editor == .Default && s.layout.vim) { return ui.Id.none() }
+    if s.inbox.open || s.rooms.is_empty() || (s.editor == .Default && s.layout.vim) { return ui.Id.none() }
     if s.editor == .Reply && s.threads.selected.is_some() { return thread_focus(s) }
+    if main_covered(s) { return if s.threads.selected.is_some() { thread_focus(s) } else { ui.Id.none() } }
     main_focus(s)
 }
 
@@ -17,13 +23,15 @@ priv fn editor_focus(s: State) -> ui.Id {
 priv fn editor_target(s: State, msg: Msg) -> Option<Editor> {
     match msg {
         .Send | .Upload => .Some(.Message)
-        .Thread(.Send) | .Thread(.Upload) => .Some(.Reply)
+        .Shot(.Choose { reply, .. }) | .Shot(.Taken { reply }) | .Shot(.Dismiss(reply)) => .Some(if reply { .Reply } else { .Message })
+        .Shot(.Remove(id)) => if shot_find(s, id) is .Some((scope, _)) { .Some(if scope == shot_scope(s, compose_key(s, false)) { .Message } else { .Reply }) } else { .None }
+        .Thread(.Send) | .Thread(.Upload) | .Thread(.Broadcast { .. }) => .Some(.Reply)
         .Compose(.Pick(_)) => .Some(if s.composer.reply { .Reply } else { .Message })
         .Compose(.Draft { reply, action, .. }) => if action is .Scroll(_) { .None } else { .Some(if reply { .Reply } else { .Message }) }
         .Compose(.Change { reply, edit, .. }) => if !s.composer.field.starts.is_empty() || edit.text.contains("\n") || edit.text.contains("\r") || edit.operation is .Undo || edit.operation is .Redo {
             .Some(if reply { .Reply } else { .Message })
         } else { .None }
-        .Compose(.Clear(key)) => .Some(if key == current(s) { .Message } else { .Reply })
+        .Compose(.Clear(key)) => .Some(if key == compose_key(s, false) { .Message } else { .Reply })
         .Picker(.Choose) | .Picker(.Pick(_)) => if s.picker.target.is_empty() && !s.picker.edit {
             .Some(if s.picker.thread.is_empty() { .Message } else { .Reply })
         } else { .None }
@@ -38,13 +46,15 @@ priv fn switch_focus() -> ui.Id {
 /// Also used when the last account finishes restoring asynchronously.
 priv fn initial_focus(s: State) -> ui.Id {
     if setup_visible(s) { return ui.Id.none() }
+    if viewer_open(s) { return viewer_focus() }
+    if s.shots.editor.is_some() { return shot_focus() }
     if actions_visible(s) { return actions_focus(s) }
     if format_open(s) { return format_focus(s) }
     if s.profile.is_some() { return profile_focus() }
     if s.switching { return switch_focus() }
     if s.search.open { return search_focus() }
     if emoji_open(s) { return emoji_focus() }
-    if s.settings || s.layout.vim { return ui.Id.none() }
+    if s.settings || s.inbox.open || s.layout.vim { return ui.Id.none() }
     if s.threads.selected.is_some() { thread_focus(s) } else { editor_focus(s) }
 }
 
@@ -61,11 +71,11 @@ priv fn field_selection(scene: ui.Scene<Msg>, id: ui.Id) -> Option<ui.doc.Select
 priv fn draft_hit(s: State, id: ui.Id, reply: bool) -> Option<u64> {
     let key = compose_key(s, reply)
     if key.is_empty() { return .None }
-    let parent = draft_root(reply).child("lines")
+    let parent = draft_root(s, reply).child("lines")
     if id == parent.child("input$key") { return .Some(std.u64.MAX) }
     if s.composer.key == key {
         let f = s.composer.field
-        for i in f.top..std.num.min(f.top + DRAFT_LINES, f.starts.len()) {
+        for i in f.top..std.num.min(f.top + f.visible, f.starts.len()) {
             if id == parent.child(draft_name(key, i, f.starts.len())) { return .Some(i) }
         }
         let i = draft_line(f.starts, f.selection.caret)
@@ -100,6 +110,7 @@ priv fn editor_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let .Some(line) = hit else { return false }
     s.editor = if reply { .Reply } else { .Message }
     s.actions.typing = false
+    s.vim.held = false
     // Without Vim navigation, a message is selected only while the keyboard is on it.
     if !s.layout.vim && !s.vim.key.is_empty() { s.vim = Vim {}; scene.invalidate(); return true }
     // An input method shows its own choices in the same place.
@@ -211,8 +222,15 @@ priv fn popover_settle(mut o: Popover, mut scene: ui.Scene<Msg>, key: str, trigg
 }
 
 /// A panel attached to its trigger, over the whole window. A click outside it or Escape sends `close`.
-priv fn popover(mut v: ui.View<Msg>, p: Palette, key: str, label: str, at: Popover, spec: PopoverSpec, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+priv fn popover(s: State, mut v: ui.View<Msg>, p: Palette, key: str, label: str, at: Popover, spec: PopoverSpec, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
     let (x, y) = popover_place(at, spec.width, v.width(), v.height(), spec.leading, spec.beside)
+    // AppKit keeps the window buttons in physical points above the Blood canvas.
+    let left = 88.0 / zoom_scale(s)
+    let top = 40.0 / zoom_scale(s)
+    if x < left && y < top {
+        if top + at.height + POPOVER_EDGE <= v.height() { y = top }
+        else if left + spec.width + POPOVER_EDGE <= v.width() { x = left }
+    }
     let layer = v.style(ui.Style { overlay: true, blocks_input: true })
     let panel = v.style(ui.Style {
         overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: 1.0, radius: 12.0
@@ -227,6 +245,8 @@ priv fn popover(mut v: ui.View<Msg>, p: Palette, key: str, label: str, at: Popov
             v.col("panel", ui.Box { style: panel, w: .Fixed(spec.width), gap: spec.gap }) { mut v =>
                 v.describe_dialog()
                 v.describe_label(label)
+                zoom_keys(s, mut v)
+                key_bind(s, mut v, .ClosePane, close.clone())
                 v.key(.Escape, ui.Mods {}, move close)
                 body(mut v)
             }

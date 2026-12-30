@@ -17,11 +17,15 @@ priv struct LocalStorage {
     base: DraftBase = DraftBase {}
     positions: Map<str, Position> = Map.new()
     thread_scroll: Option<f32> = .None
+    /// A query can contain names and message excerpts. Save it only in
+    /// the encrypted history of the workspace where it was bookmarked.
+    searches: Vec<str> = []
     warning: str = ""
 }
 
 priv enum Document { Drafts(SavedDrafts), History(SavedHistory), EncodedHistory(str) }
 priv struct LocalSave {
+    /// `host` is the account slot here and in `LocalResult`, so two workspaces never share a queue.
     host: str, helper: str, account: str, revision: str
     document: Document
     base: DraftBase = DraftBase {}
@@ -76,6 +80,7 @@ priv fn local_wait(s: State, now: u64, wait: u64, busy: bool) -> u64 {
             if save.retry_at > now { ms = std.num.min(ms, (save.retry_at - now + 999_999) / 1_000_000) }
         }
     }
+    ms = inbox_wait(s, now, ms)
     if !s.live || s.prefs.is_empty() || s.locked || s.setup.page == .SigningOut { return ms }
     if (s.storage.history.changed && !s.storage.history.revision.is_empty()) ||
        (s.storage.drafts.changed && !s.storage.drafts.revision.is_empty()) { return 0 }
@@ -89,14 +94,15 @@ priv fn local_wait(s: State, now: u64, wait: u64, busy: bool) -> u64 {
 
 priv fn local_enqueue(mut s: State, revision: str, move document: Document) {
     let drafts = document is .Drafts(_)
-    let host = s.host.clone()
-    // Keep one retry and the latest snapshot per document and provider.
+    let host = active_slot(s)
+    // Keep one retry and the latest snapshot per document and account.
     s.saves.retain { old => old.retry_at != 0 || old.host != host || (old.document is .Drafts(_)) != drafts }
     let base = if drafts { s.storage.base.clone() } else { DraftBase {} }
     s.saves.push(LocalSave { host, helper: helper_path(s), account: s.account.clone(), revision: revision.clone(), document: move document, base })
 }
 
 priv fn local_queue(mut s: State, now: u64, force: bool) {
+    inbox_flush(mut s, now, force)
     // Expired network credentials do not affect the account-bound local key.
     if !s.live || s.locked || s.prefs.is_empty() || s.setup.page == .SigningOut { return }
     if local_due(mut s.storage.drafts, now, 650_000_000, force) {
@@ -122,7 +128,7 @@ priv fn local_write(move save: LocalSave) -> LocalResult needs { std.sys.Process
     let result = local_result(save)
     if !local_account(save.account) || !local_revision(save.revision) { return move result }
     let req = Request {
-        helper: save.helper.clone(), verb: "state-save", account: save.account.clone()
+        helper: save.helper.clone(), slot: slot_option(save.host), verb: "state-save", account: save.account.clone()
         id: if result.drafts { "drafts" } else { "history" }, argument: "--if-current=${save.revision}", body: ""
     }
     let cancel = std.sync.Channel.new<bool>(1)
@@ -222,7 +228,15 @@ priv fn local_warning(mut storage: LocalStorage) {
     else { "" }
 }
 
+/// Warnings are kept with the default keys and shown with the ones in use.
 priv fn local_notice(s: State) -> str {
+    let problem = local_problem(s)
+    if problem.is_empty() { return "" }
+    let keys = key_label(s, .Refresh)
+    problem.replace("Press ⌘R", if keys.is_empty() { "Refresh messages" } else { "Press $keys" })
+}
+
+priv fn local_problem(s: State) -> str {
     if s.locked && (s.storage.drafts.changed || s.storage.drafts.due != 0 || s.storage.drafts.failed) {
         return "Drafts aren’t being saved. Reconnect before closing this window."
     }
@@ -230,9 +244,10 @@ priv fn local_notice(s: State) -> str {
     for host in s.accounts.keys_view() {
         if s.accounts.get_view(host) is .Some(a) && (a.storage.drafts.failed ||
             ((a.storage.drafts.changed || a.storage.drafts.due != 0) && (a.locked || a.storage.drafts.revision.is_empty()))) {
-            return "${provider_name(host)} drafts couldn’t be saved. Switch back before closing this window."
+            return "${slot_label(s, host)} drafts couldn’t be saved. Switch back before closing this window."
         }
     }
+    if s.storage.warning.is_empty() { return lane_notice(s) }
     s.storage.warning.clone()
 }
 
@@ -249,7 +264,7 @@ priv fn local_note(mut storage: LocalStorage, r: LocalResult, now: u64) {
 }
 
 priv fn local_complete(mut s: State, r: LocalResult, now: u64, closing: bool = false) {
-    let current = s.host == r.host && s.account == r.account
+    let current = active_slot(s) == r.host && s.account == r.account
     if !current && !(if s.accounts.get_view(r.host) is .Some(a) { a.account == r.account } else { false }) { return }
     // A newer snapshot may have been queued while the previous one ran.
     if r.conflict {
@@ -267,7 +282,7 @@ priv fn local_complete(mut s: State, r: LocalResult, now: u64, closing: bool = f
     }
     if current {
         local_note(mut s.storage, r, now)
-        if r.locked { s.locked = true; s.paused = true }
+        if r.locked { s.locked = true; s.paused = true; private_controls_clear(mut s) }
     } else if (try s.accounts.index_of(r.host)) is .Ok(i) {
         s.accounts.with_value_mut(i) { mut account =>
             if account.account == r.account {
@@ -276,6 +291,7 @@ priv fn local_complete(mut s: State, r: LocalResult, now: u64, closing: bool = f
             }
         }
     }
+    if r.locked { inbox_index(mut s) }
 }
 
 priv fn local_join(move worker: LocalWorker) -> LocalResult {

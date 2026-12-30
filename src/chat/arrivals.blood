@@ -1,0 +1,267 @@
+namespace splack
+
+/// Only an event delivered in this process can authorize a reply. In
+/// particular a previous sign-in's notification cannot send as a new user.
+@derive(Eq)
+priv struct NoticeAddress {
+    slot: str, account: str, room: str, root: str = "", post: str
+}
+
+priv struct NoticeTarget {
+    address: NoticeAddress
+    reply_to: str
+    answered: bool = false
+}
+
+priv struct NoticeFailure {
+    serial: u64, slot: str, account: str, text: str
+    /// It never left the Mac, so sending it again can't repeat it.
+    refused: bool = false
+}
+
+priv struct Arrivals {
+    window: WindowFocus = .Unknown
+    recent: Vec<NoticeTarget> = []
+    failures: Vec<NoticeFailure> = []
+    resume_at: u64 = 0
+    retry: Map<str, u64> = Map.new()
+}
+
+/// A new session invalidates outstanding notification actions, even for the
+/// same person. What they already typed, and how far this account was read, stays until
+/// `notice_forget`: signing in again is how an expired session is repaired.
+priv fn forget_arrivals(mut s: State) {
+    let slot = active_slot(s)
+    let gone: Vec<u64> = [t.id for t in s.notify.targets if t.at.slot == slot]
+    notify_retire(mut s.notify, gone)
+    s.notify.queue.retain { n => !gone.contains(n.id) }
+    s.notify.remove.append_move(move gone)
+    s.arrivals.recent.retain { r => r.address.slot != slot }
+    let _ = s.arrivals.retry.remove(slot)
+    s.work.retain { r => r.slot != slot || !(sync_work(r) || r.verb == "resume-slot") }
+}
+
+/// The person in this slot signed out or was replaced. Nothing they left may reach the next one,
+/// or keep Splack from restarting where nobody can dismiss it.
+priv fn notice_forget(mut s: State, slot: str) {
+    s.arrivals.failures.retain { f => f.slot != slot }
+    s.notify.retired.retain { t => t.at.slot != slot }
+    let _ = s.sync.slots.remove(slot)
+}
+
+/// Whether exactly this person is still connected here, even if access has stopped for now.
+priv fn notice_owned(s: State, slot: str, account: str) -> bool {
+    if !local_account(account) { return false }
+    if slot == active_slot(s) { return s.live && s.account == account }
+    if s.accounts.get_view(slot) is .Some(a) { a.account == account } else { false }
+}
+
+priv fn notice_keep(mut s: State, move failure: NoticeFailure) {
+    if s.arrivals.failures.len() >= 8 { let _ = s.arrivals.failures.try_remove(0) }
+    s.arrivals.failures.push(move failure)
+}
+
+/// A reply that was never sent. Its account keeps the text to copy, and nothing retries it.
+priv fn notice_refused(mut s: State, address: NoticeAddress, text: str, reason: str) {
+    notification_unsent(mut s, reason)
+    if text.trim().is_empty() || !notice_owned(s, address.slot, address.account) { return }
+    s.serial += 1
+    notice_keep(mut s, NoticeFailure { serial: s.serial, slot: address.slot.clone(), account: address.account.clone(), text: text.clone(), refused: true })
+    if address.slot != active_slot(s) { s.error = "A notification reply wasn’t sent. Copy it from ${slot_label(s, address.slot)}." }
+}
+
+priv fn arrival_access(s: State, slot: str, account: str, room: str) -> bool {
+    if !local_account(account) || room.is_empty() || slot.is_empty() || !s.live { return false }
+    if slot == active_slot(s) {
+        return !s.locked && !s.expired && s.account == account && nav_find(s, room).is_some()
+    }
+    if s.accounts.get_view(slot) is .Some(other) {
+        return !other.locked && !other.expired && other.account == account &&
+            other.rooms.find_index(|r| r.id == room).is_some()
+    }
+    false
+}
+
+priv fn arrival_here(s: State, slot: str, room: str, root: str) -> bool {
+    if s.arrivals.window != .Active || slot != active_slot(s) || current(s) != room || s.settings || s.inbox.open ||
+       setup_visible(s) || s.switching || s.search.open || image_modal(s) || !s.context.is_empty() { return false }
+    if root.is_empty() { return !s.panes.solo && !s.timeline.held }
+    if s.threads.selected is .Some(i) {
+        let thread = s.threads.items[i]
+        return thread.room == room && thread.id == root
+    }
+    false
+}
+
+/// Without `index`, the caller runs `inbox_index` once after its last message.
+priv fn activity_arrived(mut s: State, slot: str, account: str, room: Room, root: str, post: Post, index: bool = true) {
+    if post.mine || post.ts.is_empty() || (!post.room.is_empty() && post.room != room.id) ||
+       (!root.is_empty() && !post.thread.is_empty() && root != post.thread) ||
+       !arrival_access(s, slot, account, room.id) { return }
+    if s.arrivals.recent.find_index(|r| r.address.slot == slot && r.address.account == account &&
+       r.address.room == room.id && r.address.post == post.ts).is_some() { return }
+    if s.arrivals.recent.len() >= 256 { let _ = s.arrivals.recent.try_remove(0) }
+    // A direct message continues in its room. Channel mentions and existing
+    // thread replies stay in the thread, even when the user has switched panes.
+    let reply_to = if !root.is_empty() || room.dm || room.group { root.clone() } else { thread_id(post) }
+    let address = NoticeAddress { slot: slot.clone(), account: account.clone(), room: room.id.clone(), post: post.ts.clone(), root: root.clone() }
+    s.arrivals.recent.push(NoticeTarget { address, reply_to })
+    inbox_arrived(mut s, slot, account, room, root, post, index)
+    if !arrival_here(s, slot, room.id, root) {
+        notification_arrived(mut s, slot, account, room, root, post)
+    }
+}
+
+priv fn inline_write(verb: str) -> bool { verb == "inline-send" || verb == "inline-reply" }
+
+/// An OS reply is independent of the current composer. Never stage the
+/// text in a draft, select mentions from it, or automatically retry it.
+priv fn notification_respond(mut s: State, address: NoticeAddress, text: str) {
+    if update_closing(s) {
+        if !text.is_empty() { notice_refused(mut s, address, text, "Splack is restarting. Open the conversation to reply.") }
+        return
+    }
+    if !arrival_access(s, address.slot, address.account, address.room) || setup_busy(s) || changing_account(s) {
+        if text.is_empty() { s.error = "Open the original workspace to check this notification."; pane_refused(mut s) }
+        else { notice_refused(mut s, address, text, "Open the original workspace to check this notification. Nothing was sent.") }
+        return
+    }
+    if text.is_empty() {
+        notice_open(mut s, address)
+        return
+    }
+    let .Some(i) = s.arrivals.recent.find_index(|r| r.address == address) else {
+        notification_unsent(mut s, "This notification has expired. Open the conversation to reply.")
+        return
+    }
+    if s.arrivals.recent[i].answered { return }
+    let body = draft_clean(text)
+    if body.trim().is_empty() || body.len() > 32_000 || body.contains("\0") || s.work.len() >= 12 {
+        notice_refused(mut s, address, text, "Couldn’t send the notification reply. Open the conversation to reply.")
+        return
+    }
+    let thread = s.arrivals.recent[i].reply_to.clone()
+    let reply = !thread.is_empty()
+    s.arrivals.recent[i].answered = true
+    s.serial += 1
+    s.work.push(Request {
+        helper: workspace_helper(s, address.slot), slot: address.slot.clone(), account: address.account.clone(), serial: s.serial
+        verb: if reply { "inline-reply" } else { "inline-send" }, id: address.room.clone(), body
+        argument: if reply { thread.clone() } else { "--mentions=" }, extra: if reply { "--mentions=" } else { "" }, thread
+    })
+}
+
+priv fn notice_open(mut s: State, address: NoticeAddress) {
+    let slot = address.slot
+    let room = address.room
+    let root = address.root
+    let post = address.post
+    if viewer_open(s) { viewer_close(mut s) }
+    if !s.pending.is_empty() || (slot != active_slot(s) && writes_pending(s)) || s.shots.editor.is_some() {
+        s.error = "Finish the current change before opening the notification."
+        pane_refused(mut s)
+        return
+    }
+    if slot != active_slot(s) { switch_provider(mut s, slot) }
+    if slot != active_slot(s) || !s.live { return }
+    let .Some(index) = nav_find(s, room) else { return }
+    s.inbox.open = false
+    s.settings = false
+    s.switching = false
+    s.quick = SwitchResults {}
+    s.switch_field = ui.TextField {}
+    s.filter = ""
+    s.search.open = false
+    s.account_menu = false
+    s.nav.menu = .None
+    s.profile = .None
+    s.composer.rows = []
+    s.composer.panel = .Closed
+    if setup_visible(s) { setup_leave(mut s) }
+    actions_hide(mut s)
+    open_room(mut s, index)
+    if current(s) != room { return }
+    if !root.is_empty() {
+        if thread_find(s, room, root) is .Some(i) {
+            thread_select(mut s, i)
+            thread_seek(mut s, Post { author: "", text: "", time: "", ts: post.clone(), thread: root.clone() })
+        } else {
+            jump_to_message(mut s, Post { author: "", time: "", text: "Loading reply…", room: room.clone(), ts: post.clone(), thread: root.clone() }, true)
+        }
+    } else if s.history.get_view(room) is .Some(posts) && posts.find_index(|p| p.ts == post) is .Some(i) {
+        timeline_update(mut s, .Show(i))
+    } else if s.host == "slack" && !post.is_empty() {
+        jump_to_message(mut s, Post { author: "", time: "", text: "Loading message…", room: room.clone(), ts: post.clone() }, false)
+    }
+    // The composer that had the keyboard can still be on screen, beside the thread that opened.
+    s.editor = if s.threads.selected.is_some() && !s.layout.vim { .Reply } else { .Default }
+    s.vim.focus = .Some(editor_focus(s))
+    capture_request(mut s)
+}
+
+priv fn inline_received(mut s: State, move r: Request, move reply: Reply) {
+    let active = r.slot == active_slot(s)
+    if active {
+        if !s.live || s.account != r.account { return }
+    } else if !(s.accounts.get_view(r.slot) is .Some(a) && a.account == r.account) { return }
+    if reply.needsApproval || reply.accountChanged || !reply.error.is_empty() {
+        let expired = reply.accountChanged || signed_out(reply.error)
+        if active {
+            if reply.needsApproval { s.locked = true; s.paused = true }
+            if expired { s.expired = true; s.paused = true }
+        } else if (try s.accounts.index_of(r.slot)) is .Ok(i) {
+            s.accounts.with_value_mut(i) { mut a =>
+                if expired { a.expired = true }
+                if reply.needsApproval { a.locked = true }
+            }
+        }
+        notice_keep(mut s, NoticeFailure { serial: r.serial, slot: r.slot.clone(), account: r.account.clone(), text: move r.body })
+        if s.notify.prefs.enabled && s.notify.access == .Allowed {
+            s.notify.serial += 1
+            s.notify.queue.push(NotifyNote { id: s.notify.serial, group: s.notify.serial, title: "Reply unconfirmed", body: "Check the conversation in Splack before sending again." })
+        }
+        if expired || reply.needsApproval { inbox_index(mut s) }
+        if !active { s.error = "Check the notification reply in ${slot_label(s, r.slot)}." }
+        return
+    }
+    // A parked conversation will refresh on its next read. An acknowledgement
+    // in the active workspace should be visible before that read finishes.
+    if !active { return }
+    let _ = s.prefetch.pages.shift_remove(r.id)
+    let slot = request_slot(s)
+    s.work.retain { old => old.slot != slot || old.id != r.id || (old.verb != "history" &&
+        (old.verb != "replies" || old.thread != r.thread)) }
+    r.verb = if r.thread.is_empty() { "send" } else { "reply" }
+    if reply.sent is .Some(receipt) { let _ = delivery_show(mut s, r, receipt) }
+    if !r.thread.is_empty() && thread_find(s, r.id, r.thread) is .Some(i) {
+        s.threads.items[i].asked = false
+        s.threads.items[i].loaded = false
+        s.threads.recheck = 0
+    }
+    if r.id == current(s) && s.pending.is_empty() && s.context.is_empty() {
+        s.pending = "history"
+        s.background_sync = true
+        capture_request(mut s)
+    }
+}
+
+priv fn notice_problem(mut s: State, serial: u64, copy: bool) {
+    let slot = active_slot(s)
+    let .Some(i) = s.arrivals.failures.find_index(|f| f.serial == serial && f.slot == slot && f.account == s.account) else { return }
+    if copy { s.clipboard = s.arrivals.failures[i].text.clone() }
+    else { let _ = s.arrivals.failures.try_remove(i) }
+}
+
+priv fn notice_failure_view(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if s.arrivals.failures.is_empty() || !s.live { return }
+    let slot = active_slot(s)
+    for f in s.arrivals.failures {
+        if f.slot != slot || f.account != s.account { continue }
+        v.row("notice-error", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text_box("reason", if f.refused { "Notification reply not sent." } else { "Notification reply unconfirmed. Check before retrying." }, .Fill, .Hug, type_style(mut v, 12.0, p.text, false))
+            control(mut v, p, "Copy reply", false, .NoticeProblem { serial: f.serial, copy: true })
+            icon_button(mut v, p, "xmark", "Dismiss notification error", .NoticeProblem { serial: f.serial, copy: false }, TOOLBAR_BUTTON)
+        }
+        break
+    }
+}

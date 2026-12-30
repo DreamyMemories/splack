@@ -1,0 +1,792 @@
+namespace splack
+
+/// Optional previews of GitHub pull requests and issues, and Linear issues. They live only in this
+/// window's memory: never in a post, a draft, the clipboard or a saved file. Requests go through the
+/// `links` helper and their own small queue, so they cannot delay or fail account work.
+@derive(Copy, Eq, std.Json)
+priv struct CardPrefs {
+    off: bool = false
+    /// Look up links as they come into view. Never on until the person chooses it.
+    auto: bool = false
+    /// Whether the helper last had a key. A note for the screen; only the Keychain knows.
+    github: bool = false, linear: bool = false
+}
+
+/// The parts of an address that name something. `url` is rebuilt from them.
+priv struct CardLink { service: str, url: str, place: str, name: str, pull: bool = false }
+
+@derive(Eq, std.Json)
+priv struct CardInfo {
+    kind: str = "", key: str = "", place: str = "", title: str = "", status: str = "", tone: str = ""
+    person: str = "", branch: str = "", checks: str = "", priority: str = ""
+}
+
+@derive(std.Json)
+priv struct CardReply { error: str = "", wait: u64 = 0, card: Option<CardInfo> = .None, signed: bool = false, name: str = "" }
+
+/// `busy` keeps a loaded card on screen while it is refreshed.
+priv struct CardEntry {
+    info: Option<CardInfo> = .None
+    error: str = "", busy: bool = false
+    /// When an automatic lookup may ask again.
+    until: u64 = 0, failures: u64 = 0
+}
+
+/// `verb` is `card`, or `login`, `unlock` or `logout` for a key. `owner` is the account that asked.
+priv struct CardJob {
+    serial: u64, verb: str, service: str
+    url: str = "", key: str = "", owner: str = "", auto: bool = false, started: bool = false
+}
+
+priv struct Cards {
+    prefs: CardPrefs = CardPrefs {}, saved: CardPrefs = CardPrefs {}
+    /// The account the entries belong to. Another account never sees them.
+    owner: str = ""
+    /// By room and address, the longest unused first.
+    entries: Map<str, CardEntry> = Map.new()
+    jobs: Vec<CardJob> = []
+    serial: u64 = 0
+    /// When each service may be asked again.
+    limited: Map<str, u64> = Map.new()
+    names: Map<str, str> = Map.new()
+    note: str = ""
+    page: bool = false
+    /// Links in view at the last look. Only what stays in view is looked up by itself.
+    seen: Vec<str> = []
+    scan: bool = false, next_scan: u64 = 0, active: bool = false
+}
+
+priv enum CardMsg {
+    Load { room: str, url: str }
+    Mode(CardPrefs)
+    Page, Connect(str), Unlock(str), Disconnect(str), Create(str)
+}
+
+priv const CARD_MAX: u64 = 64
+priv const CARD_POST_MAX: u64 = 3
+priv const CARD_QUEUE: u64 = 12
+priv const CARD_WORKERS: u64 = 2
+priv const CARD_SECOND: u64 = 1_000_000_000
+priv const CARD_FRESH: u64 = 600 * CARD_SECOND
+priv const CARD_DWELL: u64 = 400_000_000
+/// Every state has the same height, so an answer never moves the conversation.
+priv const CARD_HEIGHT: f32 = 68.0
+priv const CARD_WIDTH: f32 = 500.0
+
+// ---- links
+
+priv fn card_id(c: u8) -> bool { std.text.is_ascii_alnum(c) }
+
+/// The end of a run of letters, digits and the characters in `also`.
+priv fn card_run(text: str, from: u64, also: str) -> u64 {
+    let i = from
+    while i < text.len() {
+        let c = text.byte(i)
+        if !card_id(c) && (for j in 0..also.len() { if also.byte(j) == c { break false } } else { true }) { break }
+        i += 1
+    }
+    i
+}
+
+/// A number without leading zeros, and the end of it.
+priv fn card_number(text: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    if i == from || i > from + 9 || text.byte(from) == '0' { return .None }
+    if i < text.len() {
+        // `12abc`, `12-3` and `12.diff` are other pages. `12.` ends a sentence.
+        let c = text.byte(i)
+        if card_id(c) || c == '-' || c == '_' || c == '%' || c == '@' || c == ':' { return .None }
+        if c == '.' && i + 1 < text.len() && card_id(text.byte(i + 1)) { return .None }
+    }
+    .Some(i)
+}
+
+/// The supported address that starts at `at`. Hosts match exactly, up to the slash. The helper
+/// checks the address again before using it.
+priv fn card_parse(text: str, at: u64 = 0) -> Option<CardLink> {
+    let tail = text[at..text.len()]
+    let github = "https://github.com/"
+    let linear = "https://linear.app/"
+    if tail.starts_with(github) {
+        let a = at + github.len()
+        let b = card_run(text, a, "-_")
+        if b == a || b > a + 39 || text.byte(a) == '-' || b >= text.len() || text.byte(b) != '/' { return .None }
+        let c = card_run(text, b + 1, "-_.")
+        let repo = text[b + 1..c]
+        if repo.is_empty() || repo.len() > 100 || repo == "." || repo == ".." { return .None }
+        let rest = text[c..text.len()]
+        let pull = rest.starts_with("/pull/")
+        if !pull && !rest.starts_with("/issues/") { return .None }
+        let n = c + (if pull { 6u64 } else { 8u64 })
+        let .Some(end) = card_number(text, n) else { return .None }
+        return .Some(CardLink { service: "github", url: text[at..end].clone(), place: text[a..c].clone(), name: "#${text[n..end]}", pull })
+    }
+    if !tail.starts_with(linear) { return .None }
+    let a = at + linear.len()
+    let b = card_run(text, a, "-")
+    if b == a || b > a + 64 || !text[b..text.len()].starts_with("/issue/") { return .None }
+    let c = b + 7
+    let d = card_run(text, c, "")
+    if d == c || d > c + 12 || std.text.is_ascii_digit(text.byte(c)) || d >= text.len() || text.byte(d) != '-' { return .None }
+    let .Some(end) = card_number(text, d + 1) else { return .None }
+    let team = text[c..d].clone()
+    let id: Vec<u8> = []
+    for i in 0..team.len() { let x = team.byte(i); id.push(if x >= 'a' && x <= 'z' { x - 32 } else { x }) }
+    let name = "${std.text.from_utf8(id) catch { std.Malformed { .. } => return .None }}${text[d..end]}"
+    let place = std.text.ascii_lower_str(text[a..b].clone())
+    .Some(CardLink { service: "linear", url: "https://linear.app/$place/issue/$name", place, name })
+}
+
+/// The first few different links of a post, in the text as shown. Code is an example, not a link.
+priv fn card_links(s: State, post: Post) -> Vec<CardLink> {
+    let out: Vec<CardLink> = []
+    if s.cards.prefs.off { return move out }
+    let text = if post.formatted.is_empty() { post.text } else { post.formatted }
+    if !text.contains("https://github.com/") && !text.contains("https://linear.app/") { return move out }
+    let at: u64 = 0
+    // Bounds the work for a pasted list of links.
+    for _ in 0..24u64 {
+        let i = text.find_from("https://", at) ?? text.len()
+        if i == text.len() || out.len() == CARD_POST_MAX { break }
+        at = i + 8
+        if i > 0 {
+            // Part of another address, or of a word.
+            let c = text.byte(i - 1)
+            if card_id(c) || c == '/' || c == '=' || c == '&' || c == '?' || c == '%' || c == '.' || c == '#' || c == '@' { continue }
+        }
+        let .Some(link) = card_parse(text, i) else { continue }
+        if md_literal(text, i) { continue }
+        let same = card_key("", link.url)
+        if out.find_index(|old| card_key("", old.url) == same).is_none() { out.push(move link) }
+    }
+    move out
+}
+
+priv fn cards_height(count: u64) -> f32 { count.to_f32() * (CARD_HEIGHT + TIMELINE_GAP) }
+
+// ---- state
+
+priv fn card_service(service: str) -> str { if service == "github" { "GitHub" } else { "Linear" } }
+
+priv fn card_key(room: str, url: str) -> str { "$room ${std.text.ascii_lower_str(url)}" }
+
+priv fn cards_owner(s: State) -> str { if s.live { "${active_slot(s)}/${s.account}" } else { "demo" } }
+
+/// Nothing is looked up for an account that is not confirmed or that lost its access.
+priv fn cards_ready(s: State) -> bool {
+    s.live && !s.account.is_empty() && !s.locked && !s.expired && !changing_account(s)
+}
+
+/// Forget everything when the account changes. Key changes are not the account's, so they go on.
+priv fn cards_sync(mut s: State) {
+    let owner = cards_owner(s)
+    if s.cards.owner == owner { return }
+    s.cards.owner = move owner
+    s.cards.entries = Map.new()
+    s.cards.seen = []
+    s.cards.jobs.retain { job => job.verb != "card" }
+}
+
+/// What goes with the window from one account to the next.
+priv fn cards_carry(mut c: Cards) -> Cards {
+    Cards {
+        prefs: c.prefs, saved: c.saved, serial: c.serial, limited: std.mem.take(mut c.limited)
+        names: std.mem.take(mut c.names), note: std.mem.take(mut c.note), jobs: std.mem.take(mut c.jobs), owner: c.owner.clone()
+    }
+}
+
+/// A new or removed key can see different things. Nothing seen with the old one stays.
+priv fn cards_forget(mut c: Cards, service: str) {
+    let host = if service == "github" { " https://github.com/" } else { " https://linear.app/" }
+    c.entries.retain { key, _ => !key.contains(host) }
+    c.jobs.retain { job => job.verb != "card" || job.service != service }
+    let _ = c.limited.remove(service)
+}
+
+priv fn cards_signing(c: Cards) -> bool { c.jobs.find_index(|job| job.verb != "card").is_some() }
+
+priv fn card_want(mut s: State, room: str, link: CardLink, auto: bool) {
+    cards_sync(mut s)
+    let key = card_key(room, link.url)
+    let entry = s.cards.entries.shift_remove(key) ?? CardEntry {}
+    if !entry.busy {
+        if !s.live {
+            entry.info = card_demo(link)
+            entry.error = if entry.info.is_none() { "demo" } else { "" }
+        } else if !cards_ready(s) { entry.error = "paused" }
+        else if s.cards.jobs.len() >= CARD_QUEUE { if entry.info.is_none() { entry.error = "queue" } }
+        else {
+            s.cards.serial += 1
+            s.cards.jobs.push(CardJob { serial: s.cards.serial, verb: "card", service: link.service.clone(), url: link.url.clone(), key: key.clone(), owner: s.cards.owner.clone(), auto })
+            entry.busy = true
+        }
+    }
+    if s.cards.entries.len() >= CARD_MAX {
+        let gone: Option<str> = .None
+        for old in s.cards.entries.keys_view() {
+            if s.cards.entries.get_view(old) is .Some(item) && !item.busy { gone = .Some(old.clone()); break }
+        }
+        if gone is .Some(old) { let _ = s.cards.entries.shift_remove(old) }
+    }
+    s.cards.entries.insert(move key, move entry)
+}
+
+priv fn cards_update(mut s: State, move msg: CardMsg) {
+    if setup_busy(s) { return }
+    match move msg {
+        .Load { room, url } => if card_parse(url) is .Some(link) { card_want(mut s, room, link, false) }
+        .Mode(prefs) => {
+            // Rows change height.
+            if prefs.off != s.cards.prefs.off { s.viewport = ThreadWindow {} }
+            s.cards.prefs.off = prefs.off
+            s.cards.prefs.auto = prefs.auto && !prefs.off
+            s.cards.seen = []
+            if !s.cards.prefs.auto { cards_prune(mut s.cards, []) }
+            if prefs.off {
+                s.cards.entries = Map.new()
+                s.cards.jobs.retain { job => job.verb != "card" }
+            }
+        }
+        .Page => {
+            if setup_visible(s) { setup_leave(mut s) }
+            s.switching = false
+            s.search.open = false
+            s.settings = true
+            s.shortcuts = false
+            s.filter = ""
+            s.cards.page = true
+            s.cards.note = ""
+        }
+        .Connect(service) => cards_change(mut s, "login", service)
+        .Unlock(service) => cards_change(mut s, "unlock", service)
+        .Disconnect(service) => cards_change(mut s, "logout", service)
+        .Create(service) => s.url = if service == "github" { "https://github.com/settings/personal-access-tokens/new" } else { "https://linear.app/settings/account/security" }
+    }
+}
+
+/// Only the buttons in Settings get here. The helper asks for the key in its own window.
+priv fn cards_change(mut s: State, verb: str, service: str) {
+    if cards_signing(s.cards) || (service != "github" && service != "linear") { return }
+    if s.prefs.is_empty() { s.cards.note = "Keys are turned off in this demo window."; return }
+    s.cards.note = ""
+    s.cards.serial += 1
+    s.cards.jobs.push(CardJob { serial: s.cards.serial, verb: verb.clone(), service: service.clone() })
+}
+
+/// Call after each message: the page closes with Settings or when another one opens.
+priv fn cards_settle(mut s: State, other: bool) { if other || !s.settings || setup_visible(s) { s.cards.page = false } }
+
+priv fn cards_signed(mut c: Cards, service: str, signed: bool) {
+    if service == "github" { c.prefs.github = signed } else { c.prefs.linear = signed }
+    if !signed { let _ = c.names.remove(service) }
+}
+
+priv fn cards_receive(mut s: State, serial: u64, move reply: CardReply, now: u64) {
+    cards_sync(mut s)
+    let .Some(at) = s.cards.jobs.find_index(|job| job.serial == serial) else { return }
+    let .Some(job) = s.cards.jobs.try_remove(at) else { return }
+    let service = job.service
+    let trusted = reply.error != "helper" && reply.error != "usage"
+    if job.verb != "card" {
+        let name = card_service(service)
+        if reply.error.is_empty() {
+            cards_forget(mut s.cards, service)
+            cards_signed(mut s.cards, service, reply.signed)
+            if !reply.name.is_empty() { s.cards.names.insert(service.clone(), thread_cut(reply.name, 60)) }
+            s.cards.note = match job.verb {
+                "logout" => "$name is disconnected. You can also revoke the key on ${if service == "github" { "github.com" } else { "linear.app" }}."
+                "unlock" if !reply.signed => "There is no saved $name key."
+                _ => "$name is connected."
+            }
+        } else {
+            s.cards.note = match reply.error {
+                "cancelled" => ""
+                "token" => if service == "github" { "That isn’t a GitHub token. It starts with github_pat_ or ghp_. Nothing was sent." } else { "That isn’t a Linear API key. It starts with lin_api_. Nothing was sent." }
+                "rejected" | "forbidden" => "$name refused that key. Nothing was saved."
+                "keychain" => "macOS didn’t allow access to the Keychain. Nothing changed."
+                "limited" => "$name’s request limit is reached. Try again later."
+                "network" => "Couldn’t reach $name. Nothing changed."
+                _ => "Couldn’t finish. Try again."
+            }
+        }
+        return
+    }
+    if trusted && reply.error != "paused" { cards_signed(mut s.cards, service, reply.signed) }
+    if reply.error == "limited" {
+        s.cards.limited.insert(service.clone(), now + std.num.clamp(reply.wait, 1u64, 3600u64) * CARD_SECOND)
+    }
+    if job.owner != s.cards.owner { return }
+    let .Some(entry) = s.cards.entries.shift_remove(job.key) else { return }
+    entry.busy = false
+    if reply.error.is_empty() && reply.card is .None { reply.error = "service" }
+    if reply.error.is_empty() {
+        entry.info = move reply.card
+        entry.error = ""
+        entry.failures = 0
+        entry.until = now + CARD_FRESH
+    } else {
+        // A connection problem says nothing about the card. Losing access does.
+        let passing = reply.error == "network" || reply.error == "limited" || reply.error == "service" || reply.error == "helper"
+        if !passing { entry.info = .None }
+        entry.error = move reply.error
+        entry.until = if passing { now + ((30 * CARD_SECOND) << std.num.min(entry.failures, 5u64)) } else { std.u64.MAX }
+        entry.failures += 1
+    }
+    s.cards.entries.insert(job.key.clone(), move entry)
+}
+
+// ---- automatic lookups
+
+priv fn cards_near(s: State, mut found: Vec<(str, CardLink)>, room: str, post: Post) {
+    for link in card_links(s, post) {
+        if found.len() < CARD_QUEUE { found.push((room.clone(), link.clone())) }
+    }
+}
+
+priv fn cards_visible(s: State, scene: ui.Scene<Msg>) -> Vec<(str, CardLink)> {
+    let found: Vec<(str, CardLink)> = []
+    let root = pane_scope(s)
+    if s.threads.selected is .Some(i) {
+        let t = s.threads.items[i]
+        let feed = root.child("thread").child("feed${thread_draft_key(t)}")
+        if scene.rect_of(feed) is .Some(view) {
+            for row in pane_rows(s, scene, .Replies, feed) {
+                if row.at > t.replies.len() || row.rect.y + row.rect.h <= view.y || row.rect.y >= view.y + view.h { continue }
+                cards_near(s, mut found, t.room, if row.at == 0 { t.root } else { t.replies[row.at - 1] })
+            }
+        }
+    }
+    let timeline = root.child("main").child("timeline")
+    let room = current(s)
+    if s.history.get_view(room) is .Some(posts) && scene.rect_of(timeline) is .Some(view) {
+        for row in pane_rows(s, scene, .Messages, timeline.child("feed").child("rows")) {
+            if row.at >= posts.len() || row.rect.y + row.rect.h <= view.y || row.rect.y >= view.y + view.h { continue }
+            cards_near(s, mut found, room, posts[row.at])
+        }
+    }
+    move found
+}
+
+/// Release the queue slots, including any active worker, when a link leaves the screen.
+/// An explicit click remains a request even if the user switches rooms.
+priv fn cards_prune(mut c: Cards, visible: Vec<str>) {
+    let dropped: Vec<str> = []
+    for job in c.jobs { if job.auto && !visible.contains(job.key) { dropped.push(job.key.clone()) } }
+    if dropped.is_empty() { return }
+    c.jobs.retain { job => !job.auto || !dropped.contains(job.key) }
+    for key in dropped {
+        if c.entries.shift_remove(key) is .Some(entry) { entry.busy = false; c.entries.insert(key.clone(), move entry) }
+    }
+}
+
+priv fn cards_allowed(s: State, active: bool) -> bool {
+    active && s.cards.prefs.auto && !s.cards.prefs.off && cards_ready(s) && !s.settings &&
+        !setup_visible(s) && !s.switching && !s.search.open && !s.inbox.open && !image_modal(s)
+}
+
+/// Look up what stays in view, only in automatic mode, and only while the app is in front.
+priv fn cards_scan(mut s: State, scene: ui.Scene<Msg>, now: u64, active: bool, drawn: bool) {
+    s.cards.active = active
+    if !cards_allowed(s, active) {
+        if !s.cards.jobs.is_empty() { cards_prune(mut s.cards, []) }
+        s.cards.scan = false
+        s.cards.seen = []
+        return
+    }
+    cards_sync(mut s)
+    if drawn || now > s.cards.next_scan + 60 * CARD_SECOND { s.cards.scan = true }
+    if !s.cards.scan || now < s.cards.next_scan { return }
+    s.cards.scan = false
+    s.cards.next_scan = now + CARD_DWELL
+    let found = cards_visible(s, scene)
+    let keys: Vec<str> = []
+    for item in found { keys.push(card_key(item.0, item.1.url)) }
+    cards_prune(mut s.cards, keys)
+    for i in 0..found.len() {
+        let (room, link) = found[i]
+        let due = if s.cards.entries.get_view(keys[i]) is .Some(entry) { !entry.busy && entry.until <= now } else { true }
+        if !due || (link.service == "linear" && !s.cards.prefs.linear) || (s.cards.limited.lookup(link.service) ?? 0) > now { continue }
+        if s.cards.seen.contains(keys[i]) { card_want(mut s, room, link, true) } else { s.cards.scan = true }
+    }
+    s.cards.seen = move keys
+}
+
+// ---- background work
+
+priv struct CardTask { job: CardJob, helper: str, window: u64, cancelled: std.sync.Channel<bool>, done: std.sync.Sink<bool> }
+priv struct CardWorker { serial: u64, stop: std.sync.Sink<bool>, done: std.sync.Channel<bool>, job: std.sys.Thread<CardReply> }
+
+/// The address goes through standard input, where other processes cannot see it.
+priv fn card_request(helper: str, job: CardJob) -> Request {
+    Request { helper: helper.clone(), verb: job.verb.clone(), id: if job.verb == "card" { "" } else { job.service.clone() }, body: job.url.clone() }
+}
+
+priv fn card_decode(data: str) -> CardReply {
+    std.json.decode<CardReply>(data) catch { std.json.Bad { .. } => CardReply { error: "helper" } }
+}
+
+priv fn card_run_task(move task: CardTask) -> CardReply needs { std.sys.Process, WindowInbox } {
+    let CardTask { job, helper, window, cancelled, done } = move task
+    defer std.sync.Channel.release(move cancelled)
+    let reply = match try exchange(card_request(helper, job), cancelled) {
+        .Ok(data) => card_decode(data)
+        .Err(_) => CardReply { error: "helper" }
+    }
+    std.sync.Sink.release(move done)
+    let _ = WindowInbox.post_event(window, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+    move reply
+}
+
+priv fn card_stop(move item: CardWorker) {
+    let CardWorker { serial: _, stop, done, job } = move item
+    stop.close()
+    std.sync.Sink.release(move stop)
+    std.sync.Channel.release(move done)
+    let _ = std.sys.Thread.join(move job)
+}
+
+priv fn card_keep(jobs: std.sync.Channel<CardWorker>, move worker: CardWorker) {
+    if jobs.try_send(move worker) is .Err(err) {
+        match move err { .Full { item } => card_stop(move item), .Closed { item } => card_stop(move item) }
+    }
+}
+
+/// The next job, after answering those that must wait for a limit without asking the service.
+/// The person's own requests go first.
+priv fn cards_next(mut s: State, now: u64) -> Option<u64> {
+    loop {
+        let first = s.cards.jobs.find_index(|job| !job.started && !job.auto)
+        if first.is_none() { first = s.cards.jobs.find_index(|job| !job.started) }
+        let .Some(i) = first else { return .None }
+        let until = s.cards.limited.lookup(s.cards.jobs[i].service) ?? 0
+        if s.cards.jobs[i].verb != "card" || until <= now { return .Some(i) }
+        let signed = if s.cards.jobs[i].service == "github" { s.cards.prefs.github } else { s.cards.prefs.linear }
+        cards_receive(mut s, s.cards.jobs[i].serial, CardReply { error: "limited", wait: (until - now + CARD_SECOND - 1) / CARD_SECOND, signed }, now)
+    }
+}
+
+priv fn cards_advance(mut s: State, jobs: std.sync.Channel<CardWorker>, window: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+    cards_sync(mut s)
+    // Input, including a focus loss, is handled before the next layout pass.
+    if !s.cards.jobs.is_empty() && !cards_allowed(s, s.arrivals.window == .Active) { cards_prune(mut s.cards, []) }
+    let dirty = false
+    for _ in 0..jobs.len() {
+        if jobs.try_recv() is .Ok(item) {
+            if item.job.is_finished() || item.done.is_closed() {
+                let CardWorker { serial, stop, done, job } = move item
+                std.sync.Sink.release(move stop)
+                std.sync.Channel.release(move done)
+                cards_receive(mut s, serial, std.sys.Thread.join(move job), now)
+                dirty = true
+            } else {
+                let serial = item.serial
+                if s.cards.jobs.find_index(|job| job.serial == serial).is_none() { item.stop.close() }
+                card_keep(jobs, move item)
+            }
+        }
+    }
+    while jobs.len() < CARD_WORKERS {
+        let waiting = s.cards.jobs.len()
+        let next = cards_next(mut s, now)
+        if s.cards.jobs.len() != waiting { dirty = true }
+        let .Some(i) = next else { break }
+        s.cards.jobs[i].started = true
+        let serial = s.cards.jobs[i].serial
+        let cancelled = std.sync.Channel.new<bool>(1)
+        let stop = cancelled.sink()
+        let done = std.sync.Channel.new<bool>(1)
+        let task = CardTask { job: s.cards.jobs[i].clone(), helper: std.path.join(std.path.parent(s.helper) ?? ".", "links"), window, cancelled: move cancelled, done: done.sink() }
+        match std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, card_run_task) {
+            .Ok(job) => card_keep(jobs, CardWorker { serial, stop: move stop, done: move done, job: move job })
+            .Err(err) => {
+                std.sync.Sink.release(move stop)
+                std.sync.Channel.release(move err.arg.cancelled)
+                std.sync.Sink.release(move err.arg.done)
+                std.sync.Channel.release(move done)
+                cards_receive(mut s, serial, CardReply { error: "helper" }, now)
+                dirty = true
+            }
+        }
+    }
+    dirty
+}
+
+/// How long the window may sleep, in milliseconds.
+priv fn cards_wait(s: State, now: u64, wait: u64, running: u64) -> u64 {
+    if running < CARD_WORKERS && s.cards.jobs.find_index(|job| !job.started).is_some() { return 0 }
+    let ms = if running > 0 { std.num.min(wait, 1500u64) } else { wait }
+    if s.cards.scan && s.cards.active { ms = std.num.min(ms, if s.cards.next_scan > now { (s.cards.next_scan - now + 999_999) / 1_000_000 } else { 16u64 }) }
+    ms
+}
+
+priv fn cards_load(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() { return }
+    if (try std.sys.Fs.read_regular_bounded_nofollow("${s.prefs}.links", 1024)) is .Ok(data) &&
+       (try data.to_str()) is .Ok(json) && (try std.json.decode<CardPrefs>(json)) is .Ok(prefs) {
+        s.cards.prefs = prefs
+        s.cards.saved = prefs
+    }
+}
+
+priv fn cards_save(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() || s.cards.prefs == s.cards.saved { return }
+    s.cards.saved = s.cards.prefs
+    std.sys.Fs.write_atomic("${s.prefs}.links", std.json.encode(s.cards.prefs)) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the link preview setting." }
+}
+
+// ---- view
+
+/// One word or phrase under a card's title. The color never says more than the words.
+priv struct CardPart { text: str, color: u32 }
+
+priv fn card_tone(p: Palette, tone: str) -> u32 {
+    match tone { "open" => p.ok, "active" => p.link, "done" => p.link, "closed" => popover_danger(p), _ => p.soft }
+}
+
+/// The state of the work, then where the work is. What matters most comes first in each line.
+priv fn card_parts(info: CardInfo, p: Palette) -> (Vec<CardPart>, Vec<CardPart>) {
+    let state: Vec<CardPart> = [CardPart { text: info.status.clone(), color: card_tone(p, info.tone) }]
+    match info.checks {
+        "passing" => state.push(CardPart { text: "✓ Checks passed", color: p.ok })
+        "failing" => state.push(CardPart { text: "✕ Checks failed", color: popover_danger(p) })
+        "pending" => state.push(CardPart { text: "Checks running", color: p.soft })
+        _ => {}
+    }
+    if !info.priority.is_empty() { state.push(CardPart { text: "${info.priority}${if info.priority.contains("riority") { "" } else { " priority" }}", color: p.soft }) }
+    let github = info.key.starts_with("#")
+    if github { state.push(CardPart { text: info.place.clone(), color: p.soft }) }
+    let about: Vec<CardPart> = [CardPart { text: info.key.clone(), color: p.soft }]
+    if !info.person.is_empty() { about.push(CardPart { text: info.person.clone(), color: p.soft }) }
+    else if !github { about.push(CardPart { text: "Unassigned", color: p.soft }) }
+    if !info.branch.is_empty() { about.push(CardPart { text: info.branch.clone(), color: p.soft }) }
+    (move state, move about)
+}
+
+/// As many parts as fit. The last one is shortened if enough of it is left to read.
+priv fn card_line(mut v: ui.View<Msg>, p: Palette, key: str, parts: Vec<CardPart>, width: f32) {
+    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    v.row(key, ui.Box { h: .Fixed(16.0), align: .Center }) { mut v =>
+        let x: f32 = 0.0
+        let gap = v.measure_text("  ·  ", small)
+        for k in 0..parts.len() {
+            let part = parts[k]
+            let before = if k == 0 { 0.0 } else { gap }
+            let left = width - x - before
+            let w = v.measure_text(part.text, small)
+            if k > 0 && w > left && left < 72.0 { break }
+            let text = if w <= left { part.text.clone() } else { fit_line(mut v, part.text, 12.0, false, left) }
+            if k > 0 { v.text_box("dot$k", "  ·  ", .Fixed(gap), .Hug, type_style(mut v, 12.0, p.soft, false)) }
+            x += before + std.num.min(w, left)
+            v.text_box("part$k", text, .Hug, .Hug, type_style(mut v, 12.0, part.color, false))
+        }
+    }
+}
+
+/// What went wrong, in one line, and the button that can help. `.None` when nothing here can.
+priv fn card_problem(s: State, link: CardLink, error: str) -> (str, Option<(str, bool)>) {
+    let name = card_service(link.service)
+    let signed = if link.service == "github" { s.cards.prefs.github } else { s.cards.prefs.linear }
+    let again: Option<(str, bool)> = .Some(("Retry", false))
+    let settings: Option<(str, bool)> = .Some((if signed { "Settings" } else { "Connect" }, true))
+    match error {
+        "connect" => ("Connect Linear to preview this issue.", settings)
+        "rejected" => ("$name no longer accepts the saved key.", settings)
+        "forbidden" => ("The $name key can’t read this.", settings)
+        "keychain" => ("macOS needs permission to use the saved key.", settings)
+        "missing" => if signed { ("Not found, or the key can’t see it.", settings) } else { ("Private or not found.", settings) }
+        "moved" => ("This moved. Open it to see where.", .None)
+        "workspace" => ("Your key is for another Linear workspace.", settings)
+        "limited" => ("$name’s request limit is reached. Try later.", again)
+        "network" => ("Couldn’t reach $name.", again)
+        "paused" => ("Reconnect your account first.", again)
+        "queue" => ("Other previews are still loading.", again)
+        "demo" => ("The demo has no preview of this link.", .None)
+        _ => ("$name didn’t send a usable answer.", again)
+    }
+}
+
+/// The cards under a message's text. `room` is the post's own, also in the thread pane.
+priv fn cards_view(s: State, mut v: ui.View<Msg>, p: Palette, room: str, links: Vec<CardLink>, width: f32, top: f32) {
+    for j in 0..links.len() {
+        v.col("card$j", ui.Box { pad: ui.Insets { top } }) { mut v => card_view(s, mut v, p, room, links[j], std.num.min(width, CARD_WIDTH)) }
+    }
+}
+
+priv fn card_view(s: State, mut v: ui.View<Msg>, p: Palette, room: str, link: CardLink, width: f32) {
+    let key = card_key(room, link.url)
+    let info: Option<CardInfo> = .None
+    let error = ""
+    let busy = false
+    if s.cards.owner == cards_owner(s) && s.cards.entries.get_view(key) is .Some(entry) {
+        info = entry.info.clone()
+        error = entry.error.clone()
+        busy = entry.busy
+    }
+    let github = link.service == "github"
+    let kind = if link.pull { "Pull request" } else { "Issue" }
+    let title = "${link.place}${if github { "" } else { " " }}${link.name}"
+    let detail: Vec<CardPart> = []
+    let about: Vec<CardPart> = []
+    let action: Option<(str, bool)> = .None
+    let symbol = if link.pull { "arrow.triangle.pull" } else { "smallcircle.filled.circle" }
+    let tint = p.soft
+    if info is .Some(card) {
+        title = card.title.clone()
+        let (state, more) = card_parts(card, p)
+        detail = move state
+        about = move more
+        tint = card_tone(p, card.tone)
+        if card.kind == "pull" { symbol = if card.status == "Merged" { "arrow.triangle.merge" } else { "arrow.triangle.pull" } }
+        else if card.tone == "done" { symbol = "checkmark.circle" }
+        else if card.tone == "closed" { symbol = "xmark.circle" }
+    } else if busy { detail.push(CardPart { text: "Loading from ${card_service(link.service)}…", color: p.soft }) }
+    else if !error.is_empty() {
+        let (line, help) = card_problem(s, link, error)
+        detail.push(CardPart { text: line, color: p.soft })
+        action = help
+        symbol = "exclamationmark.circle"
+    } else {
+        detail.push(CardPart { text: if github { "GitHub ${std.text.ascii_lower_str(kind)}" } else { "Linear issue" }, color: p.soft })
+        action = .Some(("Load preview", false))
+    }
+    let side: f32 = if action is .Some(help) { v.measure_text(help.0, ui.Font.sized(12.0, ui.FACE_SEMIBOLD)) + 20.0 } else if info.is_some() { 24.0 } else { 0.0 }
+    // The border, the padding, the icon and the gaps between the three columns.
+    let room_left = std.num.max(40.0f32, width - 22.0 - 28.0 - (if side > 0.0 { side + 10.0 } else { 0.0 }))
+    let face = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border: .Some(ink(p.border)), border_w: 1.0, hover_bg: .Some(ink(p.panel)), radius: 9.0, pad: ui.Insets.xy(11.0, 0.0), clip_children: true })
+    v.row("face", ui.Box { style: face, w: .Fixed(width), h: .Fixed(CARD_HEIGHT), gap: 10.0, align: .Center }) { mut v =>
+        v.on_click(.Link(link.url.clone()))
+        let spoken = "$title"
+        for part in detail { spoken.push(", ${part.text}") }
+        for part in about { spoken.push(", ${part.text}") }
+        v.describe_label("$spoken. Open in browser")
+        v.icon("icon", symbol, ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(tint)) })
+        v.col("about", ui.Box { w: .Fixed(room_left), gap: 3.0 }) { mut v =>
+            v.text_box("title", fit_line(mut v, title, 13.0, true, room_left), .Hug, .Hug, type_style(mut v, 13.0, p.label, true))
+            card_line(mut v, p, "detail", detail, room_left)
+            if !about.is_empty() { card_line(mut v, p, "more", about, room_left) }
+        }
+        let load = CardMsg.Load { room: room.clone(), url: link.url.clone() }
+        if action is .Some(help) {
+            let pill = v.style(ui.Style { bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), pressed_opacity: .Some(0.77), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
+            v.row("action", ui.Box { style: pill, w: .Fixed(side), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Card(if help.1 { .Page } else { move load }))
+                v.describe_label("${help.0}: ${link.name}")
+                v.text_box("label", help.0, .Hug, .Hug, type_style(mut v, 12.0, p.label, true))
+            }
+        } else if info.is_some() {
+            icon_action(mut v, p, IconAction { key: "refresh", label: if busy { "Refreshing preview" } else { "Refresh preview" }, symbol: "arrow.clockwise", size: 24.0, icon: 13.0, tint: p.soft, pressed: p.border, opacity: if busy { 0.4 } else { 0.8 } }, .Card(move load))
+        }
+    }
+}
+
+// ---- settings
+
+priv fn cards_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let small = type_style(mut v, 13.0, p.muted, false)
+    let c = s.cards.prefs
+    v.scroll("cards", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: if v.height() < 480.0 { 0.0 } else { 18.0 } } }) { mut v =>
+        v.col("page", ui.Box { gap: 16.0 }) { mut v =>
+            v.row("mode", ui.Box { align: .Center, gap: 8.0, h: .Fixed(38.0) }) { mut v =>
+                v.text("title", "Show previews", type_style(mut v, 14.0, p.text, false))
+                v.space()
+                let modes = [("Off", CardPrefs { off: true }), ("On click", CardPrefs {}), ("Automatic", CardPrefs { auto: true })]
+                for i in 0..3u64 {
+                    let (name, mode) = modes[i]
+                    let on = c.off == mode.off && c.auto == mode.auto
+                    let tab = v.style(ui.Style { bg: .Some(ink(if on { p.selected } else { p.panel })), hover_bg: .Some(ink(p.selected)), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+                    v.row(name, ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, style: tab }) { mut v =>
+                        v.on_click(.Card(.Mode(mode)))
+                        v.describe_label("Link previews: $name")
+                        v.describe_radio(on)
+                        v.text("label", name, type_style(mut v, 13.0, p.text, on))
+                    }
+                }
+            }
+            let about = if c.off { "GitHub and Linear links stay as plain links." }
+                else if c.auto { "Splack looks up GitHub and Linear links while they are on screen. GitHub or Linear can see which ones." }
+                else { "Nothing is looked up until you choose Load preview on a link." }
+            v.text_box("about", about, .Fill, .Hug, small)
+            let shell = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border_w: 1.0, border: .Some(ink(p.border)), radius: 13.0, pad: ui.Insets.xy(16.0, 4.0) })
+            v.col("services", ui.Box { style: shell }) { mut v =>
+                cards_service(s, mut v, p, "github")
+                thread_rule(mut v, "line", p)
+                cards_service(s, mut v, p, "linear")
+            }
+            if !s.cards.note.is_empty() { v.text_box("note", s.cards.note, .Fill, .Hug, type_style(mut v, 13.0, p.link, false)) }
+            v.text_box("privacy", "Keys stay in your Mac’s Keychain. Previews stay in memory and are never added to a message. Splack doesn’t use the GitHub CLI or other sign-ins on this Mac.", .Fill, .Hug, small)
+        }
+    }
+}
+
+priv fn cards_service(s: State, mut v: ui.View<Msg>, p: Palette, service: str) {
+    let github = service == "github"
+    let signed = if github { s.cards.prefs.github } else { s.cards.prefs.linear }
+    let job = s.cards.jobs.find_index(|job| job.verb != "card" && job.service == service)
+    // Any card that ran into the Keychain, so the way out is offered only when it is needed.
+    let locked = for key in s.cards.entries.keys_view() {
+        if s.cards.entries.get_view(key) is .Some(entry) && entry.error == "keychain" && key.contains(if github { "https://github.com/" } else { "https://linear.app/" }) { break true }
+    } else { false }
+    v.row(service, ui.Box { h: .Fixed(66.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.col("details", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            v.text_box("name", card_service(service), .Hug, .Hug, type_style(mut v, 15.0, p.text, true))
+            let line = if job is .Some(i) { if s.cards.jobs[i].verb == "login" { "Finish in the window that opened…" } else { "Waiting for Keychain…" } }
+                else if signed { if s.cards.names.get_cloned(service) is .Some(name) { "Connected as $name" } else { "Connected" } }
+                else if github { "Public links work without a key" } else { "Needs a personal API key" }
+            let room = settings_width(v.width()) - if signed && locked { 416.0f32 } else { 268.0 }
+            v.text_box("status", fit_line(mut v, line, 13.0, false, std.num.clamp(room, 56.0f32, 280.0f32)), .Hug, .Hug, type_style(mut v, 13.0, if signed && job.is_none() { p.green } else { p.muted }, false))
+        }
+        v.space()
+        if job.is_some() || cards_signing(s.cards) { return }
+        let name = card_service(service)
+        if signed {
+            if locked {
+                control(mut v, p, "Allow Keychain access", true, .Card(.Unlock(service.clone())))
+                v.describe_label("Allow Keychain access for $name")
+            }
+            control(mut v, p, "Replace key", false, .Card(.Connect(service.clone())))
+            v.describe_label("Replace key for $name")
+            control(mut v, p, "Disconnect", false, .Card(.Disconnect(service.clone())))
+            v.describe_label("Disconnect $name")
+        } else {
+            control(mut v, p, "Create a key", false, .Card(.Create(service.clone())))
+            v.describe_label("Create a key for $name")
+            control(mut v, p, "Connect", true, .Card(.Connect(service.clone())))
+            v.describe_label("Connect $name")
+        }
+    }
+}
+
+// ---- demo
+
+/// Fictional answers. The demo never starts the helper.
+priv fn card_demo(link: CardLink) -> Option<CardInfo> {
+    let pull = CardInfo { kind: "pull", key: link.name.clone(), place: link.place.clone() }
+    match "${link.place} ${link.name}" {
+        "splack-demo/riverwalk #128" => .Some(CardInfo { title: "Keep the lens steady while walking", status: "Open", tone: "open", person: "maya-chen", branch: "steady-lens → main", checks: "passing", ..pull })
+        "splack-demo/riverwalk #131" => .Some(CardInfo { title: "Draw the river on the map before the photos arrive, and keep it there when the window is resized", status: "Draft", tone: "idle", person: "jon-bell", branch: "map/river-outline → main", checks: "failing", ..pull })
+        "splack-demo/riverwalk #119" => .Some(CardInfo { title: "Icons at 16 px", status: "Merged", tone: "done", person: "maya-chen", branch: "small-icons → main", ..pull })
+        "splack-demo/riverwalk #97" => .Some(CardInfo { kind: "issue", title: "Coffee cart marker is missing", status: "Closed", tone: "done", person: "jon-bell", ..pull })
+        "splack-demo WALK-42" => .Some(CardInfo { kind: "issue", title: "Plan the route past the south entrance", status: "In Review", tone: "active", priority: "High", person: "maya", ..pull })
+        _ => .None
+    }
+}
+
+/// Every state, for `--demo --cards`.
+priv fn cards_demo(mut s: State) {
+    let hub = "https://github.com/splack-demo/riverwalk"
+    let posts = s.history.remove("G") ?? []
+    posts.push(Post { author: "Maya Chen", time: "09:31", text: "Two for today: $hub/pull/128 and https://linear.app/splack-demo/issue/WALK-42/plan-the-route" })
+    posts.push(Post { author: "Jon Bell", time: "09:34", text: "The map is nearly there. $hub/pull/131/files" })
+    posts.push(Post { author: "You", time: "09:36", text: "Is this one fixed? $hub/issues/97 I can’t open https://github.com/splack-demo/private/pull/4", mine: true })
+    s.history.insert("G", move posts)
+    if thread_find(s, "G", thread_id(thread_said("Maya Chen", "09:12", "Morning! Anyone up for a walk by the river before lunch?"))) is .Some(i) {
+        s.threads.items[i].replies.push(thread_said("Jon Bell", "09:46", "Done in $hub/pull/119, tracked in https://linear.app/splack-demo/issue/WALK-42"))
+        s.threads.items[i].count += 1
+        thread_store(mut s, i)
+    }
+    for url in ["$hub/pull/128", "$hub/pull/131", "$hub/pull/119", "https://linear.app/splack-demo/issue/WALK-42"] {
+        if card_parse(url) is .Some(link) { card_want(mut s, "G", link, false) }
+    }
+    s.cards.entries.insert(card_key("G", "https://github.com/splack-demo/private/pull/4"), CardEntry { error: "missing" })
+}

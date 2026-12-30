@@ -203,6 +203,76 @@ for (size, link, expected) in [("tiny", "360", [12, 9]), ("display", "720", [720
 }
 check(!FileManager.default.fileExists(atPath: TestHooks.cache.path), "nothing is saved")
 
+// Explicit previews: inspect the file again, then read only the bounded, trusted image.
+func opened(_ changes: [String: Any?] = [:], _ answer: Stub.Answer) async -> Output {
+    let reply = json(["ok": true, "file": photo(changes)])
+    Stub.answer { $0.host == "slack.com" ? Stub.Answer(body: reply) : answer }
+    return await run(["preview", "F1"])
+}
+let tallJPEG = sample(4000, 1000, type: .jpeg, orientation: 6)
+let openedPhoto = await opened([:], Stub.Answer(body: tallJPEG))
+check(openedPhoto.error.isEmpty && shape(openedPhoto.thumbnail.flatMap { Data(base64Encoded: $0) }) == [640, 2560],
+      "the viewer gets a larger upright still: \(openedPhoto.error)")
+check(Stub.links == [info, host + "original"] &&
+      Stub.calls.allSatisfy { $0.httpMethod == "GET" && $0.value(forHTTPHeaderField: "Authorization") == "Bearer " + token },
+      "one authorized original, on demand")
+check(slackFileInfo([file(noThumbnails)]).first?.image == true, "an image without a thumbnail still opens")
+check(slackFileInfo([file(["mimetype": "application/pdf"])]).first?.image == nil, "non-images keep download")
+check(shape(Shots.preview(sample(2048, 2048)).flatMap { Data(base64Encoded: $0) }) == [1800, 1800], "square images stay within the decoded pixel limit")
+check(Shots.preview(Data(count: Shots.Limit.previewBytes + 1)) == nil, "too many source bytes")
+check(Shots.preview(sample(30_001, 1)) == nil, "extreme source dimensions are rejected")
+check(shape(Shots.preview(frames).flatMap { Data(base64Encoded: $0) }) == [40, 40], "an animated GIF opens as a still")
+let smallerPhoto = await opened(["size": Shots.Limit.previewBytes + 1], Stub.Answer(body: picture))
+check(smallerPhoto.error.isEmpty && Stub.links == [info, host + "960"], "oversized files use a Slack rendition")
+let externalPhoto = await opened(["url_private": "https://not-slack.example/a", "thumb_960": "http://files.slack.com/b"],
+                                 Stub.Answer(body: picture))
+check(externalPhoto.error.isEmpty && Stub.links == [info, host + "720"], "untrusted addresses are skipped")
+for changes in [["id": "F2"], ["mode": "tombstone"], ["is_external": true], ["mimetype": "application/pdf"],
+                noThumbnails.merging(["size": Shots.Limit.previewBytes + 1]) { $1 }] as [[String: Any?]] {
+    let out = await opened(changes, Stub.Answer(body: picture))
+    check(out.thumbnail == nil && !out.error.isEmpty && Stub.links == [info], "an unavailable original stays private")
+}
+for answer in [Stub.Answer(status: 302, headers: ["Location": "https://untrusted.example/"]),
+               Stub.Answer(headers: ["Content-Length": "\(Shots.Limit.previewBytes + 1)"]),
+               Stub.Answer(body: Data("not a picture".utf8)), Stub.Answer(body: picture, headers: ["Content-Type": "text/html"])] {
+    let out = await opened([:], answer)
+    check(out.thumbnail == nil && !out.error.isEmpty && Stub.links == [info, host + "original"], "invalid preview bytes or redirect")
+}
+check(!FileManager.default.fileExists(atPath: TestHooks.cache.path), "opening a photo leaves no cache")
+
+// Download is the only action that should ask for a destination. Exercise the real
+// transfer and replacement, with a private, disposable stand-in for the save panel.
+do {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("slack-download-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let saved = folder.appendingPathComponent("test.jpg")
+    let before = Data("prior contents".utf8)
+    try before.write(to: saved)
+    let reply = json(["ok": true, "file": photo(["url_private_download": host + "save"])])
+    Stub.answer { url in Stub.Answer(body: url.host == "slack.com" ? reply : tallJPEG) }
+    do {
+        _ = try await download("F1", token: token) { _ in throw SlackError.usage("download cancelled") }
+        check(false, "cancelled the save panel")
+    } catch {
+        check(describe(error) == "download cancelled" && Stub.links == [info] && (try? Data(contentsOf: saved)) == before,
+              "cancel closes the panel before the file transfer")
+    }
+    Stub.answer { url in Stub.Answer(body: url.host == "slack.com" ? reply : tallJPEG) }
+    let savedReply = try await download("F1", token: token) { name in
+        check(name == "a.jpg", "save suggests the original filename")
+        return saved
+    }
+    check(savedReply.error.isEmpty && savedReply.thumbnail == nil && Stub.links == [info, host + "save"] &&
+          (try? Data(contentsOf: saved)) == tallJPEG, "Download saves the original exactly once")
+    let quarantine = try saved.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties
+    check(quarantine?[kLSQuarantineAgentNameKey as String] as? String == "Splack", "download retains macOS quarantine")
+    let mismatched = json(["ok": true, "file": photo(["id": "F2"])])
+    Stub.answer { _ in Stub.Answer(body: mismatched) }
+    let refused = try? await download("F1", token: token) { _ in check(false, "wrong file must not open a panel"); return saved }
+    check(refused == nil && Stub.links == [info], "mismatched file IDs never reach the save panel")
+}
+
 func fails(_ text: String, _ requests: Int, info: [String: Any?] = [:], line: Int = #line, image: @escaping Fetch) async {
     let output = await slack("display", info: info, image: image)
     check(output.thumbnail == nil && output.error.contains(text), "expected \(text): \(output.error)", line: line)
@@ -243,6 +313,14 @@ for arguments in [
 Stub.answer { _ in Stub.Answer(body: Data(#"{"ok":true,"user_id":"U1","team_id":"T1"}"#.utf8)) }
 let other = await run(["--account=" + String(repeating: "0", count: 32), "thumbnail", "F1", "tiny"])
 check(other.accountChanged == true && Stub.links == ["https://slack.com/api/auth.test"], "another account's file is not requested")
+Stub.answer { _ in Stub.Answer(body: Data(#"{"ok":true,"user_id":"U1","team_id":"T1"}"#.utf8)) }
+let wrongViewer = await run(["--account=" + String(repeating: "0", count: 32), "preview", "F1"])
+check(wrongViewer.accountChanged == true && Stub.links == ["https://slack.com/api/auth.test"], "account checked before preview")
+Stub.answer { _ in nil }
+for args in [["preview"], ["preview", "C1"], ["preview", "F1/../x"], ["preview", host + "360"], ["preview", "F1", "F2"]] {
+    let out = await run(args)
+    check(!out.error.isEmpty && Stub.calls.isEmpty, "refuses an invalid preview command")
+}
 
 try? FileManager.default.removeItem(at: TestHooks.cache)
 print(failures == 0 ? "all tests passed" : "\(failures) failed")

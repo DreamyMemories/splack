@@ -1,0 +1,32 @@
+# Notifications
+
+Notifications are off by default. Only turning on the **Notifications** switch during setup or in **Settings → Notifications** can make macOS ask for permission. Focus and Do Not Disturb apply as they do for any other app.
+
+Once macOS allows notifications, click **Test notification**. It uses your direct message sound. Try **Reply** on that banner to check the entire interaction locally. Splack discards the text and shows the result in Settings. No one receives a message.
+
+- **What you hear about:** direct and group messages, mentions, and replies in threads you follow or took part in. Turn each one on or off and give it its own sound.
+- **Mute:** right-click a conversation and choose **Mute notifications**. A muted conversation stays quiet even when someone mentions you.
+- **Reply:** choose **Reply** on the notification, type and press **Send**. macOS asks you to unlock the Mac first. If the account or conversation is gone, Splack sends nothing and tells you.
+- **Click:** opens the message. Splack takes a notification back once you have opened its conversation or thread.
+
+An inline reply leaves your composer draft alone. It stays in a DM or group conversation, or goes to the original thread for a channel mention or thread reply. A name you type in a banner doesn’t select anyone to mention.
+
+If delivery is unconfirmed, check the conversation before trying again. Splack never retries automatically. **Copy reply** recovers the text in the original account. Splack keeps up to eight failed or refused replies in memory, up to 256 KiB each. Signing out or quitting clears them. An old notification from a previous run can’t be matched to its account.
+
+## Sounds
+
+Choose Blood Drop, one of the Mac’s own sounds, None or an audio file of your own. Splack plays a sound in Settings only when you press its speaker button.
+
+A file must be mono or stereo and shorter than 30 seconds. Splack makes an uncompressed copy in `~/Library/Sounds`, where macOS looks for notification sounds, and leaves the original alone. A Mac sound is copied there the first time a notification uses it. These copies also appear in **System Settings → Sound**. Removing an imported sound in Splack deletes its copy.
+
+## Privacy
+
+macOS keeps the contents of a notification on disk until you clear it. **Message text** is therefore off at first. **Names** controls the sender and the conversation. Splack gives macOS no account, conversation or message IDs, and does not log what a notification says or what you reply.
+
+The link between a notification and its conversation is held in memory. Quitting Splack takes its notifications back. After a crash, an old notification opens Splack without going to the message, and a reply to it is not sent.
+
+## If nothing appears
+
+Splack skips your own messages, the initial history load and messages in the conversation you’re actively reading. It has to be running: it has no background service or push connection.
+
+If a test reaches Notification Center but you see no banner or hear no sound, check Focus and **System Settings → Notifications → Splack**. macOS can refuse permission for an ad-hoc signed build, and an update can make it ask again.

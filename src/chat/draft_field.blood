@@ -9,17 +9,22 @@ priv struct DraftField {
     /// Start of each line after the first.
     starts: Vec<u64> = []
     top: u64 = 0
+    visible: u64 = DRAFT_LINES
     wheel: f32 = 0.0
     past: DraftHistory = DraftHistory {}
     future: DraftHistory = DraftHistory {}
     group: DraftGroup = .Separate
     at: u64 = 0
+    /// Where the last Undo or Redo moved chosen names, if it was of a style change.
+    moved: Vec<(u64, u64)> = []
 }
 
 @derive(Copy, Eq)
 priv enum DraftGroup { Separate, Typing, Backspace, Delete }
 
-priv struct DraftSnapshot { text: str, selection: ui.doc.Selection }
+/// `moves` is set for a style change: where each chosen name starts before and after it. It holds
+/// no identity, so Undo can only move people who are still chosen.
+priv struct DraftSnapshot { text: str, selection: ui.doc.Selection, moves: Vec<(u64, u64)> = [] }
 priv struct DraftHistory { entries: Vec<DraftSnapshot> = [], bytes: u64 = 0 }
 
 /// Large pastes should not pin their full undo history in memory.
@@ -62,11 +67,11 @@ priv fn draft_end(f: DraftField, i: u64) -> u64 { if i == f.starts.len() { f.val
 priv fn draft_show(mut f: DraftField) {
     let i = draft_line(f.starts, f.selection.caret)
     f.top = std.num.min(f.top, std.num.min(i, draft_max_top(f)))
-    if i >= f.top + DRAFT_LINES { f.top = i + 1 - DRAFT_LINES }
+    if i >= f.top + f.visible { f.top = i + 1 - f.visible }
     f.wheel = 0.0
 }
 
-priv fn draft_max_top(f: DraftField) -> u64 { if f.starts.len() < DRAFT_LINES { 0 } else { f.starts.len() + 1 - DRAFT_LINES } }
+priv fn draft_max_top(f: DraftField) -> u64 { if f.starts.len() < f.visible { 0 } else { f.starts.len() + 1 - f.visible } }
 
 priv fn draft_scroll(mut f: DraftField, dy: f32, height: f32) {
     if !std.f32.is_finite(dy) || height <= 0.0 { return }
@@ -109,7 +114,8 @@ priv fn draft_clean(text: str) -> str {
 
 priv fn draft_set(mut f: DraftField, text: str) {
     let rev = f.rev
-    f = DraftField { value: draft_clean(text), rev }
+    let visible = f.visible
+    f = DraftField { value: draft_clean(text), rev, visible }
     let end = f.value.len()
     f.selection = ui.doc.Selection { anchor: end, caret: end }
     draft_reindex(mut f)
@@ -169,15 +175,23 @@ priv fn draft_move(mut f: DraftField, direction: DraftMove, extend: bool) {
 }
 
 priv fn draft_undo(mut f: DraftField, redo: bool) -> ui.FieldAction {
+    f.moved = []
     let prior = if redo { draft_take(mut f.future) } else { draft_take(mut f.past) }
     let .Some(item) = move prior else { return .Handled }
-    let old = DraftSnapshot { text: std.mem.take(mut f.value), selection: f.selection }
+    for (before, after) in item.moves { f.moved.push(if redo { (before, after) } else { (after, before) }) }
+    let old = DraftSnapshot { text: std.mem.take(mut f.value), selection: f.selection, moves: item.moves.clone() }
     if redo { draft_remember(mut f.past, move old) } else { draft_remember(mut f.future, move old) }
     f.value = move item.text
     f.selection = item.selection
     f.group = .Separate
     draft_reindex(mut f)
     .Changed
+}
+
+/// Note on the step just made from `old` where its names moved. A very large draft keeps no step.
+priv fn draft_moved(mut f: DraftField, old: str, move moves: Vec<(u64, u64)>) {
+    let n = f.past.entries.len()
+    if n > 0 && f.past.entries[n - 1].text == old { f.past.entries[n - 1].moves = move moves }
 }
 
 priv fn draft_apply(mut f: DraftField, edit: ui.FieldChange) -> ui.FieldAction {

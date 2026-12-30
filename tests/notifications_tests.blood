@@ -1,0 +1,331 @@
+namespace splack
+
+/// A signed-in account with notifications on and Splack in the background.
+priv fn notify_fixture() -> State {
+    let s = demo()
+    s.host = "slack"
+    s.live = true
+    s.account = "T1.U1"
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    move s
+}
+
+priv fn notify_room(s: State, id: str) -> Room { s.rooms[nav_find(s, id) ?? 0].clone() }
+
+priv fn notify_arrive(mut s: State, room: str, root: str, move post: Post) {
+    let from = notify_room(s, room)
+    notification_arrived(mut s, "slack", "T1.U1", from, root, post)
+}
+
+priv fn notify_post(ts: str) -> Post { Post { author: "Maya Chen", time: "10:00", text: "the secret plan", ts: ts.clone() } }
+
+test "nothing is announced until the user turns notifications on" {
+    let s = notify_fixture()
+    s.notify.prefs = NotifyPrefs {}
+    assert !s.notify.prefs.enabled && !s.notify.prefs.text
+    notify_arrive(mut s, "M", "", notify_post("1.0"))
+    assert s.notify.queue.is_empty() && !s.notify.ask
+    s.prefs = "/nowhere/prefs"
+    update(mut s, .Notify(.Show))
+    assert notify_page_open(s) && !s.notify.ask && s.notify.refresh
+    update(mut s, .Notify(.Enable))
+    assert s.notify.ask && s.notify.prefs.enabled
+    // Turning them off takes back what is showing, and never asks.
+    notify_arrive(mut s, "M", "", notify_post("1.0"))
+    update(mut s, .Notify(.Enable))
+    assert !s.notify.ask && s.notify.clear && s.notify.queue.is_empty() && s.notify.targets.is_empty()
+    let old = demo()
+    update(mut old, .Notify(.Enable))
+    assert !old.notify.ask
+}
+
+test "direct messages, mentions and joined threads are announced once, and other messages are not" {
+    let s = notify_fixture()
+    notify_arrive(mut s, "B", "", notify_post("1.0"))
+    notify_arrive(mut s, "B", "0.5", notify_post("1.1"))
+    notify_arrive(mut s, "M", "", Post { mine: true, ..notify_post("1.2") })
+    notify_arrive(mut s, "M", "", notify_post(""))
+    assert s.notify.queue.is_empty()
+    notify_arrive(mut s, "M", "", notify_post("2.0"))
+    notify_arrive(mut s, "M", "", notify_post("2.0"))
+    notify_arrive(mut s, "B", "", Post { mentioned: true, ..notify_post("2.1") })
+    notify_arrive(mut s, "B", "0.5", Post { participating: true, ..notify_post("2.2") })
+    let _ = thread_add(mut s, Thread { id: "0.7", room: "B", root: notify_post("0.7"), following: true })
+    notify_arrive(mut s, "B", "0.7", notify_post("2.3"))
+    assert [t.at.post.clone() for t in s.notify.targets] == ["2.0", "2.1", "2.2", "2.3"]
+    // One conversation's notifications stack together.
+    assert s.notify.queue[1].group == s.notify.queue[3].group && s.notify.queue[0].group != s.notify.queue[1].group
+    s.notify.prefs.mention = false
+    notify_arrive(mut s, "B", "", Post { mentioned: true, ..notify_post("3.0") })
+    s.notify.access = .Denied
+    notify_arrive(mut s, "M", "", notify_post("3.1"))
+    assert s.notify.queue.len() == 4
+}
+
+test "a burst keeps the newest notifications and every target stays bounded" {
+    let s = notify_fixture()
+    for i in 0..30u64 { notify_arrive(mut s, "M", "", notify_post("9.$i")) }
+    assert s.notify.queue.len() == NOTIFY_QUEUE && s.notify.targets.len() == NOTIFY_QUEUE
+    assert s.notify.targets[NOTIFY_QUEUE - 1].at.post == "9.29"
+    for i in 30..700u64 { s.notify.queue = []; notify_arrive(mut s, "M", "", notify_post("9.$i")) }
+    assert s.notify.targets.len() == NOTIFY_TARGETS && s.notify.seen.len() == NOTIFY_SEEN && !s.notify.remove.is_empty()
+}
+
+test "the privacy choices decide what a notification says" {
+    let room = Room { id: "B", name: "builds" }
+    let dm = Room { id: "M", name: "Maya Chen", dm: true }
+    let prefs = NotifyPrefs {}
+    let post = notify_post("1.0")
+    let note = notify_note(prefs, .Mention, room, false, "", post)
+    assert note.title == "Maya Chen" && note.subtitle == "#builds" && note.body == "New mention" && note.sound == "drop" && note.reply
+    assert notify_note(prefs, .Thread, room, false, "0.5", post).subtitle == "Thread in #builds"
+    assert notify_note(prefs, .Direct, dm, false, "", post).subtitle.is_empty()
+    prefs.names = false
+    let bare = notify_note(prefs, .Mention, room, false, "0.5", post)
+    assert bare.title == "New mention" && bare.subtitle.is_empty() && bare.body == "Open Splack to read it."
+    prefs.text = true
+    assert notify_note(prefs, .Direct, dm, false, "", post).body == "the secret plan"
+    prefs.names = true
+    prefs.direct_sound = ""
+    let file = Post { text: "", files: [FileInfo { id: "F", name: "private.pdf" }], ..notify_post("1.1") }
+    let sent = notify_note(prefs, .Direct, dm, false, "", file)
+    assert sent.body == "Sent a file" && sent.sound.is_empty()
+}
+
+test "the conversation on screen stays quiet and opening one takes its notifications back" {
+    let s = notify_fixture()
+    s.notify.front = true
+    let here = current(s)
+    notify_arrive(mut s, here, "", Post { mentioned: true, ..notify_post("1.0") })
+    assert s.notify.queue.is_empty()
+    // A reply in a thread that isn't open is not on screen.
+    notify_arrive(mut s, here, "0.5", Post { mentioned: true, ..notify_post("1.1") })
+    notify_arrive(mut s, "M", "", notify_post("1.2"))
+    assert s.notify.queue.len() == 2
+    s.settings = true
+    notify_arrive(mut s, here, "", Post { mentioned: true, ..notify_post("1.3") })
+    assert s.notify.queue.len() == 3
+    s.settings = false
+    notification_retire(mut s)
+    assert [t.at.post.clone() for t in s.notify.targets] == ["1.1", "1.2"] && s.notify.queue.len() == 2 && s.notify.remove.len() == 1
+    s.active = nav_find(s, "M") ?? 0
+    notification_retire(mut s)
+    assert [t.at.post.clone() for t in s.notify.targets] == ["1.1"]
+}
+
+test "muting belongs to one account's conversation and is reachable from the room menu" {
+    let s = notify_fixture()
+    notify_arrive(mut s, "M", "", notify_post("1.0"))
+    update(mut s, .Nav(.Mute("M")))
+    assert s.notify.prefs.muted == ["T1.U1/M"] && s.nav.menu.is_none()
+    notification_retire(mut s)
+    assert s.notify.targets.is_empty() && s.notify.queue.is_empty()
+    notify_arrive(mut s, "M", "", notify_post("1.1"))
+    notify_arrive(mut s, "M", "", Post { mentioned: true, ..notify_post("1.2") })
+    assert s.notify.queue.is_empty()
+    assert !notify_muted(s, "T2.U1", "M") && !notify_muted(s, "T1.U1", "J")
+    let muted = false
+    for c in switch_commands(s) { if c.entry.name == "Mute conversation" { muted = true } }
+    assert muted
+    update(mut s, .Notify(.Mute("gone")))
+    update(mut s, .Notify(.Mute("M")))
+    assert s.notify.prefs.muted.is_empty()
+}
+
+test "clicks and replies only reach the account and room they came from, once" {
+    let s = notify_fixture()
+    s.account = ARRIVAL_ACCOUNT
+    let at = NoticeAddress { slot: "slack", account: ARRIVAL_ACCOUNT, room: "M", post: "1.0" }
+    assert notify_reachable(s, at)
+    for other in [NoticeAddress { account: "T2.U1", ..at.clone() }, NoticeAddress { room: "gone", ..at.clone() }, NoticeAddress { slot: "google", ..at.clone() }] {
+        assert !notify_reachable(s, other)
+    }
+    let dm = notify_room(s, "M")
+    activity_arrived(mut s, "slack", ARRIVAL_ACCOUNT, dm, "", notify_post("1.0"))
+    s.notify.queue = []
+    let id = s.notify.targets[0].id
+    notification_event(mut s, NOTIFY_REPLY, id, 0, "on my way")
+    assert s.notify.targets.is_empty() && s.notify.remove == [id] && s.notify.queue.is_empty() && s.error.is_empty()
+    assert s.work.len() == 1 && s.work[0].verb == "inline-send" && s.work[0].body == "on my way"
+    // The same notification can't send twice.
+    notification_event(mut s, NOTIFY_REPLY, id, 0, "on my way")
+    assert s.work.len() == 1
+    assert s.notify.queue.len() == 1 && s.notify.queue[0].title == "Reply not sent" && !s.notify.queue[0].reply
+    s.notify.queue = []
+    notification_event(mut s, NOTIFY_OPEN, 999, 0, "")
+    assert s.notify.queue.is_empty()
+    // A different account signed in while the notification was showing.
+    activity_arrived(mut s, "slack", ARRIVAL_ACCOUNT, dm, "", notify_post("1.1"))
+    s.notify.queue = []
+    s.account = "T1.U2"
+    notification_event(mut s, NOTIFY_REPLY, s.notify.targets[0].id, 0, "on my way")
+    assert s.notify.queue.len() == 1 && !s.notify.queue[0].body.contains("on my way") && !s.error.is_empty()
+    s.notify.queue = []
+    notification_event(mut s, NOTIFY_STALE_REPLY, 0, 0, "")
+    assert s.notify.queue.len() == 1
+}
+
+test "an account in the background keeps its notifications until it is signed out" {
+    let s = notify_fixture()
+    s.host = "google"
+    s.account = "G1"
+    s.accounts.insert("slack", Account {
+        account: "T1.U1", locked: false, expired: false, rooms: [Room { id: "M", name: "Maya Chen", dm: true }], active: 0
+        drafts: Map.new(), mentions: Mentions {}, failures: Map.new(), history: Map.new(), more: Map.new(), threads: Threads {}
+    })
+    notify_arrive(mut s, "M", "", notify_post("1.0"))
+    notification_retire(mut s)
+    assert s.notify.targets.len() == 1
+    reset_demo(mut s)
+    assert s.notify.targets.len() == 1 && s.notify.prefs.enabled
+    let _ = s.accounts.remove("slack")
+    notification_retire(mut s)
+    assert s.notify.targets.is_empty() && s.notify.remove.len() == 1
+}
+
+test "macOS reports its permission and the page says what is wrong" {
+    let s = notify_fixture()
+    s.prefs = "/nowhere/prefs"
+    for (value, access) in [(1u32, NotifyAccess.Ask), (2u32, .Denied), (3u32, .Allowed), (4u32, .Refused)] {
+        notification_event(mut s, NOTIFY_STATUS, 0, value, "")
+        assert s.notify.access == access
+    }
+    notification_event(mut s, NOTIFY_STATUS, 0, 19, "")
+    assert s.notify.access == .Allowed && s.notify.silent && !s.notify.hidden && notify_status(s).contains("sounds are off")
+    notification_event(mut s, NOTIFY_STATUS, 0, 35, "")
+    assert s.notify.hidden && notify_status(s).contains("banners are off")
+    notification_event(mut s, NOTIFY_FAILED, 4, 0, "")
+    assert s.notify.refresh && !s.notify.error.is_empty()
+    // A permission response can lag the banner while the window stays in the background.
+    s.notify.refresh = false
+    s.notify.attached = true
+    notification_event(mut s, NOTIFY_STATUS, 0, 2, "")
+    update(mut s, .Sync(s.generation))
+    assert s.notify.refresh && !s.notify.ask
+    s.notify.refresh = false
+    notification_event(mut s, NOTIFY_STATUS, 0, 3, "")
+    update(mut s, .Sync(s.generation))
+    assert !s.notify.refresh && !s.notify.ask
+}
+
+test "a test banner needs permission, has no chat target and discards its reply locally" {
+    let s = notify_fixture()
+    update(mut s, .Notify(.Show))
+    update(mut s, .Notify(.Test))
+    assert s.notify.queue.is_empty() && !s.notify.ask
+    s.prefs = "/local/settings"
+    for access in [NotifyAccess.Unknown, .Ask, .Denied, .Refused, .Unavailable] {
+        s.notify.access = access
+        update(mut s, .Notify(.Test))
+        assert s.notify.queue.is_empty() && !s.notify.ask
+    }
+    s.notify.access = .Allowed
+    s.notify.prefs.enabled = false
+    update(mut s, .Notify(.Test))
+    assert s.notify.queue.is_empty() && !s.notify.ask
+    s.notify.prefs.enabled = true
+    s.notify.prefs.direct_sound = "system:Glass"
+    let b = nav_bench(move s, 820.0, 520.0)
+    let button = notify_list_id().child("test").child("Test notification")
+    nav_click(mut b, button)
+    nav_click(mut b, button)
+    assert b.s.notify.trial == .Sending && b.s.notify.queue.len() == 1 && b.s.notify.targets.is_empty()
+    let note = b.s.notify.queue[0]
+    assert note.id == 0 && note.reply && note.sound == "system:Glass" && note.body.contains("stays on this Mac")
+    b.s.notify.queue = []
+    notification_event(mut b.s, NOTIFY_TEST, 0, 4, "never put this in a chat")
+    notification_event(mut b.s, NOTIFY_TEST, 0, 2, "")
+    assert b.s.notify.trial == .Replied && b.s.notify.queue.is_empty()
+    assert b.s.work.is_empty() && b.s.pending.is_empty() && b.s.arrivals.failures.is_empty() && b.s.clipboard.is_empty()
+    for (value, result) in [(1u32, NotifyTest.Accepted), (2, .Delivered), (3, .Opened), (0, .Idle)] {
+        update(mut b.s, .Notify(.Test))
+        notification_event(mut b.s, NOTIFY_TEST, 0, value, "")
+        assert b.s.notify.trial == result && b.s.notify.error.is_empty() == (value != 0)
+    }
+    update(mut b.s, .Notify(.Enable))
+    notification_event(mut b.s, NOTIFY_TEST, 0, 4, "")
+    assert b.s.notify.trial == .Idle && b.s.notify.queue.is_empty()
+}
+
+test "sounds are picked per kind, played only on request and fall back when removed" {
+    let s = notify_fixture()
+    update(mut s, .Notify(.Show))
+    update(mut s, .Notify(.Menu(.Mention)))
+    update(mut s, .Notify(.Sound("system:Nope")))
+    assert notify_menu_open(s) && s.notify.prefs.mention_sound == "drop"
+    update(mut s, .Notify(.Sound("system:Glass")))
+    assert s.notify.menu.is_none() && s.notify.prefs.mention_sound == "system:Glass" && s.notify.prefs.direct_sound == "drop"
+    assert s.notify.preview.is_empty()
+    update(mut s, .Notify(.Preview("system:Glass")))
+    assert s.notify.preview == "system:Glass"
+    notification_imported(mut s, .Thread, "/Users/me/My ding.mp3", "Splack-0A1B2C3D.caf", 19)
+    assert s.notify.prefs.thread_sound == "custom:Splack-0A1B2C3D.caf" && notify_sound_name(s.notify.prefs, s.notify.prefs.thread_sound) == "My ding"
+    let saved = std.json.encode(s.notify.prefs)
+    assert !saved.contains("/Users") && notify_checked(std.json.decode<NotifyPrefs>(saved)?) == s.notify.prefs
+    update(mut s, .Notify(.Forget("Splack-0A1B2C3D.caf")))
+    assert s.notify.prefs.thread_sound == "drop" && s.notify.forget == ["Splack-0A1B2C3D.caf"]
+    notification_imported(mut s, .Thread, "/a/long.wav", "", -2)
+    assert s.notify.prefs.custom.is_empty() && s.notify.error.contains("30 seconds")
+    // The demo never copies files.
+    update(mut s, .Notify(.Menu(.Thread)))
+    update(mut s, .Notify(.Import))
+    assert s.notify.choosing.is_none()
+}
+
+test "damaged or older notification settings can't name another file" {
+    assert std.json.decode<NotifyPrefs>("{}")? == NotifyPrefs {}
+    let prefs = notify_checked(NotifyPrefs {
+        direct_sound: "custom:../../secret.caf", mention_sound: "system:../x", thread_sound: "system:Ping"
+        custom: [CustomSound { file: "../../secret.caf", name: "x" }, CustomSound { file: "Splack-00000000.caf", name: "ok" }]
+    })
+    assert prefs.direct_sound == "drop" && prefs.mention_sound == "drop" && prefs.thread_sound == "system:Ping"
+    assert prefs.custom.len() == 1 && prefs.custom[0].name == "ok"
+}
+
+test "the settings page fits the smallest window and its sound menu follows the button" {
+    for (w, h) in [(820.0f32, 520.0f32), (1100.0, 760.0)] {
+        let b = nav_bench(demo(), w, h)
+        editor_action(mut b, .Notify(.Show))
+        let done = nav_rect(b, ui.key("window").child("root").child("settings").child("header").child("Done"))
+        assert done.w > 0.0 && done.x + done.w <= w
+        let row = notify_list_id().child("direct")
+        editor_input(mut b, .Move { x: 4.0, y: 4.0 })
+        let button = nav_rect(b, row.child("sound"))
+        assert button.w == 164.0
+        nav_click(mut b, row.child("sound"))
+        for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+        let panel = nav_rect(b, popover_id("sounds"))
+        assert notify_menu_open(b.s) && panel.w == 248.0 && panel.x >= 0.0 && panel.x + panel.w <= w && panel.y >= 0.0 && panel.y + panel.h <= h
+        nav_click(mut b, popover_id("sounds").child("list").child("sound"))
+        assert !notify_menu_open(b.s) && b.s.notify.prefs.direct_sound.is_empty() && notify_page_open(b.s)
+        nav_click(mut b, row.child("toggle"))
+        assert !b.s.notify.prefs.direct
+        editor_action(mut b, .Notify(.Menu(.Thread)))
+        editor_input(mut b, .Key { key: .Escape })
+        assert notify_page_open(b.s) && b.s.notify.menu.is_none()
+        editor_action(mut b, .Shortcuts(false))
+        assert !notify_page_open(b.s) && b.s.settings
+    }
+}
+
+test "notification settings are saved without messages and read back" {
+    provide { std.sys.MemFs } {
+        let s = notify_fixture()
+        s.prefs = "/prefs"
+        notification_save(mut s)
+        assert !std.sys.Fs.exists("/prefs.notify")?
+        notify_arrive(mut s, "M", "", notify_post("1.0"))
+        update(mut s, .Notify(.Mute("M")))
+        update(mut s, .Notify(.Text))
+        notification_save(mut s)
+        let text = std.sys.Fs.read_text("/prefs.notify")?
+        assert text.contains("T1.U1/M") && !text.contains("secret") && !text.contains("Maya")
+        let next = demo()
+        notification_load(mut next)
+        assert !next.notify.prefs.enabled
+        next.prefs = "/prefs"
+        notification_load(mut next)
+        assert next.notify.prefs == s.notify.prefs
+    }
+}

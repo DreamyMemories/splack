@@ -1,0 +1,228 @@
+namespace splack
+
+priv fn tab_check(s: State) {
+    if !pane_split(s) {
+        assert !tabbed(s) && s.panes.nodes.is_empty() && s.panes.items.is_empty() && s.panes.tab == 0
+        return
+    }
+    let n = std.num.max(1u64, s.panes.tabs.len())
+    assert s.panes.tab < n && n <= PANES_MAX && s.panes.items.len() <= PANES_MAX
+    let seen: Vec<u64> = []
+    let lanes: Vec<u64> = []
+    for i in 0..n {
+        let nodes = tab_nodes(s.panes, i)
+        assert tree_valid(nodes) && tree_find(nodes, tab_active(s.panes, i)).is_some()
+        for id in tree_leaves(nodes) {
+            assert !seen.contains(id)
+            seen.push(id)
+            let .Some(at) = pane_index(s, id) else { assert false; return }
+            let lane = s.panes.items[at].lane
+            assert lane > 0 && lane <= PANES_MAX && !lanes.contains(lane)
+            lanes.push(lane)
+        }
+    }
+    assert seen.len() == s.panes.items.len()
+}
+
+test "new tab searches conversations immediately and cancellation never consumes a pane" {
+    let b = pane_bench()
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    editor_input(mut b, .Commit { text: "first draft" })
+    map_key(mut b, 't', M_CMD)
+    assert b.s.switching && b.s.quick.new_tab && b.s.quick.tab == .Conversations
+    assert b.scene.focused() == switch_focus() && !pane_split(b.s)
+    editor_input(mut b, .Commit { text: "desgin" })
+    map_key(mut b, 27)
+    assert !b.s.switching && !b.s.quick.new_tab && b.scene.focused() == main_focus(b.s)
+    assert !pane_split(b.s) && drafted(b.s, false) == "first draft"
+    map_key(mut b, 't', M_CMD)
+    editor_input(mut b, .Commit { text: "desgin" })
+    map_key(mut b, 13)
+    assert !b.s.switching && tabbed(b.s) && !pane_divided(b.s) && current(b.s) == "D"
+    assert b.scene.focused() == main_focus(b.s)
+    editor_input(mut b, .Commit { text: "second draft" })
+    map_key(mut b, '1', M_CMD)
+    assert current(b.s) == "G" && drafted(b.s, false) == "first draft"
+    map_key(mut b, 9, M_CTRL)
+    assert current(b.s) == "D" && drafted(b.s, false) == "second draft"
+    map_key(mut b, 9, M_CTRL | M_SHIFT)
+    assert current(b.s) == "G" && b.s.panes.tab == 0
+    map_key(mut b, 'w', M_CMD)
+    assert current(b.s) == "D" && !pane_split(b.s) && b.scene.focused() == main_focus(b.s)
+    map_key(mut b, 'w', M_CMD)
+    assert !b.scene.quit && drafted(b.s, false) == "second draft" && b.s.drafts.lookup("G") == .Some("first draft")
+    tab_check(b.s)
+}
+
+test "a thread tab is full width with a separate reply and the source conversation stays intact" {
+    let b = pane_bench()
+    editor_action(mut b, .Thread(.Open(0)))
+    let original = compose_key(b.s, true)
+    editor_input(mut b, .Commit { text: "reply here" })
+    map_key(mut b, 't', M_CMD)
+    map_key(mut b, 9)
+    assert b.s.quick.tab == .Threads && !b.s.quick.messages.is_empty()
+    assert b.s.quick.messages[0].post.thread == thread_arg(b.s)
+    editor_input(mut b, .Commit { text: "entrance" })
+    map_key(mut b, 13)
+    assert tabbed(b.s) && pane_solo(b.s) && main_covered(b.s) && b.s.panes.tab == 1
+    assert b.scene.focused() == thread_focus(b.s) && b.scene.rect_of(main_focus(b.s)).is_none()
+    let copy = compose_key(b.s, true)
+    assert original != copy && lane_base(copy) == original && drafted(b.s, true).is_empty()
+    editor_input(mut b, .Commit { text: "second reply" })
+    map_key(mut b, 'w', M_CMD)
+    assert tabbed(b.s) && b.s.error.contains("different unsent drafts")
+    editor_action(mut b, .Thread(.Edit("")))
+    map_key(mut b, 'w', M_CMD)
+    assert !tabbed(b.s) && !b.s.panes.solo && thread_open(b.s)
+    assert b.scene.focused() == thread_focus(b.s) && drafted(b.s, true) == "reply here"
+    map_key(mut b, 'w', M_CMD)
+    assert !thread_open(b.s) && !b.scene.quit && b.s.threads.drafts.lookup(original) == .Some("reply here")
+}
+
+test "each tab remembers its active pane, ratio and zoom; close only removes one pane at a time" {
+    let b = pane_three()
+    editor_action(mut b, .Pane(.Step { node: 0, by: 50.0 }))
+    let nodes = b.s.panes.nodes.clone()
+    map_key(mut b, 'e', M_CMD)
+    assert b.s.panes.zoom
+    editor_action(mut b, .Nav(.Tab("B")))
+    assert b.s.panes.active == 4 && !b.s.panes.zoom && !pane_divided(b.s)
+    assert b.scene.rect_of(pane_card(1)).is_none() && b.scene.rect_of(pane_card(4)).is_some()
+    map_key(mut b, 'd', M_CMD)
+    map_key(mut b, 27)
+    assert pane_divided(b.s) && tree_leaves(b.s.panes.nodes) == [4, 5]
+    map_key(mut b, '[', M_CMD)
+    assert b.s.panes.active == 4
+    map_key(mut b, '1', M_CMD)
+    assert b.s.panes.nodes == nodes && b.s.panes.zoom && b.s.panes.active == 3
+    map_key(mut b, '2', M_CMD)
+    assert b.s.panes.active == 4 && !b.s.panes.zoom
+    map_key(mut b, 'w', M_CMD)
+    assert tabbed(b.s) && !pane_divided(b.s) && b.s.panes.active == 5
+    map_key(mut b, 'w', M_CMD)
+    assert !tabbed(b.s) && b.s.panes.nodes == nodes && b.s.panes.zoom && b.s.panes.active == 3
+    tab_check(b.s)
+}
+
+test "new tabs can use another account, without changing a request in flight" {
+    let s = pane_live()
+    queue_do(mut s, .Edit("in Slack"))
+    queue_do(mut s, .Send)
+    queue_do(mut s, .Pane(.NewTab))
+    let .Some(at) = s.quick.rows.find_index(|row| row.item is .Away(i) && s.quick.known.places[i].room == "A") else { assert false; return }
+    queue_do(mut s, .SwitchPick { index: at, revision: s.quick.revision })
+    assert !tabbed(s) && s.host == "slack" && pane_writes(s) == ["send slack-key A in Slack"]
+    assert s.switching && s.quick.problem.contains("Wait")
+    queue_answer(mut s, "send", "A", Reply {})
+    s.work = []
+    s.pending = ""
+    queue_do(mut s, .SwitchPick { index: at, revision: s.quick.revision })
+    assert tabbed(s) && s.host == "google" && current(s) == "A" && drafted(s, false) == "to ops"
+    queue_do(mut s, .Pane(.Tab(0)))
+    assert s.host == "slack" && current(s) == "A" && drafted(s, false).is_empty()
+    pane_forget(mut s, "google")
+    assert !pane_split(s) && s.host == "slack"
+    tab_check(s)
+}
+
+test "the tabs and splits restore as one bounded layout without message text or names" {
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("11", "thread contents")])
+    s.history.insert("C2", [queue_post("12", "second room")])
+    s.history.insert("C3", [queue_post("13", "third room")])
+    pane_open(mut s, false, "C2")
+    s.pending = ""
+    s.panes.zoom = true
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_do(mut s, .Pane(.ThreadTab))
+    assert s.panes.solo && s.panes.tab == 1 && s.threads.selected.is_some()
+    queue_do(mut s, .Thread(.Edit("private reply")))
+    queue_do(mut s, .Nav(.Tab("C3")))
+    queue_do(mut s, .Pane(.Tab(1)))
+    let json = pane_encode(s)
+    assert !json.contains("Ana") && !json.contains("second room") && !json.contains("private reply") && !json.contains("two")
+    let next = queue_live()
+    next.active = 1
+    assert pane_decode(mut next, json)
+    pane_arrive(mut next)
+    assert next.panes.tabs.len() == 3 && next.panes.tab == 1 && pane_solo(next) && thread_arg(next) == "12"
+    assert next.panes.tabs[0].zoom && tree_leaves(next.panes.tabs[0].nodes) == [1, 2]
+    assert lane_of(compose_key(next, true)) == 3
+    tab_check(next)
+    for bad in [json.replace("\"tab\":1", "\"tab\":9"), json.replace("\"version\":2", "\"version\":3"),
+        json.replace("\"active\":0", "\"active\":7"), json.replace("\"room\":\"C3\"", "\"room\":\"\"")] {
+        let empty = queue_live()
+        assert !pane_decode(mut empty, bad) && !pane_split(empty)
+    }
+}
+
+test "Close Pane undoes a new split even before choosing a room, and only cancels the new tab picker" {
+    let b = pane_bench()
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    editor_input(mut b, .Commit { text: "keep it" })
+    map_key(mut b, 'd', M_CMD)
+    assert pane_divided(b.s) && b.s.switching
+    map_key(mut b, 'w', M_CMD)
+    assert !b.s.switching && !pane_split(b.s) && !b.scene.quit && drafted(b.s, false) == "keep it"
+    map_key(mut b, 't', M_CMD)
+    map_key(mut b, 'w', M_CMD)
+    assert !b.s.switching && !pane_split(b.s) && !b.scene.quit && b.scene.focused() == main_focus(b.s)
+}
+
+test "a cached thread outside My threads opens without marking its hidden conversation read" {
+    let s = queue_live()
+    let post = queue_post("12.000000", "title from another room")
+    post.replies = 7
+    s.rooms[1].unread = true
+    s.history.insert("C2", [post])
+    assert s.threads.items.is_empty()
+    queue_do(mut s, .Pane(.ThreadTab))
+    assert s.quick.tab == .Threads && s.quick.messages.len() == 1 && s.quick.messages[0].post.room == "C2"
+    queue_do(mut s, .Choose)
+    assert pane_solo(s) && current(s) == "C2" && s.rooms[1].unread && !inbox_watching(s)
+    assert s.threads.selected is .Some(i) && s.threads.items[i].root.text == "title from another room"
+    assert queue_serial(s, "replies", "C2") > 0 && pane_writes(s).is_empty()
+    queue_do(mut s, .Thread(.Close))
+    assert !s.panes.solo && !s.rooms[1].unread && inbox_watching(s)
+}
+
+test "remapped tab keys work from a draft and stay separate from ordinary Tab completion" {
+    let b = pane_bench()
+    key_store(mut b.s.keys, .NewTab, chord_parse("cmd+g"))
+    key_store(mut b.s.keys, .ClosePane, chord_parse("cmd+y"))
+    key_store(mut b.s.keys, .NextTab, chord_parse("ctrl+cmd+n"))
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    map_key(mut b, 't', M_CMD)
+    assert !b.s.switching
+    map_key(mut b, 'g', M_CMD)
+    assert b.s.switching && b.s.quick.new_tab
+    map_key(mut b, 9)
+    assert b.s.quick.tab == .Threads
+    map_key(mut b, 13)
+    assert tabbed(b.s) && pane_solo(b.s)
+    map_key(mut b, 'n', M_CTRL | M_CMD)
+    assert b.s.panes.tab == 0
+    map_key(mut b, 'w', M_CMD)
+    assert tabbed(b.s) && !b.scene.quit
+    map_key(mut b, 'y', M_CMD)
+    assert !tabbed(b.s) && pane_solo(b.s) && b.scene.focused() == thread_focus(b.s)
+}
+
+test "six tabs use six distinct lanes, refuse a seventh and recycle a closed lane" {
+    let s = demo()
+    for i in 1..PANES_MAX {
+        update(mut s, .Nav(.Tab("G")))
+        assert s.panes.tab == i && lane_of(compose_key(s, false)) == i + 1
+        tab_check(s)
+    }
+    update(mut s, .Pane(.NewTab))
+    assert !s.switching && s.panes.items.len() == PANES_MAX && !s.error.is_empty()
+    update(mut s, .Pane(.Close(.Some(3))))
+    assert s.panes.active == 6 && s.panes.tab == 4
+    update(mut s, .Nav(.Tab("G")))
+    assert s.panes.active == 7 && lane_of(compose_key(s, false)) == 3
+    tab_check(s)
+    for _ in 0..PANES_MAX { update(mut s, .Pane(.Close(.None))); tab_check(s) }
+    assert !pane_split(s) && current(s) == "G"
+}
