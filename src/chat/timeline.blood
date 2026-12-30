@@ -77,6 +77,9 @@ priv const TIMELINE_REPLIES: f32 = 22.0
 priv const TIMELINE_GAP: f32 = 6.0
 /// The avatar and the space after it.
 priv const TIMELINE_AVATAR: f32 = 30.0
+/// How far the outline of a selected message reaches above, below and beside it.
+priv const TIMELINE_REACH: f32 = 8.0
+priv const TIMELINE_BLEED: f32 = 12.0
 priv const TIMELINE_GUTTER: f32 = 40.0
 /// Kept free at the top right for the actions, so revealing them covers nothing.
 priv const TIMELINE_TOOLS: f32 = 92.0
@@ -897,10 +900,20 @@ priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, 
         v.key(.PageUp, ui.Mods {}, timeline_scrolled(timeline_shift(heights, lo, n, spot, -page, room, crown), heads, lo, room, .None))
         v.key(.PageDown, ui.Mods {}, timeline_scrolled(timeline_shift(heights, lo, n, spot, page, room, crown), heads, lo, room, .None))
     }
-    v.stack("timeline", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+    v.stack("timeline", ui.Box { h: .Fill }) { mut v =>
+        if vim_index(s, .Messages) is .Some(j) && j >= first && j < end {
+            let next = TIMELINE_REACH
+            if j + 1 < n {
+                let _ = timeline_height(s, mut v, posts, mut m, j + 1)
+                if m.rows[j + 1] is .Some(row) { next = row.lead }
+            }
+            let y = top
+            for k in first..j { if m.rows[k] is .Some(row) { y -= row.height } }
+            if m.rows[j] is .Some(row) { timeline_outline(mut v, p, row, width, y, next) }
+        }
         // The list is as tall as the window and ends where the view ends, so rows can be placed
         // from the bottom without knowing the height of the view.
-        v.col("feed", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.col("feed", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             let at = ui.ListAt { first, end, anchor: spot.at, top: window - spot.lift, sticky: .None, count: n }
             v.list("rows", ui.Box { h: .Fixed(window) }, at) { mut v =>
                 for j in first..end {
@@ -960,12 +973,35 @@ priv fn timeline_scrolled(spot: Option<TimelineSpot>, heads: Vec<f32>, lo: u64, 
     .Timeline(.Scroll { at: to.at, lift: to.lift, head, view, hover })
 }
 
+/// Outline the selected message behind the rows, reaching into the margins of the pane. `top` is the
+/// distance of the row's top edge above the bottom of the view and `next` the space the message below
+/// leaves above its text, so the outline never crosses the text of a message in the same group.
+priv fn timeline_outline(mut v: ui.View<Msg>, p: Palette, row: TimelineRow, width: f32, top: f32, next: f32) {
+    let day = if row.day.is_empty() { 0.0f32 } else { TIMELINE_DAY }
+    let above = std.num.min(row.lead, TIMELINE_REACH)
+    let below = std.num.min(next, TIMELINE_REACH)
+    let height = row.height - day - row.lead + above + below + VIM_GLOW * 2.0
+    // Placed like the rows, so it can be partly scrolled out of view.
+    let window = std.num.max(v.height(), 1.0)
+    let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: window - top + day + row.lead - above - VIM_GLOW, sticky: .None, count: 1 }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("selected", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.col("clip", ui.Box { w: .Fixed(width + TIMELINE_BLEED * 2.0), h: .Fill, justify: .End, style: clip }) { mut v =>
+            v.list("rows", ui.Box { h: .Fixed(window) }, at) { mut v =>
+                v.col("glow", ui.Box { h: .Fixed(height), style: vim_glow(mut v, p) }) { mut v =>
+                    v.rect("outline", ui.Box { h: .Fill, style: vim_outline(mut v, p) })
+                }
+            }
+        }
+    }
+}
+
 /// One message. `top` is the distance of its top edge above the bottom of the view.
 priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, top: f32, hover: bool) {
     let small = type_style(mut v, 11.0, p.muted, false)
     let person = s.host == "slack" && !post.user.is_empty()
     let selected = !s.vim.key.is_empty() && s.vim.pane == .Messages && vim_post_key(post) == s.vim.key
-    v.stack_ix(i, ui.Box { h: .Fixed(row.height), style: vim_highlight(mut v, p, selected) }) { mut v =>
+    v.stack_ix(i, ui.Box { h: .Fixed(row.height) }) { mut v =>
         v.on_right_click(.More(i))
         v.col("post", ui.Box { h: .Fill }) { mut v =>
             if !row.day.is_empty() {
@@ -1020,8 +1056,13 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
         let reaction = emoji_open(s) && s.picker.thread.is_empty() && !s.picker.target.is_empty() &&
             s.picker.target == (if s.live { post.ts.clone() } else { thread_id(post) })
         let shown = hover || selected || menu || reaction
+        // On a selected message the tools sit across the top of its outline.
+        if selected { offset -= TIMELINE_REACH + 6.0 }
         v.row("tools", ui.Box { justify: .End, pad: ui.Insets { top: std.num.max(0.0, offset) } }) { mut v =>
-            let bar = v.style(ui.Style { bg: .Some(if shown { ink(p.panel) } else { ui.Color.clear() }), radius: 12.0 })
+            let bar = v.style(ui.Style {
+                bg: .Some(if shown { ink(p.panel) } else { ui.Color.clear() }), radius: 12.0
+                border: if selected { .Some(ink(p.border)) } else { .None }, border_w: if selected { 1.0 } else { 0.0 }
+            })
             v.row("bar", ui.Box { w: .Hug, h: .Fixed(24.0), style: bar }) { mut v =>
                 timeline_tool(mut v, p, "face.smiling", "React", shown, .ReactTo(i))
                 timeline_tool(mut v, p, "bubble.left", "Reply in thread", shown, .Thread(.Open(i)))
