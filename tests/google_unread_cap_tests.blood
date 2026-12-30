@@ -1,0 +1,205 @@
+namespace splack
+
+/// An unread reply in thread `$name$i`. Higher numbers are newer.
+priv fn gc_item(name: str, i: u64) -> GoogleUnread {
+    GoogleUnread { room: GU, post: gu_post("$name$i.R", "$name$i", "1${i / 50}:${10 + i % 50}:00", true) }
+}
+
+priv fn gc_items(name: str, count: u64) -> Vec<GoogleUnread> { [gc_item(name, i) for i in 0..count] }
+
+priv fn gc_root(name: str) -> str { "$GU/threads/$name" }
+
+/// The threads of the Google account, open or not, as "id;" in their order.
+priv fn gc_order(s: State) -> str {
+    let out = ""
+    if active_slot(s) == "google" { for t in s.threads.items { out.push("${t.id};") } }
+    else if s.accounts.get_view("google") is .Some(a) { for t in a.threads.items { out.push("${t.id};") } }
+    move out
+}
+
+priv fn gc_has(s: State, name: str) -> bool { gc_order(s).contains("${gc_root(name)};") }
+
+/// A full list of threads that only Google's list told of, all of them read on another device since.
+priv fn gc_full() -> State {
+    let s = gu_state()
+    gu_saving(mut s)
+    let _ = gu_pass(mut s, gu_list(gc_items("P", THREADS_KEPT)))
+    assert s.threads.items.len() == THREADS_KEPT && inbox_badge(s) == THREADS_KEPT
+    let _ = gu_pass(mut s, gu_list([]))
+    assert s.threads.items.len() == THREADS_KEPT && inbox_badge(s) == 0
+    move s
+}
+
+test "threads that were read elsewhere make room for new unread ones, also after a relaunch" {
+    for relaunch in [false, true] {
+        let s = gc_full()
+        if relaunch {
+            let files = storage_read(mut s)
+            let again = storage_reopen(s, move files)
+            again.pending = ""
+            again.work = []
+            again.sync.slots.insert("google", SyncSlot { account: SYNC_OTHER, epoch: "2026-01-02T09:00:00Z" })
+            s = move again
+        }
+        assert s.threads.items.len() == THREADS_KEPT
+        let before = [t.id.clone() for t in s.threads.items]
+        let list = gu_list([gc_item("N", 1), gc_item("N", 0)])
+        assert gu_pass(mut s, list)
+        assert s.threads.items.len() == THREADS_KEPT && inbox_badge(s) == 2
+        for name in ["N0", "N1"] {
+            let .Some(i) = thread_find(s, GU, gc_root(name)) else { assert false; return }
+            assert s.threads.items[i].fresh && thread_listed(s, s.threads.items[i])
+        }
+        // Only two places changed hands, those of the oldest, and every other index still holds.
+        assert !gc_has(s, "P0") && !gc_has(s, "P1")
+        let moved: u64 = 0
+        for i in 0..before.len() { if s.threads.items[i].id != before[i] { moved += 1 } }
+        assert moved == 2
+        // The same list again changes nothing.
+        let order = gc_order(s)
+        s.storage.history.changed = false
+        for _ in 0..3u64 { assert !gu_pass(mut s, list) }
+        assert gc_order(s) == order && !s.storage.history.changed
+    }
+}
+
+test "the pass that says threads were read already uses their places" {
+    let s = gu_state()
+    let _ = gu_pass(mut s, gu_list(gc_items("P", THREADS_KEPT)))
+    // All but the oldest were read, and one is new.
+    let list = gu_list([gc_item("N", 0), gc_item("P", 0)])
+    assert gu_pass(mut s, list)
+    assert gc_has(s, "N0") && gc_has(s, "P0") && !gc_has(s, "P1") && s.threads.items.len() == THREADS_KEPT
+    assert inbox_badge(s) == 2 && !gu_pass(mut s, list)
+}
+
+test "an account in the background makes room in its own threads" {
+    let s = gc_full()
+    switch_provider(mut s, "slack")
+    s.work = []
+    s.pending = ""
+    let mine = s.threads.items.len()
+    let list = gu_list([gc_item("N", 0)])
+    assert gu_pass(mut s, list) && gc_has(s, "N0") && !gc_has(s, "P0") && s.threads.items.len() == mine
+    let order = gc_order(s)
+    assert !gu_pass(mut s, list) && gc_order(s) == order
+    // The same pass that clears.
+    let next = gu_list([gc_item("M", 0)])
+    assert gu_pass(mut s, next) && gc_has(s, "M0") && !gu_pass(mut s, next)
+    assert if s.accounts.get_view("google") is .Some(a) { a.threads.items.len() == THREADS_KEPT } else { false }
+}
+
+test "threads that are still unread never make room" {
+    let s = gu_state()
+    let old = gc_items("P", THREADS_KEPT)
+    let _ = gu_pass(mut s, gu_list(old))
+    // Marked by hand, so the limit of the inbox lets the new one in beside them.
+    for item in old { inbox_update(mut s, .Mark { slot: "google", key: gu_key(item.post.ts[GU.len() + 10..item.post.ts.len()].clone()), unread: false }) }
+    for item in old { inbox_update(mut s, .Mark { slot: "google", key: gu_key(item.post.ts[GU.len() + 10..item.post.ts.len()].clone()), unread: true }) }
+    let order = gc_order(s)
+    let list = gu_list([gc_item("N", 0)])
+    let _ = gu_pass(mut s, list)
+    assert gc_order(s) == order && inbox_badge(s) == THREADS_KEPT + 1
+    assert !gu_pass(mut s, list) && gc_order(s) == order
+}
+
+/// P0 is the only thread you don't follow, so it is the only one that can go.
+priv fn gc_last() -> State {
+    let s = gc_full()
+    for i in 0..s.threads.items.len() { if s.threads.items[i].id != gc_root("P0") { s.threads.items[i].following = true } }
+    move s
+}
+
+/// Whether P0 stays, and with it everything else.
+priv fn gc_stays(mut s: State) -> bool {
+    let order = gc_order(s)
+    let _ = gu_pass(mut s, gu_list([gc_item("N", 0)]))
+    gc_order(s) == order
+}
+
+priv fn gc_reply(verb: str, slot: str) -> Request {
+    Request { helper: "", verb: verb.clone(), id: GU, body: "", argument: gc_root("P0"), thread: gc_root("P0"), account: SYNC_OTHER, slot: slot.clone() }
+}
+
+test "a thread that is known for any other reason keeps its place" {
+    let free = gc_last()
+    assert !gc_stays(mut free) && gc_has(free, "N0") && !gc_has(free, "P0")
+    // Without a reason it goes, open account or not.
+    let changes: Vec<str> = ["", "following", "named", "joined", "mine", "fresh", "ping", "replies", "loaded", "asked", "root", "count", "selected", "target", "draft", "copy"]
+    for change in changes {
+        for away in [false, true] {
+            let s = gc_last()
+            let .Some(i) = thread_find(s, GU, gc_root("P0")) else { assert false; return }
+            let key = thread_draft_key(s.threads.items[i])
+            match change {
+                "" => {}
+                "following" => s.threads.items[i].following = true
+                "named" => s.threads.items[i].named = true
+                "joined" => s.threads.items[i].joined = true
+                "mine" => s.threads.items[i].root.mine = true
+                "fresh" => s.threads.items[i].fresh = true
+                "ping" => s.threads.items[i].ping = true
+                "replies" => s.threads.items[i].replies = [gc_item("P", 0).post]
+                "loaded" => s.threads.items[i].loaded = true
+                "asked" => s.threads.items[i].asked = true
+                "root" => s.threads.items[i].root = gu_post("P0", "P0", "09:00:00")
+                "count" => s.threads.items[i].count = 2
+                "selected" => s.threads.selected = .Some(i)
+                "target" => { s.threads.target = gc_root("P0"); s.threads.target_room = GU }
+                "draft" => s.threads.drafts.insert(key, "words")
+                _ => s.threads.drafts.insert(lane_copy(key, 2), "words")
+            }
+            if away {
+                let parked = park_account(mut s)
+                s.accounts.insert("google", move parked)
+                s.host = "slack"
+                s.account = SYNC_ME
+                let _ = s.accounts.remove("slack")
+            }
+            assert gc_stays(mut s) == !change.is_empty()
+        }
+    }
+}
+
+test "files, failures, requests and other panes or tabs keep a thread of the account they belong to" {
+    let key = "$GU/${gc_root("P0")}"
+    for case in ["", "file", "copy", "failure", "upload failure", "reply", "replies", "pane", "waiting", "tab"] {
+        // The last one is about another identity, which protects nothing here.
+        for (away, ours) in [(false, true), (true, true), (false, false)] {
+            if !ours && (case.is_empty() || case.ends_with("failure")) { continue }
+            let s = gc_last()
+            if case == "failure" { s.failures.insert(key.clone(), SendFailure { room: GU, reply: true, reason: "No" }) }
+            if case == "upload failure" { s.failures.insert("file:$key", SendFailure { room: GU, reply: true, file: true, reason: "No" }) }
+            if away { switch_provider(mut s, "slack"); s.work = []; s.pending = "" }
+            let owner = if ours { SYNC_OTHER } else { SYNC_ME }
+            let tray = ShotTray { items: [ShotItem { shot: Shot { id: "F", name: "plan.pdf" } }] }
+            let pane = Pane { id: 2, slot: "google", account: owner.clone(), room: GU, thread: gc_root("P0") }
+            match case {
+                "file" => s.shots.trays.insert(shot_place("google", owner, key), move tray)
+                "copy" => s.shots.trays.insert(shot_place("google", owner, lane_copy(key, 2)), move tray)
+                "reply" | "replies" => {
+                    let job = gc_reply(case, "google")
+                    job.account = owner.clone()
+                    s.work.push(move job)
+                }
+                "pane" | "tab" => {
+                    s.panes.items = [Pane { id: 1 }, move pane]
+                    s.panes.active = 1
+                    s.panes.nodes = [.Leaf(1)]
+                    if case == "tab" { s.panes.tabs = [PaneTab {}, PaneTab { nodes: [.Leaf(2)], active: 2 }] }
+                }
+                "waiting" => { pane.waiting = true; s.panes.items = [move pane]; s.panes.active = 2 }
+                _ => {}
+            }
+            assert gc_stays(mut s) == (ours && !case.is_empty())
+        }
+    }
+}
+
+test "a request for the same Google thread in a different slot protects only its own copy" {
+    for slot in ["", "google", "google:2"] {
+        let s = gc_last()
+        s.work.push(gc_reply("replies", slot))
+        assert gc_stays(mut s) == (slot != "google:2")
+    }
+}

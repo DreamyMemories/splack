@@ -180,8 +180,9 @@ priv fn google_unread(mut s: State, slot: str, account: str, reply: Reply) -> bo
     let quiet = cleared.clone()
     for place in taken.dropped { quiet.push(place.clone()) }
     let moved = false
-    if active { moved = google_threads(mut s.threads, s.history, book, reply.googleUnread, quiet) }
-    else { let _ = s.accounts.modify(slot, { mut a => moved = google_threads(mut a.threads, a.history, book, reply.googleUnread, quiet) }) }
+    let busy = google_busy(s, slot, account, reply.googleUnread.len())
+    if active { moved = google_threads(mut s.threads, s.history, book, reply.googleUnread, quiet, busy) }
+    else { let _ = s.accounts.modify(slot, { mut a => moved = google_threads(mut a.threads, a.history, book, reply.googleUnread, quiet, busy) }) }
     if moved && active { s.viewport = ThreadWindow {} }
     changed = changed || moved || taken.changed
     let waiting = google_rooms(book)
@@ -334,13 +335,61 @@ priv fn google_marked(mut book: InboxBook, flag: InboxFlag) -> bool {
     true
 }
 
-/// Show the unread threads as such, also ones that were never loaded.
-priv fn google_threads(mut threads: Threads, history: Map<str, Vec<Post>>, book: InboxBook, list: Vec<GoogleUnread>, cleared: Vec<(str, str)>) -> bool {
+/// Whether a thread of the inbox has an unread reply, listed by Google or not.
+priv fn google_left(book: InboxBook, room: str, root: str) -> bool {
+    google_held(book, room, root) || book.items.find_index(|item| item.room == room && item.root == root && inbox_fresh(book, "google", room, root, item.post, item.at)).is_some()
+}
+
+/// Draft keys of the account's threads that something outside `Threads` refers to: other panes and
+/// tabs, attached files, failed sends and requests on their way.
+priv fn google_busy(s: State, slot: str, account: str, incoming: u64) -> Set<str> {
+    let busy: Set<str> = Set.new()
+    let here = slot == active_slot(s)
+    let count = if here { s.threads.items.len() } else if s.accounts.get_view(slot) is .Some(a) { a.threads.items.len() } else { 0u64 }
+    if count + incoming <= THREADS_KEPT { return move busy }
+    for pane in s.panes.items {
+        // The open pane's own thread is the selected one, unless it still waits for its account.
+        if (pane.id != s.panes.active || pane.waiting) && pane.slot == slot && pane.account == account && !pane.thread.is_empty() { let _ = busy.insert("${pane.room}/${pane.thread}") }
+    }
+    for key in shot_destinations(s, shot_place(slot, account, "")) { let _ = busy.insert(key.clone()) }
+    if here { for key in s.failures.keys_view() { let _ = busy.insert(lane_base(key)) } }
+    else if s.accounts.get_view(slot) is .Some(a) { for key in a.failures.keys_view() { let _ = busy.insert(lane_base(key)) } }
+    for r in s.work {
+        if r.account != account || (r.slot != slot && r.slot != slot_option(slot)) { continue }
+        if !r.thread.is_empty() { let _ = busy.insert("${r.id}/${r.thread}") }
+    }
+    move busy
+}
+
+/// Read placeholders, newest first. They hold no messages or drafts.
+priv fn google_spare(threads: Threads, book: InboxBook, busy: Set<str>) -> Vec<u64> {
+    let spare: Vec<u64> = []
+    for i in 0..threads.items.len() {
+        let t = threads.items[i]
+        if !sync_guessed(t) || !thread_unknown(t) || t.root.text != THREAD_LOADING || t.fresh || t.ping || t.loaded || t.asked || thread_involved(t) { continue }
+        if threads.selected == .Some(i) || (t.id == threads.target && t.room == threads.target_room) || thread_peeked(threads, t) || thread_drafted(threads.drafts, t) { continue }
+        if !busy.is_empty() {
+            let key = thread_draft_key(t)
+            if busy.contains(key) || busy.contains("file:$key") { continue }
+        }
+        if google_left(book, t.room, t.id) { continue }
+        spare.push(i)
+    }
+    spare.sort_by { a, b =>
+        let order = thread_order(threads.items[a], threads.items[b])
+        if order is .Equal { b.cmp(a) } else { order }
+    }
+    move spare
+}
+
+/// Show the unread threads as such, also ones that were never loaded. `busy` is from `google_busy`.
+priv fn google_threads(mut threads: Threads, history: Map<str, Vec<Post>>, book: InboxBook, list: Vec<GoogleUnread>, cleared: Vec<(str, str)>, busy: Set<str>) -> bool {
     let changed = false
+    // Looked up once, when the first thread has no place.
+    let spare: Option<Vec<u64>> = .None
     for (room, root) in cleared {
-        if root.is_empty() || google_held(book, room, root) { continue }
-        let left = book.items.find_index(|item| item.room == room && item.root == root && inbox_fresh(book, "google", room, root, item.post, item.at)).is_some()
-        if !left && thread_at(threads, room, root) is .Some(i) && (threads.items[i].fresh || threads.items[i].ping) { google_quiet(mut threads, room, root); changed = true }
+        if root.is_empty() || google_left(book, room, root) { continue }
+        if thread_at(threads, room, root) is .Some(i) && (threads.items[i].fresh || threads.items[i].ping) { google_quiet(mut threads, room, root); changed = true }
     }
     for item in list {
         let post = item.post
@@ -353,14 +402,21 @@ priv fn google_threads(mut threads: Threads, history: Map<str, Vec<Post>>, book:
             if post.mentioned { threads.items[i].ping = true; threads.items[i].named = true }
             continue
         }
-        // Never at the cost of a thread that is already known. The inbox can still open this one.
-        if threads.items.len() >= THREADS_KEPT { continue }
+        // Never at the cost of a thread that is really known. The inbox can still open this one.
+        let place: Option<u64> = .None
+        if threads.items.len() >= THREADS_KEPT {
+            let left = std.mem.replace(mut spare, .None) ?? google_spare(threads, book, busy)
+            place = left.try_pop()
+            spare = .Some(move left)
+            if place.is_none() { continue }
+        }
         // The excerpt is not a reply to show or edit. Opening the thread loads its messages.
         let root = Post { author: post.author.clone(), user: post.user.clone(), time: post.time.clone(), date: post.date.clone(), created: post.created.clone(), ..thread_stand_in("google", post.thread) }
         if history.get_view(item.room) is .Some(posts) && posts.find_index(|p| p.thread == post.thread && !p.reply && !p.ts.is_empty()) is .Some(i) { root = posts[i].clone() }
         let t = Thread { id: post.thread.clone(), room: item.room.clone(), count: std.num.max(root.replies, 1u64), root: move root, fresh: true, ping: post.mentioned, named: post.mentioned }
         thread_note(mut t)
-        threads.items.push(move t)
+        // The other threads keep their indexes.
+        if place is .Some(i) { threads.items[i] = move t } else { threads.items.push(move t) }
         changed = true
     }
     changed
