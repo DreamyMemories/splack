@@ -25,9 +25,11 @@ priv struct InboxMark { key: str, at: u64 }
 @derive(std.Json)
 priv struct InboxFlag {
     key: str, root: str = "", at: u64 = 0, unread: bool
-    /// The conversation, if Google listed the message as unread. Such a flag lasts until a complete
-    /// list leaves the message out. Once read here it stays, so that a later list can't undo that.
+    /// The Google conversation, for a message whose state doesn't follow the conversation's read time:
+    /// one that Google listed as unread, or that was marked by hand. See `google_unread`.
     remote: str = ""
+    /// Together with `remote`: set by hand, so no list from Google may change it.
+    chosen: bool = false
 }
 
 /// The part of the encrypted history file that belongs to the inbox.
@@ -257,7 +259,11 @@ priv fn inbox_put(mut s: State, slot: str, move book: InboxBook, quiet: bool = f
         book.marks.retain { _, at => at >= least }
         while book.marks.len() > INBOX_MARKS { let _ = book.marks.shift_remove(book.marks.keys_view()[0].clone()) }
     }
-    while book.flags.len() > INBOX_FLAGS { let _ = book.flags.shift_remove(book.flags.keys_view()[0].clone()) }
+    while book.flags.len() > INBOX_FLAGS {
+        // What was read is the least to lose, then the oldest.
+        let i = book.flags.keys_view().find_index(|key| if book.flags.get_view(key) is .Some(flag) { !flag.unread && !flag.remote.is_empty() } else { false }) ?? 0
+        let _ = book.flags.shift_remove(book.flags.keys_view()[i].clone())
+    }
     s.inbox.books.insert(slot.clone(), move book)
     if quiet { return }
     if slot == active_slot(s) { s.storage.history.changed = true }
@@ -270,13 +276,18 @@ priv fn inbox_advance(mut book: InboxBook, key: str, at: u64) {
     if at > (book.marks.get_cloned(key) ?? 0) || !book.marks.contains(key) { book.marks.insert(key.clone(), at) }
 }
 
-/// Google replies are read with their conversation; elsewhere only with their thread.
+/// Google replies share the conversation's read position unless they have a flag of their own.
 priv fn inbox_within(host: str, root: str, item: str) -> bool { root == item || (root.is_empty() && host == "google") }
 
 /// Read a conversation, or one thread of it, up to `at` and everything known to be in it.
 priv fn inbox_read(mut book: InboxBook, host: str, room: str, root: str, at: u64) {
     let last = at
-    for item in book.items { if item.room == room && inbox_within(host, root, item.root) { last = std.num.max(last, item.at) } }
+    for item in book.items {
+        if item.room != room || !inbox_within(host, root, item.root) || item.at <= last { continue }
+        // A reply that stays unread says nothing about how far its conversation was read.
+        if item.root != root && !book.flags.is_empty() && book.flags.get_view(inbox_item_key(item)) is .Some(flag) && !flag.remote.is_empty() { continue }
+        last = item.at
+    }
     for key in book.flags.keys_view() {
         if book.flags.get_view(key) is .Some(flag) && flag.remote == room && flag.root == root { last = std.num.max(last, flag.at) }
     }
@@ -293,7 +304,7 @@ priv fn inbox_order(a: InboxItem, b: InboxItem) -> Ordering {
     if a.at == b.at { std.text.cmp(b.post.ts, a.post.ts) } else { b.at.cmp(a.at) }
 }
 
-/// Keep the newest items, and older ones that Google lists as unread. There are at most `GOOGLE_UNREAD`.
+/// Keep the newest items, protecting unread Google replies and local choices while there is room.
 priv fn inbox_trim(mut book: InboxBook) {
     book.items.sort_by { a, b => inbox_order(a, b) }
     while book.items.len() > INBOX_KEPT { let _ = book.items.try_remove(inbox_edge(book)) }
@@ -303,7 +314,7 @@ priv fn inbox_trim(mut book: InboxBook) {
 priv fn inbox_edge(book: InboxBook) -> u64 {
     let i = book.items.len() - 1
     while i > 0 && google_flagged(book, book.items[i]) { i -= 1 }
-    i
+    if i == 0 { book.items.len() - 1 } else { i }
 }
 
 /// Whether a message belongs in the inbox at all.
@@ -741,7 +752,7 @@ priv fn inbox_set(mut s: State, slot: str, key: str, unread: bool) {
         // The next list from Google may not know of this choice, so it is always written down.
         let google = host == "google"
         if inbox_fresh(book, host, room, root, book.items[i].post, at) != unread || (google && old.is_some()) {
-            book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread, remote: if google && !unread { room.clone() } else { "" } })
+            book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread, remote: if google { room.clone() } else { "" }, chosen: google })
         }
         if !unread { let _ = book.flags.shift_remove(inbox_room_key(room)) }
     }
@@ -750,6 +761,9 @@ priv fn inbox_set(mut s: State, slot: str, key: str, unread: bool) {
     if slot == active_slot(s) && room == s.inbox.visit.room && unread { s.inbox.visit.held = true }
     let bold = inbox_room_unread(s, slot, room)
     inbox_bold(mut s, slot, room, bold)
+    if unread && !root.is_empty() && host == "google" {
+        if slot == active_slot(s) { google_fresh(mut s.threads, room, root) } else { let _ = s.accounts.modify(slot, { mut a => google_fresh(mut a.threads, room, root) }) }
+    }
     if !unread && !root.is_empty() && slot == active_slot(s) && thread_find(s, room, root) is .Some(t) && !inbox_thread_unread(s, slot, room, root) {
         s.threads.items[t].ping = false
         s.threads.items[t].fresh = false
@@ -779,7 +793,7 @@ priv fn inbox_mark_room(mut s: State, id: str, unread: bool) {
     let book = inbox_take(mut s, slot, inbox_account(s))
     if unread { book.flags.insert(inbox_room_key(id), InboxFlag { key: inbox_room_key(id), unread }) }
     else {
-        inbox_read(mut book, slot_host(slot), id, "", 0)
+        inbox_read(mut book, slot_host(slot), id, "", inbox_moment(s.rooms[i].active))
         inbox_reach(s, mut book, id)
         for root in google_roots(book, id) {
             inbox_read(mut book, slot_host(slot), id, root, 0)
@@ -811,7 +825,7 @@ priv fn inbox_from(mut s: State, room: str, root: str, post: Post) {
         }
     }
     // Also for a message that has no usable time, or a thread that has no mark yet.
-    book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread: true })
+    book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread: true, remote: if host == "google" { room.clone() } else { "" }, chosen: host == "google" })
     inbox_put(mut s, slot, move book)
     if root.is_empty() || host == "google" {
         inbox_bold(mut s, slot, room, true)
@@ -1028,6 +1042,8 @@ priv fn inbox_restore(mut s: State, move saved: SavedInbox, allowed: Set<str>) {
     inbox_trim(mut book)
     book.changed = true
     let waiting = google_rooms(book)
+    // The open conversation is about to be read, except for its threads.
+    if !s.inbox.away && !google_held(book, current(s)) { let _ = waiting.remove(current(s)) }
     inbox_put(mut s, slot, move book)
     if inbox_embolden(mut s.rooms, waiting) { s.moves.unread += 1 }
 }
