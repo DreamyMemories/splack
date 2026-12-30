@@ -115,7 +115,7 @@ struct Output: Encodable, Sendable {
     var historyRevision: String?
     var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
     var shots: [Shot]?  // only from `shots`: attachments waiting in the composer
-    var thumbnail: String?  // only from `preview`: one PNG in base64
+    var thumbnail: String?  // `thumbnail` or `preview`: one PNG in base64
 }
 
 // MARK: - Errors
@@ -433,7 +433,7 @@ func body(of message: RawMessage) -> String {
 func fileInfo(_ file: RawMessage.Attachment) -> FileInfo? {
     guard let id = file.name, messageID(ofFile: id) != nil, file.source != "DRIVE_FILE",
           firstNonEmpty(file.attachmentDataRef?.resourceName) != nil else { return nil }
-    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0, image: Shots.supportsPreview(file.contentType) ? true : nil)
+    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0, image: PictureKind(file) == nil ? nil : true)
 }
 
 /// One path component without control characters, hidden-file dots, or marks that disguise an extension.
@@ -721,16 +721,13 @@ struct Client: Sendable {
         return try authorized(method, Self.chat + "media/" + path + "?alt=media")
     }
 
-    /// Keep an explicitly opened image in memory, even while it is being transferred.
-    func preview(media: String) async throws -> Output {
+    /// Keeps an image in memory, even while it is being transferred. A larger one is given up as soon as that is known.
+    func picture(media: String, limit: Int) async throws -> Data {
         let method = "media.download"
-        let request = try mediaRequest(method, media)
-        let (data, http) = try await read(method, request, limit: Shots.Limit.previewBytes)
+        let (data, http) = try await read(method, try mediaRequest(method, media), limit: limit)
         guard http.statusCode == 200 else { throw Self.failure(method, http, data) }
-        guard http.mimeType != "text/html", let png = Shots.preview(data) else {
-            throw GoogleError.usage("the preview of this file cannot be shown")
-        }
-        return Output(thumbnail: png)
+        guard http.mimeType != "text/html" else { throw GoogleError.usage("Google sent a web page instead of the image") }
+        return data
     }
 
     /// Saves a file to a temporary place on disk, which the caller must remove.
@@ -1568,7 +1565,8 @@ func multipart(_ file: URL, name: String, boundary: String) throws -> URL {
     return package
 }
 
-private func attachment(_ id: String, client: Client) async throws -> (RawMessage.Attachment, String) {
+/// Looks the file up on its own message, so an ID only ever leads to media that message really has.
+func attachment(_ id: String, client: Client) async throws -> (RawMessage.Attachment, String) {
     guard let message = messageID(ofFile: id) else { throw GoogleError.badResponse(method: "messages.get") }
     let raw: RawMessage = try await client.get(
         "messages.get", message, [("fields", RawMessage.Attachment.fields)])
@@ -1580,12 +1578,6 @@ private func attachment(_ id: String, client: Client) async throws -> (RawMessag
     }
 
     return (file, media)
-}
-
-func previewFile(_ id: String, client: Client) async throws -> Output {
-    let (file, media) = try await attachment(id, client: client)
-    guard Shots.supportsPreview(file.contentType) else { throw GoogleError.usage("this file has no image preview") }
-    return try await client.preview(media: media)
 }
 
 func download(
@@ -2206,11 +2198,12 @@ enum Command {
     case upload(String, thread: String?)
     case download(String)
     case preview(String)
+    case thumbnail(String)
 
     private static let usage = """
         usage: google login | logout | forget | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
-        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID
+        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID | thumbnail FILE_ID display
         """
 
     init(_ arguments: [String]) throws {
@@ -2298,6 +2291,11 @@ enum Command {
                 throw GoogleError.usage("FILE_ID must be the `id` of a file from `google history`")
             }
             self = arguments[0] == "preview" ? .preview(arguments[1]) : .download(arguments[1])
+        case ("thumbnail", 3):
+            guard messageID(ofFile: arguments[1]) != nil, arguments[2] == "display" else {
+                throw GoogleError.usage("usage: google thumbnail FILE_ID display")
+            }
+            self = .thumbnail(arguments[1])
         default: throw GoogleError.usage(Self.usage)
         }
     }
@@ -2408,6 +2406,8 @@ private func runInSlot(_ input: [String]) async -> Output {
             return try await download(id, client: request.signedIn, choose: chooseDestination)
         case .preview(let id):
             return try await previewFile(id, client: request.signedIn())
+        case .thumbnail(let id):
+            return try await thumbnail(id, client: request.signedIn())
         case .send, .reply, .edit:
             text = try readMessage()
         default:
@@ -2443,7 +2443,7 @@ func perform(
     _ command: Command, text: String, plan: SyncRequest = SyncRequest(), me: String, unread: Bool, client: Client, cache: inout Cache
 ) async throws -> Output {
     switch command {
-    case .login, .logout, .forget, .upload, .download, .preview:
+    case .login, .logout, .forget, .upload, .download, .preview, .thumbnail:
         break  // handled by run
     case .list(let mode):
         return await list(me: me, unread: unread, mode, client: client, cache: &cache)

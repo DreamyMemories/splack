@@ -14,9 +14,9 @@ done
 clang -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=15.0 -D SPLACK_NOTIFY_TESTS tests/helpers/notify_tests.m \
     -framework AppKit -framework AVFoundation -framework UserNotifications -o "$dir/notify"
 "$dir/notify" "$dir"
-for suite in google state slot; do
+for suite in google google_thumbnail state slot; do
     cat src/helpers/google/main.swift "tests/helpers/${suite}_tests.swift" > "$dir/main.swift"
-    swiftc -D GOOGLE_TESTS "$dir/main.swift" src/helpers/google/sync.swift src/helpers/*.swift -o "$dir/test"
+    swiftc -D GOOGLE_TESTS "$dir/main.swift" src/helpers/google/sync.swift src/helpers/google/svg.swift src/helpers/google/thumbnails.swift src/helpers/*.swift -o "$dir/test"
     "$dir/test"
 done
 cat src/helpers/links/main.swift tests/helpers/links_tests.swift > "$dir/main.swift"
