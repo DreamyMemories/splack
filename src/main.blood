@@ -88,6 +88,8 @@ priv struct State {
     retry: HistoryRetry = HistoryRetry {}
     history_error: str = ""
     accounts: Map<str, Account> = Map.new()
+    /// Restored lazily. A previous conversation is a hint, never proof of a sign-in.
+    recent: Map<str, str> = Map.new()
     rosters: Map<str, RosterClock> = Map.new()
     /// A refreshed list waits for any menu or dialog referring to the old one.
     roster: Option<Reply> = .None
@@ -411,7 +413,7 @@ priv fn update(mut s: State, move msg: Msg) {
             }
             if !target.is_empty() { emoji_show(mut s, target) }
         }
-        .Provider(host) => if setup_connected(s, host) { setup_connect(mut s, host) }
+        .Provider(host) => if setup_available(s, host) { setup_connect(mut s, host) }
         .Setup(action) => setup_update(mut s, move action)
         .Link(url) => if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { s.url = move url }
         .Sync(generation) => if s.generation == generation {
@@ -679,7 +681,7 @@ priv fn rail(s: State, mut v: ui.View<Msg>, p: Palette) {
     let rail_style = v.style(ui.Style { pad: ui.Insets { top: 44.0, bottom: 16.0, left: 12.0, right: 12.0 } })
     v.col("rail", ui.Box { w: .Fixed(80.0), h: .Fill, style: rail_style, align: .Center }) { mut v =>
         for host in ["slack", "google", "demo"] {
-            if s.host != host && !setup_connected(s, host) { continue }
+            if s.host != host && !setup_available(s, host) { continue }
             let selected = host == s.host
             let tile = v.style(ui.Style {
                 bg: .Some(ink(if selected { p.accent } else { p.bg })), radius: 14.0
@@ -751,7 +753,7 @@ priv fn sidebar_shown(s: State, window: f32) -> bool {
 priv fn account_options(s: State) -> Vec<(str, Msg)> {
     let items: Vec<(str, Msg)> = []
     for host in ["slack", "google"] {
-        if host != s.host && setup_connected(s, host) { items.push((provider_name(host), .Provider(host.clone()))) }
+        if host != s.host && setup_available(s, host) { items.push((provider_name(host), .Provider(host.clone()))) }
     }
     items.push((if s.layout.expanded { "Hide workspaces" } else { "Show workspaces" }, .ToggleSidebar))
     items.push(("Settings", .Settings))
@@ -1175,20 +1177,21 @@ pub fn main() -> u8 {
             if args.contains("--setup-slack") { state.setup.page = .Slack; state.host = "slack" }
             if args.contains("--setup-google") { state.setup.page = .Google; state.host = "google"; state.google_config = false }
             if args.contains("--locked") { state.setup.page = .Keychain; state.host = "slack"; state.locked = true }
-        } else if args.len() >= 1 && args[0] == "--compose" {
-            if args.len() != 3 || (args[1] != "slack" && args[1] != "google") || args[2].is_empty() || std.sys.Stdio.is_tty(0) { return 2 }
-            let bytes = std.sys.Stdio.read_all_bytes(32000) catch { std.sys.IoError { .. } => return 2 }
-            let body = bytes.to_str() catch { std.Malformed { .. } => return 2 }
-            start_account(mut state, Place { host: args[1].clone(), room: args[2].clone() }, move body)
         } else {
             state.setup.page = .Welcome
-            if !state.prefs.is_empty() && !args.contains("--welcome") {
-                let data: Option<str> = try std.sys.Fs.read_text("${state.prefs}.place")
-                if data is .Some(json) && (try std.json.decode<Place>(json)) is .Ok(place) {
-                    start_account(mut state, place, "")
-                    if state.pending == "list" { state.setup.page = .Restoring }
-                }
+            let compose = args.len() >= 1 && args[0] == "--compose"
+            if !state.prefs.is_empty() && (try std.sys.Fs.read_regular_bounded_nofollow("${state.prefs}.place", 4096)) is .Ok(data) &&
+               (try data.to_str()) is .Ok(json) && (try std.json.decode<Place>(json)) is .Ok(place) {
+                remember_places(mut state, place)
+                if !compose && !args.contains("--welcome") { start_account(mut state, place, "") }
             }
+            if compose {
+                if args.len() != 3 || (args[1] != "slack" && args[1] != "google") || args[2].is_empty() || std.sys.Stdio.is_tty(0) { return 2 }
+                let bytes = std.sys.Stdio.read_all_bytes(32000) catch { std.sys.IoError { .. } => return 2 }
+                let body = bytes.to_str() catch { std.Malformed { .. } => return 2 }
+                start_account(mut state, Place { host: args[1].clone(), room: args[2].clone() }, move body)
+            }
+            if state.pending == "list" { state.setup.page = .Restoring }
         }
         move state
     }
