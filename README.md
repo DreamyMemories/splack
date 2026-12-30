@@ -33,6 +33,8 @@ These are the defaults in the 0.2.0 development build. Change them in **Settings
 | **Tab** · **⇧Tab** | Complete a suggestion or move to the next section · Previous section |
 | **⌘F** · **⌘S** | Find messages · Save or remove a search in the palette |
 | **⇧⌘A** · **⌘J** | Open Inbox · Jump to the first unread message |
+| **⌥↑** | In an empty draft, select the newest message or reply. Move with ↑ and ↓. Esc returns to the draft. |
+| **E** · **D** · **R** · **T** | With a message selected: edit yours · Ask to delete yours · React · Reply in thread |
 | **⌘U** · **⌘V** | Attach files · Paste text, files or a screenshot |
 | **⇧Return** · **⇧⌘E** | Add a line or continue a list · Preview the draft |
 | **⌘B** · **⌘I** · **⇧⌘C** | Bold · Italic · Inline code |
@@ -51,7 +53,7 @@ Drag a pane by its title to move it, or drag a divider to resize it. Right-click
 
 With **Edit with arrow keys** on, press `↑` in an empty draft to edit your last message. Use `↑` and `↓` to browse your messages, `Return` to save or `Esc` to go back.
 
-In Vim mode, press `Esc` to navigate, `h` / `l` to change panes, `j` / `k` to move, `g` / `G` to jump to the first or last loaded message, `i` to type, `r` to reply, `t` for My threads and `/` to search.
+In Vim mode, press `Esc` to navigate, `h` / `l` to change panes, `j` / `k` to move, `g` / `G` to jump to the first or last loaded message, `i` to type, `a` to react, `r` to reply, `t` for My threads and `/` to search.
 
 ## How much RAM?
 
