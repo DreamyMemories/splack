@@ -679,16 +679,18 @@ priv fn today_sync(mut s: State, now: u64) needs { std.sys.Clock } {
 
 /// Let macOS block until input arrives. Network deadlines never keep the display
 /// link running; only motion requests another frame.
-priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, WindowInbox, NotifySys, DropHost, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { ui.WindowHost, WindowInbox, NotifySys, DropHost, MotionHost, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     NotifySys.window(window.host_handle())
     let scene = ui.Scene.open<Msg>(256, 1100.0, 760.0)
+    let reduced = MotionHost.reduced() != 0
+    if reduced { scene.prefer(.Reduced) }
     zoom_apply(mut window, mut scene, mut s, 100)
     let _ = window.font(MD_ITALIC, "HelveticaNeue-Italic", ui.FACE_REGULAR)
     let _ = window.font(MD_BOLD_ITALIC, "HelveticaNeue-BoldItalic", ui.FACE_BOLD)
     font_restore(mut window, mut s)
     cards_load(mut s)
-    let resources = std.path.join(std.path.parent(std.path.parent(s.helper) ?? "") ?? "", "Resources/Mark.png")
-    if (try std.sys.Fs.read_regular_bounded_nofollow(resources, 131072)) is .Ok(bytes) {
+    s.updates.installed = version_load("$resources/WhatsNew.json")
+    if (try std.sys.Fs.read_regular_bounded_nofollow("$resources/Mark.png", 131072)) is .Ok(bytes) {
         if (try image.decode(bytes.view_of(), image.Caps { max_pixels: 65536 })) is .Ok(mark) {
             s.mark = window.upload_image(mark.pixels.view_of(), mark.w.to_u64(), mark.h.to_u64())
         }
@@ -717,6 +719,10 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
     capture_request(mut s)
     loop {
         let now = std.sys.Clock.now()
+        if reduced != s.guide.reduced {
+            s.guide = KeyGuide { page: s.guide.page, reduced }
+            scene.invalidate()
+        }
         today_sync(mut s, now)
         if now >= next {
             next = now + SYNC_INTERVAL
@@ -851,6 +857,8 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         wait = cards_wait(s, time, local_wait(s, time, wait, writer.len() != 0), cards.len())
         wait = update_wait(s, time, wait, updater.len() != 0)
         wait = hint_wait(s.hint, time, caret_wait(caret, time, wait))
+        if guide_tick(mut s, scene, caret.window == .Active, time) { scene.invalidate(); wait = 0 }
+        if s.guide.due > time { wait = std.num.min(wait, (s.guide.due - time + 999_999) / 1_000_000) }
         if s.zoom_until != 0 { wait = std.num.min(wait, if s.zoom_until > time { (s.zoom_until - time + 999_999) / 1_000_000 } else { 0 }) }
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
         if drops { shot_offer(mut s, scene) }
@@ -861,6 +869,10 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         s.arrivals.window = caret.window
         if inbox_attend(mut s, caret.window == .Inactive) { scene.invalidate() }
         if previous_focus != caret.window { s.art.scan = true; s.cards.scan = true }
+        if previous_focus != .Active && caret.window == .Active {
+            reduced = MotionHost.reduced() != 0
+            scene.prefer(if reduced { .Reduced } else { .Full })
+        }
     }
     sidebar_sync(mut s)
     key_sync(mut s)

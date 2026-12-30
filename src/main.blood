@@ -85,7 +85,7 @@ priv enum Msg {
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str, ui.Id), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg), Panel(PanelMsg)
     Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg)
-    Updates(UpdateMsg), Zoom(ZoomMsg)
+    Updates(UpdateMsg), Zoom(ZoomMsg), SettingsStep(SettingsSection), Guide(GuideMsg)
 }
 @derive(Copy, Eq, std.Json)
 priv struct Layout {
@@ -94,6 +94,8 @@ priv struct Layout {
 }
 priv struct State {
     helper: str = ""
+    /// A command-line preview may use the local image tools, never a saved sign-in.
+    demo_only: bool = false
     host: str = "demo"
     /// Which of the provider's sign-ins is open. See `active_slot`.
     slot: u64 = 1
@@ -158,6 +160,7 @@ priv struct State {
     settings: bool = false
     shortcuts: bool = false
     keys: Keymap = Keymap {}
+    guide: KeyGuide = KeyGuide {}
     updates: Updates = Updates {}
     layout: Layout = Layout {}
     zoom_until: u64 = 0
@@ -165,6 +168,8 @@ priv struct State {
     panes: Panes = Panes {}
     vim: Vim = Vim {}
     vim_view: VimView = VimView {}
+    /// A keyboard-focused control takes Return before the page's default action.
+    control_focused: bool = false
     account_menu: bool = false
     switching: bool = false
     quick: SwitchResults = SwitchResults {}
@@ -386,6 +391,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
             if setup_visible(s) { s.setup.page = .Problem }
         } else if s.setup.page == .Waiting {
             s.setup.page = .Ready
+            if setup_personalizing(s) { s.notify.refresh = true }
         } else {
             s.setup = Setup {}
             s.settings = false
@@ -482,8 +488,8 @@ priv fn update(mut s: State, move msg: Msg) {
     if (s.locked || s.expired) && (msg is .Send || msg is .Thread(.Send) || msg is .Upload || msg is .Thread(.Upload)) { return }
     let id = current(s)
     let switching = s.switching
-    let other = msg is .Shortcuts(_) || msg is .Notify(.Show) || msg is .Updates(.Show) || msg is .Updates(.Find)
-    if msg is .Card(.Page) || msg is .Notify(.Show) { s.updates.open = false }
+    let other = msg is .Shortcuts(_) || msg is .Notify(.Show) || msg is .Updates(.Show) || msg is .Updates(.Version) || msg is .Updates(.Find)
+    if msg is .Card(.Page) || msg is .Notify(.Show) { s.updates.page = .Hidden }
     let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_)) || msg is .Pane(.Scroll { .. }) || msg is .Zoom(_)
     if !passive && !(msg is .Panel(_)) { s.panel_drag = .None }
     if msg is .Close || msg is .Channels || msg is .Switch || msg is .Search(.Open) || msg is .Settings ||
@@ -501,6 +507,7 @@ priv fn update(mut s: State, move msg: Msg) {
     match move msg {
         .NoticeProblem { serial, copy } => notice_problem(mut s, serial, copy)
         .Keys(action) => key_update(mut s, action)
+        .Guide(action) => guide_update(mut s, action)
         .DismissFailure(key) => {
             if s.failures.remove(key) is .Some(failure) && failure.reason == s.error { s.error = "" }
             s.storage.drafts.changed = true
@@ -536,6 +543,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Provider(slot) => if setup_available(s, slot) { s.inbox.open = false; setup_connect(mut s, slot) }
         .Setup(action) => setup_update(mut s, move action)
         .Updates(action) => update_update(mut s, action)
+        .SettingsStep(tab) => if s.settings || setup_visible(s) { update(mut s, settings_action(tab)) }
         .Link(url) => if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") { s.url = move url }
         .Sync(generation) => if s.generation == generation {
             // On macOS a permission banner can be answered after the request callback,
@@ -623,8 +631,9 @@ priv fn update(mut s: State, move msg: Msg) {
         }
         .Shortcuts(show) => {
             if setup_visible(s) { setup_leave(mut s) }
+            s.guide = KeyGuide { reduced: s.guide.reduced }
             s.settings = true
-            s.updates.open = false
+            s.updates.page = .Hidden
             s.shortcuts = show
             s.notify.page = false
             s.filter = ""
@@ -704,10 +713,13 @@ priv fn update(mut s: State, move msg: Msg) {
     if s.inbox.visit.due { inbox_watch(mut s) }
     if switching && !s.switching { s.quick = SwitchResults {}; s.switch_field = ui.TextField {} }
     cards_settle(mut s, other)
-    if !s.settings || setup_visible(s) { s.updates.open = false }
-    if !s.settings || setup_visible(s) || s.cards.page || s.shortcuts || s.updates.open { s.notify.page = false }
+    if !s.settings || setup_visible(s) { s.updates.page = .Hidden }
+    if !s.settings || setup_visible(s) || s.cards.page || s.shortcuts || s.updates.page != .Hidden { s.notify.page = false }
+    if (s.guide.page || s.guide.run != .Fresh) && !setup_personalizing(s) && !(s.settings && s.shortcuts && !setup_visible(s) && s.guide.page) {
+        s.guide = KeyGuide { reduced: s.guide.reduced }
+    }
     if !s.notify.page { s.notify.menu = .None }
-    if s.fonts.open && (!s.settings || setup_visible(s) || s.shortcuts || s.notify.page || s.cards.page || s.updates.open) { font_update(mut s.fonts, .Close) }
+    if s.fonts.open && (!s.settings || setup_visible(s) || s.shortcuts || s.notify.page || s.cards.page || s.updates.page != .Hidden) { font_update(mut s.fonts, .Close) }
 }
 
 priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -730,6 +742,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     let was_picker = emoji_open(s)
     let searching = s.search.open
     let search_shortcuts = msg is .Shortcuts(true)
+    let settings_step = msg is .SettingsStep(_)
     let palette_tab = msg is .SwitchTab(_) || msg is .SwitchPick { .. } || msg is .SwitchAccept { .. } || msg is .SwitchSave || msg is .SwitchForget { .. }
     let font_picker = msg is .Font(.Show)
     let picker_click = msg is .Picker(.Tone(_)) || msg is .Picker(.Jump(_))
@@ -766,9 +779,11 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         if !was_picker && s.host == "slack" && s.live && !s.emoji_loaded && s.pending.is_empty() { s.pending = "emoji" }
     } else if font_picker && s.fonts.open {
         cmds.focus(font_focus())
+    } else if settings_step && (s.settings || setup_visible(s)) {
+        cmds.focus(settings_item_id(settings_selected(s)))
     } else if (search_shortcuts || was_switching) && s.settings && s.shortcuts && !setup_visible(s) {
         cmds.focus(shortcut_filter_id())
-    } else if was_switching && s.settings && !setup_visible(s) && !s.notify.page && !s.cards.page && !s.updates.open {
+    } else if was_switching && s.settings && settings_selected(s) == .Appearance {
         cmds.focus(ui.key("window").child("root").child("settings").child("filter"))
     } else if s.switching && (!was_switching || palette_tab) {
         cmds.focus(switch_focus())
@@ -1008,107 +1023,6 @@ priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
     }
 }
 
-/// Reserve the native window controls even at the minimum width. Keep the full
-/// names for accessibility and keyboard navigation when a label is shortened.
-priv fn settings_tab(mut v: ui.View<Msg>, p: Palette, name: str, active: bool, move action: Msg) {
-    let compact = v.width() < 970.0
-    let icons = v.width() < 680.0
-    let label = if compact && name == "Keyboard shortcuts" { "Shortcuts" }
-        else if compact && name == "Link previews" { "Links" } else { name.clone() }
-    let tab = v.style(ui.Style {
-        bg: .Some(if active { ink(p.accent) } else { ui.Color.clear() })
-        hover_bg: .Some(ink(if active { p.accent_hover } else { p.panel }))
-        radius: 8.0, pad: ui.Insets.xy(if compact { 8.0 } else { 11.0 }, 0.0)
-    })
-    v.row(name, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: tab, gap: 6.0 }) { mut v =>
-        v.on_click(move action)
-        v.describe_label(name)
-        v.describe_radio(active)
-        let color = if active { p.on_accent } else { p.text }
-        if icons {
-            let symbol = match name {
-                "Accounts" => "person.crop.circle", "Appearance" => "paintpalette", "Notifications" => "bell"
-                "Keyboard shortcuts" => "keyboard", "Link previews" => "link", _ => "arrow.down.circle"
-            }
-            v.icon(HINT_MARK, symbol, ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(color)) })
-        }
-        if !icons || active { v.text_box("label", label, .Hug, .Hug, type_style(mut v, 13.0, color, true)) }
-    }
-}
-
-priv fn settings_page(s: State, mut v: ui.View<Msg>, theme: Palette, surface: ui.StyleId) {
-    let p = readable(theme.clone())
-    let normal = type_style(mut v, 14.0, p.text, false)
-    let small = type_style(mut v, 13.0, p.muted, false)
-    let field = v.style(ui.Style { radius: 8.0, bg: .Some(ink(p.sidebar)), color: .Some(ink(p.text)), pad: ui.Insets.xy(12.0, 8.0), caret_ink: .Some(ink(p.accent)) })
-    v.col("settings", ui.Box { style: surface, h: .Fill, gap: if v.height() < 480.0 { 8.0 } else { 12.0 } }) { mut v =>
-        v.row("header", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
-            v.spacer("controls", .Fixed(76.0 + zoom_inset(s)), .Fixed(1.0))
-            if v.width() >= 970.0 { v.text("title", "Settings", type_style(mut v, 13.0, p.text, true)) }
-            v.space()
-            settings_tab(mut v, p, "Accounts", setup_visible(s), .Setup(.Show))
-            settings_tab(mut v, p, "Appearance", !s.shortcuts && !s.cards.page && !s.notify.page && !s.updates.open && !setup_visible(s), .Shortcuts(false))
-            settings_tab(mut v, p, "Notifications", notify_page_open(s), .Notify(.Show))
-            settings_tab(mut v, p, "Keyboard shortcuts", s.shortcuts && !setup_visible(s), .Shortcuts(true))
-            settings_tab(mut v, p, "Link previews", s.cards.page && !setup_visible(s), .Card(.Page))
-            settings_tab(mut v, p, "Updates", s.updates.open && !setup_visible(s), .Updates(.Show))
-            v.space()
-            if v.width() >= 970.0 { v.spacer("balance", .Fixed(72.0), .Fixed(1.0)) }
-            control(mut v, p, "Done", false, .Close)
-        }
-        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) })
-        if setup_visible(s) {
-            setup_view(s, mut v, p)
-        } else if s.updates.open {
-            update_page(s, mut v, p)
-        } else if s.cards.page {
-            cards_settings(s, mut v, p)
-        } else if s.shortcuts {
-            shortcut_list(s, mut v, p, field)
-        } else if s.notify.page {
-            notify_settings(s, mut v, p)
-        } else {
-        font_controls(s, mut v, p)
-        zoom_controls(s, mut v, p)
-        v.row("active", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            v.text("heading", "Theme", type_style(mut v, 12.0, p.muted, true))
-            v.space()
-            v.text("current", p.name, small)
-        }
-        v.field("filter", "Find a theme", s.filter, ui.FieldSpec { style: field, h: .Fixed(38.0) }, |move text| .Filter(move text))
-        let query = std.text.ascii_lower_str(s.filter.trim())
-        let options: Vec<u64> = []
-        for i in 0..THEME_COUNT {
-            if std.text.ascii_lower_str(palette(i).name).contains(query) { options.push(i) }
-        }
-        if options.is_empty() { v.text("empty", "No matching themes", small) }
-        v.scroll("themes$query", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
-            for i in options {
-                let option = palette(i)
-                let row = v.style(ui.Style {
-                    radius: 9.0, pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(ink(p.sidebar))
-                    bg: .Some(if i == s.theme { ink(p.selected) } else { ui.Color.clear() })
-                })
-                v.row_ix(i, ui.Box { style: row, align: .Center, gap: 12.0, h: .Fixed(48.0) }) { mut v =>
-                    v.on_click(.Pick(i))
-                    let preview = v.style(ui.Style { bg: .Some(ink(option.bg)), border: .Some(ink(option.border)), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
-                    v.row("colors", ui.Box { style: preview, w: .Hug, h: .Fixed(30.0), align: .Center, gap: 5.0 }) { mut v =>
-                        let colors = [option.text, option.emphasis ?? option.muted, option.accent, option.green]
-                        for j in 0..4u64 {
-                            v.rect("color$j", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: .Some(ink(colors[j])), radius: 6.0 }) })
-                        }
-                    }
-                    v.text("name", option.name, normal)
-                    v.space()
-                    if i == s.theme { v.text("selected", "✓", type_style(mut v, 16.0, p.text, true)) }
-                }
-            }
-        }
-        }
-        if !setup_visible(s) && !s.error.is_empty() { v.text("error", s.error, small) }
-    }
-}
-
 priv fn glyph(code: str) -> str {
     if !code.is_empty() && code.byte(0) >= 128 { return code.clone() }
     match code {
@@ -1191,7 +1105,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
     // Panes keep their frames in focus mode.
     let split = pane_split(s) && !settings && !s.inbox.open
     let bare = focus && !split
-    let frame = v.style(ui.Style { bg: .Some(ink(if bare { p.bg } else { p.sidebar })), pad: ui.Insets { top: FRAME, right: if bare { 0.0 } else { FRAME }, bottom: if bare { 0.0 } else { FRAME }, left: if split && focus { FRAME } else { 0.0 } } })
+    let frame = v.style(ui.Style { bg: .Some(ink(if bare && !settings { p.bg } else { p.sidebar })), pad: ui.Insets { top: if settings { 0.0 } else { FRAME }, right: if bare { 0.0 } else { FRAME }, bottom: if bare { 0.0 } else { FRAME }, left: if split && focus { FRAME } else { 0.0 } } })
     let surface = v.style(ui.Style {
         bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: if focus { 0.0 } else { 1.0 }, radius: if focus { 0.0 } else { 12.0 }, clip_children: true
         pad: ui.Insets { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 }
@@ -1211,7 +1125,9 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
         key_bind(s, mut v, .Refresh, .Refresh)
         if !s.inbox.open { pane_keys(s, mut v) }
     }
-    let escape: Msg = if s.keys.edit.is_some() || s.keys.asking { .Keys(.Cancel) }
+    let escape: Msg = if s.setup.page == .Customize { .Setup(.Back) }
+        else if s.guide.page { .Guide(.Back) }
+        else if s.keys.edit.is_some() || s.keys.asking { .Keys(.Cancel) }
         else if s.panel_drag.is_some() { .Panel(.Cancel) }
         else if s.panes.grip.is_some() || s.panes.lift.is_some() { .Pane(.Cancel) }
         else if s.inbox.open && !settings && !s.account_menu { .Inbox(.Close) }
@@ -1228,7 +1144,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
         }
         if !focus { sidebar(s, mut v, p) }
         if settings {
-            settings_page(s, mut v, p, surface)
+            settings_page(s, mut v, p)
         } else if split {
             pane_stage(s, mut v, p)
         } else {
@@ -1330,10 +1246,10 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
 }
 
 pub fn main() -> u8 {
-    let s = provide { std.sys.Host } {
+    let (s, resources) = provide { std.sys.Host } {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") {
-            std.sys.Stdio.write_out("Splack [--welcome | --demo [--blood-red] [--thread] [--expanded] [--panes] [--unified-inbox] [--cards] [--shots | --shot-editor] | --compose slack[:N]|google[:N] ROOM < draft.txt]\n") catch { std.sys.IoError { .. } => return 1 }
+            std.sys.Stdio.write_out("Splack [--welcome | --demo [--welcome | --customize | --shortcuts | --version-page] [--blood-red] [--thread] [--expanded] [--panes] [--unified-inbox] [--cards] [--shots | --shot-editor] | --compose slack[:N]|google[:N] ROOM < draft.txt]\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         let preview = args.contains("--headless-render") || args.contains("--demo")
@@ -1364,6 +1280,7 @@ pub fn main() -> u8 {
             }
         }
         if preview {
+            state.demo_only = true
             state.prefs = ""
             state.slack_client = ""
             state.layout = Layout { expanded: args.contains("--expanded") }
@@ -1392,12 +1309,14 @@ pub fn main() -> u8 {
             if args.contains("--notifications") { update(mut state, .Notify(.Show)) }
             if args.contains("--sounds") { update(mut state, .Notify(.Show)); update(mut state, .Notify(.Menu(.Mention))) }
             if args.contains("--shortcuts") { update(mut state, .Shortcuts(true)) }
-            if args.contains("--update-ready") { state.updates.reply = UpdateReply { current: "0.2.0", version: "0.3.0", ready: true } }
+            if args.contains("--update-ready") { state.updates.reply = UpdateReply { current: "0.2.0", version: "0.3.0", build: 5, ready: true } }
             if args.contains("--updates") { update(mut state, .Updates(.Show)) }
+            if args.contains("--version-page") { update(mut state, .Updates(.Version)) }
             if args.contains("--vim") { state.layout.vim = true }
             if args.contains("--emoji") { emoji_show(mut state, "") }
             if args.contains("--accounts") { demo_accounts(mut state) }
             if args.contains("--welcome") { state.setup.page = .Welcome }
+            if args.contains("--customize") { state.setup.page = .Customize }
             if args.contains("--setup-slack") { state.setup.page = .Slack; state.host = "slack" }
             if args.contains("--setup-google") { state.setup.page = .Google; state.host = "google"; state.google_config = false }
             if args.contains("--locked") { state.setup.page = .Keychain; state.host = "slack"; state.locked = true }
@@ -1423,14 +1342,15 @@ pub fn main() -> u8 {
             }
             if state.pending == "list" { state.setup.page = .Restoring }
         }
-        move state
+        let resources = std.path.join(std.path.parent(std.path.parent(exe) ?? "") ?? "", "Resources")
+        (move state, resources)
     }
-    provide { ui.WindowHost, WindowInbox, NotifySys, DropHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { ui.WindowHost, WindowInbox, NotifySys, DropHost, MotionHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
         if s.notify.prefs.enabled { notification_attach(mut s) }
         let window = ui.Window.open(1100.0, 760.0, "Splack", .Dark, .Standard { unified_toolbar: true, min_w_pt: 820.0, min_h_pt: 520.0 })
         if window.is_open() {
             defer window.close()
-            run_window(mut window, mut s)
+            run_window(mut window, mut s, resources)
             shot_clear(s)
             0u8
         } else { 2u8 }
