@@ -509,6 +509,7 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
         if posts { pane_reflow(mut s.panes) }
         if active {
             sync_rooms(mut s.rooms, reply.rooms)
+            sync_landed(mut s, pages)
             for page in pages { sync_merge(mut rec, view, page, mut s.rooms, mut s.history, mut s.threads, mut news) }
             if posts { s.storage.history.changed = s.storage.history.changed || !news.is_empty(); s.viewport = ThreadWindow {} }
         } else {
@@ -537,6 +538,54 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
     s.sync.slots.insert(slot.clone(), move rec)
     sync_announce(mut s, slot, r.account, move news)
     posts || marked || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
+}
+
+/// A thread's read that is already running can be older than this pass. Note the replies that are new
+/// here, before they are merged, so that its answer doesn't take them away. A read that hasn't started
+/// will see them itself. Switching accounts drops these reads, so only the open account has any.
+priv fn sync_landed(mut s: State, pages: Vec<SyncPage>) {
+    if s.host != "google" { return }
+    for j in 0..s.work.len() {
+        let r = s.work[j]
+        if r.verb != "replies" || !r.started || r.account != s.account || (r.slot != request_slot(s) && r.slot != active_slot(s)) { continue }
+        let .Some(i) = thread_find(s, r.id, r.thread) else { continue }
+        let found: Vec<str> = []
+        for page in pages {
+            if page.room != r.id || page.gone { continue }
+            for post in page.messages {
+                if !post.reply || post.thread != r.thread || post.ts.is_empty() || r.landed.contains(post.ts) || thread_real(s.threads, i, post.ts) { continue }
+                found.push(post.ts.clone())
+            }
+        }
+        for ts in found { s.work[j].landed.push(ts.clone()) }
+        let n = s.work[j].landed.len()
+        if n > REPLIES_KEPT { s.work[j].landed = s.work[j].landed.slice(n - REPLIES_KEPT, n) }
+    }
+}
+
+/// Whether a thread has this reply, and not only from a preview.
+priv fn thread_real(threads: Threads, i: u64, ts: str) -> bool {
+    let t = threads.items[i]
+    if threads.peeks.get_view(thread_draft_key(t)) is .Some(peek) {
+        if peek.added.contains(ts) { return false }
+        if peek.rest.find_index(|post| post.ts == ts).is_some() { return true }
+    }
+    t.replies.find_index(|post| post.ts == ts).is_some()
+}
+
+/// Add the replies that landed during a thread's read to its answer. Only those after everything in it:
+/// the answer knows better about anything older. The next read has none, so it can remove them.
+priv fn sync_rejoin(s: State, r: Request, mut reply: Reply) {
+    if r.verb != "replies" || r.landed.is_empty() || s.host != "google" || reply.messages.is_empty() { return }
+    let .Some(i) = thread_find(s, r.id, r.thread) else { return }
+    let newest = ""
+    for post in reply.messages {
+        let stamp = sync_stamp(s.host, post)
+        if sync_later(stamp, newest) { newest = move stamp }
+    }
+    for post in s.threads.items[i].replies {
+        if r.landed.contains(post.ts) && thread_real(s.threads, i, post.ts) && sync_later(sync_stamp(s.host, post), newest) { reply.messages.push(post.clone()) }
+    }
 }
 
 /// Only an explicit reconnect in Settings may continue from here.
