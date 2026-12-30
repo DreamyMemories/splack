@@ -1,0 +1,153 @@
+namespace splack
+
+priv fn viewer_file() -> FileInfo {
+    FileInfo { id: "F1", name: "A tall screenshot.jpg", size: 7200, width: 800, height: 2400 }
+}
+
+priv fn viewer_live(reply: bool) -> State {
+    let s = queue_live()
+    let post = queue_post("1", "Can you read this?")
+    post.files = [viewer_file()]
+    s.history.insert("C1", [post.clone()])
+    if reply {
+        queue_do(mut s, .Thread(.Open(0)))
+        queue_answer(mut s, "replies", "C1", Reply { messages: [move post] })
+    }
+    move s
+}
+
+test "both image targets open a modal, leave work alone and return typing to the same composer" {
+    for reply in [true, false] {
+        let b = nav_bench(viewer_live(reply), 1100.0, 760.0)
+        let target = if reply { pane_scope(b.s).child("thread").child("feedC1/1").index(0).child("content") } else { feed_content(0) }
+        let id = if reply { thread_focus(b.s) } else { main_focus(b.s) }
+        editor_input(mut b, .Focus { id })
+        editor_input(mut b, .Commit { text: "keep this draft" })
+        for part in ["open", "preview"] {
+            nav_click(mut b, target.child("file0").child(part))
+            assert b.scene.focused() == viewer_focus() && viewer_open(b.s)
+            assert b.s.pending.is_empty() && b.s.work.len() == 1 && shot_request_of(b.s, "preview").ends_with("preview F1")
+            assert !waiting(b.s, "download", "") && b.s.shots.trays.is_empty() && shot_zones(mut b.s, b.scene).is_empty()
+            assert !inbox_watching(b.s) && !nav_ready(b.s)
+            let serial = b.s.serial
+            editor_action(mut b, .Open(1))
+            editor_action(mut b, if reply { .Thread(.Send) } else { .Send })
+            editor_input(mut b, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+            assert current(b.s) == "C1" && !b.s.switching && !writes_pending(b.s)
+            editor_input(mut b, .Key { key: .Escape })
+            assert b.scene.focused() == id && !viewer_open(b.s) && b.s.work.is_empty()
+            receive(mut b.s, serial, Reply {}, LOOK, .Some(look_picture()))
+            assert b.s.art.previews.full.is_none() && drafted(b.s, reply) == "keep this draft"
+        }
+    }
+}
+
+test "a Google Chat image without dimensions previews in the correct slot; only Download starts saving" {
+    let s = queue_live()
+    s.host = "google"
+    s.slot = 3
+    let post = queue_post("1", "")
+    let file = FileInfo { id: "spaces/A/messages/M/attachments/F", name: "Screenshot.png", image: true }
+    post.files = [file.clone()]
+    s.history.insert("C1", [move post])
+    let b = nav_bench(move s, 820.0, 520.0)
+    nav_click(mut b, feed_content(0).child("file0").child("open"))
+    let slot = "--slot=google:3 --account=${b.s.account}"
+    assert b.s.work.len() == 1 && b.s.work[0].helper == "/helpers/google" && shot_request_of(b.s, "preview") == "$slot preview ${file.id}"
+    queue_answer(mut b.s, "preview", file.id, Reply { error: "Network error" })
+    nav_frame(mut b)
+    let root = ui.key("window").child("viewer")
+    assert viewer_open(b.s) && b.s.error.is_empty() && b.s.work.is_empty()
+    nav_click(mut b, root.child("note").child("Retry"))
+    assert shot_request_of(b.s, "preview") == "$slot preview ${file.id}"
+    let serial = b.s.serial
+    nav_click(mut b, root.child("bar").child("Download"))
+    capture_request(mut b.s)
+    assert shot_request_of(b.s, "download") == "$slot download ${file.id}"
+    queue_answer(mut b.s, "download", file.id, Reply { error: "download cancelled" })
+    assert viewer_open(b.s) && b.s.error.is_empty()
+    receive(mut b.s, serial, Reply {}, LOOK, .Some(look_picture()))
+    assert b.s.art.previews.full.is_some() && b.s.shots.queue.is_empty() && b.s.shots.trays.is_empty()
+    nav_click(mut b, viewer_focus())
+    assert b.s.art.previews.full.is_none() && !viewer_open(b.s)
+}
+
+test "a second open ignores the first answer and switching away releases the image" {
+    let s = viewer_live(false)
+    let action = viewer_action(s, viewer_file(), false)
+    queue_do(mut s, action.clone())
+    let old = s.serial
+    queue_do(mut s, .Viewer(.Close))
+    queue_do(mut s, action.clone())
+    receive(mut s, old, Reply {}, LOOK, .Some(look_picture()))
+    assert s.art.previews.full.is_none() && s.serial != old
+    receive(mut s, s.serial, Reply {}, LOOK, .Some(look_picture()))
+    assert s.art.previews.full.is_some()
+    switch_provider(mut s, "google")
+    assert !viewer_open(s) && s.art.previews.full.is_none()
+    s.pending = ""
+    switch_provider(mut s, "slack")
+    s.pending = ""
+    queue_do(mut s, move action)
+    assert !viewer_open(s) && !waiting(s, "preview", "")
+    queue_do(mut s, viewer_action(s, viewer_file(), false))
+    assert viewer_open(s)
+    queue_answer(mut s, "preview", "F1", Reply { accountChanged: true })
+    assert s.expired && !viewer_open(s) && s.art.previews.full.is_none()
+}
+
+test "preview textures are independent of the inline cache and leave with the viewer" {
+    provide { ui.WindowHost } {
+        let window = ui.Window.open(64.0, 64.0, "viewer", .Dark, .Headless {})
+        defer window.close()
+        let s = viewer_live(false)
+        let host = window.host_handle()
+        s.art.previews.queue.push(PreviewUpload { file: "F1", sharp: true, image: look_picture() })
+        preview_sync(mut s.art.previews, host)
+        assert s.art.previews.queue.is_empty()
+        let .Some(inline) = s.art.previews.images.lookup("F1") else {
+            assert s.art.previews.failed == ["display:F1"]
+            return
+        }
+        queue_do(mut s, viewer_action(s, viewer_file(), false))
+        assert s.art.previews.viewer is .Some(open) && viewer_picture(s.art.previews, open) is .Some(early) && early.id == inline.id
+        receive(mut s, s.serial, Reply {}, LOOK, .Some(look_picture()))
+        preview_sync(mut s.art.previews, host)
+        let .Some(view) = s.art.previews.viewer else { assert false; return }
+        let .Some(photo) = view.picture else { assert false; return }
+        assert photo.id != inline.id && s.art.previews.full.is_none()
+        let texture = photo.id
+        viewer_close(mut s)
+        assert s.art.stale == [texture] && s.art.previews.images.contains("F1")
+        art_clear(mut s.art)
+        assert s.art.stale == [texture, inline.id]
+    }
+}
+
+test "the viewer zooms and pans within bounds without changing app zoom or scrolling the conversation" {
+    let s = viewer_live(false)
+    let photo = Preview { id: ui.ImageId.none(), w: 200.0, h: 600.0, sharp: true }
+    s.art.previews.images.insert("F1", photo)
+    let b = nav_bench(move s, 820.0, 520.0)
+    nav_click(mut b, feed_content(0).child("file0").child("preview"))
+    let root = ui.key("window").child("viewer")
+    let canvas = nav_rect(b, root.child("canvas"))
+    let x = canvas.x + canvas.w / 2.0
+    let y = canvas.y + canvas.h / 2.0
+    nav_input(mut b, .Down { x, y })
+    nav_input(mut b, .Up { x, y })
+    assert b.s.art.previews.viewer is .Some(view) && view.zoom == 200
+    nav_input(mut b, .Wheel { x, y, dy: 99999.0, precise: true })
+    assert b.s.art.previews.viewer is .Some(view) && view.y == 1.0 && view.x == 0.0
+    nav_input(mut b, .Down { x, y })
+    nav_input(mut b, .Move { x, y: y + 80.0 })
+    nav_input(mut b, .Up { x, y: y + 80.0 })
+    assert b.s.art.previews.viewer is .Some(view) && view.zoom == 200 && view.y > 0.0 && view.y < 1.0
+    for _ in 0..10u64 { editor_input(mut b, .Key { key: .Char { ch: '=' }, mods: ui.Mods { cmd: true } }) }
+    assert b.s.art.previews.viewer is .Some(view) && view.zoom == 800 && b.s.layout.zoom == 100
+    editor_input(mut b, .Key { key: .Char { ch: '0' }, mods: ui.Mods { cmd: true } })
+    assert b.s.art.previews.viewer is .Some(view) && view.zoom == 100 && view.y == 0.0
+    nav_input(mut b, .Down { x: 8.0, y })
+    nav_input(mut b, .Up { x: 8.0, y })
+    assert !viewer_open(b.s) && b.s.work.is_empty() && !b.s.timeline.held
+}

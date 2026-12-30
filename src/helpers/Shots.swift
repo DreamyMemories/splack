@@ -75,6 +75,9 @@ struct Shots {
         static let thumbPixels = 128
         static let viewPixels = 1_400
         static let viewBytes = 5 * 1024 * 1024
+        static let previewBytes = 16 * 1024 * 1024
+        static let previewSide = 2_560
+        static let previewPixels = 3_240_000
         static let nameBytes = 240
     }
 
@@ -299,6 +302,33 @@ struct Shots {
     }
 
     // MARK: Images
+
+    static func supportsPreview(_ mime: String?) -> Bool {
+        guard let type = mime?.split(separator: ";").first?.lowercased() else { return false }
+        return ["image/png", "image/jpeg", "image/gif", "image/webp", "image/heic", "image/tiff", "image/bmp"].contains(type)
+    }
+
+    /// Received images never enter the tray. Send one upright, metadata-free still to the
+    /// window. A long screenshot can keep more lines than a square photo at the same cost.
+    static func preview(_ data: Data) -> String? {
+        guard !data.isEmpty, data.count <= Limit.previewBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let size = size(of: source), let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let scale = min(1, sqrt(Double(Limit.previewPixels) / Double(size.width * size.height)))
+        let side = min(Limit.previewSide, Int(Double(max(size.width, size.height)) * scale))
+        for pixels in [side, 1_400, 1_000, 700] where pixels <= side {
+            guard let image = shrink(source, to: pixels),
+                  image.width <= Limit.previewSide, image.height <= Limit.previewSide else { return nil }
+            guard image.width * image.height <= Limit.previewPixels else { continue }
+            let alpha: CGImageAlphaInfo = hasAlpha(image) ? .premultipliedLast : .noneSkipLast
+            guard let context = CGContext(data: nil, width: image.width, height: image.height,
+                    bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: alpha.rawValue) else { return nil }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            guard let still = context.makeImage(), let png = encode(still, .png) else { return nil }
+            if png.count <= Limit.viewBytes { return png.base64EncodedString() }
+        }
+        return nil
+    }
 
     /// The upright original, small enough to draw on. Edits stay in the app until they are applied.
     func view(_ id: String) throws -> Shot {

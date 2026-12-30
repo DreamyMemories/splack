@@ -9,6 +9,7 @@ final class Stub: URLProtocol, @unchecked Sendable {
         var method: String
         var host: String
         var fields: [String: String]  // query, form or JSON body
+        var broadcast: Bool?
         var authorization: String?
         var isPost: Bool
     }
@@ -43,8 +44,12 @@ final class Stub: URLProtocol, @unchecked Sendable {
         }
         let url = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
         var fields: [String: String] = [:]
-        if let json = try? JSONDecoder().decode([String: String].self, from: body) {
-            fields = json
+        var broadcast: Bool?
+        if var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            if let flag = json.removeValue(forKey: "reply_broadcast") {
+                broadcast = try? JSONDecoder().decode(Bool.self, from: JSONSerialization.data(withJSONObject: flag, options: .fragmentsAllowed))
+            }
+            fields = json as? [String: String] ?? [:]
         } else {
             var form = URLComponents()
             form.percentEncodedQuery = body.isEmpty ? url.percentEncodedQuery : String(decoding: body, as: UTF8.self)
@@ -52,7 +57,7 @@ final class Stub: URLProtocol, @unchecked Sendable {
         }
         let call = Call(
             method: url.path.replacingOccurrences(of: "/api/", with: ""), host: url.host ?? "", fields: fields,
-            authorization: request.value(forHTTPHeaderField: "Authorization"), isPost: request.httpMethod == "POST")
+            broadcast: broadcast, authorization: request.value(forHTTPHeaderField: "Authorization"), isPost: request.httpMethod == "POST")
         let answer = Self.lock.withLock { Self.recorded.append(call); return Self.handler(call) }
         let delay = Self.latency(call)
         guard delay > 0 else { return respond(answer) }
@@ -111,7 +116,8 @@ func slack(_ arguments: String..., text: String) async -> Output {
     switch arguments.count {
     case 2: return await slack(arguments[0], arguments[1], input: file)
     case 3: return await slack(arguments[0], arguments[1], arguments[2], input: file)
-    default: return await slack(arguments[0], arguments[1], arguments[2], arguments[3], input: file)
+    case 4: return await slack(arguments[0], arguments[1], arguments[2], arguments[3], input: file)
+    default: return await slack(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], input: file)
     }
 }
 
@@ -137,6 +143,8 @@ for arguments in [
     ["history", "C1", "--before=5"], ["history", "C1", "--around=x"], ["history", "C1", "--around= " + ts], ["history", "C1", "--after=" + ts],
     ["history", "C1", "--before=" + ts, "--around=" + ts], ["replies", "C1", "--before=" + ts], ["replies", "C1"], ["replies", "C1", "5"], ["replies", "C1", "1.5"], ["replies", "C1", "1e5.000000"],
     ["send"], ["send", "C1", "hello"], ["reply", "C1"], ["reply", "C1", "--mentions=U1"], ["edit", "C1"],
+    ["send", "C1", "--broadcast"], ["reply", "C1", ts, "--broadcast", "--broadcast"],
+    ["reply", "C1", ts, "--mentions=U1", "--other"], ["reply", "C1", ts, "--broadcast=true"],
     ["edit", "C1", ts, "--mentions=U1"], ["delete", "C1", "١٧١٢٣٤٥٦٧٨.٠٠٠١٠٠"], ["react", "C1", ts], ["react", "C1", ts, ""],
     ["react", "C1", ts, "a b"], ["react", "C1", ts, "::"], ["react", "C1", ts, "tada::skin-tone-9"], ["react", "C1", ts, "<b>"],
     ["login", "abc"], ["login", "1.2.3"], ["login", "1.2", "x"], ["logout", "x"], ["setup", "x"], ["huddle"], ["huddle", "x"],
@@ -195,6 +203,21 @@ Stub.answer { _ in ok() }
 output = await slack("reply", "C1", ts, text: markdown)
 check(output.error.isEmpty && Stub.calls.first?.fields == ["channel": "C1", "thread_ts": ts, "markdown_text": markdown],
       "a formatted reply uses only markdown_text and keeps literal code, tables and ampersands")
+check(Stub.calls.first?.broadcast == nil, "an ordinary reply stays in the thread")
+for room in ["C1", "D1", "G1"] {
+    Stub.answer { _ in ok() }
+    output = await slack("reply", room, ts, "--broadcast", text: markdown)
+    check(output.error.isEmpty && Stub.methods == ["chat.postMessage"] && Stub.calls.first?.broadcast == true &&
+          Stub.calls.first?.fields == ["channel": room, "thread_ts": ts, "markdown_text": markdown],
+          "one broadcast reply, with the original thread and formatting")
+}
+Stub.answer { _ in ok() }
+output = await slack("reply", "D1", ts, "--mentions=U1", "--broadcast", text: "<@U1> and <@U2>")
+check(output.error.isEmpty && Stub.methods == ["chat.postMessage"] && Stub.calls.first?.broadcast == true &&
+      Stub.calls.first?.fields["text"] == "<@U1> and &lt;@U2&gt;", "broadcast respects selected mentions")
+Stub.answer { _ in ok() }
+output = await slack("share", "C1", ts, "--files=" + String(repeating: "a", count: 32), "--broadcast", text: "caption")
+check(output.error.contains("only be sent to the thread") && Stub.calls.isEmpty, "a file share cannot also broadcast")
 for (source, expected) in [
     ("# Changelog\n**Status** <@U2>", "# Changelog\n*Status* &lt;@U2&gt;"),
     ("**Status** @here <!channel> `<@U1>`", "*Status* @here &lt;!channel&gt; `&lt;@U1&gt;`"),
@@ -873,6 +896,13 @@ check(isEarlier("999.000000", "1000.000000") && isEarlier("1712345678.000100", "
 check(isEarlier("9007199254740993.000001", "9007199254740993.000002") && later(ts, by: 60) == "1712345738.000100", "exact arithmetic")
 
 // Replies: pages repeat the root, and the newest are kept.
+Stub.answer { call in
+    guard call.method == "conversations.history" else { return workspace(call) }
+    return ok(#"{"ok":true,"messages":[{"user":"UME","text":"shared reply","ts":"1712345680.000200","subtype":"thread_broadcast","thread_ts":"\#(ts)"},{"user":"UME","text":"root","ts":"\#(ts)","reply_count":1}]}"#)
+}
+output = await slack("history", "C1")
+check(output.messages.map(\.broadcast) == [nil, true] && output.messages.last?.notice == nil &&
+      output.messages.last?.thread == ts, "a broadcast links to the parent and remains a real message")
 Stub.answer { call in
     guard call.method == "conversations.replies" else { return workspace(call) }
     let start = call.fields["cursor"] == "" ? 0 : 150

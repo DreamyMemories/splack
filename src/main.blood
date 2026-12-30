@@ -14,7 +14,7 @@ priv struct Reaction { name: str, count: u64, glyph: str = "", mine: bool = fals
 @derive(Eq, std.Json)
 priv struct FileInfo {
     id: str, name: str, size: u64 = 0
-    width: u64 = 0, height: u64 = 0, tiny: str = ""
+    width: u64 = 0, height: u64 = 0, tiny: str = "", image: bool = false
 }
 @derive(Eq, std.Json)
 priv struct Post {
@@ -28,6 +28,8 @@ priv struct Post {
     user: str = "", room: str = "", files: Vec<FileInfo> = [], participating: bool = false
     /// A Google Chat thread reply, and a line such as "joined the channel" that nobody wrote.
     reply: bool = false, notice: bool = false
+    /// A Slack thread reply also shown in the parent conversation.
+    broadcast: bool = false
 }
 @derive(std.Json)
 priv struct Profile {
@@ -64,6 +66,7 @@ priv struct Request {
     serial: u64 = 0, started: bool = false, background: bool = false, thread: str = ""
     /// The key of the draft being sent, if it isn’t the ordinary one of its conversation.
     draft: str = ""
+    broadcast: bool = false
     prefetch: bool = false
     /// Load the two local documents after this list confirms the account.
     restore: bool = false
@@ -84,7 +87,7 @@ priv enum Msg {
     Inbox(InboxMsg)
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str, ui.Id), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg), Panel(PanelMsg)
-    Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg)
+    Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg), Viewer(ViewerMsg)
     Updates(UpdateMsg), Zoom(ZoomMsg), SettingsStep(SettingsSection), Guide(GuideMsg)
 }
 @derive(Copy, Eq, std.Json)
@@ -119,6 +122,8 @@ priv struct State {
     before: str = ""
     actions: Actions = Actions {}
     threads: Threads = Threads {}
+    /// One explicit Slack reply choice, scoped to the open draft. Never saved.
+    broadcast: str = ""
     viewport: ThreadWindow = ThreadWindow {}
     search: Search = Search {}
     found: Option<Post> = .None
@@ -364,6 +369,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.mentions = Mentions { people: move reply.people }
         s.composer = Composer {}
         s.threads = Threads {}
+        s.broadcast = ""
         s.generation += 1
         s.paused = false
         s.active = 0
@@ -478,6 +484,15 @@ priv fn open_room(mut s: State, i: u64) {
 
 priv fn update(mut s: State, move msg: Msg) {
     if update_closing(s) { return }
+    if viewer_open(s) && !(msg is .Sync(_)) {
+        match msg {
+            .Close | .Thread(.Back) => viewer_close(mut s)
+            .Viewer(action) => viewer_update(mut s, action.clone())
+            .Zoom(action) => viewer_update(mut s, .Zoom(action))
+            _ => {}
+        }
+        return
+    }
     // The image editor covers the window. Nothing under it may move, or its image could be left behind.
     if s.shots.editor.is_some() && !(msg is .Shot(_)) && !(msg is .Sync(_)) && !(msg is .Zoom(_)) {
         if msg is .Close || msg is .Thread(.Back) { shot_editor_update(mut s, .Cancel) }
@@ -568,6 +583,7 @@ priv fn update(mut s: State, move msg: Msg) {
             s.pending = "upload"
         }
         .Download(file) => if s.live && s.pending.is_empty() { s.pending = "download"; s.action_ts = move file }
+        .Viewer(action) => viewer_update(mut s, move action)
         .Profile(user, button) => if s.live && s.pending.is_empty() {
             s.profile_button = button
             s.profile_panel = Popover {}
@@ -723,6 +739,11 @@ priv fn update(mut s: State, move msg: Msg) {
 }
 
 priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if viewer_open(s) {
+        update(mut s, move msg)
+        if !viewer_open(s) { cmds.focus(editor_focus(s)) }
+        return move cmds
+    }
     let moves = s.actions.moves
     let was_switching = s.switching
     let was_settings = s.settings || setup_visible(s)
@@ -765,6 +786,8 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         cmds.focus(target)
     } else if moves != s.actions.moves && !s.settings && !setup_visible(s) {
         cmds.focus(actions_focus(s))
+    } else if viewer_open(s) {
+        cmds.focus(viewer_focus())
     } else if s.shots.editor.is_some() {
         if !was_shot { cmds.focus(shot_focus()) }
     } else if format_open(s) {
@@ -1070,6 +1093,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         if s.profile is .Some(person) { profile_panel(s, person, mut v, palette(s.theme)) }
         if actions_visible(s) { actions_panel(s, mut v, palette(s.theme)) }
         if s.shots.editor.is_some() { shot_editor(s, mut v, palette(s.theme)) }
+        if viewer_open(s) { viewer_panel(s, mut v, palette(s.theme)) }
         hint_view(s, mut v, palette(s.theme))
         if s.zoom_until != 0 { zoom_status(s, mut v, palette(s.theme)) }
     }

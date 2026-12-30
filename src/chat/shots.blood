@@ -169,6 +169,7 @@ priv fn shot_add_to(mut s: State, scope: str, move source: ShotSource) {
     for name in s.shots.trays.keys_view() { if s.shots.trays.get_view(name) is .Some(tray) { all += tray.items.len() } }
     if here + wanted > SHOTS_EACH { shot_fail(mut s, scope, "A message can have up to $SHOTS_EACH attachments."); return }
     if all + wanted > SHOTS_ALL { shot_fail(mut s, scope, "Too many attachments are waiting in your drafts. Send or remove some first."); return }
+    if s.broadcast == scope { s.broadcast = "" }
     shot_fail(mut s, scope, "")
     match move source {
         .Files(paths) => {
@@ -262,9 +263,13 @@ priv fn shot_find(s: State, id: str) -> Option<(str, u64)> {
 /// PNG only, within the size this kind of picture may have. Runs on the worker.
 priv fn shot_decode(text: str, view: bool) -> Option<image.Image> {
     let side = if view { SHOT_VIEW } else { SHOT_THUMB }
-    if text.is_empty() || text.len() > (if view { 7_000_000u64 } else { 200_000u64 }) { return .None }
+    bounded_png(text, side, side * side, if view { 7_000_000u64 } else { 200_000u64 })
+}
+
+priv fn bounded_png(text: str, side: u64, pixels: u64, length: u64) -> Option<image.Image> {
+    if text.is_empty() || text.len() > length { return .None }
     let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return .None }
-    let caps = image.Caps { max_pixels: side * side }
+    let caps = image.Caps { max_pixels: pixels }
     let .Some(header) = image.probe(bytes.view_of(), caps) else { return .None }
     if header.format != .Png || header.w < 1 || header.h < 1 || header.w.to_u64() > side || header.h.to_u64() > side { return .None }
     (try image.decode(bytes.view_of(), caps)).ok()
@@ -360,7 +365,7 @@ priv fn shot_update(mut s: State, move msg: ShotMsg) {
 /// comes before a picture, because spreadsheets and documents offer a picture of the same text.
 priv fn shot_paste(window: ui.Window, clipboard: str, mut s: State, move msg: Msg) -> Msg needs { ui.WindowHost, ui.desktop.Host } {
     let .Shot(.Paste { key, reply }) = msg else { return move msg }
-    if key.is_empty() || key != compose_key(s, reply) || s.shots.editor.is_some() || s.inbox.open ||
+    if key.is_empty() || key != compose_key(s, reply) || image_modal(s) || s.inbox.open ||
        s.settings || setup_visible(s) || s.switching || s.search.open || actions_visible(s) || emoji_open(s) { return .Shot(.Taken { reply }) }
     // A list that cannot be read, such as one of remote files, may still come with usable text.
     let files: Vec<str> = match try ui.desktop.clipboard_read_files() { .Ok(paths) => paths, .Err(_) => [] }
@@ -457,7 +462,7 @@ priv fn shot_tray(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bo
     let empty = ShotTray {}
     let tray = s.shots.trays.get_view(scope) ?? empty
     if tray.items.is_empty() && tray.error.is_empty() && adding == 0 { return }
-    let height = pane_height(s, v.width(), v.height()) - FRAME * 2.0
+    let height = pane_height(s, v.width(), v.height()) - FRAME * 2.0 - (if reply && thread_broadcastable(s) { BROADCAST_HEIGHT } else { 0.0 })
     let side = if height < 300.0 { 38.0f32 } else { SHOT_TILE }
     let rows = shot_rows(tray, width, side)
     let caption = if s.composer.key == key && s.composer.reply == reply { draft_height(s, s.composer.field) }

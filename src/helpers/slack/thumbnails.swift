@@ -65,6 +65,7 @@ struct SlackImages: Sendable {
 
     var original: PixelSize?
     private(set) var variants: [Variant] = []  // smallest first
+    private(set) var large: [String] = []  // never fetched by an automatic thumbnail request
     private var inline: String?
 
     private struct Key: CodingKey {
@@ -86,6 +87,7 @@ struct SlackImages: Sendable {
         }
         original = size("original")
         inline = try? values.decode(String.self, forKey: Key("thumb_tiny"))
+        large = [1_024, 960].compactMap { try? values.decode(String.self, forKey: Key("thumb_\($0)")) }
         for side in Self.squares + Self.scaled {
             let name = "thumb_\(side)"
             guard let link = try? values.decode(String.self, forKey: Key(name)) else { continue }
@@ -144,7 +146,31 @@ extension SlackFile {
     }
 }
 
-// MARK: - Command
+// MARK: - Commands
+
+/// Only an explicit click may load the original. Prefer a Slack rendition for
+/// files beyond the limit, and never send the token to an external host.
+func previewFile(_ id: String, token: String) async throws -> Output {
+    let reply: FileReply = try await Client(token: token).get("files.info", ["file": id])
+    let file = reply.file
+    guard file.id == id else { throw SlackError.badResponse(method: "files.info") }
+    guard file.isDownloadable, file.mimetype?.lowercased().hasPrefix("image/") == true else {
+        throw SlackError.usage("Slack has no preview of this file")
+    }
+    let source: URL?
+    if Shots.supportsPreview(file.mimetype), (1...Shots.Limit.previewBytes).contains(file.size ?? 0),
+       (file.images.original?.pixels ?? 0) <= Shots.Limit.imagePixels,
+       let url = [file.url_private, file.url_private_download].compactMap({ SlackHost.trusted($0, in: SlackHost.files) }).first {
+        source = url
+    } else {
+        source = file.images.large.compactMap { SlackHost.trusted($0, in: SlackHost.files) }.first
+            ?? file.previewSource(.display)?.url
+    }
+    guard let source else { throw SlackError.usage("Slack has no preview of this file") }
+    let data = try await fetchImage(source, maxBytes: Shots.Limit.previewBytes, token: token)
+    guard let png = Shots.preview(data) else { throw SlackError.usage("the preview of this file cannot be shown") }
+    return Output(thumbnail: png)
+}
 
 func thumbnail(_ id: String, _ size: ThumbnailSize, token: String) async throws -> Output {
     let reply: FileReply = try await Client(token: token).get("files.info", ["file": id])

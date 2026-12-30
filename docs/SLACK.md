@@ -82,7 +82,7 @@ All are user scopes, and the manifest already includes them.
 | `reactions:write` | `react` `unreact` |
 | `emoji:read` | `emoji`, and workspace emoji in `art` |
 | `search:read` | `search` |
-| `files:read` | `download` and `thumbnail` |
+| `files:read` | `download`, `preview` and `thumbnail` |
 | `files:write` | `upload`, `share` |
 | `users.profile:read` | `profile`, together with `users:read` for presence |
 | `reactions:read` | not used yet; requested now so that later features need no new sign-in |
@@ -113,6 +113,7 @@ printf 'Fixed' | ./slack edit C0123456789 1712345678.123456
 printf 'invoice from:<@U0123456789>' | ./slack search
 ./slack upload C0123456789 [1712345678.123456]
 ./slack download F0123456789
+./slack preview F0123456789
 ./slack thumbnail F0123456789 display
 ./slack profile U0123456789
 ./slack presence U0123456789,U9876543210
@@ -137,7 +138,7 @@ Every command takes a leading `--slot=slack:N`, with N from 2 to 8, for a furthe
 - **`history`** returns up to 40 top-level messages, oldest first, with local dates and times. `--before=TS` fetches earlier messages, `--around=TS` opens context for a top-level post, and `hasMore` reports whether earlier messages remain. Use the parent’s `thread` for a reply.
 - **`replies ROOM THREAD`** returns the thread's first message, then up to 199 of its newest replies, oldest first. Threads over about 1,000 messages are cut short, and `error` says so.
 - **`send`** posts UTF-8 text from stdin, up to 40,000 characters after escaping. Mentions are plain text by default. With `--mentions=U123,U456`, exact `<@U123>` and `<@U456>` tokens notify the chosen people. Both `send` and `reply` accept up to 50 IDs. Slack still applies formatting such as `*bold*`, and may split text over 4,000 characters into several messages.
-- **`reply ROOM THREAD`** is `send` into a thread.
+- **`reply ROOM THREAD [--mentions=U123,U456] [--broadcast]`** sends one reply to a thread. Checking **Also send as direct message** or **Also send to #channel** adds `--broadcast`. Splack sets `thread_ts` and `reply_broadcast: true` in the same [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/) request. In the conversation, **View thread** goes back to the reply. [files.completeUploadExternal](https://docs.slack.dev/reference/methods/files.completeUploadExternal/) has no broadcast option, so replies with files stay in the thread.
 - **`edit ROOM TS`** replaces one of your messages with text from stdin, up to 4,000 characters. As with `send`, mentions become plain text, so editing a message that contains one removes it.
 - **`delete ROOM TS`** deletes one of your messages, without asking for confirmation.
 - **`react` and `unreact ROOM TS EMOJI`** accept an emoji, `thumbsup` or `:thumbsup:`, including skin tones and workspace emoji names. Adding a reaction twice, or removing one that is not there, succeeds.
@@ -147,6 +148,7 @@ Every command takes a leading `--slot=slack:N`, with N from 2 to 8, for a furthe
 - **`share ROOM [THREAD] --files=ID,ID`** sends up to ten prepared [attachments](ATTACHMENTS.md) in one message, with an optional caption from stdin.
 - **`download FILE_ID`** opens a save dialog and downloads the file. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
 - **`thumbnail FILE_ID tiny|display`** fetches a bounded preview of a supported Slack-hosted image. The app reserves space for it before loading the sharp copy.
+- **`preview FILE_ID`** reads the image on demand and returns a larger still in `thumbnail` as a base64 PNG. The helper checks the file ID and Slack host again, refuses redirects and keeps the bytes in memory.
 - **`profile USER_ID`** returns a person's name, title, pronouns, status, presence and photo.
 - **`presence USER_IDS`** requests active or away status for up to five comma-separated user IDs. Splack refreshes visible people in batches; an unknown or expired status has no dot.
 - **`art`** reads JSON from stdin and returns local images for workspace emoji and people's photos. Ask only for what is visible: up to 64 names in total. Either list may be left out.

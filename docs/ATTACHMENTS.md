@@ -1,10 +1,22 @@
 # Images and files
 
-Click the paperclip or press **⌘U** to choose one or more files. You can also paste a screenshot or a file with **⌘V**, or drag files onto a conversation or thread. The highlighted composer receives the drop, even if the files arrive after you switch conversations. Attachments wait above the draft. **Nothing is uploaded until you send the message.**
+## Open a picture
+
+Click the picture or its filename in a conversation or thread. Splack opens a larger preview in the window. In Google Chat, click the image filename. Choose **Download** in the preview to save the original. Other files still open the save dialog directly.
+
+Click the image to zoom in, then drag or scroll to move around. Click again to fit it to the window. The zoom buttons and your zoom shortcuts (by default **⌘+**, **⌘−** and **⌘0**) affect only the picture while it’s open. Press **Esc**, click outside the picture or use **×** to return to your draft.
+
+Previews stay in memory. They show the first frame of an image, up to 2,560 pixels on the longest side and 3.24 megapixels overall. If the original exceeds 16 MiB, Splack can still show a smaller copy from Slack when available. Google Drive files open separately.
+
+## Attach a file
+
+Click **+** on the left of the message box or press **⌘U** to choose one or more files. You can also paste a screenshot or a file with **⌘V**, or drag files onto a conversation or thread. The highlighted composer receives the drop, even if the files arrive after you switch conversations. Attachments wait above the draft. **Nothing is uploaded until you send the message.**
 
 - **Check.** Images show a thumbnail and other files show their name and size. Choose **×** to remove one.
 - **Edit.** Click a PNG, JPEG or other supported still image to crop it, draw a box, an arrow or a freehand line, or cover part of it in black. **⌘Z** undoes and Escape cancels. **Apply** updates the attachment. You can open it again and change your mind until you send it.
 - **Caption.** The draft is the caption. You can leave it empty.
+
+In a Slack thread, check **Also send as direct message** or **Also send to #channel** to share a text reply with the conversation. The box starts unchecked for every reply. Slack replies with attachments stay in the thread.
 
 Covering an area replaces its pixels in the copy that is sent. The original stays on your Mac.
 
@@ -25,7 +37,9 @@ Slack shares all files in one message. Google Chat does not document how many fi
 
 ## How it works
 
-`src/chat/shots.blood` holds the attachments of each draft, `src/chat/shot_editor.blood` the editor and `src/native/drop_mac.m` the view that accepts drags. `src/helpers/Shots.swift` keeps copies in `splack.shots/` in the user's temporary folder, readable only by that user and named after the running app. They are deleted when removed, sent or on quitting; the next attachment sweeps any left by a crash.
+`src/chat/previews.blood` holds inline thumbnails and `src/chat/viewer.blood` displays the opened image. Closing it releases its larger texture and cancels any outstanding preview request.
+
+`src/chat/shots.blood` holds the attachments of each draft, `src/chat/shot_editor.blood` the editor and `src/native/drop_mac.m` the view that accepts drags. `src/helpers/Shots.swift` keeps outgoing copies in `splack.shots/` in the user's temporary folder, readable only by that user and named after the running app. They are deleted when removed, sent or on quitting; the next attachment sweeps any left by a crash.
 
 Some apps, such as Photos, prepare files after you drop them. Splack gives them up to ten minutes to write to a private folder under `splack.drops/PID-START/`. After delivery it allows five minutes for the helper to copy the files, then removes the folder. Quitting clears the running app’s folder. The process start time distinguishes successive apps with the same process ID.
 

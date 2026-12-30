@@ -49,7 +49,7 @@ These preferences and caches are outside the encrypted message files. The origin
 
 Images and files waiting in a draft are copied to a private temporary folder until you send or remove them, or quit. See [images and files](ATTACHMENTS.md#how-it-works).
 
-Private Slack attachment previews stay in memory. History can contain file names, identifiers and image dimensions. A page fetched speculatively stays in memory until you open that conversation or Splack evicts the page. While Splack is open, anyone using your unlocked Mac may be able to read the chats on screen.
+Slack and Google Chat image previews stay in memory. History can contain file names, identifiers, image flags and dimensions. A page fetched speculatively stays in memory until you open that conversation or Splack evicts the page. While Splack is open, anyone using your unlocked Mac may be able to read the chats on screen.
 
 ## When a save fails
 

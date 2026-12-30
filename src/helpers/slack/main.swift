@@ -68,6 +68,7 @@ struct Message: Encodable, Sendable {
     var edited: Bool? = nil  // true when Slack says so, and otherwise left out
     var formatted: String?
     var notice: Bool? = nil  // true for "joined the channel" and the like, which nobody wrote
+    var broadcast: Bool? = nil
 }
 
 /// A link or channel as it appears in `text`, with the Slack markup behind it.
@@ -103,7 +104,7 @@ struct Output: Encodable, Sendable {
     var profile: Profile?
     var presence: [Presence]?
     var art: [Art]?
-    var thumbnail: String?  // only from `thumbnail`: one PNG in base64
+    var thumbnail: String?  // `thumbnail` or `preview`: one PNG in base64
     var pages: [SyncPage]?  // only from `sync`
     var clock: String?  // only from the first `sync`: the server's time, from which messages are new
     var hintsFailed: Bool?  // only from `sync`: search could not point at mentions this time
@@ -361,6 +362,7 @@ struct PostBody: Encodable {
     var channel: String
     var text: String?
     var thread_ts: String?
+    var reply_broadcast: Bool?
     var ts: String?
     var markdown_text: String?
 }
@@ -1432,7 +1434,9 @@ func present(
             date: local?.date ?? "",
             links: edit.links.isEmpty ? nil : edit.links, editing: edit.loss,
             edited: firstNonEmpty(message.edited?.ts) == nil ? nil : true,
-            formatted: formatted == text ? nil : formatted, notice: message.isNotice ? true : nil)
+            formatted: formatted == text ? nil : formatted, notice: message.isNotice ? true : nil,
+            broadcast: message.subtype == "thread_broadcast" && message.thread_ts != ts &&
+                message.thread_ts.map(isTimestamp) == true ? true : nil)
     }
     return output
 }
@@ -1464,11 +1468,12 @@ func slackPost(channel: String, thread: String?, text: String) -> PostBody {
     return PostBody(channel: channel, text: ChatFormatting.chat(text), thread_ts: thread)
 }
 
-func send(channel: String, thread: String? = nil, text: String, client: Client) async -> Output {
+func send(channel: String, thread: String? = nil, broadcast: Bool = false, text: String, client: Client) async -> Output {
     var receipt: Receipt?
     var output = await change("message may have been sent") {
-        let posted: Posted = try await client.postJSON(
-            "chat.postMessage", slackPost(channel: channel, thread: thread, text: text))
+        var body = slackPost(channel: channel, thread: thread, text: text)
+        if thread != nil && broadcast { body.reply_broadcast = true }
+        let posted: Posted = try await client.postJSON("chat.postMessage", body)
         receipt = posted.receipt(in: channel, thread: thread)
     }
     output.sent = receipt
@@ -2567,7 +2572,7 @@ enum Command {
     case history(String, HistoryRange)
     case replies(String, thread: String)
     case send(String, mentions: [String])
-    case reply(String, thread: String, mentions: [String])
+    case reply(String, thread: String, mentions: [String], broadcast: Bool)
     case edit(String, ts: String, parts: Bool)
     case delete(String, ts: String)
     case react(String, ts: String, name: String, add: Bool)
@@ -2575,7 +2580,7 @@ enum Command {
 
     private static let usage = """
         usage: slack setup | login [CLIENT_ID] | logout | forget | list [--refresh or --resume] | sync | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
-        send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--parts] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
+        send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] [--broadcast] | edit ROOM TS [--parts] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
         """
 
     init(_ arguments: [String]) throws {
@@ -2600,10 +2605,13 @@ enum Command {
         case ("replies", 3): self = .replies(try Self.channel(arguments[1]), thread: try Self.timestamp(arguments[2]))
         case ("send", 2), ("send", 3):
             self = .send(try Self.channel(arguments[1]), mentions: try Self.mentions(arguments.dropFirst(2).first))
-        case ("reply", 3), ("reply", 4):
+        case ("reply", 3...5):
+            let broadcast = arguments.last == "--broadcast"
+            let options = arguments.dropFirst(3).dropLast(broadcast ? 1 : 0)
+            guard options.count <= 1 else { throw SlackError.usage(Self.usage) }
             self = .reply(
                 try Self.channel(arguments[1]), thread: try Self.timestamp(arguments[2]),
-                mentions: try Self.mentions(arguments.dropFirst(3).first))
+                mentions: try Self.mentions(options.first), broadcast: broadcast)
         case ("edit", 3),
              ("edit", 4) where arguments[3] == "--parts":
             self = .edit(try Self.channel(arguments[1]), ts: try Self.timestamp(arguments[2]), parts: arguments.count == 4)
@@ -2758,7 +2766,7 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
               request.isValid(room: { isSlackID($0, kinds: "CDG") }, thread: { isTimestamp($1) }, time: isTimestamp)
         else { throw SlackError.usage("sync takes its plan as JSON on stdin") }
         plan = request
-    case .send(_, let mentions), .reply(_, _, let mentions): text = try readMessage(mentions: mentions)
+    case .send(_, let mentions), .reply(_, _, let mentions, _): text = try readMessage(mentions: mentions)
     case .edit(_, _, let parts): text = try readEdit(parts: parts)
     default: break
     }
@@ -2780,8 +2788,8 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
         return await replies(channel: channel, thread: thread, client: client, cache: access.cache)
     case .send(let channel, _):
         return await send(channel: channel, text: text, client: client)
-    case .reply(let channel, let thread, _):
-        return await send(channel: channel, thread: thread, text: text, client: client)
+    case .reply(let channel, let thread, _, let broadcast):
+        return await send(channel: channel, thread: thread, broadcast: broadcast, text: text, client: client)
     case .edit(let channel, let ts, _):
         return await edit(channel: channel, ts: ts, text: text, client: client)
     case .delete(let channel, let ts):

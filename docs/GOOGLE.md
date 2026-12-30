@@ -83,6 +83,7 @@ printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
 ./google unreact spaces/AAAA spaces/AAAA/messages/CCCC thumbsup
 ./google upload spaces/AAAA [spaces/AAAA/threads/BBBB]
 ./google download spaces/AAAA/messages/CCCC/attachments/DDDD
+./google preview spaces/AAAA/messages/CCCC/attachments/DDDD
 ```
 
 ### More than one account
@@ -109,6 +110,7 @@ Every command takes a leading `--slot=google:N`, with N from 2 to 8, for a furth
 - **`upload ROOM [THREAD]`** opens a file chooser and shares one file, in a thread if you give one. Nothing appears in Google Chat until the whole file has been sent. Folders, apps, empty files and files over 200 MB are refused.
 - **`share ROOM [THREAD] --files=ID,ID`** sends up to ten prepared [attachments](ATTACHMENTS.md) in one message, with an optional caption from stdin.
 - **`download FILE_ID`** opens a save dialog and downloads the file. `FILE_ID` is the `id` of a file in a message. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
+- **`preview FILE_ID`** opens a supported Chat image in memory. It checks the attachment on the original message and returns a bounded still in `thumbnail` as a base64 PNG. It does not request Google Drive access.
 
 Google shows the app's name beside messages sent this way. In Splack, use **Aa** for formatting and **⇧⌘E** to preview a draft or reply. Shortcodes such as `:tada:` become emoji outside code. Splack turns suitable pipe tables into aligned monospace text. See [writing messages](PARITY.md#writing-messages) for limits.
 

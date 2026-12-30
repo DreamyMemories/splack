@@ -8,12 +8,12 @@ Splack connects up to eight accounts: any mix of Slack workspaces and Google Cha
 | --- | --- | --- |
 | Conversations | Joined public and private channels, DMs and group DMs | Spaces, DMs and group chats |
 | History | 40 top-level posts per page, up to 200 in the open room | Same display limits. Each read scans up to six API pages including replies. |
-| Threads | Read and reply. Very long threads can be cut short. | Read and reply. Google documents threaded posting for named spaces. |
+| Threads | Read and reply. Optionally show a text reply in the channel or DM too. Replies with files stay in the thread. Very long threads can be cut short. | Read and reply. Google documents threaded posting for named spaces. |
 | Search | Loaded messages and replies, plus optional workspace search with **⌘F** | Loaded messages and replies |
 | Mentions | Pick a person from known workspace members | Pick a participant. Membership is checked before sending. |
 | Emoji and reactions | Standard emoji, skin tones, workspace images and aliases | Standard emoji and skin tones. Custom reactions require an existing reaction on that message. |
 | Edits and deletion | Your own messages. Complex blocks can prevent a safe edit. | Your own messages. Google refuses deletion when it would remove replies. |
-| Files | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread, download and preview supported images | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread and download Chat files. Open Drive links separately. |
+| Files | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread. Click an image or its name to preview it, then choose Download to save. | Same attachment tools. Click an image filename to preview it. Open Drive links separately. |
 | People | Avatars, profiles and active or away indicators when available | Names where available. The Chat API does not expose other people’s availability. |
 | Link previews | GitHub pull requests and issues, and Linear issues, [when you ask for them](LINKS.md) | Same |
 | Unread activity | Local unread markers for conversations, mentions, DMs and threads. Slack’s API can’t give Splack complete unread counts for the workspace. | Local unread markers plus room badges from Google read times, with permission. Opening a room in Splack leaves Google’s read state unchanged. |
@@ -75,6 +75,6 @@ Offline paste checks used 32 generated responses with 31 tables, including multi
 
 A separate Slack self-DM check verified a parent and reply, edits, reactions, files shared together with a caption, downloads, image thumbnails and deletion of those test items. A connected Slack window also passed read-only checks for Inbox, palette sections, nested splits, maximizing a pane and restoring the original view.
 
-On macOS we verified notification permission, audio output during a sound preview and delivery of a local test to Notification Center. Banner appearance and a real inline reply still need a manual check. Google writes and authenticated private previews have offline coverage only. Complex Slack app cards, forwarded content and broadcast replies can differ from the official client.
+On macOS we verified notification permission, audio output during a sound preview and delivery of a local test to Notification Center. Banner appearance and a real inline reply still need a manual check. Google writes, Slack reply broadcasts and authenticated private link previews have offline coverage only. Complex Slack app cards and forwarded content can differ from the official client.
 
 See [local storage and recovery](STORAGE.md), [performance measurements](PERFORMANCE.md), [Slack limits](SLACK.md#limits) and [Google Chat limits](GOOGLE.md#limits).

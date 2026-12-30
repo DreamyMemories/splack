@@ -1,0 +1,280 @@
+namespace splack
+
+/// A received file belongs to one sign-in and to the pane where it was opened.
+/// A stale click or a completed read cannot follow a switch to another account.
+priv struct ViewerTarget {
+    id: str, name: str, scope: str, reply: bool, pane: u64, generation: u64
+}
+
+@derive(Copy)
+priv struct ViewerDrag { x: f32, y: f32, start_x: f32, start_y: f32, outside: bool }
+
+priv struct Viewer {
+    target: ViewerTarget
+    serial: u64 = 0
+    picture: Option<Preview> = .None
+    error: str = ""
+    download_error: str = ""
+    /// Zoom relative to fit. Pan is a fraction of the overflow on either side,
+    /// so resizing the window never puts the whole picture out of view.
+    zoom: u64 = 100
+    x: f32 = 0.0, y: f32 = 0.0
+    drag: Option<ViewerDrag> = .None
+}
+
+priv enum ViewerMsg {
+    Open(ViewerTarget), Close, Retry, Download, Zoom(ZoomMsg)
+    Down { x: f32, y: f32, outside: bool }
+    Move { x: f32, y: f32, frame: ViewerFrame }
+    Up { x: f32, y: f32, outside: bool, frame: ViewerFrame }
+    Cancel
+    Pan { dx: f32, dy: f32, frame: ViewerFrame }
+}
+
+priv fn viewer_open(s: State) -> bool { s.art.previews.viewer.is_some() }
+priv fn image_modal(s: State) -> bool { s.shots.editor.is_some() || viewer_open(s) }
+priv fn viewer_focus() -> ui.Id { ui.key("window").child("viewer").child("bar").child("Close preview") }
+
+priv fn viewer_action(s: State, file: FileInfo, reply: bool) -> Msg {
+    .Viewer(.Open(ViewerTarget { id: file.id.clone(), name: file.name.clone(), pane: s.panes.active,
+        generation: s.generation, reply, scope: shot_scope(s, compose_key(s, reply)) }))
+}
+
+priv fn viewer_here(s: State, target: ViewerTarget) -> bool {
+    s.live && !s.locked && !s.expired && !s.account.is_empty() && !target.id.is_empty() &&
+        target.generation == s.generation && target.pane == s.panes.active &&
+        target.scope == shot_scope(s, compose_key(s, target.reply))
+}
+
+priv fn viewer_close(mut s: State) {
+    let .Some(view) = std.mem.replace(mut s.art.previews.viewer, .None) else { return }
+    if view.picture is .Some(picture) { s.art.stale.push(picture.id) }
+    s.art.previews.full = .None
+    s.work.retain { r => r.verb != "preview" }
+    s.art.scan = true
+    if s.inbox.visit.due { inbox_watch(mut s) }
+}
+
+/// The active sign-in may expire during a background sync or a local save.
+priv fn private_controls_clear(mut s: State) {
+    s.broadcast = ""
+    if viewer_open(s) { viewer_close(mut s) }
+}
+
+priv fn viewer_load(mut s: State, mut view: Viewer) {
+    if s.work.len() >= 12 {
+        view.error = "Several requests are still running. Try again in a moment."
+        return
+    }
+    s.serial += 1
+    view.serial = s.serial
+    view.error = ""
+    s.work.push(Request { helper: helper_path(s), verb: "preview", id: view.target.id.clone(), body: "",
+        account: s.account.clone(), slot: request_slot(s), serial: s.serial })
+}
+
+priv fn viewer_receive(mut s: State, r: Request, error: str, move image: Option<image.Image>) {
+    let .Some(view) = std.mem.replace(mut s.art.previews.viewer, .None) else { return }
+    if view.serial == r.serial && view.target.id == r.id && viewer_here(s, view.target) {
+        view.serial = 0
+        if !error.is_empty() { view.error = error.clone() }
+        else if image.is_none() { view.error = "This image couldn’t be displayed." }
+        else { s.art.previews.full = move image }
+    }
+    s.art.previews.viewer = .Some(move view)
+}
+
+priv fn viewer_upload(mut c: Previews, host: u64) needs { ui.WindowHost } {
+    let .Some(image) = std.mem.replace(mut c.full, .None) else { return }
+    let .Some(view) = std.mem.replace(mut c.viewer, .None) else { return }
+    let raw = ui.WindowHost.image(host, 0, image.pixels.view_of(), image.w.to_u64(), image.h.to_u64())
+    if raw == 0 { view.error = "This image couldn’t be displayed." }
+    else { view.picture = .Some(Preview { id: ui.ImageId { raw: raw.to_u32() }, w: image.w.to_f32(), h: image.h.to_f32(), sharp: true }) }
+    c.viewer = .Some(move view)
+}
+
+priv fn viewer_update(mut s: State, move msg: ViewerMsg) {
+    if msg is .Open(target) {
+        if shot_covered(s) || changing_account(s) || !viewer_here(s, target) { return }
+        s.work.retain { r => r.verb != "profile" }
+        let view = Viewer { target: target.clone() }
+        viewer_load(mut s, mut view)
+        s.art.previews.viewer = .Some(move view)
+        return
+    }
+    let .Some(view) = std.mem.replace(mut s.art.previews.viewer, .None) else { return }
+    let close = !viewer_here(s, view.target)
+    if !close {
+        match move msg {
+            .Retry => if !view.error.is_empty() && view.serial == 0 { viewer_load(mut s, mut view) }
+            .Download => if !waiting(s, "download", view.target.id) {
+                if waiting(s, "download", "") { view.download_error = "Finish the other download first." }
+                else if !s.pending.is_empty() || s.work.len() >= 12 { view.download_error = "Another request is running. Try again in a moment." }
+                else {
+                    view.download_error = ""
+                    s.pending = "download"
+                    s.action_ts = view.target.id.clone()
+                }
+            }
+            action => close = viewer_input(mut view, move action)
+        }
+    }
+    s.art.previews.viewer = .Some(move view)
+    if close { viewer_close(mut s) }
+}
+
+/// Draw the cached inline image immediately. Its texture still belongs to the cache.
+priv fn viewer_picture(c: Previews, view: Viewer) -> Option<Preview> {
+    if view.picture.is_some() { return view.picture }
+    if c.images.get_view(view.target.id) is .Some(picture) && picture.sharp { return .Some(picture) }
+    .None
+}
+
+@derive(Copy)
+priv struct ViewerFrame {
+    size: ui.Size, scale: f32, overflow_x: f32, overflow_y: f32, bounds: ui.Rect
+}
+
+priv fn viewer_frame(view: Viewer, picture: Preview, w: f32, h: f32) -> ViewerFrame {
+    let fit = std.num.min(1.5f32, std.num.min(std.num.max(1.0f32, w - 48.0) / picture.w, std.num.max(1.0f32, h - 24.0) / picture.h))
+    let size = ui.Size { w: picture.w * fit, h: picture.h * fit }
+    let scale = view.zoom.to_f32() / 100.0
+    let x = (w - size.w * scale) / 2.0
+    let y = (h - size.h * scale) / 2.0
+    let overflow_x = std.num.max(0.0f32, 0.0 - x)
+    let overflow_y = std.num.max(0.0f32, 0.0 - y)
+    ViewerFrame { size, scale, overflow_x, overflow_y,
+        bounds: ui.Rect.new(x - view.x * overflow_x, y - view.y * overflow_y, size.w * scale, size.h * scale) }
+}
+
+priv fn viewer_offset(start: f32, delta: f32, overflow: f32) -> f32 {
+    if overflow <= 0.0 || !std.f32.is_finite(delta) { return 0.0 }
+    std.num.clamp(start + delta / overflow, -1.0f32, 1.0f32)
+}
+
+priv fn viewer_zoom(mut view: Viewer, action: ZoomMsg) {
+    view.drag = .None
+    view.zoom = match action {
+        .In => std.num.min(800u64, view.zoom + (if view.zoom < 200 { 50 } else { 100 }))
+        .Out => std.num.max(100u64, view.zoom - (if view.zoom <= 200 { 50 } else { 100 }))
+        .Reset => 100
+    }
+    if view.zoom == 100 { view.x = 0.0; view.y = 0.0 }
+}
+
+/// A click on the picture toggles magnification. A drag pans; a click on the
+/// surrounding space closes only if it also began outside the picture.
+priv fn viewer_input(mut view: Viewer, move msg: ViewerMsg) -> bool {
+    match move msg {
+        .Close => return true
+        .Zoom(action) => viewer_zoom(mut view, action)
+        .Pan { dx, dy, frame } => {
+            view.x = viewer_offset(view.x, dx, frame.overflow_x)
+            view.y = viewer_offset(view.y, dy, frame.overflow_y)
+        }
+        .Down { x, y, outside } => view.drag = .Some(ViewerDrag { x, y, start_x: view.x, start_y: view.y, outside })
+        .Move { x, y, frame } => if view.drag is .Some(d) && !d.outside {
+            view.x = viewer_offset(d.start_x, d.x - x, frame.overflow_x)
+            view.y = viewer_offset(d.start_y, d.y - y, frame.overflow_y)
+        }
+        .Up { x, y, outside, frame } => if std.mem.replace(mut view.drag, .None) is .Some(d) &&
+            std.f32.abs(x - d.x) + std.f32.abs(y - d.y) < 5.0 {
+            if outside || d.outside { return d.outside && outside }
+            if view.zoom > 100 { viewer_zoom(mut view, .Reset) }
+            else {
+                view.zoom = 200
+                view.x = viewer_offset(0.0, x - frame.bounds.x - frame.size.w / 2.0, frame.size.w / 2.0)
+                view.y = viewer_offset(0.0, y - frame.bounds.y - frame.size.h / 2.0, frame.size.h / 2.0)
+            }
+        }
+        .Cancel => view.drag = .None
+        _ => {}
+    }
+    false
+}
+
+priv const VIEWER_BAR: f32 = 56.0
+priv const VIEWER_NOTE: f32 = 36.0
+
+priv fn viewer_canvas(mut v: ui.View<Msg>, view: Viewer, picture: Preview) {
+    let frame = viewer_frame(view, picture, v.width(), v.height() - VIEWER_BAR - VIEWER_NOTE)
+    let box = frame.bounds
+    let dragging = view.drag.is_some()
+    let clip = v.style(ui.Style { clip_children: true })
+    let stretched = frame.scale - 1.0
+    let style = v.style(ui.Style { scale: frame.scale,
+        anchor_x: if stretched > 0.0 { 0.5 + view.x * frame.overflow_x / (frame.size.w * stretched) } else { 0.5 },
+        anchor_y: if stretched > 0.0 { 0.5 + view.y * frame.overflow_y / (frame.size.h * stretched) } else { 0.5 } })
+    for (key, dx, dy) in [(ui.KeyIn.Left, -64.0f32, 0.0f32), (ui.KeyIn.Right, 64.0f32, 0.0f32), (ui.KeyIn.Up, 0.0f32, -64.0f32), (ui.KeyIn.Down, 0.0f32, 64.0f32)] {
+        v.key(key, ui.Mods {}, .Viewer(.Pan { dx, dy, frame }))
+    }
+    v.col("canvas", ui.Box { style: clip, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.image_styled("picture", frame.size, picture.id, style)
+        v.describe_image(view.target.name)
+    }
+    v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move e =>
+        let x = e.x
+        let y = e.y
+        let outside = x < box.x || x > box.x + box.w || y < box.y || y > box.y + box.h
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.Viewer(.Down { x, y, outside }))
+            .Move => if dragging { .Send(.Viewer(.Move { x, y, frame })) } else { .Pass }
+            .Up { button: .Left } => .Send(.Viewer(.Up { x, y, outside, frame }))
+            .Cancel => .Send(.Viewer(.Cancel))
+            .Wheel { dx, dy, .. } => .Send(.Viewer(.Pan { dx, dy, frame }))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn viewer_panel(s: State, mut v: ui.View<Msg>, theme: Palette) {
+    let .Some(view) = s.art.previews.viewer else { return }
+    let p = readable(theme.clone())
+    let picture = viewer_picture(s.art.previews, view)
+    let saving = waiting(s, "download", view.target.id)
+    let style = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(p.bg)) })
+    v.col("viewer", ui.Box { style, h: .Fill }) { mut v =>
+        v.describe_dialog()
+        v.describe_label("Image preview: ${view.target.name}")
+        v.key(.Escape, ui.Mods {}, .Viewer(.Close))
+        key_bind(s, mut v, .ZoomIn, .Viewer(.Zoom(.In)))
+        key_bind(s, mut v, .ZoomOut, .Viewer(.Zoom(.Out)))
+        key_bind(s, mut v, .ZoomReset, .Viewer(.Zoom(.Reset)))
+        let left = 92.0 + zoom_inset(s)
+        v.row("bar", ui.Box { h: .Fixed(VIEWER_BAR), align: .Center, gap: 8.0, pad: ui.Insets { left, right: 14.0 } }) { mut v =>
+            let title = fit_line(mut v, view.target.name, 14.0, true, v.width() - left - 313.0)
+            v.text_box("title", title, .Fill, .Hug, type_style(mut v, 14.0, p.text, true))
+            if picture.is_some() {
+                icon_button(mut v, p, "minus.magnifyingglass", "Zoom out", .Viewer(.Zoom(.Out)))
+                let step = v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.selected)) })
+                v.row("fit", ui.Box { style: step, w: .Fixed(48.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Viewer(.Zoom(.Reset)))
+                    v.describe_label("Fit image to window")
+                    v.text(HINT_MARK, if view.zoom == 100 { "Fit" } else { "${view.zoom}%" }, type_style(mut v, 12.0, p.text, true))
+                }
+                icon_button(mut v, p, "plus.magnifyingglass", "Zoom in", .Viewer(.Zoom(.In)))
+            }
+            if saving { v.text("saving", "Downloading…", type_style(mut v, 13.0, p.muted, false)) }
+            else { control(mut v, p, "Download", false, .Viewer(.Download)) }
+            icon_button(mut v, p, "xmark", "Close preview", .Viewer(.Close))
+        }
+        if picture is .Some(image) { viewer_canvas(mut v, view, image) }
+        else {
+            v.col("backdrop", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                v.on_click(.Viewer(.Close))
+                v.describe_label("Close preview")
+                v.icon("photo", "photo", ui.Size { w: 42.0, h: 36.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                v.text("state", if view.error.is_empty() { "Opening image…" } else { "Preview unavailable" }, type_style(mut v, 14.0, p.text, true))
+            }
+        }
+        v.row("note", ui.Box { h: .Fixed(VIEWER_NOTE), gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+            let note = if !view.download_error.is_empty() { view.download_error.clone() } else if !view.error.is_empty() { view.error.clone() }
+                else if view.serial != 0 && picture.is_some() { "Loading larger image…" } else { "" }
+            if !note.is_empty() {
+                v.text("status", fit_line(mut v, note, 13.0, false, v.width() - 128.0), type_style(mut v, 13.0, p.muted, false))
+                v.describe_live_polite()
+            }
+            if !view.error.is_empty() { control(mut v, p, "Retry", false, .Viewer(.Retry)) }
+        }
+    }
+}

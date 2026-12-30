@@ -74,6 +74,7 @@ priv fn helper_args(r: Request) -> Vec<str> {
     if !r.argument.is_empty() { args.push(r.argument.clone()) }
     if sharing && r.verb == "reply" { args.push("--files=${std.text.join(r.files, ",")}") }
     if !r.extra.is_empty() { args.push(r.extra.clone()) }
+    if r.verb == "reply" && r.broadcast && !sharing { args.push("--broadcast") }
     move args
 }
 
@@ -118,7 +119,10 @@ priv fn fetch(req: Request, cancelled: std.sync.Channel<bool>) -> Reply needs { 
     }
     let data = exchange(req, cancelled) catch { std.sys.IoError { .. } => return Reply { error: "Couldn’t start the account helper." } }
     std.json.decode<Reply>(data) catch { std.json.Bad { .. } =>
-        Reply { error: if changes_server(req.verb) { "Couldn’t confirm the change. Check the conversation before retrying." } else { "The account helper didn’t respond. Try refreshing." } }
+        Reply { error: if changes_server(req.verb) { "Couldn’t confirm the change. Check the conversation before retrying." }
+            else if req.verb == "preview" { "Couldn’t load the larger image. Try again or download the file." }
+            else if req.verb == "download" { "Couldn’t confirm the download. Check the destination before trying again." }
+            else { "The account helper didn’t respond. Try refreshing." } }
     }
 }
 
@@ -215,6 +219,7 @@ priv fn capture_request(mut s: State) {
         return
     }
     if !r.background { s.error = "" }
+    if r.verb == "reply" { s.broadcast = "" }
     s.serial += 1
     r.serial = s.serial
     if r.verb == "send" || r.verb == "reply" {
@@ -252,6 +257,7 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     lane_settle(mut s)
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return false }
     let .Some(r) = s.work.try_remove(index) else { return false }
+    defer { if s.locked || s.expired { private_controls_clear(mut s) } }
     let WorkerResult { reply, picture, restored, shots } = move result
     if r.verb == "shots" { shot_receive(mut s, r, move reply, move shots); return true }
     if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, now); return true }
@@ -288,6 +294,17 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     }
     if s.live && r.verb != "login" && r.verb != "logout" && r.verb != "setup" {
         if reply.accountChanged || signed_out(reply.error) { s.expired = true; s.paused = true }
+    }
+    if r.verb == "preview" {
+        viewer_receive(mut s, r, reply.error, move picture)
+        return
+    }
+    if r.verb == "download" && s.art.previews.viewer is .Some(open) && open.target.id == r.id {
+        if std.mem.replace(mut s.art.previews.viewer, .None) is .Some(view) {
+            if reply.error != "download cancelled" { view.download_error = move reply.error }
+            s.art.previews.viewer = .Some(move view)
+        }
+        return
     }
     if r.verb == "thumbnail" {
         preview_receive(mut s.art.previews, r, reply.error, move picture, now)
@@ -446,7 +463,10 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
             restored = .Some(local_decode(key, fetch(load, cancelled)))
         }
     }
-    let picture: Option<image.Image> = if preview && reply.error.is_empty() { preview_decode(reply.thumbnail, sharp) } else { .None }
+    let picture: Option<image.Image> = if !reply.error.is_empty() || cancelled.is_closed() { .None }
+        else if preview { preview_decode(reply.thumbnail, sharp) }
+        else if req.verb == "preview" { bounded_png(reply.thumbnail, 2560, 3_240_000, 7_000_000) }
+        else { .None }
     reply.thumbnail = ""
     let shots = if req.verb == "shots" { shot_decode_all(req.id, mut reply.shots) } else { [] }
     // Signal completion before posting. The main thread may handle the event
@@ -772,7 +792,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
             let body = std.mem.take(mut s.clipboard)
             if !window.clipboard_write(body) { s.error = "Couldn’t copy the message."; scene.invalidate() }
         }
-        if !s.art.queue.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() {
+        if !s.art.queue.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() || s.art.previews.full.is_some() {
             // A newly available emoji can change line wrapping.
             if s.art.queue.find_index(|item| item.key.starts_with("emoji:")).is_some() { thread_reflow(mut s) }
             art_sync(mut s.art, window.host_handle())

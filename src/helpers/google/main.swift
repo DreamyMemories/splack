@@ -86,6 +86,7 @@ struct FileInfo: Encodable, Sendable {
     var id: String
     var name: String
     var size: UInt  // always 0: Google does not report sizes
+    var image: Bool?
 }
 
 struct Output: Encodable, Sendable {
@@ -107,6 +108,7 @@ struct Output: Encodable, Sendable {
     var historyRevision: String?
     var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
     var shots: [Shot]?  // only from `shots`: attachments waiting in the composer
+    var thumbnail: String?  // only from `preview`: one PNG in base64
 }
 
 // MARK: - Errors
@@ -424,7 +426,7 @@ func body(of message: RawMessage) -> String {
 func fileInfo(_ file: RawMessage.Attachment) -> FileInfo? {
     guard let id = file.name, messageID(ofFile: id) != nil, file.source != "DRIVE_FILE",
           firstNonEmpty(file.attachmentDataRef?.resourceName) != nil else { return nil }
-    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0)
+    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0, image: Shots.supportsPreview(file.contentType) ? true : nil)
 }
 
 /// One path component without control characters, hidden-file dots, or marks that disguise an extension.
@@ -665,15 +667,23 @@ struct Client: Sendable {
     private func perform<Reply: Decodable>(_ method: String, _ original: URLRequest) async throws -> Reply {
         var request = original
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let (data, http) = try await read(method, request, limit: Limit.responseBytes)
+        return try Self.decode(method, http, data)
+    }
 
+    private func read(_ method: String, _ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
         var data: [UInt8] = []  // much cheaper than Data to grow one byte at a time
         let http: HTTPURLResponse
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
             guard let response = response as? HTTPURLResponse else { throw GoogleError.badResponse(method: method) }
             http = response
+            guard http.expectedContentLength <= limit else {
+                bytes.task.cancel()
+                throw GoogleError.tooLarge(method: method)
+            }
             for try await byte in bytes {
-                guard data.count < Limit.responseBytes else {
+                guard data.count < limit else {
                     bytes.task.cancel()
                     throw GoogleError.tooLarge(method: method)
                 }
@@ -685,7 +695,7 @@ struct Client: Sendable {
             throw GoogleError.network(method: method, reason: Self.reason(error))
         }
 
-        return try Self.decode(method, http, Data(data))
+        return (Data(data), http)
     }
 
     /// Sends a file from disk, so its contents are never held in memory.
@@ -699,10 +709,26 @@ struct Client: Sendable {
         return try Self.decode(method, http, data)
     }
 
+    private func mediaRequest(_ method: String, _ media: String) throws -> URLRequest {
+        guard let path = Self.mediaPath(media) else { throw GoogleError.badResponse(method: method) }
+        return try authorized(method, Self.chat + "media/" + path + "?alt=media")
+    }
+
+    /// Keep an explicitly opened image in memory, even while it is being transferred.
+    func preview(media: String) async throws -> Output {
+        let method = "media.download"
+        let request = try mediaRequest(method, media)
+        let (data, http) = try await read(method, request, limit: Shots.Limit.previewBytes)
+        guard http.statusCode == 200 else { throw Self.failure(method, http, data) }
+        guard http.mimeType != "text/html", let png = Shots.preview(data) else {
+            throw GoogleError.usage("the preview of this file cannot be shown")
+        }
+        return Output(thumbnail: png)
+    }
+
     /// Saves a file to a temporary place on disk, which the caller must remove.
     func download(_ method: String, media: String) async throws -> (file: URL, type: String?) {
-        guard let path = Self.mediaPath(media) else { throw GoogleError.badResponse(method: method) }
-        let request = try authorized(method, Self.chat + "media/" + path + "?alt=media")
+        let request = try mediaRequest(method, media)
         let (file, http) = try await transfer(method) {
             try await transfers.download(for: request, delegate: NoRedirects())
         }
@@ -1503,11 +1529,9 @@ func multipart(_ file: URL, name: String, boundary: String) throws -> URL {
     return package
 }
 
-func download(
-    _ id: String, client: () async throws -> Client, choose: (String) async throws -> URL
-) async throws -> Output {
+private func attachment(_ id: String, client: Client) async throws -> (RawMessage.Attachment, String) {
     guard let message = messageID(ofFile: id) else { throw GoogleError.badResponse(method: "messages.get") }
-    let raw: RawMessage = try await client().get(
+    let raw: RawMessage = try await client.get(
         "messages.get", message, [("fields", RawMessage.Attachment.fields)])
     guard let file = raw.attachment?.first(where: { $0.name == id }) else {
         throw GoogleError.usage("this file is no longer available in Google Chat")
@@ -1516,6 +1540,19 @@ func download(
         throw GoogleError.usage("this file is stored in Google Drive; open it there instead")
     }
 
+    return (file, media)
+}
+
+func previewFile(_ id: String, client: Client) async throws -> Output {
+    let (file, media) = try await attachment(id, client: client)
+    guard Shots.supportsPreview(file.contentType) else { throw GoogleError.usage("this file has no image preview") }
+    return try await client.preview(media: media)
+}
+
+func download(
+    _ id: String, client: () async throws -> Client, choose: (String) async throws -> URL
+) async throws -> Output {
+    let (file, media) = try await attachment(id, client: try await client())
     let destination = try await choose(safeFileName(file.contentName))
     let (temporary, type) = try await client().download("media.download", media: media)
     defer { try? FileManager.default.removeItem(at: temporary) }
@@ -2129,11 +2166,12 @@ enum Command {
     case unreact(message: String, Emoji)
     case upload(String, thread: String?)
     case download(String)
+    case preview(String)
 
     private static let usage = """
         usage: google login | logout | forget | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
-        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID
+        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID
         """
 
     init(_ arguments: [String]) throws {
@@ -2216,11 +2254,11 @@ enum Command {
         case ("unreact", 4): self = .unreact(message: try message(), try emoji())
         case ("upload", 2): self = .upload(try room(), thread: nil)
         case ("upload", 3): self = .upload(try room(), thread: try thread())
-        case ("download", 2):
+        case ("download", 2), ("preview", 2):
             guard messageID(ofFile: arguments[1]) != nil else {
                 throw GoogleError.usage("FILE_ID must be the `id` of a file from `google history`")
             }
-            self = .download(arguments[1])
+            self = arguments[0] == "preview" ? .preview(arguments[1]) : .download(arguments[1])
         default: throw GoogleError.usage(Self.usage)
         }
     }
@@ -2329,6 +2367,8 @@ private func runInSlot(_ input: [String]) async -> Output {
             return try await upload(try await chooseUpload(), room: room, thread: thread, client: request.signedIn)
         case .download(let id):
             return try await download(id, client: request.signedIn, choose: chooseDestination)
+        case .preview(let id):
+            return try await previewFile(id, client: request.signedIn())
         case .send, .reply, .edit:
             text = try readMessage()
         default:
@@ -2364,7 +2404,7 @@ func perform(
     _ command: Command, text: String, plan: SyncRequest = SyncRequest(), me: String, unread: Bool, client: Client, cache: inout Cache
 ) async throws -> Output {
     switch command {
-    case .login, .logout, .forget, .upload, .download:
+    case .login, .logout, .forget, .upload, .download, .preview:
         break  // handled by run
     case .list(let mode):
         return await list(me: me, unread: unread, mode, client: client, cache: &cache)

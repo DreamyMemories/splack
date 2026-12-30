@@ -53,7 +53,8 @@ final class Stub: URLProtocol, @unchecked Sendable {
         let response = HTTPURLResponse(url: request.url!, statusCode: answer.status, httpVersion: nil,
             headerFields: ["Content-Type": answer.json.hasPrefix("<") ? "text/html" : "application/octet-stream"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(answer.json.utf8))
+        let payload = answer.json.hasPrefix("base64:") ? Data(base64Encoded: String(answer.json.dropFirst(7)))! : Data(answer.json.utf8)
+        client?.urlProtocol(self, didLoad: payload)
         client?.urlProtocolDidFinishLoading(self)
     }
 }
@@ -86,6 +87,7 @@ for good in [["reply", "spaces/A", "spaces/A/threads/T.1"], ["replies", "spaces/
              ["edit", "spaces/A", "spaces/A/messages/M.M"], ["delete", "spaces/A", "spaces/A/messages/M.M"],
              ["upload", "spaces/A"], ["upload", "spaces/A", "spaces/A/threads/T"],
              ["download", "spaces/A/messages/M.M/attachments/AAT=="],
+             ["preview", "spaces/A/messages/M.M/attachments/AAT=="],
              ["react", "spaces/A", "spaces/A/messages/M", "👍🏽"], ["unreact", "spaces/A", "spaces/A/messages/M", ":cat-jam:"]] {
     check((try? Command(good)) != nil, "accepts \(good)")
 }
@@ -93,6 +95,7 @@ for bad in [["history", "spaces/A/../B"], ["history", "spaces/A?x"], ["replies",
             ["reply", "spaces/A"], ["replies", "spaces/A", "spaces/A/threads/T OR x"], ["huddle", "spaces/A"], [],
             ["upload", "spaces/A", "spaces/B/threads/T"], ["download", "spaces/A/messages/M"], ["download", "/etc/passwd"],
             ["download", "spaces/A/messages/../attachments/F"], ["download", "spaces/A/messages/M/attachments/a/b"],
+            ["preview", "spaces/A/messages/../attachments/F"], ["preview", "https://untrusted.example"],
             ["edit", "spaces/A", "spaces/B/messages/M"], ["delete", "spaces/A", "spaces/A/messages/M/../N"],
             ["delete", "spaces/A", "spaces/A/threads/T"], ["react", "spaces/A", "spaces/A/messages/M", "a b"],
             ["react", "spaces/A", "spaces/A/messages/M", "👍👎"], ["react", "spaces/A", "spaces/A/messages/M", ""]] {
@@ -769,6 +772,22 @@ func fetch(_ id: String = fileID) async -> String {
 func content(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
 func downloadServer(_ status: Int, _ body: String, _ file: String = stored) -> (Stub.Call) -> Stub.Answer? {
     { $0.url.path.hasPrefix("/v1/media/") ? (status, body) : (200, #"{"attachment":[\#(file)]}"#) }
+}
+let photoFile = stored.replacingOccurrences(of: "application/pdf", with: "image/png").replacingOccurrences(of: ".pdf", with: ".png")
+let previewPNG = "base64:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+Stub.answer { _ in (200, #"{"messages":[{"name":"spaces/A/messages/1","attachment":[\#(photoFile)]}]}"#) }
+result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
+check(result.messages.first?.files.first?.image == true, "an uploaded picture can open in the viewer")
+Stub.answer(downloadServer(200, previewPNG, photoFile))
+let openedPhoto = try await previewFile(fileID, client: api)
+check(openedPhoto.thumbnail?.hasPrefix("iVBOR") == true && openedPhoto.shots == nil && content(saved) == "old", "a preview is separate from downloads and drafts")
+check(Stub.calls.count == 2 && Stub.calls.allSatisfy { $0.method == "GET" && $0.url.host == "chat.googleapis.com" && $0.authorization == "Bearer secret-token" } &&
+      Stub.calls.last?.url.percentEncodedPath == "/v1/media/Ab%2B/c%20d%3Fx%3D1%23y", "the preview uses the same trusted media path")
+for (status, body, file, count) in [(200, previewPNG, stored, 1), (200, previewPNG, onDrive, 1),
+                                     (302, previewPNG, photoFile, 2), (200, "<html>", photoFile, 2), (200, "invalid", photoFile, 2)] {
+    Stub.answer(downloadServer(status, body, file))
+    let refusal = try? await previewFile(fileID, client: api)
+    check(refusal == nil && Stub.calls.count == count && content(saved) == "old", "rejects redirects, malformed media and non-images")
 }
 Stub.answer(downloadServer(403, #"{"error":{"status":"PERMISSION_DENIED","message":"private detail"}}"#))
 failure = await fetch()

@@ -29,6 +29,7 @@ struct FileInfo: Encodable, Sendable {
     var id: String
     var name: String
     var size: UInt
+    var image: Bool?
     var width: UInt?  // pixels; only for images that `thumbnail` can show
     var height: UInt?
     var tiny: String?  // a very small PNG in base64, when Slack sent one with the message
@@ -173,18 +174,21 @@ func slackFeature(_ command: AccountCommand) async throws -> Output? {
         let room: String, thread: String?, mentions: [String]
         switch try Command(share.post) {
         case .send(let channel, let chosen): (room, thread, mentions) = (channel, nil, chosen)
-        case .reply(let channel, let root, let chosen): (room, thread, mentions) = (channel, root, chosen)
+        case .reply(let channel, let root, let chosen, false): (room, thread, mentions) = (channel, root, chosen)
+        case .reply: throw SlackError.usage("Slack file replies can only be sent to the thread")
         default: return nil
         }
         let caption = try readMessage(mentions: mentions, optional: true)
         let shots = try Shots.current()
         return try await shareFiles(
             try share.files.map(shots.outgoing), room: room, thread: thread, caption: caption, command: command)
-    case ("download", 2):
+    case ("download", 2), ("preview", 2):
         guard isSlackID(arguments[1], kinds: "F") else {
             throw SlackError.usage("FILE_ID must be a file ID from `slack history`")
         }
-        return try await download(arguments[1], access: try await command.access())
+        let access = try await command.access()
+        if verb == "preview" { return try await previewFile(arguments[1], token: access.token) }
+        return try await download(arguments[1], token: access.token, choose: chooseDestination)
     case ("thumbnail", 3):
         guard isSlackID(arguments[1], kinds: "F"), let size = ThumbnailSize(rawValue: arguments[2]) else {
             throw SlackError.usage("usage: slack thumbnail FILE_ID tiny|display")
@@ -206,9 +210,9 @@ func slackFeature(_ command: AccountCommand) async throws -> Output? {
             throw SlackError.usage("USER_ID must be a user ID from `slack history`")
         }
         return try await profile(arguments[1], client: Client(token: try await command.access().token), includePresence: arguments.count == 2)
-    case ("search", _), ("upload", _), ("download", _), ("thumbnail", _), ("art", _), ("profile", _), ("presence", _):
+    case ("search", _), ("upload", _), ("download", _), ("preview", _), ("thumbnail", _), ("art", _), ("profile", _), ("presence", _):
         throw SlackError.usage(
-            "usage: slack search | upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | thumbnail FILE_ID tiny|display | art | profile USER_ID [--no-presence] | presence USER_IDS")
+            "usage: slack search | upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID | thumbnail FILE_ID tiny|display | art | profile USER_ID [--no-presence] | presence USER_IDS")
     default:
         return nil
     }
@@ -308,6 +312,7 @@ func slackFileInfo(_ files: [SlackFile]?) -> [FileInfo] {
         let shape = file.previewShape
         return FileInfo(
             id: id, name: safeFileName(file.name, file.title), size: UInt(max(0, file.size ?? 0)),
+            image: Shots.supportsPreview(file.mimetype) ? true : nil,
             width: shape.map { UInt($0.width) }, height: shape.map { UInt($0.height) },
             tiny: shape == nil ? nil : file.images.inlinePNG)
     }
@@ -479,17 +484,18 @@ private func complete(
     }
 }
 
-private func download(_ id: String, access: Access) async throws -> Output {
-    let reply: FileReply = try await Client(token: access.token).get("files.info", ["file": id])
+func download(_ id: String, token: String, choose: (String) async throws -> URL) async throws -> Output {
+    let reply: FileReply = try await Client(token: token).get("files.info", ["file": id])
     let file = reply.file
+    guard file.id == id else { throw SlackError.badResponse(method: "files.info") }
     guard !file.isGone else { throw SlackError.usage("this file is no longer available in Slack") }
     guard !file.isRemote else { throw SlackError.usage("this file is stored outside Slack; open it in Slack instead") }
     guard let source = SlackHost.trusted(firstNonEmpty(file.url_private_download, file.url_private), in: SlackHost.files)
     else { throw SlackError.usage("Slack gave no trusted download address for this file") }
 
-    let destination = try await chooseDestination(name: safeFileName(file.name, file.title))
+    let destination = try await choose(safeFileName(file.name, file.title))
     var request = URLRequest(url: source)
-    request.setValue("Bearer \(access.token)", forHTTPHeaderField: "Authorization")
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     let (temporary, response) = try await transfer("file download") {
         try await transferSession().download(for: request, delegate: NoRedirects())
     }
