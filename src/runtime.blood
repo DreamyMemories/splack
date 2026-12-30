@@ -10,13 +10,19 @@ priv struct SendFailure { room: str, reply: bool, reason: str, file: bool = fals
 
 priv fn send_failure(s: State, id: str) -> Option<str> {
     if s.failures.len() == 0 { return .None }
+    let other = ""
     if s.threads.selected is .Some(i) {
-        let key = thread_draft_key(s.threads.items[i])
+        let key = compose_key(s, true)
+        if lane_of(key) > 0 { other = lane_base(key) }
         if s.failures.contains(key) { return .Some(key) }
-        if s.failures.contains("file:$key") { return .Some("file:$key") }
+        let file = "file:${thread_draft_key(s.threads.items[i])}"
+        if s.failures.contains(file) { return .Some(file) }
     }
-    if s.failures.contains(id) { return .Some(id.clone()) }
+    let mine = compose_key(s, false)
+    if s.failures.contains(mine) { return .Some(mine) }
     for key in s.failures.keys_view() {
+        // Another pane's message is not this one's to dismiss.
+        if key == other || (key == id && mine != id) || (lane_of(key) > 0 && lane_of(key) != lane_active(s)) { continue }
         if s.failures.get_view(key) is .Some(item) && item.room == id { return .Some(key.clone()) }
     }
     .None
@@ -144,7 +150,7 @@ priv fn activity(s: State, id: str) -> str {
             "login" => return "Waiting for browser authorization…"
             "logout" => return "Signing out…"
             "list" => return "Loading conversations…"
-            "send" => if r.id == id { return if r.files.len() > 1 { "Sending ${r.files.len()} attachments…" } else if r.files.len() == 1 { "Sending an attachment…" } else { "Sending…" } }
+            "send" => if delivery_key(r) == compose_key(s, false) { return if r.files.len() > 1 { "Sending ${r.files.len()} attachments…" } else if r.files.len() == 1 { "Sending an attachment…" } else { "Sending…" } }
             "history" => if r.id == id && !s.history.contains(id) { return "Loading messages…" }
             "upload" => if r.id == id { return "Attaching a file…" }
             _ => {}
@@ -192,7 +198,7 @@ priv fn capture_request(mut s: State) {
         return
     }
     for active in s.work {
-        if active.verb == r.verb && active.id == r.id && active.argument == r.argument && active.extra == r.extra && active.body == r.body && active.wire == r.wire { return }
+        if active.verb == r.verb && active.id == r.id && active.argument == r.argument && active.extra == r.extra && active.body == r.body && active.wire == r.wire && active.draft == r.draft { return }
     }
     if r.verb == "history" {
         let count: u64 = 0
@@ -220,6 +226,7 @@ priv fn capture_request(mut s: State) {
 
 /// Find what is new in an answer first, and announce it once the answer has been applied.
 priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None, move shots: Vec<Option<image.Image>> = []) {
+    lane_settle(mut s)
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return }
     let .Some(r) = s.work.try_remove(index) else { return }
     if r.verb == "shots" { shot_receive(mut s, r, move reply, move shots); return }
@@ -276,12 +283,16 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     if r.verb == "send" || r.verb == "reply" {
         s.storage.drafts.changed = true
         let key = delivery_key(r)
+        // Two panes can be reading different places in the same history.
+        // Only the originating composer should jump to its outgoing message.
+        if pane_split(s) && here == r.id && key != compose_key(s, r.verb == "reply") { r.background = true }
         // Google can deliver a reply outside its thread. It is an error, but it was sent.
         let misplaced = reply.error.starts_with("message sent, but")
         if reply.error.is_empty() || misplaced { shot_sent(mut s, r); delivery_settle(mut s, mut r) }
         if reply.error.is_empty() { let _ = s.failures.remove(key) }
         else {
             s.failures.insert(key.clone(), SendFailure { room: r.id.clone(), reply: r.verb == "reply", reason: reply.error.clone() })
+            if r.background { return }
             if r.id != here {
                 if nav_find(s, r.id) is .Some(i) { s.error = "Check the ${if misplaced { "reply you sent" } else { "unsent draft" }} in ${s.rooms[i].name}." }
                 return
@@ -313,6 +324,11 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     }
     if changes_server(r.verb) && !r.id.is_empty() && reply.error.is_empty() {
         let _ = s.prefetch.pages.shift_remove(r.id)
+        if r.background && here == r.id && !s.context.is_empty() && (r.verb == "send" || r.verb == "reply") {
+            // The page around a search result must stay contiguous. Its normal
+            // refresh when leaving the result will pick up the new post.
+            return
+        }
         // An older read must not undo an acknowledgement that arrived first.
         // A post to the room leaves independent thread reads valid.
         let thread = r.thread.clone()
@@ -375,7 +391,7 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
         if restore { local_restore(mut s, move data, prefill) }
         else if r.restore && (r.verb == "history" || r.verb == "list") { local_recover(mut s, move data) }
     }
-    if r.verb == "list" { pane_arrive(mut s) }
+    if r.verb == "list" { pane_arrive(mut s); lane_gather(mut s) }
     search_sync(mut s)
     capture_request(mut s)
     if loaded { roster_settle(mut s) }

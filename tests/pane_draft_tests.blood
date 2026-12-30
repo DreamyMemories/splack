@@ -1,0 +1,445 @@
+namespace splack
+
+/// Two panes on the Slack room "C1", with its thread open in both if `thread`. Pane 2 is active.
+priv fn twin_live(thread: bool = false) -> State {
+    let s = storage_live()
+    s.mentions.people = [Person { id: "W3", name: "Sam Lee" }]
+    for id in ["C1", "C2", "C3"] { s.history.insert(id.clone(), [queue_post("1", "root $id")]) }
+    if thread { twin_thread(mut s) }
+    pane_open(mut s, false)
+    queue_do(mut s, .Close)
+    if thread { twin_thread(mut s) }
+    s.work = []
+    s.pending = ""
+    move s
+}
+
+priv fn twin_thread(mut s: State) {
+    queue_do(mut s, .Thread(.Open(0)))
+    if queue_serial(s, "replies", "C1") != 0 { queue_answer(mut s, "replies", "C1", Reply { messages: [queue_post("1", "root")] }) }
+}
+
+priv fn twin_go(mut s: State, id: u64) { queue_do(mut s, .Pane(.Focus { id, editor: .Default })); assert s.panes.active == id }
+priv fn twin_close(mut s: State, id: u64) { queue_do(mut s, .Pane(.Close(.Some(id)))) }
+
+/// Type at the end of the open composer, the way the editor does.
+priv fn twin_type(mut s: State, text: str, reply: bool = false) {
+    let end = drafted(s, reply).len()
+    compose_change(mut s, compose_key(s, reply), reply, ui.FieldChange { operation: .Paste, text: text.clone(), selection: ui.doc.Selection { anchor: end, caret: end } })
+}
+
+/// The serial of the send of exactly this text.
+priv fn twin_sent(s: State, body: str) -> u64 {
+    for r in s.work { if (r.verb == "send" || r.verb == "reply") && r.body == body { return r.serial } }
+    0
+}
+
+/// Reopen the window from its files, with or without the saved panes.
+priv fn twin_reopen(mut s: State, panes: bool = true) -> State {
+    let files = storage_read(mut s)
+    let json = pane_encode(s)
+    let next = demo()
+    next.prefs = "/prefs/theme"
+    start_account(mut next, Place { host: "slack", room: current(s) }, "")
+    if panes { assert pane_decode(mut next, json) }
+    next.setup.page = .Restoring
+    capture_request(mut next)
+    let restored = local_decode(s.account, move files)
+    receive(mut next, next.serial, Reply { account: s.account.clone(), rooms: s.rooms.clone() }, 0, .None, .Some(move restored))
+    move next
+}
+
+test "draft keys keep the room, the lane and the thread apart for both services" {
+    for (base, copy) in [("C1", "C1#2"), ("C1/17.5", "C1#2/17.5"), ("spaces/R", "spaces/R#2"), ("spaces/R/spaces/R/threads/T", "spaces/R#2/spaces/R/threads/T"), ("G/#1", "G#2/#1")] {
+        assert lane_copy(base, 2) == copy && lane_of(copy) == 2 && lane_base(copy) == base
+        assert lane_of(base) == 0 && lane_base(base) == base
+        assert lane_scope_key(shot_place("slack:2", "key", copy)) == copy
+    }
+    for odd in ["", "#2", "C1#", "C1#0", "C1#9", "C1#x"] { assert lane_of(odd) == 0 && lane_base(odd) == odd }
+}
+
+test "a window without two panes on one conversation only uses ordinary drafts" {
+    let s = storage_live()
+    queue_do(mut s, .Edit("one"))
+    assert compose_key(s, false) == "C1" && lane_active(s) == 0
+    pane_open(mut s, false, "C2")
+    s.pending = ""
+    queue_do(mut s, .Edit("two"))
+    assert compose_key(s, false) == "C2" && s.drafts.lookup("C2") == .Some("two")
+    twin_go(mut s, 1)
+    assert compose_key(s, false) == "C1" && drafted(s, false) == "one" && s.drafts.len() == 2
+    twin_close(mut s, 2)
+    assert !pane_split(s) && s.drafts.lookup("C2") == .Some("two") && s.error.is_empty()
+}
+
+test "two panes on the same room or thread keep their own words, mentions, selection and Undo" {
+    for reply in [false, true] {
+        let s = twin_live(reply)
+        let copy = if reply { "C1#2/1" } else { "C1#2" }
+        assert compose_key(s, reply) == copy && drafted(s, reply).is_empty()
+        mention_type(mut s, "second @Sam", reply)
+        compose_pick(mut s, "W3")
+        draft_select(mut s.composer.field, 2, 4)
+        twin_go(mut s, 1)
+        assert compose_key(s, reply) == lane_base(copy) && drafted(s, reply).is_empty() && pane_draft(s, s.panes.items[1], reply) == "second @Sam Lee "
+        twin_type(mut s, "first", reply)
+        assert s.mentions.marks.len() == 1 && s.mentions.marks.contains(copy)
+        twin_go(mut s, 2)
+        assert drafted(s, reply) == "second @Sam Lee " && s.composer.key == copy && s.composer.field.selection.anchor == 2 && s.composer.field.selection.caret == 4
+        assert pane_draft(s, s.panes.items[0], reply) == "first"
+        delivery_undo(mut s, reply, .Undo)
+        assert drafted(s, reply) != "second @Sam Lee "
+        twin_go(mut s, 1)
+        assert drafted(s, reply) == "first"
+    }
+}
+
+test "both panes can send to one conversation, and each answer only clears its own message" {
+    for reply in [false, true] {
+        for first in [1u64, 2] {
+            let s = twin_live(reply)
+            twin_type(mut s, "from two", reply)
+            delivery_send(mut s, reply)
+            twin_type(mut s, " and more", reply)
+            twin_go(mut s, 1)
+            // The same words from another pane are another message.
+            twin_type(mut s, "from two", reply)
+            delivery_send(mut s, reply)
+            delivery_send(mut s, reply)
+            let sent = [r.serial for r in s.work if r.verb == "send" || r.verb == "reply"]
+            assert sent.len() == 2 && pane_writes(s).len() == 2
+            for r in s.work { if r.verb == "send" || r.verb == "reply" { assert r.id == "C1" && !std.text.join(helper_args(r), " ").contains("#") } }
+            twin_type(mut s, " later", reply)
+            let (mine, other) = (sent[1], sent[0])
+            receive(mut s, if first == 1 { mine } else { other }, Reply {})
+            let left = pane_draft(s, s.panes.items[1], reply)
+            assert drafted(s, reply) == (if first == 1 { " later" } else { "from two later" })
+            assert left == (if first == 1 { "from two and more" } else { " and more" })
+            receive(mut s, if first == 1 { other } else { mine }, Reply { error: "Couldn’t confirm the change. Check the conversation before retrying." })
+            assert s.failures.len() == 1
+            let failed = s.failures.keys_view()[0].clone()
+            assert (lane_of(failed) == 2) == (first == 1)
+            assert (send_failure(s, "C1") == .Some(failed.clone())) == (first == 2)
+            twin_go(mut s, 2)
+            assert (send_failure(s, "C1") == .Some(failed)) == (first == 1)
+        }
+    }
+}
+
+test "attachments, late drops and their warnings stay with the pane they were added to" {
+    let s = twin_live()
+    let mine = compose_key(s, false)
+    shot_put(mut s, mine, ["a", "b"])
+    twin_type(mut s, "with pictures")
+    let goal = ShotGoal { token: 7, pane: 2, slot: "slack", account: s.account.clone(), room: "C1", draft: mine.clone() }
+    s.shots.goals.push(move goal)
+    twin_go(mut s, 1)
+    assert shot_files(s, compose_key(s, false)).is_empty()
+    twin_close(mut s, 2)
+    assert pane_split(s) && s.error.starts_with("Wait for your message or attachments")
+    shot_deliver(mut s, 7, .Some(.Files(["/c.png"])))
+    s.shots.goals = []
+    assert shot_adding(s, shot_scope(s, "C1#2")) == 1 && shot_adding(s, shot_scope(s, "C1")) == 0
+    receive(mut s, s.serial, Reply { shots: [shot_named("c")] })
+    assert shot_ids(s, "C1#2") == "a,b,c" && shot_ids(s, "C1").is_empty()
+    twin_type(mut s, "no pictures")
+    queue_do(mut s, .Send)
+    let plain = twin_sent(s, "no pictures")
+    twin_go(mut s, 2)
+    queue_do(mut s, .Send)
+    let shared = twin_sent(s, "with pictures")
+    for r in s.work { if r.serial == plain { assert r.files.is_empty() } else if r.serial == shared { assert r.files.len() == 3 } }
+    receive(mut s, plain, Reply {})
+    assert shot_ids(s, "C1#2") == "a,b,c" && drafted(s, false) == "with pictures"
+    receive(mut s, shared, Reply {})
+    assert shot_ids(s, "C1#2").is_empty() && s.drafts.is_empty()
+}
+
+test "a file picker cannot add a file to a second view of the same room or thread" {
+    provide { ui.desktop.Host.Memory } {
+        for reply in [false, true] {
+            let s = twin_live(reply)
+            let key = compose_key(s, reply)
+            ui.desktop.MemoryDesktopCtrl.reset()
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/photo.png"]))
+            queue_do(mut s, .Shot(.Choose { key: key.clone(), reply }))
+            assert s.shots.picker is .Some(picker) && picker.scope == shot_scope(s, key)
+            twin_close(mut s, 2)
+            assert pane_split(s)
+            twin_go(mut s, 1)
+            shot_choose(mut s)
+            assert ui.desktop.MemoryDesktopCtrl.open_calls().is_empty() && shot_work(s, "add-files") == 0
+            twin_go(mut s, 2)
+            queue_do(mut s, .Shot(.Choose { key: key.clone(), reply }))
+            shot_choose(mut s)
+            receive(mut s, shot_work(s, "add-files"), Reply { shots: [shot_named("chosen")] })
+            assert shot_ids(s, key) == "chosen" && shot_ids(s, lane_base(key)).is_empty()
+        }
+    }
+}
+
+test "an accepted file promise holds its empty pane and delays only its own caption" {
+    let s = twin_live()
+    let key = compose_key(s, false)
+    let goal = ShotGoal { token: 8, slot: "slack", account: s.account.clone(), room: "C1", pane: 2, draft: key.clone(), promised: true }
+    s.shots.goals.push(move goal)
+    twin_close(mut s, 2)
+    assert pane_split(s) && s.error.starts_with("Wait for your message or attachments")
+    twin_type(mut s, "caption")
+    queue_do(mut s, .Send)
+    assert twin_sent(s, "caption") == 0 && shot_error(s, key) == SHOT_WAIT && drafted(s, false) == "caption"
+    twin_go(mut s, 1)
+    assert shot_ready(mut s, compose_key(s, false))
+    shot_deliver(mut s, 8, .Some(.Files(["/photo.png"])))
+    s.shots.goals = []
+    receive(mut s, shot_work(s, "add-files"), Reply { shots: [shot_named("photo")] })
+    assert shot_error(s, key).is_empty() && shot_ids(s, key) == "photo" && twin_sent(s, "caption") == 0
+    twin_go(mut s, 2)
+    queue_do(mut s, .Send)
+    assert twin_sent(s, "caption") != 0 && shot_request_of(s, "send").ends_with("share C1 --files=photo")
+}
+
+test "other panes keep their place when a room message or thread reply is accepted" {
+    for reply in [false, true] {
+        let s = twin_live(reply)
+        twin_type(mut s, "sent elsewhere", reply)
+        delivery_send(mut s, reply)
+        let serial = twin_sent(s, "sent elsewhere")
+        twin_go(mut s, 1)
+        s.timeline = Timeline { room: "C1", held: true, ts: "1", lift: 5.0 }
+        s.threads.reveal = .None
+        let sent = Receipt { room: "C1", ts: "3", thread: if reply { "1" } else { "3" }, user: "U1", time: "12:35", date: "2026-12-30" }
+        receive(mut s, serial, Reply { sent: .Some(move sent) })
+        assert s.timeline.held && s.timeline.ts == "1" && s.timeline.lift == 5.0 && s.threads.reveal.is_none()
+        assert s.work.find_index(|r| r.background && r.verb == (if reply { "replies" } else { "history" })).is_some()
+    }
+}
+
+test "a pane keeps its draft while others come and go, and finds it again on return" {
+    let s = twin_live()
+    twin_type(mut s, "copy")
+    twin_go(mut s, 1)
+    twin_type(mut s, "ordinary")
+    queue_do(mut s, .Open(1))
+    s.pending = ""
+    assert compose_key(s, false) == "C2"
+    twin_go(mut s, 2)
+    // The first pane has left, but nothing is swapped under the cursor. Neither does sending do it.
+    assert drafted(s, false) == "copy"
+    queue_do(mut s, .Send)
+    receive(mut s, twin_sent(s, "copy"), Reply {})
+    s.pending = ""
+    assert compose_key(s, false) == "C1#2" && drafted(s, false).is_empty()
+    twin_type(mut s, "again")
+    queue_do(mut s, .Open(1))
+    s.pending = ""
+    assert compose_key(s, false) == "C2#2"
+    queue_do(mut s, .Open(0))
+    s.pending = ""
+    assert drafted(s, false) == "again" && s.drafts.lookup("C1") == .Some("ordinary")
+    assert room_drafted(s, "C1") && !room_drafted(s, "C2") && !room_drafted(s, "C")
+}
+
+test "closing a pane keeps its draft, and refuses to join two" {
+    for closed in [1u64, 2] {
+        let s = twin_live()
+        mention_type(mut s, "only @Sam", false)
+        compose_pick(mut s, "W3")
+        shot_put(mut s, "C1#2", ["a"])
+        s.failures.insert("C1#2", SendFailure { room: "C1", reply: false, reason: "unsure" })
+        twin_close(mut s, closed)
+        assert !pane_split(s) && s.error.is_empty() && compose_key(s, false) == "C1"
+        assert drafted(s, false) == "only @Sam Lee " && s.drafts.len() == 1 && shot_ids(s, "C1") == "a"
+        assert s.mentions.marks.contains("C1") && s.failures.contains("C1") && s.storage.drafts.changed
+        twin_type(mut s, "now")
+        assert drafted(s, false) == "only @Sam Lee now" && lane_notice(s).is_empty()
+    }
+    for closed in [1u64, 2] {
+        let s = twin_live()
+        twin_type(mut s, "copy")
+        twin_go(mut s, 1)
+        twin_type(mut s, "ordinary")
+        twin_close(mut s, closed)
+        assert s.panes.items.len() == 2 && s.error.contains("different unsent drafts in # one")
+        assert s.drafts.lookup("C1") == .Some("ordinary") && s.drafts.lookup("C1#2") == .Some("copy")
+        // Hidden in another conversation, it still counts.
+        twin_go(mut s, 2)
+        queue_do(mut s, .Open(1))
+        s.pending = ""
+        twin_close(mut s, closed)
+        assert s.panes.items.len() == 2 && s.error.contains("# one")
+        queue_do(mut s, .Open(0))
+        s.pending = ""
+        queue_do(mut s, .Edit(""))
+        twin_close(mut s, closed)
+        assert !pane_split(s) && drafted(s, false) == "ordinary"
+    }
+}
+
+test "a pane dropped without asking leaves two different drafts as they were" {
+    let s = twin_live()
+    twin_type(mut s, "copy")
+    twin_go(mut s, 1)
+    twin_type(mut s, "ordinary")
+    pane_drop_item(mut s, 2)
+    assert !pane_split(s) && drafted(s, false) == "ordinary" && s.drafts.lookup("C1#2") == .Some("copy")
+    assert lane_notice(s).contains("# one") && roster_keeps(s, "C1")
+    defer_unlisted(mut s, { let gone: Map<str, bool> = Map.new(); gone.insert("C1", true); move gone })
+    assert s.drafts.is_empty() && s.storage.deferred.len() == 2
+    restore_deferred(mut s)
+    assert s.storage.deferred.is_empty() && s.drafts.len() == 2 && s.drafts.lookup("C1#2") == .Some("copy")
+}
+
+test "a pane cannot close while its own message is on its way" {
+    let s = twin_live()
+    twin_type(mut s, "going")
+    queue_do(mut s, .Send)
+    for id in [2u64, 1] {
+        twin_close(mut s, id)
+        assert pane_split(s) && s.error.starts_with("Wait for your message")
+    }
+    receive(mut s, twin_sent(s, "going"), Reply {})
+    s.pending = ""
+    twin_close(mut s, 2)
+    assert !pane_split(s) && s.drafts.is_empty()
+}
+
+test "with three panes, closing one hands on the ordinary draft and leaves the others alone" {
+    let s = twin_live()
+    pane_open(mut s, true)
+    queue_do(mut s, .Close)
+    s.pending = ""
+    assert compose_key(s, false) == "C1#3"
+    twin_type(mut s, "three")
+    twin_go(mut s, 1)
+    twin_type(mut s, "one")
+    twin_close(mut s, 1)
+    assert s.panes.items.len() == 2 && s.panes.active != 1
+    twin_go(mut s, 2)
+    assert drafted(s, false) == "one" && compose_key(s, false) == "C1"
+    twin_go(mut s, 3)
+    assert drafted(s, false) == "three" && compose_key(s, false) == "C1#3"
+}
+
+test "reopening restores each pane's draft, unconfirmed send and mention" {
+    for active in [1u64, 2] {
+        let s = twin_live()
+        mention_type(mut s, "copy @Sam", false)
+        compose_pick(mut s, "W3")
+        queue_do(mut s, .Send)
+        twin_go(mut s, 1)
+        twin_type(mut s, "ordinary")
+        twin_go(mut s, active)
+        let next = twin_reopen(mut s)
+        assert pane_split(next) && next.panes.active == active && lane_notice(next).is_empty() && pane_writes(next).is_empty()
+        next.pending = ""
+        next.work = []
+        for id in [1u64, 2, 1] {
+            twin_go(mut next, id)
+            assert drafted(next, false) == (if id == 1 { "ordinary" } else { "copy @Sam Lee " })
+        }
+        assert next.failures.len() == 1 && next.failures.contains("C1#2") && next.mentions.marks.contains("C1#2")
+    }
+    // Empty drafts keep their owner too.
+    let s = twin_live()
+    twin_go(mut s, 1)
+    twin_type(mut s, "ordinary")
+    twin_go(mut s, 2)
+    let next = twin_reopen(mut s)
+    assert next.panes.active == 2 && drafted(next, false).is_empty() && pane_draft(next, next.panes.items[0], false) == "ordinary"
+}
+
+test "threads restore into the pane that wrote them" {
+    let s = twin_live(true)
+    twin_type(mut s, "reply two", true)
+    twin_go(mut s, 1)
+    twin_type(mut s, "reply one", true)
+    let next = twin_reopen(mut s)
+    next.pending = ""
+    next.work = []
+    assert next.threads.drafts.lookup("C1/1") == .Some("reply one") && next.threads.drafts.lookup("C1#2/1") == .Some("reply two")
+    assert thread_open(next) && drafted(next, true) == "reply one" && pane_draft(next, next.panes.items[1], true) == "reply two"
+    twin_go(mut next, 2)
+    assert drafted(next, true) == "reply two" && thread_has_draft(next, next.threads.items[thread_find(next, "C1", "1") ?? 99])
+}
+
+test "a draft whose pane did not come back is kept, announced and shown by the next split" {
+    let s = twin_live()
+    twin_type(mut s, "copy")
+    let alone = twin_reopen(mut s, false)
+    assert !pane_split(alone) && drafted(alone, false) == "copy" && alone.drafts.len() == 1 && alone.storage.drafts.changed
+    twin_go(mut s, 1)
+    twin_type(mut s, "ordinary")
+    let next = twin_reopen(mut s, false)
+    next.pending = ""
+    next.work = []
+    assert drafted(next, false) == "ordinary" && lane_notice(next).contains("# one") && local_problem(next) == lane_notice(next)
+    assert std.json.encode(local_drafts(next)).contains("C1#2")
+    pane_open(mut next, false)
+    assert drafted(next, false) == "copy" && lane_notice(next).is_empty() && pane_draft(next, next.panes.items[0], false) == "ordinary"
+}
+
+test "the ordinary draft is saved as before, and an older Splack keeps the others unread" {
+    let s = twin_live()
+    twin_type(mut s, "copy")
+    twin_go(mut s, 1)
+    twin_type(mut s, "ordinary")
+    let book = local_drafts(s)
+    assert book.version == 1 && book.items.len() == 2
+    let .Some(at) = book.items.find_index(|item| item.room == "C1") else { assert false; return }
+    assert std.json.encode(book.items[at]) == "{\"room\":\"C1\",\"thread\":\"\",\"parent\":\"\",\"text\":\"ordinary\",\"mentions\":[],\"uncertain\":false}"
+    // To it, "C1#2" is a room the account does not list. Those are written back unchanged.
+    let .Some(other) = book.items.find_index(|item| item.room == "C1#2") else { assert false; return }
+    assert book.items[other].text == "copy" && nav_find(s, "C1#2").is_none()
+    // A layout from it has no lanes. Two panes there still never share a draft.
+    let json = pane_encode(s).replace(",\"lane\":1", "").replace(",\"lane\":2", "").replace(",\"copy\":true", "").replace(",\"copy\":false", "").replace(",\"aside\":false", "")
+    assert !json.contains("lane") && !json.contains("copy")
+    let next = demo()
+    assert pane_decode(mut next, json) && next.panes.items[0].lane == 1 && next.panes.items[1].lane == 2
+    assert !next.panes.items[0].main.copy && next.panes.items[1].main.copy
+}
+
+test "another account's room with the same ID, and signing out, touch no other draft" {
+    let s = pane_live()
+    pane_open(mut s, false)
+    queue_do(mut s, .Close)
+    s.pending = ""
+    s.work = []
+    twin_type(mut s, "slack copy")
+    assert compose_key(s, false) == "A#2"
+    s.panes.items.push(Pane { id: 3, slot: "google", account: "google-key", room: "A", lane: 3 })
+    assert tree_insert(mut s.panes.nodes, 2, 3, .Down)
+    s.panes.next = 4
+    // Slack's ordinary draft is taken, but Google's is not.
+    assert pane_draft(s, s.panes.items[2], false) == "to ops"
+    twin_go(mut s, 3)
+    assert s.host == "google" && compose_key(s, false) == "A" && drafted(s, false) == "to ops"
+    s.pending = ""
+    s.work = []
+    assert pane_draft(s, s.panes.items[1], false) == "slack copy"
+    twin_close(mut s, 2)
+    assert s.panes.items.len() == 3 && s.error.contains("Go to that account")
+    pane_forget(mut s, "slack")
+    assert !pane_split(s) && compose_key(s, false) == "A" && drafted(s, false) == "to ops"
+    assert s.accounts.get_view("slack") is .Some(a) && a.drafts.lookup("A#2") == .Some("slack copy")
+}
+
+test "typing, sending and switching with the real editor stay in the pane that has the keyboard" {
+    let b = pane_bench()
+    editor_action(mut b, .Pane(.Split { down: false }))
+    editor_action(mut b, .Close)
+    editor_input(mut b, .Commit { text: "right" })
+    nav_click(mut b, pane_body(1))
+    editor_input(mut b, .Tick { now_ns: b.now })
+    assert b.s.panes.active == 1 && drafted(b.s, false).is_empty() && b.scene.focused() == main_focus(b.s)
+    editor_input(mut b, .Commit { text: "left" })
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.drafts.lookup("G").is_none() && b.s.drafts.lookup("G#2") == .Some("right")
+    pane_key(mut b, .Right, false, true)
+    assert b.s.panes.active == 2 && drafted(b.s, false) == "right" && b.scene.focused() == main_focus(b.s)
+    editor_input(mut b, .Commit { text: "!" })
+    pane_key(mut b, .Char { ch: 'w' }, true)
+    assert !pane_split(b.s) && drafted(b.s, false) == "right!" && b.scene.focused() == main_focus(b.s)
+    editor_input(mut b, .Commit { text: "?" })
+    assert b.s.drafts.lookup("G") == .Some("right!?") && b.s.drafts.len() == 1
+}

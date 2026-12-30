@@ -1,0 +1,291 @@
+namespace splack
+
+// Panes that show the same conversation write separate messages. The first one there has the
+// ordinary draft, under the same key as in a window without panes. Any other has a copy of its
+// own, whose key names the pane's lane after the room: "C1#2" beside "C1", "C1#2/T" beside
+// "C1/T". Everything about a draft is kept by its key, so its text, mentions, attachments and
+// sends stay apart. Neither service has a "#" in its IDs. An older Splack finds no room "C1#2"
+// and keeps that draft on disk without showing it.
+
+/// Which draft a composer has. It is decided on entering a conversation and holds until the pane
+/// leaves, so words never change places while somebody is typing.
+priv struct PaneHold { at: str = "", copy: bool = false }
+
+/// Where the room ends in a draft key. Google keys look like spaces/R/spaces/R/threads/T.
+priv fn lane_cut(key: str) -> u64 { key.find_from("/", if key.starts_with("spaces/") { 7 } else { 0 }) ?? key.len() }
+
+/// The lane of a copy, or zero for an ordinary draft.
+priv fn lane_of(key: str) -> u64 {
+    let end = lane_cut(key)
+    if end < 3 || key.byte(end - 2) != '#' { return 0 }
+    let digit = key.byte(end - 1).to_u64()
+    if digit > 48 && digit <= 48 + PANES_MAX { return digit - 48 }
+    0
+}
+
+/// The ordinary key of the same conversation.
+priv fn lane_base(key: str) -> str {
+    if lane_of(key) == 0 { return key.clone() }
+    let end = lane_cut(key)
+    "${key[0..end - 2]}${key[end..key.len()]}"
+}
+
+priv fn lane_copy(base: str, lane: u64) -> str {
+    let end = lane_cut(base)
+    "${base[0..end]}#$lane${base[end..base.len()]}"
+}
+
+/// The draft key within a tray's scope, which starts with the slot and the account.
+priv fn lane_scope_key(scope: str) -> str {
+    let first = scope.find_from("|", 0) ?? 0
+    let second = scope.find_from("|", first + 1) ?? first
+    scope[second + 1..scope.len()].clone()
+}
+
+priv fn lane_collect(mut out: Vec<str>, owner: str, keys: [str], lane: u64) {
+    for key in keys {
+        if key.starts_with("file:") || lane_of(key) != lane { continue }
+        let scope = "$owner$key"
+        if !out.contains(scope) { out.push(scope) }
+    }
+}
+
+/// Every draft of a lane that holds something unsent or unconfirmed, in all accounts. Lane zero
+/// has the ordinary ones.
+priv fn lane_scopes(s: State, lane: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let owner = shot_owner(s)
+    lane_collect(mut out, owner, s.drafts.keys_view(), lane)
+    lane_collect(mut out, owner, s.threads.drafts.keys_view(), lane)
+    lane_collect(mut out, owner, s.failures.keys_view(), lane)
+    for slot in s.accounts.keys_view() {
+        let .Some(a) = s.accounts.get_view(slot) else { continue }
+        let other = shot_place(slot, a.account, "")
+        lane_collect(mut out, other, a.drafts.keys_view(), lane)
+        lane_collect(mut out, other, a.threads.drafts.keys_view(), lane)
+        lane_collect(mut out, other, a.failures.keys_view(), lane)
+    }
+    let more: Vec<str> = []
+    if s.shots.picker is .Some(picker) { more.push(picker.scope.clone()) }
+    for goal in s.shots.goals { if goal.promised { more.push(shot_goal_scope(goal)) } }
+    for scope in s.shots.trays.keys_view() { if s.shots.trays.get_view(scope) is .Some(tray) && !tray.items.is_empty() { more.push(scope.clone()) } }
+    for r in s.work {
+        if r.verb == "send" || r.verb == "reply" { more.push(shot_scope(s, delivery_key(r))) }
+        else if r.verb == "shots" && r.id.starts_with("add-") { more.push(r.thread.clone()) }
+    }
+    for scope in more { if lane_of(lane_scope_key(scope)) == lane && !out.contains(scope) { out.push(scope.clone()) } }
+    move out
+}
+
+/// Something that names this draft is still on its way.
+priv fn lane_busy(s: State, scope: str) -> bool {
+    if s.shots.picker is .Some(picker) && picker.scope == scope { return true }
+    for r in s.work {
+        if r.verb == "shots" && r.thread == scope { return true }
+        if (r.verb == "send" || r.verb == "reply") && shot_scope(s, delivery_key(r)) == scope { return true }
+    }
+    for goal in s.shots.goals { if shot_goal_scope(goal) == scope { return true } }
+    false
+}
+
+/// Whether a pane that has just entered a conversation needs a draft of its own: it left one
+/// here before, or another pane has the ordinary one.
+priv fn lane_apart(s: State, pane: Pane, scope: str, copy: str) -> bool {
+    for other in s.panes.items {
+        if other.id != pane.id && ((other.main.at == scope && !other.main.copy) || (other.side.at == scope && !other.side.copy)) { return true }
+    }
+    lane_scopes(s, pane.lane).contains(copy)
+}
+
+/// The draft key of one pane's composer. `owner` is the start of its scope, and `thread` is empty
+/// for the conversation itself.
+priv fn lane_key(s: State, pane: Pane, owner: str, room: str, thread: str) -> str {
+    let base = if thread.is_empty() { room.clone() } else { "$room/$thread" }
+    if pane.lane == 0 || room.is_empty() { return base }
+    let scope = "$owner$base"
+    let held = if thread.is_empty() { pane.main.at == scope } else { pane.side.at == scope }
+    if held {
+        let apart = if thread.is_empty() { pane.main.copy } else { pane.side.copy }
+        return if apart { lane_copy(base, pane.lane) } else { base }
+    }
+    let copy = lane_copy(base, pane.lane)
+    if lane_apart(s, pane, scope, "$owner$copy") { copy } else { base }
+}
+
+/// The key of a composer in the active pane.
+priv fn lane_here(s: State, room: str, thread: str) -> str {
+    if pane_split(s) && pane_index(s, s.panes.active) is .Some(i) { return lane_key(s, s.panes.items[i], shot_owner(s), room, thread) }
+    if thread.is_empty() { room.clone() } else { "$room/$thread" }
+}
+
+/// The active pane's lane, or zero without a split.
+priv fn lane_active(s: State) -> u64 {
+    if pane_split(s) && pane_index(s, s.panes.active) is .Some(i) { s.panes.items[i].lane } else { 0 }
+}
+
+/// Keep what the active pane was given when it entered its conversation and thread. Runs around
+/// every change; a composer that is read before then gets the same answer.
+priv fn lane_settle(mut s: State) {
+    if !pane_split(s) || s.rooms.is_empty() { return }
+    let .Some(i) = pane_index(s, s.panes.active) else { return }
+    let room = current(s)
+    let main = shot_scope(s, room)
+    if s.panes.items[i].main.at != main {
+        let copy = lane_of(compose_key(s, false)) > 0
+        s.panes.items[i].main = PaneHold { at: main, copy }
+    }
+    let thread = if s.threads.selected is .Some(at) { thread_draft_key(s.threads.items[at]) } else { "" }
+    let side = if thread.is_empty() { "" } else { shot_scope(s, thread) }
+    if s.panes.items[i].side.at != side {
+        let copy = !side.is_empty() && lane_of(compose_key(s, true)) > 0
+        s.panes.items[i].side = PaneHold { at: side, copy }
+    }
+}
+
+/// A lane no pane has. A new pane takes over one with drafts that lost their pane, preferably in
+/// `room`; without a room it is an empty one.
+priv fn lane_new(s: State, room: str = "") -> u64 {
+    let best: u64 = 0
+    let least: u64 = 9
+    for lane in 1..PANES_MAX + 1 {
+        if s.panes.items.find_index(|p| p.lane == lane).is_some() { continue }
+        let scopes = lane_scopes(s, lane)
+        let rank: u64 = if room.is_empty() { if scopes.is_empty() { 0 } else { 1 } } else if scopes.is_empty() { 2 }
+            else if scopes.find_index(|scope| lane_base(lane_scope_key(scope)) == room).is_some() { 0 } else { 1 }
+        if rank < least { least = rank; best = lane }
+    }
+    best
+}
+
+/// Give restored panes valid lanes, and never the same draft to two of them.
+priv fn lane_restore(mut items: Vec<Pane>) {
+    for i in 0..items.len() {
+        let lane = items[i].lane
+        let taken = false
+        for j in 0..i { if items[j].lane == lane { taken = true } }
+        if lane > PANES_MAX || taken { items[i].lane = 0 }
+    }
+    for i in 0..items.len() {
+        if items[i].lane != 0 { continue }
+        for lane in 1..PANES_MAX + 1 { if items.find_index(|p| p.lane == lane).is_none() { items[i].lane = lane; break } }
+    }
+    for i in 0..items.len() {
+        for j in 0..i {
+            if items[j].main.at == items[i].main.at && !items[j].main.copy { items[i].main.copy = true }
+            if !items[i].side.at.is_empty() && items[j].side.at == items[i].side.at && !items[j].side.copy { items[i].side.copy = true }
+        }
+    }
+}
+
+/// Where a draft is, for messages about it.
+priv fn lane_name(s: State, scope: str) -> str {
+    let key = lane_base(lane_scope_key(scope))
+    let end = lane_cut(key)
+    let first = scope.find_from("|", 0) ?? 0
+    let name = slot_label(s, scope[0..first])
+    if scope.starts_with(shot_owner(s)) && nav_find(s, key[0..end]) is .Some(i) { name = room_label(s.rooms[i], s.host) }
+    if end < key.len() { "a thread in $name" } else { name }
+}
+
+/// Why these lanes cannot end yet, or nothing. A copy can only become the ordinary draft of its
+/// conversation if there is none, because two messages are never joined.
+priv fn lane_objection(s: State, lanes: Vec<u64>) -> str {
+    let taken = lane_scopes(s, 0)
+    let owner = shot_owner(s)
+    for lane in lanes {
+        if lane == 0 { continue }
+        for scope in lane_scopes(s, lane) {
+            let name = lane_name(s, scope)
+            if !scope.starts_with(owner) { return "There’s another unsent draft in $name. Go to that account and send or clear it before closing this pane." }
+            if lane_busy(s, scope) { return "Wait for your message or attachments in $name, then close this pane." }
+            let base = shot_scope(s, lane_base(lane_scope_key(scope)))
+            if taken.contains(base) { return "Two panes have different unsent drafts in $name. Send or clear one before closing this pane." }
+            taken.push(base)
+        }
+    }
+    ""
+}
+
+/// Turn a lane's drafts in the open account into the ordinary ones. Whatever cannot move without
+/// touching another draft stays where it is, on disk as well, for a later pane.
+priv fn lane_fold(mut s: State, lane: u64) {
+    if lane == 0 { return }
+    let owner = shot_owner(s)
+    let scopes = lane_scopes(s, lane)
+    if scopes.is_empty() { return }
+    let taken = lane_scopes(s, 0)
+    for scope in scopes {
+        if !scope.starts_with(owner) || lane_busy(s, scope) { continue }
+        let key = lane_scope_key(scope)
+        let base = lane_base(key)
+        let to = shot_scope(s, base)
+        if taken.contains(to) || lane_busy(s, to) { continue }
+        if s.drafts.remove(key) is .Some(text) { s.drafts.insert(base.clone(), text) }
+        if s.threads.drafts.remove(key) is .Some(text) { s.threads.drafts.insert(base.clone(), text) }
+        if s.mentions.marks.remove(key) is .Some(marks) { s.mentions.marks.insert(base.clone(), move marks) }
+        if s.failures.remove(key) is .Some(failure) { s.failures.insert(base.clone(), move failure) }
+        if s.shots.trays.remove(scope) is .Some(tray) { s.shots.trays.insert(to, move tray) }
+        if s.composer.key == key { s.composer.key = base } else if s.composer.key == base { s.composer = Composer {} }
+        s.storage.drafts.changed = true
+    }
+}
+
+/// Drafts whose pane did not come back with the window. `--compose` leaves them to the other one.
+priv fn lane_gather(mut s: State) {
+    if !s.live || s.panes.frozen { return }
+    for lane in 1..PANES_MAX + 1 {
+        if s.panes.items.find_index(|p| p.lane == lane).is_none() { lane_fold(mut s, lane) }
+    }
+}
+
+/// A pane that closed had the ordinary draft. Another one there that has written nothing shows it.
+priv fn lane_release(mut s: State, gone: Pane) {
+    for reply in [false, true] {
+        let hold = if reply { PaneHold { at: gone.side.at.clone(), copy: gone.side.copy } } else { PaneHold { at: gone.main.at.clone(), copy: gone.main.copy } }
+        if hold.copy || hold.at.is_empty() { continue }
+        let key = lane_scope_key(hold.at)
+        let owner = hold.at[0..hold.at.len() - key.len()].clone()
+        for i in 0..s.panes.items.len() {
+            let there = if reply { s.panes.items[i].side.at == hold.at } else { s.panes.items[i].main.at == hold.at }
+            let lane = s.panes.items[i].lane
+            let mine = "$owner${lane_copy(key, lane)}"
+            if !there || lane == 0 || lane_scopes(s, lane).contains(mine) || lane_busy(s, mine) { continue }
+            if reply { s.panes.items[i].side.copy = false } else { s.panes.items[i].main.copy = false }
+            break
+        }
+    }
+}
+
+/// Runs for every frame, so it looks for a copy before building anything.
+priv fn lane_notice(s: State) -> str {
+    if s.panes.frozen { return "" }
+    let any = false
+    for key in s.drafts.keys_view() { if lane_of(key) > 0 { any = true } }
+    for key in s.threads.drafts.keys_view() { if lane_of(key) > 0 { any = true } }
+    for key in s.failures.keys_view() { if lane_of(key) > 0 { any = true } }
+    if !s.shots.trays.is_empty() { for scope in s.shots.trays.keys_view() { if scope.contains("#") { any = true } } }
+    if !any { return "" }
+    let owner = shot_owner(s)
+    for lane in 1..PANES_MAX + 1 {
+        if s.panes.items.find_index(|p| p.lane == lane).is_some() { continue }
+        for scope in lane_scopes(s, lane) {
+            if scope.starts_with(owner) { return "Another unsent draft is waiting in ${lane_name(s, scope)}. Open that conversation and split it to see the draft." }
+        }
+    }
+    ""
+}
+
+/// Whether a conversation has a draft in any pane.
+priv fn room_drafted(s: State, id: str) -> bool {
+    if s.drafts.contains(id) { return true }
+    for key in s.drafts.keys_view() { if key.len() == id.len() + 2 && key.starts_with(id) && lane_of(key) > 0 { return true } }
+    false
+}
+
+priv fn thread_drafted(drafts: Map<str, str>, t: Thread) -> bool {
+    if drafts.is_empty() { return false }
+    let base = thread_draft_key(t)
+    if drafts.contains(base) { return true }
+    for key in drafts.keys_view() { if key.len() == base.len() + 2 && lane_of(key) > 0 && lane_base(key) == base { return true } }
+    false
+}

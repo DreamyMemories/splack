@@ -24,6 +24,10 @@ priv struct Pane {
     composer: Composer = Composer {}
     editor: Editor = .Default
     waiting: bool = false
+    /// Its own drafts beside another pane's, and which ones it has now. See pane_drafts.blood.
+    lane: u64 = 0
+    main: PaneHold = PaneHold {}
+    side: PaneHold = PaneHold {}
 }
 
 /// Who a message is drawn for. Only the `Active` pane has actions on messages. `Foreign` is an
@@ -245,6 +249,7 @@ priv fn pane_settle(mut s: State) {
 /// The active pane's place, taken out of `State`.
 priv fn pane_park(mut s: State) {
     let .Some(i) = pane_index(s, s.panes.active) else { return }
+    lane_settle(mut s)
     remember_position(mut s)
     compose_remember(mut s.composer)
     s.composer.rows = []
@@ -257,7 +262,8 @@ priv fn pane_park(mut s: State) {
         timeline: std.mem.replace(mut s.timeline, Timeline {})
         replies: if s.viewport.list.is_none() || s.viewport.bottom { .None } else { .Some(s.viewport.scroll) }
         laid: true
-        composer: std.mem.replace(mut s.composer, Composer {})
+        composer: std.mem.replace(mut s.composer, Composer {}), lane: s.panes.items[i].lane
+        main: std.mem.replace(mut s.panes.items[i].main, PaneHold {}), side: std.mem.replace(mut s.panes.items[i].side, PaneHold {})
     }
     if s.threads.selected is .Some(at) { pane.thread = s.threads.items[at].id.clone() }
     s.panes.items[i] = move pane
@@ -273,6 +279,9 @@ priv fn pane_unpark(mut s: State, id: u64) {
     let .Some(i) = pane_index(s, id) else { return }
     let .Some(room) = nav_find(s, s.panes.items[i].room) else { return }
     let stub = Pane { id, slot: s.panes.items[i].slot.clone(), account: s.panes.items[i].account.clone(), room: s.panes.items[i].room.clone() }
+    stub.lane = s.panes.items[i].lane
+    stub.main = std.mem.replace(mut s.panes.items[i].main, PaneHold {})
+    stub.side = std.mem.replace(mut s.panes.items[i].side, PaneHold {})
     let pane = std.mem.replace(mut s.panes.items[i], move stub)
     s.panes.active = id
     s.active = room
@@ -306,6 +315,7 @@ priv fn pane_unpark(mut s: State, id: u64) {
     }
     thread_absorb(mut s, true)
     thread_load(mut s)
+    lane_settle(mut s)
 }
 
 /// Find a thread again, or ask for it if this window has let it go.
@@ -376,11 +386,21 @@ priv fn pane_drop_item(mut s: State, id: u64) {
         s.history.insert(gone.room.clone(), move latest)
         s.more.insert(gone.room.clone(), true)
     }
-    if s.panes.items.len() == 1 { pane_collapse(mut s) }
+    lane_fold(mut s, gone.lane)
+    if s.panes.items.len() > 1 { lane_release(mut s, gone); return }
+    // A window with one pane only has ordinary drafts.
+    let last = s.panes.items[0].lane
+    lane_fold(mut s, last)
+    pane_collapse(mut s)
 }
 
 priv fn pane_close(mut s: State, id: u64) {
     if !pane_split(s) { return }
+    lane_settle(mut s)
+    let two = s.panes.items.len() == 2
+    let ends = [p.lane for p in s.panes.items if two || p.id == id]
+    let objection = lane_objection(s, ends)
+    if !objection.is_empty() { s.error = move objection; return }
     if id != s.panes.active { pane_drop_item(mut s, id); return }
     // Prefer the panes that take over the space, in reading order.
     let order: Vec<u64> = []
@@ -393,6 +413,11 @@ priv fn pane_close(mut s: State, id: u64) {
         for other in order {
             let .Some(i) = pane_index(s, other) else { continue }
             if (s.panes.items[i].slot == active_slot(s)) != same { continue }
+            // Only the drafts of the open account can move.
+            if !same && ends.find_index(|lane| lane > 0 && !lane_scopes(s, lane).is_empty()).is_some() {
+                s.error = "Send or clear this pane’s own draft before closing it."
+                return
+            }
             if pane_focus(mut s, other) { pane_drop_item(mut s, id); return }
         }
     }
@@ -412,7 +437,10 @@ priv fn pane_open(mut s: State, down: bool, room: str = "") {
         s.panes.next = 2
         s.panes.active = 1
         s.panes.nodes = [.Leaf(1)]
-        s.panes.items = [Pane { id: 1 }]
+        // It keeps the drafts it already shows.
+        let lane = lane_new(s)
+        let side = if s.threads.selected.is_some() { shot_scope(s, compose_key(s, true)) } else { "" }
+        s.panes.items = [Pane { id: 1, lane, main: PaneHold { at: shot_scope(s, current(s)) }, side: PaneHold { at: side } }]
     }
     let id = s.panes.next
     let nodes = s.panes.nodes.clone()
@@ -429,11 +457,12 @@ priv fn pane_open(mut s: State, down: bool, room: str = "") {
     }
     pane_settle(mut s)
     let here = current(s)
+    let lane = lane_new(s, if room.is_empty() { here } else { room })
     pane_park(mut s)
     // The first split gives the conversation another parent, and so other IDs.
     if first { s.panes.items[0].laid = false }
     s.panes.next += 1
-    s.panes.items.push(Pane { id, slot: active_slot(s), account: s.account.clone(), room: move here })
+    s.panes.items.push(Pane { id, slot: active_slot(s), account: s.account.clone(), room: move here, lane })
     pane_unpark(mut s, id)
     timeline_update(mut s, .Latest)
     if !room.is_empty() {
