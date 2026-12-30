@@ -17,12 +17,20 @@ If the link does not fill in the app, create it at <https://api.slack.com/apps> 
 
 In a message or thread reply, type `@` and part of a name. Pick a person with the pointer or the arrow keys and Return or Tab. When names match, check the user ID next to each name. The `×` beside the mention count clears all notifications while keeping the text. Pasted names, `@here` and `@channel` stay plain text.
 
+### Formatting and emoji
+
+Start a shortcode with `:` and two characters. Choose a match with the arrow keys and press Return or Tab to insert it. Standard emoji, skin tones, workspace images and aliases work in conversations and threads. Code spans and code blocks keep literal shortcodes in the preview.
+
+Use **Aa** to format your draft and **⇧⌘E** to preview it. Splack sends suitable pipe tables as aligned code blocks so readers in Slack can see the columns. The helper uses Slack’s [`markdown_text`](https://docs.slack.dev/reference/methods/chat.postMessage/) for compatible Markdown up to 12,000 Unicode scalars. Messages containing selected mentions, potential tags, unfenced pipes or larger content use the escaped `text` field. Common bold and strikethrough markers are translated outside code on that path.
+
+On receipt, Splack uses supported rich text blocks to recover headings, lists and code when the fallback text has lost their layout. Copy and edit use the underlying text. Splack warns before an edit that would flatten formatting and blocks edits that would discard a card or forwarded content.
+
 ### Updating an existing app
 
 Reactions and emoji need scopes that earlier versions did not request:
 
 1. At <https://api.slack.com/apps>, open the app, choose **App Manifest**, paste in the current `manifest.json` and save. Your workspace may need an admin to approve the change.
-2. Sign out and reconnect in **Settings → Accounts**. A saved token does not gain scopes by itself.
+2. Save any important drafts before signing out and reconnecting in **Settings → Accounts**. A saved token does not gain scopes by itself. Signing out clears local drafts and history.
 
 Until then, reading and sending still work, and commands that lack a scope say which one they need.
 
@@ -46,7 +54,7 @@ The manifest leaves token rotation off, so you stay signed in. If you turn it on
 
 ### What is cached
 
-`~/Library/Caches/splack.slack-cli` holds people's names, your user and workspace IDs, the emoji list, and small copies of workspace emoji and profile photos, so opening a conversation normally takes one request. It never holds tokens or messages. Only your account can read it, `login` and `logout` delete all of it. It is safe to delete at any time.
+`~/Library/Caches/splack.slack-cli` holds people's names, your user and workspace IDs, the emoji list, and small copies of workspace emoji and profile photos. It holds no tokens or messages. The helper clears this cache on `login` and `logout`. It is safe to delete. Private image previews stay in memory. [Drafts and recent history](STORAGE.md) live in separate encrypted files.
 
 Names refresh after a day in `list` and after a week elsewhere, so a renamed person may show their old name until then. Images are limited to 2,000 files and 24 MB; the least recently used go first. An image that cannot be used is not requested again for a day, or for two minutes if the server or network was at fault.
 
@@ -65,12 +73,12 @@ All are user scopes, and the manifest already includes them.
 | --- | --- |
 | `channels:read` `groups:read` `im:read` `mpim:read` | `list` |
 | `channels:history` `groups:history` `im:history` `mpim:history` | `history` `replies` |
-| `users:read` | names in `list`, `history` and `replies`, and photos in `art` |
+| `users:read` | names in `list`, `history` and `replies`, photos in `art`, and availability in `presence` |
 | `chat:write` | `send` `reply` `edit` `delete` |
 | `reactions:write` | `react` `unreact` |
 | `emoji:read` | `emoji`, and workspace emoji in `art` |
 | `search:read` | `search` |
-| `files:read` | `download` |
+| `files:read` | `download` and `thumbnail` |
 | `files:write` | `upload` |
 | `users.profile:read` | `profile`, together with `users:read` for presence |
 | `reactions:read` | not used yet; requested now so that later features need no new sign-in |
@@ -85,6 +93,7 @@ For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These e
 ./slack unlock
 ./slack logout
 ./slack list
+./slack list --resume
 ./slack emoji
 ./slack history C0123456789
 ./slack history C0123456789 --before=1712345678.123456
@@ -99,7 +108,9 @@ printf 'Fixed' | ./slack edit C0123456789 1712345678.123456
 printf 'invoice from:<@U0123456789>' | ./slack search
 ./slack upload C0123456789 [1712345678.123456]
 ./slack download F0123456789
+./slack thumbnail F0123456789 display
 ./slack profile U0123456789
+./slack presence U0123456789,U9876543210
 printf '{"emoji":["party-parrot"],"users":["U0123456789"]}' | ./slack art
 ./slack huddle C0123456789
 ```
@@ -110,6 +121,7 @@ printf '{"emoji":["party-parrot"],"users":["U0123456789"]}' | ./slack art
 - **`unlock`** explicitly asks macOS for access to your saved session. `needsApproval: true` on other commands means you need to reconnect.
 - **`logout`** revokes the token and removes the session and Client ID from the Keychain. If Slack cannot be reached, the local copy is still removed and `error` says so. The Slack app itself stays in your workspace. `SLACK_TOKEN` is not affected.
 - **`list`** returns the unarchived conversations you belong to: channels first, then direct messages. `dm` is true for both one-to-one and group messages. `people` contains known names and IDs for mentions. When available, `account` identifies the local sidebar preferences for this sign-in.
+- **`list --resume`** fetches the current conversation list and reuses names up to seven days old. It looks up missing names. **`list --refresh`** limits individual lookups to ten for routine background refreshes. Splack binds subsequent requests to the account with a leading `--account=KEY` from `list`.
 - **`history`** returns up to 40 top-level messages, oldest first, with local dates and times. `--before=TS` fetches earlier messages, `--around=TS` opens context for a top-level post, and `hasMore` reports whether earlier messages remain. Use the parent’s `thread` for a reply.
 - **`replies ROOM THREAD`** returns the thread's first message, then up to 199 of its newest replies, oldest first. Threads over about 1,000 messages are cut short, and `error` says so.
 - **`send`** posts UTF-8 text from stdin, up to 40,000 characters after escaping. Mentions are plain text by default. With `--mentions=U123,U456`, exact `<@U123>` and `<@U456>` tokens notify the chosen people. Both `send` and `reply` accept up to 50 IDs. Slack still applies formatting such as `*bold*`, and may split text over 4,000 characters into several messages.
@@ -121,7 +133,9 @@ printf '{"emoji":["party-parrot"],"users":["U0123456789"]}' | ./slack art
 - **`search`** reads a query from stdin and returns up to 50 matching messages, newest first. Slack's search syntax works, such as `in:general` or `from:<@U0123456789>`. `rooms` names the conversations found, which may include channels you have not joined. Results have no reactions or reply counts.
 - **`upload ROOM [THREAD]`** opens a file chooser and shares one file, in a thread if you give one. Nothing appears in Slack until the whole file has been sent. Folders, apps and empty files are refused.
 - **`download FILE_ID`** opens a save dialog and downloads the file. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
+- **`thumbnail FILE_ID tiny|display`** fetches a bounded preview of a supported Slack-hosted image. The app reserves space for it before loading the sharp copy.
 - **`profile USER_ID`** returns a person's name, title, pronouns, status, presence and photo.
+- **`presence USER_IDS`** requests active or away status for up to five comma-separated user IDs. Splack refreshes visible people in batches; an unknown or expired status has no dot.
 - **`art`** reads JSON from stdin and returns local images for workspace emoji and people's photos. Ask only for what is visible: up to 64 names in total. Either list may be left out.
 - **`huddle ROOM`** asks Slack for Mac to open the Huddle. If Slack is missing or macOS rejects the request, Splack opens the Huddle in your default browser. **`web-huddle ROOM`** goes straight to the browser. Both destinations need their own Slack sign-in. The link formats are undocumented; macOS can confirm that it opened the link, but cannot tell whether you joined. Use the browser button if Slack opens the wrong screen.
 
@@ -136,6 +150,7 @@ Every run prints one line of JSON to stdout, always with these three fields. Key
 In each message, `reactions` lists Slack shortcodes without colons, and may include a skin tone, as in `thumbsup::skin-tone-2`. `replies` is the number of thread replies. They are `[]` and `0` when there are none.
 
 - **`ts`** identifies the message in its conversation.
+- **`formatted`** is optional display text. Keep `text` for copies and edit offsets. **`edited`** indicates Slack reported an edit.
 - **`thread`** is the `ts` of the thread's first message, or the message's own `ts` when it is not a reply.
 - **`mine`** is true when you wrote the message. On a reaction, it is true when you added it; Slack may leave you out of the list on messages with very many reactions.
 - **`mentioned`** is true when the text mentions you, `@here`, `@channel` or `@everyone`. User groups are not checked.
@@ -165,7 +180,7 @@ In each room, `group` is true for group messages, and `user` is the other person
 
 `emoji` adds an `emoji` field, a list of `{"glyph":"👍","name":"thumbsup","url":""}`. Standard emoji have a `glyph`, and workspace images have a `url`. Both are empty for a standard emoji newer than the built-in table.
 
-Every other successful command that changes something returns an empty `error` and two empty arrays. The exit status is 0 when `error` is empty and 1 otherwise. The program writes no logs, and errors never contain the token or message text.
+Successful sends and replies can include `sent` with the accepted room, thread and timestamp. Splack can show the post immediately while fetching canonical history. A missing receipt alone is no reason to repeat a send. The exit status is 0 when `error` is empty and 1 otherwise. The program writes no logs, and errors never contain the token or message text.
 
 **`error` can come with data.** If a later page or a name lookup fails, the results so far are still returned, with user IDs in place of missing names.
 
@@ -181,7 +196,7 @@ Every other successful command that changes something returns an empty `error` a
 - **Uncertain changes:** if the connection fails during `send`, `reply`, `upload`, `edit`, `delete`, `react` or `unreact`, the error says the change may have happened. Check Slack before retrying.
 - **Unlisted distributed apps** get at most 15 messages per `conversations.history` or `conversations.replies` request and one request per minute, so `history` and `replies` may return partial data with a rate limit error. Internal apps, created in your own workspace as above, are not affected.
 - **File transfers** time out after an hour. File contents go only to and from `files.slack.com`, redirects are refused, and your token is never sent anywhere else. Files that an app keeps outside Slack must be opened in Slack.
-- **Images** come only from `emoji.slack-edge.com`, `avatars.slack-edge.com` and `a.slack-edge.com`, without your token and without following redirects. Photos hosted elsewhere, such as Gravatar, are left out. Each may be up to 2 MB as PNG, JPEG, GIF or WebP.
+- **Avatars and emoji** come from `emoji.slack-edge.com`, `avatars.slack-edge.com` and `a.slack-edge.com`, without your token and without following redirects. For Gravatar links with a Slack-hosted default, only that validated default is fetched. Splack never contacts Gravatar. Each image may be up to 2 MB as PNG, JPEG, GIF or WebP.
 - **Cancelling** a file dialog reports `upload cancelled` or `download cancelled` in `error`.
 - **Memory caps:** 8 MB per response, 1,000 rooms, 8,000 characters per message and 200 per name. Shortened text ends in `…`; a shortened room list is reported in `error`.
 - **Names:** lookups are capped per run, so a very large set of direct messages may show some user IDs. Channel mentions without a label show the channel ID.

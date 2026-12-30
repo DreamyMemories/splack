@@ -1,6 +1,6 @@
 # Google Chat
 
-The Mac app includes a helper for the official Google Chat API. We verified sign-in, the conversation list and message history on Google Workspace. Sending, editing, reactions and attachments have only been tested with fixtures.
+The Mac app includes a helper for the official Google Chat API. Live Google Workspace checks covered sign-in, the conversation list, DMs, groups, spaces, thread replies, attachment and reaction metadata, and five pages of message history. Sending, editing, deletion, reaction changes and file transfers have only been tested with fixtures.
 
 ## Setup
 
@@ -54,6 +54,7 @@ The command prints nothing and waits. Within five minutes, open <http://127.0.0.
 - **Keychain**, service `splack.google-cli`: the tokens, your user ID, and a copy of the client ID and secret. The helper refreshes the access token itself. If macOS needs permission after a rebuild, sync pauses. Choose **Settings → Accounts → Reconnect → Review Keychain access**. Only grant ongoing access if you trust the build.
 - **Desktop OAuth JSON**: Splack reads the file you select at sign-in. The standalone `google login` command looks for `~/Library/Application Support/Splack/google.json` by default.
 - **`~/Library/Caches/Splack/google-cache.json`**: names, member lists of rooms where you used a mention, read times, and which reactions are yours. It is readable only by you and holds no message text or tokens. You can delete it at any time.
+- **[Encrypted local storage](STORAGE.md)**: drafts and recent history have a random key in your Keychain session. Reconnecting to the same account keeps the key. Signing out or replacing the account removes it. Save important drafts before doing either.
 
 ## Commands
 
@@ -64,7 +65,9 @@ For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These e
 ./google unlock
 ./google logout
 ./google list
+./google list --resume
 ./google history spaces/AAAA
+./google history spaces/AAAA --before=2026-01-02T09:30:00.123456Z,spaces/AAAA/messages/BBBB.CCCC
 ./google replies spaces/AAAA spaces/AAAA/threads/BBBB
 printf 'Hello' | ./google send spaces/AAAA
 printf 'Hello' | ./google reply spaces/AAAA spaces/AAAA/threads/BBBB
@@ -83,7 +86,8 @@ printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
 - **`unlock`** explicitly requests Keychain access. Background commands return `needsApproval: true` if you need to reconnect.
 - **`logout`** revokes access and removes the session and cache. If Google cannot be reached, the local copy is still removed and `error` says so. `google.json` stays. Revocation can sign your Google account out of other clients in the same Cloud project. Colleagues who signed in with their own Google accounts keep their access.
 - **`list`** returns named spaces first, with `dm` false, then group chats and direct messages, with `dm` true. Google leaves most direct messages unnamed, so they are named after their members.
-- **`history`** returns up to 40 of the latest top-level messages, oldest first. Times are local and 24-hour.
+- **`list --resume`** gets a fresh list of conversations, looking up missing names and reusing remembered unread states. Splack checks unread activity in the background after the conversation loads. **`list --refresh`** checks up to 30 rooms during routine refreshes. Subsequent commands can be bound to the original account with a leading `--account=KEY` from `list`.
+- **`history`** returns up to 40 top-level messages, oldest first. Times are local and 24-hour. If `hasMore` is true, **Load earlier** uses `--before=CREATE_TIME,MESSAGE` with the exact `createTime` and `ts` of the oldest loaded post. Preserve the fractional seconds and resource name. The helper scans from newest to oldest so later replies still count toward earlier messages.
 - **`replies`** returns the first message of a thread and its replies, oldest first, up to the latest 200.
 - **`send`** posts UTF-8 text from stdin as a new top-level message, up to 32,000 bytes.
 - **`reply`** does the same in a thread. It never falls back to a new thread on purpose; see [Limits](#limits).
@@ -93,7 +97,7 @@ printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
 - **`upload ROOM [THREAD]`** opens a file chooser and shares one file, in a thread if you give one. Nothing appears in Google Chat until the whole file has been sent. Folders, apps, empty files and files over 200 MB are refused.
 - **`download FILE_ID`** opens a save dialog and downloads the file. `FILE_ID` is the `id` of a file in a message. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
 
-Chat formatting such as `*bold*` applies, and shortcodes such as `:tada:` are sent as emoji. Google shows the app's name beside messages sent this way.
+Google shows the app's name beside messages sent this way. In Splack, use **Aa** for formatting and **⇧⌘E** to preview a draft or reply. Shortcodes such as `:tada:` become emoji outside code. Splack turns suitable pipe tables into aligned monospace text. See [writing messages](PARITY.md#writing-messages) for limits.
 
 ### Mentions
 
@@ -128,7 +132,7 @@ printf 'Fixed' | ./google edit ROOM TS --mentions=
 - **Membership** is checked with Google on every send that lists someone, not from the cache. Everyone must be in that room, or invited to it. If anyone is not found, or the list cannot be read, nothing is sent. Only the first 3,000 members can be checked.
 - **An empty list** mentions nobody and looks nobody up.
 - **`edit`** accepts only the empty list. A mention already in the message becomes plain text.
-- **Formatting** always uses Chat syntax, such as `*bold*`, whatever the project's setting. Shortcodes such as `:tada:` still become emoji.
+- **Formatting** uses `MARKUP_SYNTAX_MARKDOWN` for recognizable Markdown with an empty mention list and no potential tags. Selected mentions, potential tags and ordinary messages use `MARKUP_SYNTAX_CHAT`. The helper translates common Markdown emphasis to Chat syntax outside code when needed.
 
 There is no `huddle` command.
 
@@ -148,7 +152,8 @@ Rooms:
 
 Messages:
 
-- **`ts`** is Google's message ID. **`created`** is its UTC timestamp to the millisecond, used to sort threads and search results.
+- **`ts`** is Google's message ID. **`created`** is its UTC timestamp to the millisecond, used to sort threads and search results. **`createTime`** is the full timestamp used for pagination.
+- **`formatted`** is optional display text from Google’s Markdown `formattedText`. It is omitted when it would replace a readable name with an internal tag. `text` remains the source for copies, search and edits. **`edited`** indicates a user edit. Successful sends and replies can return `sent` with the confirmed message and thread IDs.
 - **`thread`** is the thread name to pass to `replies` and `reply`.
 - **`user`** is the sender's ID.
 - **`date`** is the local day as `yyyy-MM-dd`, for day dividers. **`time`** is the local time.
@@ -175,9 +180,9 @@ Messages:
 - **History off:** Google does not return messages from rooms where history is turned off.
 - **Failed sends:** a dropped connection is retried once with the same request ID, so Google posts the message only once. If the retry fails too, `error` says the message may have been sent.
 - **Rate limits** are reported, not retried.
-- **Busy threads:** `history` reads at most 600 messages, including replies, so it may return fewer than 40.
+- **Busy threads:** each history request scans at most six pages of 100 messages, including replies, and can return fewer than 40 top-level posts. Splack keeps up to 200 top-level posts in the open conversation. A deleted cursor message or a very active room can put the requested page out of reach.
 - **Names:** Google may leave out names of people who have left or whom you don't share a conversation with. Their user ID is shown instead. Direct message names refresh after a week, and at most 200 new ones are looked up per run. Member lists used for mentions refresh after a day, when a name is not found, or when `--mentions` lists someone.
-- **Links:** a link behind custom text shows only the text.
+- **Links:** supported Markdown links keep their targets in the display copy. Google can omit a target from the underlying plain text.
 - **Memory caps:** 8 MB per response, 1,000 rooms, 8,000 characters per message and 200 per name.
 
 ## Speed
