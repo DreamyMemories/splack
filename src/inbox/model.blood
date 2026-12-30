@@ -462,7 +462,7 @@ priv fn inbox_scan_thread(mut s: State, i: u64) {
 /// A new message of a connected workspace, active or not. `root` is its thread for a reply, and
 /// empty otherwise. The caller has checked that it belongs to `account`. Repeating a message is
 /// harmless, and one from an account that is no longer connected is dropped.
-priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: str, post: Post) {
+priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: str, post: Post, index: bool = true) {
     let here = slot == active_slot(s)
     if inbox_owner(s, slot) != .Some(account.clone()) || (post.ts.is_empty() && s.live) { return }
     let host = slot_host(slot)
@@ -493,7 +493,7 @@ priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: s
     let unread = inbox_fresh(book, host, room.id, root, post, at) && (!reply || host == "google")
     inbox_put(mut s, slot, move book)
     if unread { inbox_bold(mut s, slot, room.id, true) }
-    inbox_index(mut s)
+    if index { inbox_index(mut s) }
 }
 
 priv fn inbox_involved(threads: Vec<Thread>, room: str, root: str) -> bool {
@@ -536,30 +536,62 @@ priv fn inbox_any(book: InboxBook, host: str, room: str, posts: Vec<Post>) -> bo
     false
 }
 
+/// The read positions that a provider's list came with. Slack's has none.
+priv fn inbox_reads(rooms: Vec<Room>) -> Map<str, str> {
+    let reads: Map<str, str> = Map.new()
+    for room in rooms { if !room.read.is_empty() { reads.insert(room.id.clone(), room.read.clone()) } }
+    move reads
+}
+
 /// A refreshed list knows nothing of local marks, but may know about reading on another device.
-priv fn inbox_listed(mut s: State, before: Map<str, str>) {
-    let slot = active_slot(s)
+priv fn inbox_listed(mut s: State, before: Map<str, str>) { inbox_relisted(mut s, active_slot(s), before) }
+
+/// The same for any connected account. `before` is what `inbox_reads` said of its previous list.
+priv fn inbox_relisted(mut s: State, slot: str, before: Map<str, str>) {
     if !s.inbox.books.contains(slot) { return }
-    let book = inbox_take(mut s, slot, inbox_account(s))
+    let host = slot_host(slot)
+    if slot == active_slot(s) {
+        let book = inbox_take(mut s, slot, inbox_account(s))
+        let (quiet, fresh) = inbox_reconcile(mut book, host, s.rooms, s.history, before)
+        inbox_put(mut s, slot, move book, quiet)
+        inbox_embolden(mut s.rooms, fresh)
+    } else if (try s.accounts.index_of(slot)) is .Ok(at) {
+        let account = if s.accounts.get_view(slot) is .Some(a) { a.account.clone() } else { "" }
+        let book = inbox_take(mut s, slot, account)
+        let quiet = true
+        s.accounts.with_value_mut(at) { mut a =>
+            let (same, fresh) = inbox_reconcile(mut book, host, a.rooms, a.history, before)
+            quiet = same
+            inbox_embolden(mut a.rooms, fresh)
+        }
+        inbox_put(mut s, slot, move book, quiet)
+    }
+    inbox_index(mut s)
+}
+
+/// Take over newer read positions. Returns whether there were none, and what is still unread here.
+priv fn inbox_reconcile(mut book: InboxBook, host: str, rooms: Vec<Room>, history: Map<str, Vec<Post>>, before: Map<str, str>) -> (bool, Set<str>) {
     let quiet = true
-    for room in s.rooms {
+    for room in rooms {
         if room.read.is_empty() || !book.marks.contains(room.id) || (before.get_view(room.id) is .Some(read) && read == room.read) { continue }
         inbox_advance(mut book, room.id, inbox_moment(room.read))
         quiet = false
     }
     // The same as asking `inbox_room_unread` of every conversation, in one pass.
-    let host = slot_host(slot)
     let fresh: Set<str> = Set.new()
     for key in book.flags.keys_view() { if key.ends_with("/") && book.flags.get_view(key) is .Some(flag) && flag.unread { let _ = fresh.insert(key[0..key.len() - 1].clone()) } }
     for item in book.items {
         if inbox_within(host, "", item.root) && !fresh.contains(item.room) && inbox_fresh(book, host, item.room, item.root, item.post, item.at) { let _ = fresh.insert(item.room.clone()) }
     }
-    for id in s.history.keys_view() {
-        if !fresh.contains(id) && s.history.get_view(id) is .Some(posts) && inbox_any(book, host, id, posts) { let _ = fresh.insert(id.clone()) }
+    for id in history.keys_view() {
+        if !fresh.contains(id) && history.get_view(id) is .Some(posts) && inbox_any(book, host, id, posts) { let _ = fresh.insert(id.clone()) }
     }
-    inbox_put(mut s, slot, move book, quiet)
-    if !fresh.is_empty() { for i in 0..s.rooms.len() { if !s.rooms[i].unread && fresh.contains(s.rooms[i].id) { s.rooms[i].unread = true } } }
-    inbox_index(mut s)
+    (quiet, move fresh)
+}
+
+priv fn inbox_embolden(mut rooms: Vec<Room>, fresh: Set<str>) {
+    if fresh.is_empty() { return }
+    for i in 0..rooms.len() { if !rooms[i].unread && fresh.contains(rooms[i].id) { rooms[i].unread = true } }
 }
 
 /// Forget conversations this account can no longer see.

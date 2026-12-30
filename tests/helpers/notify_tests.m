@@ -175,8 +175,10 @@ int main(int argc, char **argv) {
         respond(center, name, kReply, @" \n");
         respond(center, name, UNNotificationDismissActionIdentifier, nil);
         CHECK(next_event() == nil);
-        respond(center, name, kReply, [@"" stringByPaddingToLength:REPLY_BYTES + 1 withString:@"a" startingAtIndex:0]);
-        CHECK([next_event() isEqualToString:@""] && kind == EVENT_LONG_REPLY && ident == 5);
+        // Too long to send, but still the user's to copy.
+        NSString *essay = [@"" stringByPaddingToLength:REPLY_BYTES + 1 withString:@"a" startingAtIndex:0];
+        respond(center, name, kReply, essay);
+        CHECK([next_event() isEqualToString:essay] && kind == EVENT_LONG_REPLY && ident == 5);
         // One from an earlier run can't name a conversation of this one.
         respond(center, @"00000000-0000-0000-0000-000000000000.5", kReply, @"hello");
         CHECK([next_event() isEqualToString:@""] && kind == EVENT_STALE_REPLY && ident == 0);

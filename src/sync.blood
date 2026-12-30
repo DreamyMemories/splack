@@ -42,7 +42,7 @@ priv struct SyncMark {
     count: u64 = 0
 }
 
-/// Everything here lives in memory only. A new sign-in or another account starts over.
+/// Everything here lives in memory only. Another account starts over, and so does signing out.
 priv struct SyncSlot {
     account: str
     /// The provider's time of the first pass. Older messages are never announced.
@@ -427,12 +427,15 @@ priv fn sync_note(mut s: State, r: Request, reply: Reply, now: u64) -> Vec<SyncN
 }
 
 priv fn sync_announce(mut s: State, slot: str, account: str, move news: Vec<SyncNews>) {
+    let arrived = false
     for item in move news {
         let SyncNews { room, root, post } = move item
         let wanted = if sync_active(s, slot) { sync_wanted(s.threads, room, root, post) }
             else if s.accounts.get_view(slot) is .Some(a) { sync_wanted(a.threads, room, root, post) } else { false }
-        if wanted { activity_arrived(mut s, slot, account, room, root, post) }
+        if wanted { activity_arrived(mut s, slot, account, room, root, post, false); arrived = true }
     }
+    // One pass can bring hundreds. The rows are made once for all of them.
+    if arrived { inbox_index(mut s) }
 }
 
 // Merging a pass
@@ -455,9 +458,12 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) {
     let active = sync_active(s, slot)
     if r.verb == "sync-list" {
         if !active && reply.account == r.account {
+            let reads = if s.accounts.get_view(slot) is .Some(a) { inbox_reads(a.rooms) } else { Map.new() }
             let _ = s.accounts.modify(slot, { mut a => sync_list(mut a, reply) })
-            inbox_index(mut s)
+            inbox_relisted(mut s, slot, reads)
         }
+        // Without any list, unread states would stay old for as long as after a good one.
+        if !reply.error.is_empty() && (reply.rooms.is_empty() || reply.error.starts_with("rate limited")) { rec.list = std.num.min(rec.list, now + (SYNC_BACKOFF << rec.penalty)) }
     } else if rec.epoch.is_empty() {
         if sync_later(reply.clock, "") {
             rec.epoch = reply.clock.clone()

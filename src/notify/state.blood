@@ -29,7 +29,11 @@ priv struct NotifyPrefs {
 
 /// Where a notification leads. Kept in memory only, so a click after a relaunch goes nowhere
 /// instead of to the wrong place.
-priv struct NotifyTarget { id: u64, at: NoticeAddress }
+priv struct NotifyTarget {
+    id: u64, at: NoticeAddress
+    /// Where the room was last found in its list. Only a hint: it is checked before use.
+    place: u64 = 0
+}
 
 priv struct NotifyNote { id: u64, group: u64, title: str, subtitle: str = "", body: str, sound: str = "", reply: bool = false }
 
@@ -51,6 +55,11 @@ priv struct Notify {
     attached: bool = false
     serial: u64 = 0
     targets: Vec<NotifyTarget> = []
+    /// Taken back in this run. They can't open or send anything, but a reply that was already
+    /// being typed still belongs to a known account.
+    retired: Vec<NotifyTarget> = []
+    /// The settings that `targets` were last checked against for muted conversations.
+    checked: Option<u64> = .None
     /// Messages already announced, oldest first.
     seen: Vec<str> = []
     /// Work for `notification_advance`.
@@ -137,9 +146,28 @@ priv fn notify_badge(s: State) -> str {
 
 /// Whether the account is still signed in and still lists the room.
 priv fn notify_reachable(s: State, t: NoticeAddress) -> bool {
-    if t.slot == active_slot(s) { return s.live && s.account == t.account && nav_find(s, t.room).is_some() }
-    if s.accounts.get_view(t.slot) is .Some(saved) { return saved.account == t.account && saved.rooms.find_index(|r| r.id == t.room).is_some() }
-    false
+    notify_place(s, t, 0).is_some()
+}
+
+/// Where the room is in its account's list, looking at `hint` first.
+priv fn notify_place(s: State, t: NoticeAddress, hint: u64) -> Option<u64> {
+    if t.slot == active_slot(s) {
+        if !s.live || s.account != t.account { return .None }
+        if hint < s.rooms.len() && s.rooms[hint].id == t.room { return .Some(hint) }
+        return nav_find(s, t.room)
+    }
+    if s.accounts.get_view(t.slot) is .Some(saved) && saved.account == t.account {
+        if hint < saved.rooms.len() && saved.rooms[hint].id == t.room { return .Some(hint) }
+        return saved.rooms.find_index(|r| r.id == t.room)
+    }
+    .None
+}
+
+/// Drop targets, remembering whose they were.
+priv fn notify_retire(mut n: Notify, gone: Vec<u64>) {
+    for t in n.targets { if gone.contains(t.id) { n.retired.push(t.clone()) } }
+    n.targets.retain { t => !gone.contains(t.id) }
+    while n.retired.len() > NOTIFY_TARGETS { let _ = n.retired.try_remove(0) }
 }
 
 /// Whether the user is part of a thread, as far as this Mac knows.
@@ -196,7 +224,11 @@ priv fn notification_arrived(mut s: State, slot: str, account: str, room: Room, 
     s.notify.targets.push(NotifyTarget { id, at: move target })
     // A burst shows its newest messages. The rest are still in the conversation.
     if s.notify.queue.len() > NOTIFY_QUEUE && s.notify.queue.try_remove(0) is .Some(old) { s.notify.targets.retain { t => t.id != old.id } }
-    if s.notify.targets.len() > NOTIFY_TARGETS && s.notify.targets.try_remove(0) is .Some(old) { s.notify.remove.push(old.id) }
+    if s.notify.targets.len() > NOTIFY_TARGETS {
+        let old = s.notify.targets[0].id
+        notify_retire(mut s.notify, [old])
+        s.notify.remove.push(old)
+    }
 }
 
 /// What a notification says, within the user's privacy choices.
@@ -240,16 +272,26 @@ priv fn notification_event(mut s: State, kind: u32, id: u64, value: u32, text: s
     let target: Option<NotifyTarget> = .None
     if s.notify.targets.find_index(|t| t.id == id) is .Some(at) { target = s.notify.targets.try_remove(at) }
     let .Some(t) = target else {
-        if kind != NOTIFY_OPEN { notification_unsent(mut s, "That conversation is no longer open to replies from here.") }
+        if kind == NOTIFY_OPEN { return }
+        // IDs are never reused in a run, so this is exactly the conversation it was typed for.
+        let reason = "That conversation is no longer open to replies from here."
+        if s.notify.retired.find_index(|t| t.id == id) is .Some(at) && s.notify.retired.try_remove(at) is .Some(old) { notice_refused(mut s, old.at, text, reason) }
+        else { notification_unsent(mut s, reason) }
         return
     }
     s.notify.remove.push(t.id)
-    if kind == NOTIFY_LONG_REPLY { notification_unsent(mut s, "The reply was too long. Write it in Splack."); return }
+    if kind == NOTIFY_LONG_REPLY { notice_refused(mut s, t.at, text, "The reply was too long. Write it in Splack."); return }
     if !notify_reachable(s, t.at) {
-        if kind == NOTIFY_REPLY { notification_unsent(mut s, "That account or conversation is no longer connected.") }
+        if kind == NOTIFY_REPLY { notice_refused(mut s, t.at, text, "That account or conversation is no longer connected.") }
         return
     }
-    if kind == NOTIFY_REPLY && text.trim().is_empty() { return }
+    if kind == NOTIFY_REPLY {
+        if text.trim().is_empty() { return }
+        if s.arrivals.recent.find_index(|r| r.address == t.at).is_none() {
+            notice_refused(mut s, t.at, text, "This notification has expired. Open the conversation to reply.")
+            return
+        }
+    }
     if kind == NOTIFY_OPEN || kind == NOTIFY_REPLY {
         notification_respond(mut s, t.at, if kind == NOTIFY_REPLY { text.trim() } else { "" })
     }
@@ -257,13 +299,21 @@ priv fn notification_event(mut s: State, kind: u32, id: u64, value: u32, text: s
 
 /// Take back notifications the user has now seen, and those of accounts and rooms that are gone.
 priv fn notification_retire(mut s: State) {
+    // Nothing muted is announced, so only a change of settings can mute a target.
+    let muting = s.notify.checked != .Some(s.notify.revision)
+    s.notify.checked = .Some(s.notify.revision)
     if s.notify.targets.is_empty() { return }
     let gone: Vec<u64> = []
-    for t in s.notify.targets {
-        if notify_visible(s, t.at) || notify_muted(s, t.at.account, t.at.room) || !notify_reachable(s, t.at) { gone.push(t.id) }
+    let moved: Vec<(u64, u64)> = []
+    for i in 0..s.notify.targets.len() {
+        let t = s.notify.targets[i]
+        if notify_visible(s, t.at) || (muting && notify_muted(s, t.at.account, t.at.room)) { gone.push(t.id); continue }
+        let .Some(place) = notify_place(s, t.at, t.place) else { gone.push(t.id); continue }
+        if place != t.place { moved.push((i, place)) }
     }
+    for (i, place) in moved { s.notify.targets[i].place = place }
     if gone.is_empty() { return }
-    s.notify.targets.retain { t => !gone.contains(t.id) }
+    notify_retire(mut s.notify, gone)
     s.notify.queue.retain { n => !gone.contains(n.id) }
     s.notify.remove.append_move(move gone)
 }
@@ -322,7 +372,8 @@ priv fn notification_update(mut s: State, move msg: NotifyMsg) {
             else {
                 s.notify.ask = false
                 s.notify.queue = []
-                s.notify.targets = []
+                let gone: Vec<u64> = [t.id for t in s.notify.targets]
+                notify_retire(mut s.notify, gone)
                 s.notify.clear = true
             }
         }

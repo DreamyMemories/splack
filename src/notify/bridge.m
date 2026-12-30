@@ -114,7 +114,7 @@ static void notify_respond(NSString *name, NSString *action, NSString *text) {
         NSString *body = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (body.length == 0) return;
         if (ident == 0) notify_push(EVENT_STALE_REPLY, 0, 0, nil);
-        else if ([body lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > REPLY_BYTES) notify_push(EVENT_LONG_REPLY, ident, 0, nil);
+        else if ([body lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > REPLY_BYTES) notify_push(EVENT_LONG_REPLY, ident, 0, body);
         else notify_push(EVENT_REPLY, ident, 0, body);
     }
 }
