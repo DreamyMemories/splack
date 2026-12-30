@@ -26,7 +26,7 @@ priv fn tails_checked(host: str, room: str, posts: Vec<Post>, replies: Vec<Post>
            !tail_child(post.ts, "$room/messages/") || !tail_child(post.thread, "$room/threads/") || !seen.insert(post.ts.clone()) { continue }
         let count: u64 = 0
         let sorted = true
-        for old in kept { if old.thread == post.thread { count += 1; if old.created > post.created { sorted = false } } }
+        for old in kept { if old.thread == post.thread { count += 1; if post_order(old, post) is .Greater { sorted = false } } }
         if sorted && count < TAIL_REPLIES { kept.push(post.clone()) }
     }
     move kept
@@ -106,6 +106,8 @@ priv fn thread_unpeek(threads: Threads, t: Thread) -> Option<Vec<Post>> {
     let left: Vec<Post> = []
     if t.count > 0 { for post in peek.rest { left.push(post.clone()) } }
     for post in t.replies { if !peek.added.contains(post.ts) { left.push(post.clone()) } }
+    if !peek.rest.is_empty() { tail_order(mut left) }
+    if left.len() > REPLIES_KEPT { left = left.slice(left.len() - REPLIES_KEPT, left.len()) }
     .Some(move left)
 }
 
@@ -123,28 +125,35 @@ priv fn thread_peeks_settle(mut s: State) {
 
 /// Whether sync brought a reply that is already known, but hidden behind the preview.
 priv fn tail_behind(mut threads: Threads, i: u64, post: Post) -> bool {
+    if threads.peeks.is_empty() { return false }
     let key = thread_draft_key(threads.items[i])
-    if threads.peeks.is_empty() || !threads.peeks.contains(key) { return false }
-    let .Some(peek) = threads.peeks.shift_remove(key) else { return false }
-    let at = peek.rest.find_index(|old| old.ts == post.ts)
-    if at is .Some(j) { peek.rest[j] = post.clone() }
-    threads.peeks.insert(move key, move peek)
-    at.is_some()
+    let known = false
+    let _ = threads.peeks.modify(key, { mut peek =>
+        if peek.rest.find_index(|old| old.ts == post.ts) is .Some(j) { peek.rest[j] = post.clone(); known = true }
+    })
+    known
 }
 
-/// Replies that sync brought are no longer only a preview, and can belong before or between those that are.
+/// A reply confirmed by sync or a send receipt is no longer only a preview.
 priv fn tail_confirm(mut threads: Threads, i: u64, posts: Vec<Post>) {
     if !thread_peeked(threads, threads.items[i]) { return }
     let key = thread_draft_key(threads.items[i])
     let .Some(peek) = threads.peeks.shift_remove(key) else { return }
     peek.added.retain { ts => posts.find_index(|post| post.ts == ts).is_none() }
     if !peek.added.is_empty() || !peek.rest.is_empty() { threads.peeks.insert(move key, move peek) }
-    let old = std.mem.take(mut threads.items[i].replies)
+    tail_order(mut threads.items[i].replies)
+}
+
+/// A late sync can include replies from before a preview, even before the replies the preview hid.
+priv fn tail_order(mut posts: Vec<Post>) {
+    let sorted = for j in 1..posts.len() { if post_order(posts[j - 1], posts[j]) is .Greater { break false } } else { true }
+    if sorted { return }
+    let old = std.mem.take(mut posts)
     let order: Vec<u64> = []
     for j in 0..old.len() { order.push(j) }
     order.sort_by { a, b =>
         let by = post_order(old[a], old[b])
         if by is .Equal { a.cmp(b) } else { by }
     }
-    for j in order { threads.items[i].replies.push(old[j].clone()) }
+    for j in order { posts.push(old[j].clone()) }
 }

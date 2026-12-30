@@ -881,6 +881,15 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         s.background_sync = background || !selected
         return
     }
+    // Even if the thread is unchanged, an older room page can still be on the way.
+    if s.host == "google" {
+        tail_drop(mut s, room, id)
+        for j in 0..s.work.len() {
+            let job = s.work[j]
+            if job.verb != "history" || job.id != room || job.account != s.account || job.slot != request_slot(s) { continue }
+            if job.outread.len() < THREADS_KEPT && !job.outread.contains(id) { s.work[j].outread.push(id.clone()) }
+        }
+    }
     let orphan = thread_orphan(s.host, s.threads.items[i])
     let parent = !reply.messages.is_empty() && !reply.messages[0].ts.is_empty() && (reply.messages[0].ts == s.threads.items[i].root.ts ||
         (s.host == "slack" && reply.messages[0].ts == id) ||
@@ -914,9 +923,6 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     s.threads.items[i].replies = if n > keep { replies.slice(n - keep, n) } else { move replies }
     s.threads.items[i].loaded = true
     let _ = s.threads.peeks.shift_remove(key)
-    tail_drop(mut s, room, id)
-    // A page of the room that is still on its way can be older than this answer.
-    for j in 0..s.work.len() { if s.work[j].verb == "history" && s.work[j].id == room { s.work[j].outread.push(id.clone()) } }
     if aimed && std.mem.replace(mut s.threads.reveal, .None) is .Some(goal) {
         goal.wait = false
         s.threads.reveal = .Some(move goal)
@@ -998,7 +1004,14 @@ priv fn thread_nearby(s: State) -> (Vec<u64>, u64) {
 
 /// Google uses resource names as message IDs; Slack uses decimal timestamps.
 priv fn post_order(a: Post, b: Post) -> Ordering {
-    if !a.created.is_empty() && !b.created.is_empty() { return std.text.cmp(a.created, b.created) }
+    if !a.created.is_empty() && !b.created.is_empty() {
+        // Google's display time stops at milliseconds. Two replies can differ only in the remaining digits.
+        if a.created == b.created && !a.createTime.is_empty() && !b.createTime.is_empty() && a.createTime != b.createTime {
+            if sync_later(a.createTime, b.createTime) { return .Greater }
+            if sync_later(b.createTime, a.createTime) { return .Less }
+        }
+        return std.text.cmp(a.created, b.created)
+    }
     if a.date != b.date { return std.text.cmp(a.date, b.date) }
     if a.time != b.time { return std.text.cmp(a.time, b.time) }
     if a.ts.starts_with("spaces/") || b.ts.starts_with("spaces/") { return .Equal }

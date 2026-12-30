@@ -52,6 +52,50 @@ test "known replies behind a preview are neither counted again nor doubled" {
     assert peek_t1(s) == "10,11,33"
 }
 
+test "sync can bring replies from before the part hidden by a preview" {
+    let s = peek_open([10, 11])
+    peek_sync(mut s, [9, 11, 33])
+    let saved = history_book(s.account, TAILS_ROOM, "", s.history, s.more, s.threads, s.storage)
+    assert tails_list(saved.threads[0].replies) == "9,10,11,33"
+    queue_do(mut s, .Thread(.Close))
+    assert peek_t1(s) == "9,10,11,33"
+}
+
+test "a Google preview can continue a known thread within the same millisecond" {
+    let s = tails_live()
+    let old = tails_post(21, "T1")
+    let next = tails_post(22, "T1")
+    next.created = old.created.clone()
+    next.createTime = "${old.created}003Z"
+    s.threads.tails.insert(TAILS_ROOM.clone(), [old.clone(), next.clone()])
+    s.threads.items.push(Thread { id: PREVIEW_T1, room: TAILS_ROOM, root: tails_post(1, "T1", false), count: 2, replies: [old.clone()] })
+    queue_do(mut s, .Thread(.Open(0)))
+    assert tails_ids(s) == "21,22" && tails_count([next, old]) == 1
+}
+
+test "a Google send receipt confirms its copy in a preview even if the next read fails" {
+    let s = peek_open()
+    let .Some(i) = s.threads.selected else { assert false; return }
+    let sent = Receipt { room: TAILS_ROOM, thread: PREVIEW_T1, ts: "$TAILS_ROOM/messages/32", user: "users/1", date: "2026-12-29", time: "09:32" }
+    let r = Request { helper: "", id: TAILS_ROOM, verb: "reply", body: "text 32", thread: PREVIEW_T1 }
+    s.threads.items[i].replies[3].mine = true
+    s.threads.items[i].replies[3].user = sent.user.clone()
+    assert delivery_show(mut s, r, sent) && tails_ids(s) == "21,22,31,32"
+    queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+    queue_do(mut s, .Thread(.Close))
+    assert peek_t1(s) == "32" && s.threads.items[i].joined && s.threads.items[i].count == 6
+}
+
+test "a Google thread read cannot invalidate previews being fetched for another account" {
+    let s = peek_open()
+    s.serial += 1
+    s.work.push(Request { helper: "/helpers/google", id: TAILS_ROOM, verb: "history", body: "", serial: s.serial,
+        account: "11112222333344445555666677770000", slot: "google:2", prefetch: true, background: true })
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [22, 31]))
+    let .Some(job) = s.work.find_index(|r| r.slot == "google:2") else { assert false; return }
+    assert s.work[job].outread.is_empty()
+}
+
 test "a room page that was asked for before a thread answered can't bring back its deleted reply" {
     for background in [false, true] {
         let s = peek_open()
