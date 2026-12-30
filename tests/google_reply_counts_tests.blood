@@ -1,0 +1,257 @@
+namespace splack
+
+// How often a Google reply is counted when a room's page and a sync pass both bring it. The room's
+// cursor only moves with a pass, so the pass after a page repeats what the page had.
+
+/// `tails_live` with a cursor before everything after minute `from`, and its page already loaded.
+priv fn counts_live(from: str = "19") -> State {
+    let s = tails_live()
+    s.sync.slots.insert("google", late_slot(s, "2026-12-29T09:$from:30Z"))
+    move s
+}
+
+/// The count beside the first message of a thread in the room.
+priv fn counts_room(s: State, thread: str = "T1") -> u64 {
+    let posts = s.history.lookup(TAILS_ROOM) ?? []
+    if posts.find_index(|p| !p.reply && p.thread == "$TAILS_ROOM/threads/$thread") is .Some(i) { posts[i].replies } else { 99 }
+}
+
+priv fn counts_thread(s: State, thread: str = "T1") -> u64 {
+    if thread_find(s, TAILS_ROOM, "$TAILS_ROOM/threads/$thread") is .Some(i) { s.threads.items[i].count } else { 99 }
+}
+
+/// A page of the room with these replies to T1, counted and kept as the helper does.
+priv fn counts_page(ns: Vec<u64>) -> Reply {
+    let root = tails_post(1, "T1", false)
+    root.replies = ns.len()
+    let page = Reply { messages: [move root], active: "2026-12-29T09:43:00.000" }
+    for at in 0..ns.len() { if at + 4 >= ns.len() { page.googleReplies.push(tails_post(ns[at], "T1")) } }
+    move page
+}
+
+priv fn counts_unread(ns: Vec<u64>) -> Vec<GoogleUnread> { [GoogleUnread { room: TAILS_ROOM, post: tails_post(n, "T1") } for n in ns] }
+
+/// A pass that skips the room, but lists these replies to T1 as unread.
+priv fn counts_list(mut s: State, ns: Vec<u64>) {
+    s.serial += 1
+    let serial = s.serial
+    s.work.push(Request { helper: "", verb: "sync", id: "", body: "", account: s.account.clone(), slot: "google", serial, background: true, started: true })
+    receive(mut s, serial, Reply { account: s.account.clone(), googleUnread: counts_unread(ns), googleUnreadComplete: true }, T0)
+}
+
+test "a pass does not count the replies of the page before it again" {
+    // T1 is nobody's here, so it has no thread and only the count in the room.
+    let s = counts_live()
+    assert s.threads.items.is_empty() && counts_room(s) == 6
+    late_sync(mut s, [tails_post(20, "T2"), tails_post(21, "T1"), tails_post(22, "T1"), tails_post(30, "T3"), tails_post(31, "T1"), tails_post(32, "T1")])
+    assert counts_room(s) == 6 && counts_room(s, "T2") == 6 && counts_room(s, "T3") == 6
+    // What the page didn't have is counted, once.
+    late_sync(mut s, [tails_post(33, "T1"), tails_post(34, "T1")])
+    late_sync(mut s, [tails_post(34, "T1")])
+    assert counts_room(s) == 8
+    // Old and new replies can come together.
+    s = counts_live()
+    late_sync(mut s, [tails_post(31, "T1"), tails_post(32, "T1"), tails_post(33, "T1")])
+    assert counts_room(s) == 7
+}
+
+test "a closed thread keeps its count, and still gets the replies, the news and its unread state" {
+    let s = counts_live()
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_do(mut s, .Thread(.Close))
+    s.work = []
+    s.threads.items[0].following = true
+    assert s.threads.items[0].replies.is_empty() && counts_thread(s) == 6
+    late_sync(mut s, [tails_post(31, "T1"), tails_post(32, "T1")])
+    assert counts_thread(s) == 6 && counts_room(s) == 6
+    assert tails_list(s.threads.items[0].replies) == "31,32" && s.threads.items[0].fresh && s.arrivals.recent.len() == 2
+    late_sync(mut s, [tails_post(33, "T1")])
+    assert counts_thread(s) == 7 && counts_room(s) == 7 && tails_list(s.threads.items[0].replies) == "31,32,33"
+}
+
+test "replies from before the kept ones were counted by the same page" {
+    for known in [false, true] {
+        let s = counts_live("09")
+        queue_do(mut s, .Refresh)
+        queue_answer(mut s, "history", TAILS_ROOM, counts_page([10, 11, 12, 13, 14, 15, 16]))
+        if known { queue_do(mut s, .Thread(.Open(0))); queue_do(mut s, .Thread(.Close)); s.work = [] }
+        late_sync(mut s, [tails_post(n, "T1") for n in 10..18u64])
+        assert counts_room(s) == 8 && counts_thread(s) == (if known { 8u64 } else { 99u64 })
+    }
+}
+
+test "a mention in a counted reply makes a thread with the page's count" {
+    let s = counts_live()
+    let named = tails_post(32, "T1")
+    named.mentioned = true
+    late_sync(mut s, [move named, tails_post(33, "T1")])
+    assert counts_thread(s) == 7 && counts_room(s) == 7 && s.threads.items[0].ping && s.threads.items[0].named
+}
+
+test "a page read behind another conversation counts for its closed thread" {
+    let s = counts_live()
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_do(mut s, .Thread(.Close))
+    queue_do(mut s, .Open(1))
+    s.pending = ""
+    s.work = []
+    s.serial += 1
+    let serial = s.serial
+    s.work.push(Request { helper: "", verb: "history", id: TAILS_ROOM, body: "", account: s.account.clone(), slot: "google", serial, background: true, started: true })
+    receive(mut s, serial, counts_page([10, 11, 21, 22, 31, 32, 33]), T0)
+    assert counts_thread(s) == 6 && counts_room(s) == 7
+    late_sync(mut s, [tails_post(33, "T1"), tails_post(34, "T1")])
+    assert counts_thread(s) == 8 && counts_room(s) == 8
+}
+
+test "a thread that starts after the cursor is counted from the pass that has all of it" {
+    let root = tails_post(1, "T1", false)
+    for more in [false, true] {
+        let s = counts_live("00")
+        queue_do(mut s, .Refresh)
+        queue_answer(mut s, "history", TAILS_ROOM, counts_page([10, 11, 12, 13, 14, 15]))
+        // The pass repeats the first message without a count.
+        let posts: Vec<Post> = [root.clone()]
+        for n in 10..17u64 { posts.push(tails_post(n, "T1")) }
+        s.serial += 1
+        let serial = s.serial
+        s.work.push(Request { helper: "", verb: "sync", id: "", body: "", account: s.account.clone(), slot: "google", serial, background: true, started: true })
+        receive(mut s, serial, Reply { account: s.account.clone(), pages: [SyncPage { room: TAILS_ROOM, messages: posts, more }] }, T0)
+        assert counts_room(s) == 7
+    }
+    // A pass that was read before the page has the first message, but not its reply yet.
+    let s = counts_live("00")
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", TAILS_ROOM, counts_page([10]))
+    late_sync(mut s, [root.clone()])
+    assert counts_room(s) == 1
+    late_sync(mut s, [tails_post(10, "T1")])
+    assert counts_room(s) == 1
+    late_sync(mut s, [tails_post(11, "T1")])
+    assert counts_room(s) == 2
+}
+
+test "the reply that Google listed as unread is counted once when its page arrives" {
+    // With and without the first message in the history.
+    for loaded in [false, true] {
+        let cases: Vec<(Vec<u64>, Vec<u64>, u64)> = [([31], [31], 1), ([31], [31, 32], 2), ([31], [32], 2), ([32, 31], [31, 32], 2), ([32, 31], [31], 2)]
+        for (listed, brought, count) in cases {
+            let s = counts_live("00")
+            s.threads.tails = Map.new()
+            if loaded {
+                queue_do(mut s, .Refresh)
+                queue_answer(mut s, "history", TAILS_ROOM, counts_page([]))
+            } else { let _ = s.history.shift_remove(TAILS_ROOM) }
+            // The cursor is past the first message.
+            late_sync(mut s, [tails_post(2, "T2", false)])
+            counts_list(mut s, listed)
+            assert counts_thread(s) == 1 && s.threads.items[0].replies.is_empty() && s.threads.items[0].fresh
+            late_sync(mut s, [tails_post(n, "T1") for n in brought])
+            assert counts_thread(s) == count && s.threads.items[0].fresh
+            late_sync(mut s, [tails_post(40, "T1")])
+            assert counts_thread(s) == count + 1
+        }
+    }
+}
+
+test "an account behind the open one counts by its own page only" {
+    let s = counts_live()
+    let account = s.account.clone()
+    s.pending = ""
+    s.work = []
+    switch_provider(mut s, "google:2")
+    s.pending = ""
+    // The open account has the same room, with a later page of its own.
+    s.threads.tails.insert(TAILS_ROOM.clone(), [tails_post(40, "T1")])
+    s.serial += 1
+    let serial = s.serial
+    s.work = [Request { helper: "", verb: "sync", id: "", body: "", account: account.clone(), slot: "google", serial, background: true, started: true }]
+    receive(mut s, serial, Reply { account, pages: [SyncPage { room: TAILS_ROOM, messages: [tails_post(32, "T1"), tails_post(33, "T1")] }] }, T0)
+    let .Some(a) = s.accounts.get_view("google") else { assert false; return }
+    let posts = a.history.lookup(TAILS_ROOM) ?? []
+    assert posts.len() == 3 && posts[0].replies == 7 && !s.history.contains(TAILS_ROOM)
+}
+
+test "without evidence from a page every reply counts" {
+    let s = counts_live()
+    // Changing a thread forgets what its page had.
+    tail_drop(mut s, TAILS_ROOM, "$TAILS_ROOM/threads/T1")
+    late_sync(mut s, [tails_post(33, "T1")])
+    assert counts_room(s) == 7
+    // Slack never uses a page like that, even if something were kept under its room.
+    s = sync_ready()
+    let root = sync_post("9.0", "root")
+    root.replies = 1
+    s.history.insert("C2", [move root])
+    s.threads.tails.insert("C2", [sync_post("101.0", "one", "9.0")])
+    let _ = sync_apply(mut s, [SyncPage { room: "C2", thread: "9.0", messages: [sync_post("101.0", "one", "9.0")] }])
+    let posts = s.history.lookup("C2") ?? []
+    assert posts[0].replies == 2
+}
+
+test "each listed reply stays counted once when passes bring them one at a time" {
+    for loaded in [false, true] {
+        let s = counts_live("00")
+        s.threads.tails = Map.new()
+        if loaded {
+            queue_do(mut s, .Refresh)
+            queue_answer(mut s, "history", TAILS_ROOM, counts_page([]))
+        } else { let _ = s.history.shift_remove(TAILS_ROOM) }
+        late_sync(mut s, [tails_post(2, "T2", false)])
+        counts_list(mut s, [32, 31])
+        late_sync(mut s, [tails_post(31, "T1")])
+        assert counts_thread(s) == 2 && tails_list(s.threads.items[0].replies) == "31"
+        late_sync(mut s, [tails_post(32, "T1")])
+        assert counts_thread(s) == 2 && tails_list(s.threads.items[0].replies) == "31,32"
+        // One that is listed only now was not part of that count.
+        counts_list(mut s, [33, 32, 31])
+        late_sync(mut s, [tails_post(33, "T1"), tails_post(34, "T1")])
+        assert counts_thread(s) == 4 && (!loaded || counts_room(s) == 4)
+        // Nothing is left to remember.
+        assert if s.sync.slots.get_view("google") is .Some(rec) { rec.counted.is_empty() } else { false }
+    }
+}
+
+test "a page of the room replaces the guess, and listed replies it counted stay counted" {
+    let s = counts_live("00")
+    s.threads.tails = Map.new()
+    let _ = s.history.shift_remove(TAILS_ROOM)
+    late_sync(mut s, [tails_post(2, "T2", false)])
+    counts_list(mut s, [32, 31])
+    late_sync(mut s, [tails_post(31, "T1")])
+    // It also has older replies that no pass will bring, but keeps none of them.
+    queue_do(mut s, .Refresh)
+    let page = counts_page([10, 11, 31, 32])
+    page.googleReplies = []
+    queue_answer(mut s, "history", TAILS_ROOM, move page)
+    assert counts_thread(s) == 4
+    late_sync(mut s, [tails_post(32, "T1"), tails_post(33, "T1")])
+    assert counts_thread(s) == 5 && counts_room(s) == 5
+}
+
+test "a first message that a pass repeats keeps its count and that you take part" {
+    let s = counts_live("00")
+    queue_do(mut s, .Refresh)
+    let page = counts_page([])
+    page.messages[0].participating = true
+    queue_answer(mut s, "history", TAILS_ROOM, move page)
+    assert s.threads.items.is_empty()
+    let root = tails_post(1, "T1", false)
+    root.text = "edited"
+    late_sync(mut s, [move root, tails_post(10, "T1")])
+    let posts = s.history.lookup(TAILS_ROOM) ?? []
+    assert posts[0].text == "edited" && posts[0].participating && posts[0].replies == 1
+    assert counts_thread(s) == 1 && s.threads.items[0].joined && s.threads.items[0].fresh
+}
+
+test "replies kept from a page say nothing once its first message is gone" {
+    let s = counts_live("00")
+    let _ = s.history.shift_remove(TAILS_ROOM)
+    assert s.threads.tails.contains(TAILS_ROOM)
+    late_sync(mut s, [tails_post(2, "T2", false)])
+    counts_list(mut s, [41, 40])
+    for n in [40u64, 41] {
+        late_sync(mut s, [tails_post(n, "T1")])
+        assert counts_thread(s) == 2
+    }
+}
