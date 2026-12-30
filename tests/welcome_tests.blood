@@ -370,3 +370,64 @@ test "denied Keychain access still offers a new sign-in, and a late read cannot 
     receive(mut s, s.serial, account_reply())
     assert s.setup.page == .Ready && !s.locked && s.drafts.lookup("D1") == .Some("unsent")
 }
+
+priv fn compose_fixture(room: str) -> State {
+    let s = demo()
+    s.slack_client = "1.2"
+    start_account(mut s, Place { host: "slack", room: room.clone() }, "from the command line")
+    s.setup.page = .Restoring
+    capture_request(mut s)
+    move s
+}
+
+test "a compose draft for an unknown conversation does not leave Splack restoring" {
+    for signing in [false, true] {
+        let s = compose_fixture("C404")
+        if signing {
+            receive(mut s, s.serial, Reply { error: "not signed in" })
+            assert s.setup.page == .Slack && s.work.is_empty()
+            update(mut s, .Setup(.Authorize))
+            capture_request(mut s)
+            receive(mut s, s.serial, Reply {})
+        }
+        receive(mut s, s.serial, account_reply())
+        assert s.live && s.work.is_empty() && s.drafts.is_empty()
+        assert s.error.contains("The draft wasn’t opened")
+        assert s.setup.page == .Ready && !setup_busy(s)
+        let b = nav_bench(move s, 820.0, 520.0)
+        let page = ui.key("window").child("root").child("settings").child("onboarding").child("Slack is connected")
+        assert b.scene.rect_of(page.child("error")).is_some()
+        nav_input(mut b, .Activate { id: page.child("ready").child("open") })
+        assert !setup_visible(b.s) && !b.s.settings && current(b.s) == "D1"
+        assert b.s.pending == "history" || waiting(b.s, "history", "D1")
+    }
+}
+
+test "a compose draft survives an empty list until a retry finds its conversation" {
+    let s = compose_fixture("C2")
+    receive(mut s, s.serial, Reply { account: "11112222333344445555666677778888" })
+    assert s.setup.page == .Problem && !s.live && s.error.contains("No conversations found")
+    update(mut s, .Setup(.Retry))
+    capture_request(mut s)
+    receive(mut s, s.serial, account_reply())
+    assert s.setup.page == .Ready && current(s) == "C2"
+    assert s.drafts.lookup("C2") == .Some("from the command line")
+}
+
+test "a compose draft survives Keychain approval and a new sign-in without being sent" {
+    for signin in [false, true] {
+        let s = compose_fixture("C2")
+        receive(mut s, s.serial, Reply { needsApproval: true })
+        assert s.setup.page == .Keychain && s.work.is_empty()
+        if signin {
+            update(mut s, .Setup(.SignIn))
+            update(mut s, .Setup(.Authorize))
+        } else { update(mut s, .Setup(.Unlock)) }
+        capture_request(mut s)
+        receive(mut s, s.serial, Reply {})
+        receive(mut s, s.serial, account_reply())
+        assert s.live && !s.locked && current(s) == "C2"
+        assert s.drafts.lookup("C2") == .Some("from the command line")
+        assert !waiting(s, "send", "") && s.pending != "send"
+    }
+}
