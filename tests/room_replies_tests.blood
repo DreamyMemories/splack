@@ -143,6 +143,45 @@ test "the only thread of a replies-only conversation can be opened again after i
     assert thread_rows(gone).is_empty()
 }
 
+test "a thread that failed to load stays available after its listed reply was read elsewhere" {
+    let s = rd_state(true, false)
+    let account = s.account.clone()
+    let post = rr_reply("12:00:00")
+    inbox_arrived(mut s, "google", account, s.rooms[1].clone(), RR_THREAD, post)
+    queue_do(mut s, .Inbox(.Open { slot: "google", key: search_key_in(RD, post) }))
+    queue_answer(mut s, "replies", RD, Reply { error: "network error" })
+    queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+    queue_do(mut s, .Thread(.Close))
+    let listed = Reply { account: account.clone(), googleUnread: [GoogleUnread { room: RD, post: post.clone() }], googleUnreadComplete: true }
+    let _ = google_unread(mut s, "google", account, listed)
+    let .Some(i) = thread_find(s, RD, RR_THREAD) else { assert false; return }
+    assert s.threads.items[i].fresh && thread_local(s, s.threads.items[i])
+    let _ = google_unread(mut s, "google", account, Reply { account: account.clone(), googleUnreadComplete: true })
+    assert !s.threads.items[i].fresh && inbox_badge(s) == 0
+    let b = nav_bench(move s, 1100.0, 760.0)
+    nav_click(mut b, vim_list(b.s, .Messages).child("Open thread"))
+    capture_request(mut b.s)
+    assert b.s.threads.selected == .Some(i) && waiting(b.s, "replies", RD) && !writes_pending(b.s)
+}
+
+test "browsing a second conversation's threads starts at the top" {
+    let s = rd_state(false, false)
+    for n in 10..40u64 { for room in [RD.clone(), "spaces/O"] { let _ = thread_add(mut s, rr_thread(room, "09:$n:00")) } }
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+    let b = nav_bench(move s, 1100.0, 760.0)
+    nav_click(mut b, vim_list(b.s, .Messages).child("Browse threads"))
+    let first = vim_list(b.s, .Inbox)
+    assert b.scene.eph.scroll_by(first, 900.0, 3000.0, b.scene.now_ns)
+    nav_frame(mut b)
+    assert b.scene.eph.scroll_at(first, b.scene.now_ns).x > 0.0
+    queue_do(mut b.s, .Open(0))
+    queue_answer(mut b.s, "history", "spaces/O", rr_only("12:00:00"))
+    nav_frame(mut b)
+    nav_click(mut b, vim_list(b.s, .Messages).child("Browse threads"))
+    assert thread_rows(b.s).len() == 30 && b.scene.eph.scroll_at(vim_list(b.s, .Inbox), b.scene.now_ns).x == 0.0
+}
+
 test "the keyboard moves through a conversation's threads and comes back to them" {
     let b = vim_bench(rr_mixed())
     nav_click(mut b, vim_list(b.s, .Messages).child("Browse threads"))
@@ -173,7 +212,13 @@ test "a conversation's thread list stays with its pane and survives a restart" {
         queue_do(mut s, .Thread(.Inbox))
         assert thread_rows(s) == [4u64]
         let layout = pane_encode(s)
-        assert layout.contains("\"nearby\":true")
+        let again = rr_mixed()
+        assert pane_decode(mut again, layout)
+        pane_arrive(mut again)
+        assert again.threads.inbox && thread_rows(again) == [4u64]
+        assert pane_focus(mut again, here)
+        if open { assert again.threads.selected == .Some(1); queue_do(mut again, .Thread(.Back)) }
+        assert again.threads.inbox && thread_rows(again) == [3u64, 1u64]
         assert pane_focus(mut s, here)
         s.pending = ""
         s.work = []
