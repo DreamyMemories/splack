@@ -235,6 +235,7 @@ Stub.answer(historyServer)
 result = await history(room: "spaces/A", me: me, client: api, cache: &cache)
 check(result.messages.map(\.ts) == ["spaces/A/messages/1", "spaces/A/messages/3"], "top level only, oldest first")
 let first = result.messages[0]
+check(first.created == "2026-01-02T09:05:06.123", "the message keeps the timestamp used to order threads")
 check(first.replies == 2 && result.messages[1].replies == 0, "reply counts")
 check(first.thread == "spaces/A/threads/T" && first.author == "User 2" && !first.mine && first.mentioned, "message fields")
 check(result.messages[1].mine && !result.messages[1].mentioned, "own messages never mention me")
@@ -251,7 +252,7 @@ check(cache.users["users/2"] == "User 2", "sender names are cached")
 let keys = try JSONSerialization.jsonObject(with: encode(result)) as! [String: Any]
 check(Set(keys.keys) == ["error", "rooms", "messages", "active"] && result.active == "2026-01-02T09:05:06.123", "envelope")
 check(Set((keys["messages"] as! [[String: Any]])[0].keys)
-    == ["ts", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files"], "message keys")
+    == ["ts", "created", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files"], "message keys")
 
 @MainActor func participation(_ replyFrom: String, _ extra: String = "") async -> [Bool] {
     Stub.answer { _ in (200, #"{"messages":["# + [message("2", "T", from: replyFrom, reply: true, extra: extra), message("1", "T", from: "3")].joined(separator: ",") + "]}") }

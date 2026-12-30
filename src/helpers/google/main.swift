@@ -60,6 +60,7 @@ struct Reaction: Encodable, Sendable {
 
 struct Message: Encodable, Sendable {
     var ts: String
+    var created: String  // The resource name in ts has no chronological order.
     var thread: String
     var user: String
     var author: String
@@ -1094,7 +1095,8 @@ func render(
         let known = message.name.flatMap { cache.reactions[$0] }
         let myReactions = known.map { $0.summary == message.reactionSummary ? $0.mine : [] } ?? []
         return Message(
-            ts: message.name ?? "", thread: thread, user: message.sender?.name ?? "",
+            ts: message.name ?? "", created: message.createTime.map(sortable) ?? "",
+            thread: thread, user: message.sender?.name ?? "",
             author: cache.label(message.sender), date: sent.date, time: sent.time, text: body(of: message),
             files: (message.attachment ?? []).compactMap(fileInfo),
             reactions: (message.emojiReactionSummaries ?? []).compactMap { reaction in

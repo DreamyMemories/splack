@@ -153,7 +153,7 @@ In each room, `group` is true for group messages, and `user` is the other person
 {"id":"U0123456789","name":"Name","title":"Engineer","pronouns":"they/them","status":"On a break","emoji":"coffee","glyph":"☕","presence":"active","photo":"/Users/you/Library/Caches/splack.slack-cli/photos/0123.png"}
 ```
 
-`presence` is `active`, `away`, or empty if it could not be read. `photo` is a local PNG up to 144 pixels wide, or empty when there is no photo on Slack's own servers; show initials instead. Expired statuses are left out.
+`presence` is `active`, `away`, or empty if it could not be read. `photo` is a local PNG up to 96 pixels wide, or empty when there is no photo on Slack's own servers; show initials instead. Expired statuses are left out.
 
 `art` adds an `art` field:
 

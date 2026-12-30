@@ -137,7 +137,7 @@ There is no `huddle` command.
 Every run prints one line of JSON to stdout, always with all three top-level fields. The exit status is 0 when `error` is empty and 1 otherwise.
 
 ```json
-{"error":"","messages":[{"author":"Name","date":"2026-12-29","files":[{"id":"spaces/AAAA/messages/BBBB.CCCC/attachments/DDDD","name":"plan.pdf","size":0}],"mentioned":false,"mine":false,"participating":true,"reactions":[{"count":2,"glyph":"👍","mine":true,"name":"thumbsup"}],"replies":3,"text":"...","thread":"spaces/AAAA/threads/BBBB","time":"14:02","ts":"spaces/AAAA/messages/BBBB.CCCC","user":"users/123"}],"rooms":[{"dm":false,"group":false,"id":"spaces/AAAA","name":"general","unread":true,"user":""}]}
+{"error":"","messages":[{"author":"Name","created":"2026-12-29T14:02:07.100","date":"2026-12-29","files":[{"id":"spaces/AAAA/messages/BBBB.CCCC/attachments/DDDD","name":"plan.pdf","size":0}],"mentioned":false,"mine":false,"participating":true,"reactions":[{"count":2,"glyph":"👍","mine":true,"name":"thumbsup"}],"replies":3,"text":"...","thread":"spaces/AAAA/threads/BBBB","time":"14:02","ts":"spaces/AAAA/messages/BBBB.CCCC","user":"users/123"}],"rooms":[{"dm":false,"group":false,"id":"spaces/AAAA","name":"general","unread":true,"user":""}]}
 ```
 
 Rooms:
@@ -148,7 +148,7 @@ Rooms:
 
 Messages:
 
-- **`ts`** is Google's message name. It is an ID, not a time.
+- **`ts`** is Google's message ID. **`created`** is its UTC timestamp to the millisecond, used to sort threads and search results.
 - **`thread`** is the thread name to pass to `replies` and `reply`.
 - **`user`** is the sender's ID.
 - **`date`** is the local day as `yyyy-MM-dd`, for day dividers. **`time`** is the local time.
