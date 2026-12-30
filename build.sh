@@ -12,8 +12,12 @@ stage=$(mktemp -d .build/bundle.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 app=$stage/Splack.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources"
-blood build -o "$app/MacOS/Splack"
+blood build --release --opt=z --lto=full -o "$app/MacOS/Splack"
 sh scripts/build-helpers.sh "$app/MacOS"
+# Strip symbols before signing; codesign writes a fresh signature after this.
+for binary in Splack slack google links updater; do
+    strip "$app/MacOS/$binary" 2>/dev/null
+done
 cp resources/Info.plist "$app/Info.plist"
 cp resources/Splack.icns resources/Mark.png resources/BloodDrop.wav "$app/Resources/"
 plutil -insert build -integer "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" \
