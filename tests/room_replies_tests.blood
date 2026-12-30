@@ -20,8 +20,9 @@ test "a Google conversation with only replies to show is read by opening it" {
         queue_do(mut s, .Open(1))
         assert rd_unread(s, false)
         queue_answer(mut s, "history", RD, rr_only("12:00:00"))
-        inbox_watch(mut s)
-        assert !rd_unread(s, false) && s.error == HISTORY_REPLIES
+        // The answer itself settles the dot, without waiting for the next click or timer.
+        assert !rd_unread(s, false) && s.error == HISTORY_REPLIES && !s.inbox.visit.due
+        if cached { assert queue_text(s, RD).contains("09:00:00") && !room_status(s, RD) }
         s.pending = ""
         queue_do(mut s, .Open(0))
         assert !rd_unread(s, false)
@@ -31,25 +32,56 @@ test "a Google conversation with only replies to show is read by opening it" {
     }
 }
 
-test "reading the only unread thread of such a conversation clears its dot" {
+test "a replies-only Google conversation opens its thread and stays unread until the reply arrives" {
     let s = rd_state(false, false)
     let post = rr_reply("12:00:00")
     inbox_arrived(mut s, "google", s.account.clone(), s.rooms[1].clone(), RR_THREAD, post)
     let i = thread_add(mut s, Thread { id: RR_THREAD.clone(), room: RD, root: rd_post("09:00:00"), count: 1, fresh: true, following: true })
     queue_do(mut s, .Open(1))
     queue_answer(mut s, "history", RD, rr_only("12:00:00"))
-    inbox_watch(mut s)
-    // The conversation was seen, but not its thread.
     assert s.rooms[1].unread
-    queue_do(mut s, .Thread(.Jump(i)))
-    s.pending = ""
-    s.work = []
-    s.threads.target = RR_THREAD.clone()
-    s.threads.target_room = RD.clone()
-    s.pending = "replies"
-    thread_reply(mut s, Reply { messages: [rd_post("09:00:00"), post.clone()] })
-    inbox_watch(mut s)
-    assert !s.threads.items[i].fresh && !s.rooms[1].unread
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let list = vim_list(b.s, .Messages)
+    assert nav_rect(b, list.child("Try again")).w == 0.0
+    nav_click(mut b, list.child("Open thread"))
+    capture_request(mut b.s)
+    assert b.s.threads.selected == .Some(i) && b.s.rooms[1].unread
+    assert waiting(b.s, "replies", RD) && !waiting(b.s, "history", RD) && !writes_pending(b.s)
+    queue_answer(mut b.s, "replies", RD, Reply { messages: [rd_post("09:00:00"), post.clone()] })
+    assert !b.s.threads.items[i].fresh && !b.s.rooms[1].unread && !waiting(b.s, "history", RD)
+}
+
+test "a replies-only Google conversation with several threads lets the reader choose one" {
+    let s = rd_state(false, false)
+    for clock in ["09:00:00", "09:10:00"] {
+        let root = rd_post(clock)
+        let _ = thread_add(mut s, Thread { id: root.thread.clone(), room: RD, root: move root, count: 1, following: true })
+    }
+    s.threads.filter = .Mentions
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+    let b = nav_bench(move s, 1100.0, 760.0)
+    nav_click(mut b, vim_list(b.s, .Messages).child("Browse threads"))
+    assert b.s.threads.inbox && b.s.threads.selected.is_none() && thread_rows(b.s).len() == 2
+    assert !waiting(b.s, "history", RD) && !writes_pending(b.s)
+}
+
+test "Google refreshes a replies-only room again once sync finds a new conversation message" {
+    let s = rd_state(true, false)
+    rd_sync(mut s)
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+    assert !rd_unread(s, false)
+    queue_do(mut s, .Sync(s.generation))
+    assert !waiting(s, "history", RD)
+    late_sync(mut s, [rd_post("12:30:00")], RD)
+    notification_retire(mut s)
+    assert rd_unread(s) && s.notify.targets.len() == 1
+    queue_do(mut s, .Sync(s.generation))
+    assert waiting(s, "history", RD) && rd_unread(s)
+    queue_answer(mut s, "history", RD, rd_page(["12:30:00"]))
+    notification_retire(mut s)
+    assert !rd_unread(s) && s.notify.targets.is_empty() && s.error.is_empty() && !s.paused
 }
 
 test "a message such a page can't show, or one after it, stays unread" {
@@ -85,7 +117,6 @@ test "under a cover such a conversation waits, and a mark by hand is read by ope
     s.pending = ""
     queue_do(mut s, .Open(1))
     queue_answer(mut s, "history", RD, rr_only("12:00:00"))
-    inbox_watch(mut s)
     assert !rd_unread(s, false)
 }
 
