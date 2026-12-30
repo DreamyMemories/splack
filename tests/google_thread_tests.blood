@@ -468,3 +468,119 @@ test "a notification for a known Google thread reads it beside the room" {
     notice_open(mut s, NoticeAddress { slot: "google", account: INBOX_GOOGLE, room: GT_ROOM, root: GT_THREAD, post: gt_reply(2).ts })
     gt_together(s, 1)
 }
+
+// ---- a first message that is unknown is nobody's message
+
+/// The open thread with a stand-in as its first message: one from the inbox, one that names a replier, or the
+/// one 0.2.0 saved with the thread's name as its ID.
+priv fn gt_standing(kind: u64, replies: u64) -> NavBench {
+    let s = gt_live()
+    s.active = 1
+    let root = thread_stand_in("google", GT_THREAD)
+    if kind > 0 { root.author = "Bo"; root.user = "users/2"; root.time = "10:03" }
+    if kind == 2 { root.ts = GT_THREAD }
+    let t = Thread { id: GT_THREAD, room: GT_ROOM, root: move root, count: replies, named: true }
+    for n in 1..replies + 1 { t.replies.push(gt_reply(n)) }
+    let _ = thread_add(mut s, move t)
+    s.history.insert(GT_ROOM.clone(), gt_recent().messages.clone())
+    s.threads.drafts.insert("$GT_ROOM/$GT_THREAD", "half a thought")
+    thread_select(mut s, 0)
+    capture_request(mut s)
+    nav_bench(move s, 1100.0, 760.0)
+}
+
+priv fn gt_shown(b: NavBench, part: str) -> bool { nav_rect(b, vim_list(b.s, .Replies).child(part)).w > 0.0 }
+
+priv fn gt_retry(b: NavBench) -> bool { nav_rect(b, vim_list(b.s, .Replies).index(0).child("Try again")).w > 0.0 }
+
+priv fn gt_parent_acts(b: NavBench) -> bool {
+    let row = vim_list(b.s, .Replies).index(0)
+    nav_rect(b, row.child("avatar")).w > 0.0 || nav_rect(b, row.child("content").child("meta").child("more")).w > 0.0
+}
+
+test "an unknown first message offers no person and no actions while it loads, fails or is gone" {
+    for kind in 0..3u64 {
+        for replies in [0u64, 3] {
+            let b = gt_standing(kind, replies)
+            assert gt_reads(b.s, "replies") == 1 && !gt_parent_acts(b)
+            assert wave_seen(b, true) == (replies == 0) && gt_shown(b, "replies") == (replies > 0) && !gt_retry(b)
+            if replies == 0 {
+                let dots = nav_rect(b, wave_id(b.s, true))
+                let space = nav_rect(b, vim_list(b.s, .Replies))
+                assert std.f32.abs(dots.x + dots.w / 2.0 - space.x - space.w / 2.0) <= 1.0 && std.f32.abs(dots.y + dots.h / 2.0 - space.y - space.h / 2.0) <= 4.0
+            }
+            queue_answer(mut b.s, "replies", GT_ROOM, Reply { error: "network error: offline" })
+            nav_frame(mut b)
+            assert !gt_parent_acts(b) && !wave_seen(b, true) && gt_retry(b)
+            // Neither the mouse, the keyboard nor a late message can act on it.
+            queue_do(mut b.s, .ThreadMore(0))
+            queue_do(mut b.s, .Thread(.Picker(.Post(0))))
+            queue_do(mut b.s, .Thread(.React { post: 0, name: "👍" }))
+            assert b.s.actions.target.is_none() && !emoji_open(b.s) && b.s.pending.is_empty() && b.s.work.is_empty()
+            queue_do(mut b.s, .Thread(.Load))
+            nav_frame(mut b)
+            assert gt_reads(b.s, "replies") == 1 && !gt_retry(b)
+            let page = gt_thread(1, 3, false)
+            page.error = "thread truncated to the latest 200 messages"
+            queue_answer(mut b.s, "replies", GT_ROOM, move page)
+            nav_frame(mut b)
+            assert thread_title(gt_open(b.s)) == "Reply from Bo" && gt_open(b.s).root.text == THREAD_GONE && !gt_parent_acts(b) && !gt_retry(b) && gt_shown(b, "replies")
+            assert nav_rect(b, vim_list(b.s, .Replies).index(3).child("content").child("meta").child("more")).w > 0.0
+            queue_do(mut b.s, .ThreadMore(0))
+            assert b.s.actions.target.is_none() && drafted(b.s, true) == "half a thought"
+            history_page(mut b.s, GT_ROOM, [gt_root(3)], false)
+            nav_frame(mut b)
+            assert gt_parent_acts(b) && gt_open(b.s).replies.len() == 3
+            queue_do(mut b.s, .ThreadMore(0))
+            assert b.s.actions.target.is_some()
+        }
+    }
+}
+
+test "a thread cut short by the network can be asked for again" {
+    let b = gt_standing(1, 0)
+    let page = gt_thread(1, 3, false)
+    page.error = "network error: offline"
+    queue_answer(mut b.s, "replies", GT_ROOM, move page)
+    nav_frame(mut b)
+    assert gt_open(b.s).loaded && gt_retry(b) && !gt_parent_acts(b)
+    queue_do(mut b.s, .Thread(.Load))
+    queue_answer(mut b.s, "replies", GT_ROOM, gt_thread(1, 5))
+    nav_frame(mut b)
+    gt_whole(b.s, 5)
+    assert gt_parent_acts(b) && !gt_retry(b)
+}
+
+test "the keyboard selects replies but never an unknown first message" {
+    for vim in [false, true] {
+        for replies in [0u64, 3] {
+            let b = gt_standing(1, replies)
+            b.s.layout.vim = vim
+            for motion in [VimMove.First, VimMove.Up, VimMove.Last, VimMove.Up, VimMove.Up, VimMove.Up, VimMove.Up] {
+                vim_move(mut b.s, .Replies, motion)
+                nav_frame(mut b)
+                let _ = view_settle(mut b.s, mut b.scene)
+                assert if replies == 0 { b.s.vim.key.is_empty() } else { (vim_index(b.s, .Replies) ?? 0) > 0 }
+            }
+            vim_update(mut b.s, .React)
+            assert emoji_open(b.s) == (replies > 0)
+        }
+    }
+}
+
+test "a real message that says it is loading is still a message" {
+    // One without a thread is named after itself.
+    for thread in [GT_THREAD.clone(), ""] {
+        let s = gt_live()
+        s.active = 1
+        let post = Post { thread: thread.clone(), text: THREAD_LOADING, ..gt_root(1) }
+        let t = Thread { id: thread_id(post), room: GT_ROOM, root: post, count: 1, replies: [gt_reply(1)], loaded: true, asked: true, named: true }
+        assert !thread_unknown(t) && thread_title(t) == THREAD_LOADING
+        let _ = thread_add(mut s, move t)
+        s.threads.selected = .Some(0)
+        let b = nav_bench(move s, 1100.0, 760.0)
+        assert gt_parent_acts(b) && !gt_retry(b)
+        queue_do(mut b.s, .ThreadMore(0))
+        assert b.s.actions.target.is_some()
+    }
+}

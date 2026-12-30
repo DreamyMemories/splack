@@ -146,6 +146,7 @@ priv fn thread_id(post: Post) -> str {
 }
 
 priv const THREAD_LOADING: str = "Loading original message…"
+priv const THREAD_GONE: str = "The original message isn’t available."
 
 /// Stands in for a first message that hasn't loaded. Slack names a thread after that message.
 /// Google doesn't, so there its ID stays empty instead of naming something that is no message.
@@ -156,6 +157,10 @@ priv fn thread_stand_in(host: str, id: str) -> Post {
 /// Whether the first message of a Google thread is still unknown. Version 0.2.0 could save a
 /// stand-in with the thread's name as its ID.
 priv fn thread_orphan(host: str, t: Thread) -> bool { host == "google" && (t.root.ts.is_empty() || t.root.ts == t.id) }
+
+/// Whether `root` only stands in for the first message, so it is nobody's message to show or act on.
+/// A Google message without a thread is named after itself, and is real.
+priv fn thread_unknown(t: Thread) -> bool { t.id.starts_with("spaces/") && t.id.contains("/threads/") && thread_orphan("google", t) }
 
 /// Give threads the first message that a page of their Google room has. Call it before anything
 /// tells first messages and replies apart.
@@ -233,11 +238,12 @@ priv fn thread_involved(t: Thread) -> bool {
     t.following || t.named || t.joined || t.root.participating || (t.root.mine && t.count > 0)
 }
 
-/// Whether only replies of a Google thread are known. It may stay so until the thread is opened.
-priv fn thread_rootless(t: Thread) -> bool { t.root.text == THREAD_LOADING && (t.root.ts.is_empty() || (t.root.ts == t.id && t.id.starts_with("spaces/"))) }
-
 priv fn thread_title(t: Thread) -> str {
-    if thread_rootless(t) { return if t.root.author.is_empty() { "Reply in a thread" } else { "Reply from ${thread_cut(t.root.author, 40)}" } }
+    if thread_unknown(t) {
+        // Only replies are known. It may stay so until the thread is opened.
+        let who = if t.root.author.is_empty() && !t.replies.is_empty() { t.replies[0].author.clone() } else { t.root.author.clone() }
+        return if who.is_empty() { "Reply in a thread" } else { "Reply from ${thread_cut(who, 40)}" }
+    }
     let end = t.root.text.find("\n") ?? t.root.text.len()
     thread_cut(t.root.text[0..end].clone(), 55)
 }
@@ -717,6 +723,7 @@ priv fn thread_react(mut s: State, at: u64, name: str) {
         } else { demo_toggle(mut s.threads.items[i].replies[at - 1].reactions, name) }
         return
     }
+    if at == 0 && thread_unknown(s.threads.items[i]) { return }
     let post = if at == 0 { s.threads.items[i].root } else { s.threads.items[i].replies[at - 1] }
     if !s.pending.is_empty() || post.ts.is_empty() { return }
     let mine = false
@@ -900,7 +907,7 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     let complete = reply.error.is_empty() || reply.error.starts_with("thread truncated")
     if orphan && !parent && complete && s.threads.items[i].root.text == THREAD_LOADING {
         // It was deleted, or is older than the longest page.
-        s.threads.items[i].root = Post { text: "The original message isn’t available.", ..thread_stand_in(s.host, id) }
+        s.threads.items[i].root = Post { text: THREAD_GONE, ..thread_stand_in(s.host, id) }
     }
     let keep = if s.threads.selected == .Some(i) || pane_shows(s, room, id) { REPLIES_KEPT } else { REPLIES_RESTING }
     let n = replies.len()
@@ -1033,8 +1040,13 @@ priv fn thread_fit(mut v: ui.View<Msg>, text: str, size: f32, bold: bool, width:
 }
 
 priv fn thread_people(t: Thread) -> (Vec<str>, Vec<str>) {
-    let names: Vec<str> = [t.root.author.clone()]
-    let ids: Vec<str> = [t.root.user.clone()]
+    let names: Vec<str> = []
+    let ids: Vec<str> = []
+    // A stand-in has the name of someone who replied, or none.
+    if !thread_unknown(t) || (t.replies.is_empty() && !t.root.author.is_empty()) {
+        names.push(t.root.author.clone())
+        ids.push(t.root.user.clone())
+    }
     for r in t.replies {
         if names.len() == 4 { break }
         if !(if r.user.is_empty() { names.contains(r.author) } else { ids.contains(r.user) }) {
@@ -1097,7 +1109,7 @@ priv fn thread_pick_emoji(mut s: State, at: ThreadPicker) {
     let .Some(i) = s.threads.selected else { return }
     let target = ""
     if at is .Post(j) {
-        if j > s.threads.items[i].replies.len() { return }
+        if j > s.threads.items[i].replies.len() || (j == 0 && thread_unknown(s.threads.items[i])) { return }
         let post = if j == 0 { s.threads.items[i].root.clone() } else { s.threads.items[i].replies[j - 1].clone() }
         target = if s.live { post.ts.clone() } else { thread_id(post) }
         if target.is_empty() { return }
@@ -1201,6 +1213,18 @@ priv fn thread_post(s: State, mut v: ui.View<Msg>, mut names: RichNames, p: Pale
     }
 }
 
+/// The first row of a thread. While the first message is unknown the row says so, or is empty when
+/// `quiet`. It keeps its place, because rows are found by counting. `retry` offers to load it again.
+priv fn thread_parent(s: State, mut v: ui.View<Msg>, mut names: RichNames, p: Palette, t: Thread, width: f32, reader: Reader, quiet: bool, retry: bool) {
+    if !thread_unknown(t) { thread_post(s, mut v, mut names, p, t, 0, width, reader); return }
+    if quiet { v.row_ix(0, ui.Box { h: .Fixed(0.0) }) { mut _v => }; return }
+    v.row_ix(0, ui.Box { pad: ui.Insets.xy(8.0, 7.0), gap: 10.0, align: .Center }) { mut v =>
+        let text = if t.root.text == THREAD_GONE { THREAD_GONE } else { "The original message hasn’t loaded." }
+        v.text_box("missing", text, .Fill, .Hug, type_style(mut v, 13.0, p.muted, false))
+        if retry { control(mut v, p, "Try again", false, .Thread(.Load)) }
+    }
+}
+
 priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
     let small = type_style(mut v, 12.0, p.soft, false)
     let rows = thread_rows(s)
@@ -1243,7 +1267,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
             let names = last.author.split(" ")
             let unread = t.ping || t.fresh
             let meta = if unread { type_style(mut v, 12.0, p.text, true) } else { small }
-            let said = if t.replies.is_empty() && thread_rootless(t) { google_excerpt(s, t) } else { thread_cut(last.text, 200) }
+            let said = if t.replies.is_empty() && thread_unknown(t) { google_excerpt(s, t) } else { thread_cut(last.text, 200) }
             v.col_ix(i, ui.Box { style: row, gap: 7.0 }) { mut v =>
                 v.on_click(.Thread(.Jump(i)))
                 v.describe_label(thread_title(t))
@@ -1258,7 +1282,7 @@ priv fn thread_list(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
                     v.text("time", last.time, meta)
                 }
                 v.text("title", thread_title(t), type_style(mut v, 15.0, p.text, unread))
-                rich_text(s, mut v, mut cache, "snippet", "${thread_cut(names[0], 20)}: $said", 13.0, if unread { p.text } else { p.soft }, p, width - 36.0, 2)
+                rich_text(s, mut v, mut cache, "snippet", if last.author.is_empty() { said } else { "${thread_cut(names[0], 20)}: $said" }, 13.0, if unread { p.text } else { p.soft }, p, width - 36.0, 2)
                 v.row("status", ui.Box { gap: 7.0, align: .Center }) { mut v =>
                     thread_faces(s, mut v, t)
                     v.text("count", thread_replies(t.count), small)
@@ -1347,17 +1371,25 @@ priv fn thread_detail(s: State, mut v: ui.View<Msg>, p: Palette, i: u64, width: 
     let small = type_style(mut v, 12.0, p.muted, false)
     v.scroll("feed$key", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 11.0, bottom: PANE_BOTTOM } }) { mut v =>
         let names = RichNames {}
-        thread_post(s, mut v, mut names, p, t, 0, width)
         let n = if s.live { std.num.max(t.count, t.replies.len()) } else { t.replies.len() }
         let loading = s.live && !t.loaded && thread_waiting(s, t, "replies")
-        v.row("replies", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(8.0, 7.0) }) { mut v =>
+        let unknown = thread_unknown(t)
+        if unknown && replies_loading(s, t) {
+            // Nothing is known yet, so the dots have the thread to themselves.
+            thread_parent(s, mut v, mut names, p, t, width, .Active, true, false)
+            v.col("waiting", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => wave_view(mut v, p, "Loading thread") }
+            return
+        }
+        // A thread that the network cut short counts as loaded, but its first message is still missing.
+        let retry = s.live && s.pending.is_empty() && !(t.loaded && t.root.text == THREAD_GONE)
+        thread_parent(s, mut v, mut names, p, t, width, .Active, loading, retry)
+        // Without a first message or replies there is nothing to divide.
+        if !unknown || !t.replies.is_empty() { v.row("replies", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(8.0, 7.0) }) { mut v =>
             thread_rule(mut v, "left", p)
             let part = t.loaded && t.replies.len() < n && !t.replies.is_empty()
-            // Said here when there are replies, because a row of its own would move them.
-            let more = loading && t.replies.len() < n && !t.replies.is_empty()
-            v.text_box("count", if more { "Loading replies…" } else if n == 0 { "Start a thread" } else if part { "Latest ${t.replies.len()} of ${thread_replies(n)}" } else { thread_replies(n) }, .Hug, .Hug, small)
+            v.text_box("count", if n == 0 { "Start a thread" } else if part { "Latest ${t.replies.len()} of ${thread_replies(n)}" } else { thread_replies(n) }, .Hug, .Hug, small)
             thread_rule(mut v, "right", p)
-        }
+        } }
         // Above the replies, because only the end of a thread is kept while it is closed.
         if s.live && !t.loaded {
             if loading {
@@ -1365,7 +1397,7 @@ priv fn thread_detail(s: State, mut v: ui.View<Msg>, p: Palette, i: u64, width: 
                     v.col("waiting", ui.Box { align: .Center, pad: ui.Insets.xy(0.0, 20.0) }) { mut v => wave_view(mut v, p, "Loading replies") }
                 }
             }
-            else if s.pending.is_empty() && (t.asked || t.replies.is_empty()) { control(mut v, p, "Load replies", false, .Thread(.Load)) }
+            else if !unknown && s.pending.is_empty() && (t.asked || t.replies.is_empty()) { control(mut v, p, "Load replies", false, .Thread(.Load)) }
         }
         thread_replies_view(s, mut v, mut names, p, t, width, .Active, s.viewport)
     }
