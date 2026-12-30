@@ -10,7 +10,7 @@ Splack saves drafts for connected accounts on this Mac. You can quit with a half
 - Up to 100 threads, the open thread or My threads view, the selected filter, followed threads, expanded messages and reading positions. While Splack runs, threads open in any pane can keep 200 replies each. On reopening, Splack restores up to 200 replies in the selected thread and 20 in each other thread.
 - Inbox: up to 200 recent direct messages, mentions and thread replies per account, and what you have read or marked unread. This read state stays on this Mac. Splack never changes it in Slack or Google Chat, though reading in Google Chat elsewhere also marks messages read here.
 
-**Unfinished edits to sent messages don’t come back after you quit.** **Esc** closes the editor and keeps your changes in memory, up to 20 edits per account. They stay when you switch conversations or accounts, but quitting or signing out clears them. Save or copy them first. They are separate from the encrypted drafts described below.
+**Unfinished edits to sent messages don’t come back after you quit.** **Esc** closes the editor and keeps your changes in memory, up to 20 edits per account. They stay when you switch conversations or accounts, but quitting or signing out clears them. Save them first, or copy their text from [**Settings → Version**](UPDATES.md#unsaved-message-edits). They are separate from the encrypted drafts described below.
 
 If a conversation is missing from the list at launch, Splack keeps its draft out of view. A later refresh can bring it back. Opening a draft with `--compose` also checks access. If a saved draft already exists, that draft takes precedence.
 

@@ -31,6 +31,8 @@ priv struct ShotGoal { token: u64 = 0, pane: u64, slot: str, account: str, room:
     draft: str = ""
     /// The drop was accepted, but its source app is still preparing the files.
     promised: bool = false
+    /// When that promise was made, to tell it from one made after another file was lost.
+    since: u64 = 0
 }
 
 priv fn shot_goal_scope(g: ShotGoal) -> str { shot_place(g.slot, g.account, g.draft) }
@@ -49,10 +51,12 @@ priv fn shot_mint(mut s: State, move goal: ShotGoal) -> u64 {
     for old in s.shots.goals {
         goal.token = old.token
         goal.promised = old.promised
+        goal.since = old.since
         if goal == old { return old.token }
     }
     s.shots.minted += 1
     goal.promised = false
+    goal.since = 0
     goal.token = s.shots.minted
     s.shots.goals.push(move goal)
     s.shots.minted
@@ -158,20 +162,43 @@ priv fn shot_landed(s: State, token: u64) -> Option<Msg> {
     .Some(.Pane(.Focus { id: goal.pane, editor: if goal.thread.is_empty() { .Message } else { .Reply } }))
 }
 
+/// Whether a drop may still go where it was aimed. A room that left the list stays while it holds a
+/// draft, so being there is not enough. The latest complete list may still be waiting to be shown.
+priv fn shot_reachable(s: State, goal: ShotGoal) -> bool {
+    let place = Pane { id: goal.pane, slot: goal.slot.clone(), account: goal.account.clone(), room: goal.room.clone() }
+    let .Some(room) = pane_room(s, place) else { return false }
+    if goal.slot == active_slot(s) && s.roster is .Some(next) && next.account == s.account && next.error.is_empty() && !next.rooms.is_empty() {
+        return next.rooms.find_index(|r| r.id == goal.room).is_some()
+    }
+    !room.gone
+}
+
 /// Add what arrived to the composer it was dropped on, even if that is no longer on screen. Its
 /// account must still be signed in as the same person, and must still list the room.
 priv fn shot_deliver(mut s: State, token: u64, move source: Option<ShotSource>) {
     let .Some(g) = shot_goal(s, token) else { return }
     let goal = s.shots.goals[g].clone()
-    let place = Pane { id: goal.pane, slot: goal.slot.clone(), account: goal.account.clone(), room: goal.room.clone() }
-    if pane_room(s, place).is_none() {
-        s.error = "The files you dropped weren’t attached, because that conversation is no longer available."
+    if !shot_reachable(s, goal) {
+        // Another account that is open now has nothing to do with it.
+        if goal.slot == active_slot(s) && goal.account == s.account { s.error = "The files you dropped weren’t attached, because that conversation is no longer available." }
+        // Its caption is kept, and could be sent if the conversation comes back.
+        if goal.promised { let scope = shot_goal_scope(goal); shot_lose(mut s, scope, "The files you dropped weren’t attached.") }
         return
     }
     let scope = shot_goal_scope(goal)
     match move source {
-        .Some(found) => shot_add_to(mut s, scope, move found)
-        .None => shot_fail(mut s, scope, "Couldn’t get the files you dropped. Save them on your Mac first, then attach them.")
+        .Some(found) => {
+            let earlier = if s.shots.trays.get_view(scope) is .Some(tray) { !tray.lost.is_empty() && goal.since < tray.since } else { false }
+            let begun = shot_add_to(mut s, scope, move found)
+            if s.shots.trays.remove(scope) is .Some(tray) {
+                let reason = tray.error.clone()
+                // This one was on its way before the other was lost, so it does not replace it.
+                if begun && goal.promised && earlier { tray.since = s.serial }
+                s.shots.trays.insert(scope.clone(), move tray)
+                if !begun && goal.promised { shot_lose(mut s, scope, reason) }
+            }
+        }
+        .None => shot_lose(mut s, scope, "Couldn’t get the files you dropped. Save them on your Mac first, then attach them.")
     }
 }
 
@@ -179,6 +206,13 @@ priv fn shot_paths(bytes: Vec<u8>) -> Option<ShotSource> {
     let text: Option<str> = try bytes.view_of().to_str()
     let paths = std.json.decode<Vec<str>>(text ?? "") catch { std.json.Bad { .. } => return .None }
     if paths.is_empty() { .None } else { .Some(.Files(move paths)) }
+}
+
+priv fn shot_promise(mut s: State, i: u64, held: bool) -> bool {
+    if s.shots.goals[i].promised == held { return false }
+    s.shots.goals[i].promised = held
+    s.shots.goals[i].since = s.serial
+    true
 }
 
 /// Just after input: follow the pointer, open the pane of a new drop, and take what has arrived.
@@ -206,7 +240,7 @@ priv fn shot_drops(mut s: State, mut scene: ui.Scene<Msg>) -> bool needs { DropH
     // Return could send the caption before the other app finishes writing.
     for i in 0..s.shots.goals.len() {
         let held = DropHost.held(s.shots.goals[i].token) != 0
-        if s.shots.goals[i].promised != held { s.shots.goals[i].promised = held; changed = true }
+        if shot_promise(mut s, i, held) { changed = true }
     }
     changed
 }

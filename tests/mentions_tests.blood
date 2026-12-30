@@ -197,3 +197,156 @@ test "clicking a suggestion in a narrow thread returns focus and Escape keeps th
     assert b.s.threads.selected.is_some()
     assert b.s.threads.drafts.lookup(key) == .Some("@Maya Chen @j")
 }
+
+/// "Hi @Sam Lee and @Zoë " with W3, who shares a name with U12, and U45 chosen.
+priv fn mention_chosen(reply: bool = false) -> State {
+    let s = mention_fixture()
+    mention_type(mut s, "Hi @Sam", reply)
+    compose_pick(mut s, "W3")
+    mention_type(mut s, "and @zo", reply)
+    compose_pick(mut s, "U45")
+    move s
+}
+
+priv fn mention_style_all(mut s: State, style: Format) {
+    draft_select(mut s.composer.field, 0, s.composer.field.value.len())
+    format_apply(mut s, style)
+}
+
+priv fn mention_history(mut s: State, operation: ui.FieldOperation) {
+    compose_change(mut s, "D1", false, ui.FieldChange { operation, selection: s.composer.field.selection })
+}
+
+priv fn mention_wire(s: State) -> str { mention_payload(s, "D1", s.composer.field.value).0 }
+
+test "styles keep the exact people chosen through toggling, Undo, Redo, typing and a relaunch" {
+    let plain = "Hi <@W3> and <@U45> "
+    for (style, wire) in [
+        (Format.Bold, "**Hi <@W3> and <@U45>** "), (Format.Italic, "_Hi <@W3> and <@U45>_ "), (Format.Strike, "~~Hi <@W3> and <@U45>~~ "),
+        (Format.Heading, "## $plain"), (Format.Number, "1. $plain"), (Format.Bullet, "- $plain"), (Format.Quote, "> $plain")
+    ] {
+        let s = mention_chosen()
+        mention_style_all(mut s, style)
+        assert mention_wire(s) == wire
+        mention_history(mut s, .Undo)
+        assert mention_wire(s) == plain
+        mention_history(mut s, .Redo)
+        assert mention_wire(s) == wire
+        let kept = saved_mentions("slack", s.composer.field.value, s.mentions.marks.lookup("D1") ?? [])
+        assert kept.len() == 2 && kept[0].person.id == "W3" && kept[1].person.id == "U45"
+        format_apply(mut s, style)
+        assert mention_wire(s) == plain
+        mention_history(mut s, .Undo)
+        mention_type(mut s, "!", false)
+        assert mention_wire(s) == "$wire!"
+    }
+}
+
+test "a style right around one name keeps only that identity, and part of a name drops it" {
+    for (style, mark) in [(Format.Bold, "**"), (Format.Italic, "_"), (Format.Strike, "~~")] {
+        let s = mention_chosen()
+        draft_select(mut s.composer.field, 3, 11)
+        format_apply(mut s, style)
+        assert mention_wire(s) == "Hi $mark<@W3>$mark and <@U45> "
+        mention_type(mut s, "ok", false)
+        assert mention_wire(s) == "Hi $mark<@W3>$mark and <@U45> ok"
+        // Gluing a letter to the styled name is still an edit of it.
+        let at = 3 + mark.len()
+        compose_change(mut s, "D1", false, ui.FieldChange { operation: .Commit, text: "x", selection: ui.doc.Selection { anchor: at, caret: at } })
+        assert mention_wire(s) == "Hi ${mark}x@Sam Lee$mark and <@U45> ok"
+        let cut = mention_chosen()
+        draft_select(mut cut.composer.field, 4, 7)
+        format_apply(mut cut, style)
+        assert mention_payload(cut, "D1", cut.composer.field.value).1 == "--mentions=U45"
+        mention_history(mut cut, .Undo)
+        assert mention_wire(cut) == "Hi @Sam Lee and <@U45> "
+    }
+}
+
+test "styles, Undo and code never create or bring back a notification" {
+    // Typed and pasted names have no identity to carry.
+    for sample in ["@Sam Lee", "**@Sam Lee**", "@Zoë\n@Sam Lee"] {
+        let s = mention_fixture()
+        compose_insert(mut s, false, sample)
+        for style in [Format.Bold, Format.Quote, Format.Bold] { mention_style_all(mut s, style) }
+        for _ in 0..3u64 { mention_history(mut s, .Undo) }
+        for _ in 0..3u64 { mention_history(mut s, .Redo) }
+        assert !s.mentions.marks.contains("D1")
+    }
+    // People removed from the draft stay removed when a style is undone.
+    let s = mention_chosen()
+    mention_style_all(mut s, .Bold)
+    compose_update(mut s, .Clear("D1"))
+    mention_history(mut s, .Undo)
+    mention_history(mut s, .Redo)
+    assert !s.mentions.marks.contains("D1")
+    // Undoing other edits still drops everyone, and undoing the style before them restores nobody.
+    let typed = mention_chosen()
+    mention_style_all(mut typed, .Bold)
+    mention_type(mut typed, "more", false)
+    mention_history(mut typed, .Undo)
+    assert !typed.mentions.marks.contains("D1")
+    mention_history(mut typed, .Undo)
+    assert !typed.mentions.marks.contains("D1")
+    for style in [Format.Code, Format.Block] {
+        let code = mention_chosen()
+        mention_style_all(mut code, style)
+        assert mention_wire(code).is_empty()
+        format_apply(mut code, style)
+        assert mention_wire(code).is_empty()
+        mention_history(mut code, .Undo)
+        mention_history(mut code, .Undo)
+        assert mention_wire(code).is_empty() && !code.mentions.marks.contains("D1")
+    }
+    // A list marker on the first fence opens the block. What was code must not notify.
+    let fenced = mention_fixture()
+    let text = "```\n@Sam Lee"
+    compose_insert(mut fenced, false, text)
+    fenced.mentions.marks.insert("D1", [Mention { start: 4, end: 12, person: Person { id: "W3", name: "Sam Lee" } }])
+    draft_select(mut fenced.composer.field, 0, 3)
+    format_apply(mut fenced, .Bullet)
+    assert drafted(fenced, false) == "- $text" && !fenced.mentions.marks.contains("D1")
+}
+
+test "a style in one thread or room leaves the people chosen elsewhere alone" {
+    let s = mention_chosen()
+    queue_do(mut s, .Thread(.Open(0)))
+    let key = compose_key(s, true)
+    mention_type(mut s, "Thanks @Sam", true)
+    compose_pick(mut s, "U12")
+    mention_style_all(mut s, .Bold)
+    assert mention_payload(s, key, drafted(s, true)).0 == "**Thanks <@U12>** "
+    assert mention_payload(s, "D1", drafted(s, false)).0 == "Hi <@W3> and <@U45> "
+}
+
+test "a style that would pass the draft limit keeps the text and the people chosen" {
+    let s = mention_chosen()
+    compose_insert(mut s, false, "x".repeat(COMPOSER_BYTES - s.composer.field.value.len()))
+    let before = s.composer.field.value.clone()
+    mention_style_all(mut s, .Bold)
+    assert s.composer.field.value == before && s.error.contains("too long")
+    assert mention_payload(s, "D1", before).1 == "--mentions=W3,U45"
+}
+
+test "adding and removing an empty style after a chosen name never offers a namesake" {
+    for style in [Format.Bold, Format.Italic, Format.Strike] {
+        let s = mention_fixture()
+        mention_type(mut s, "@Sam", false)
+        compose_pick(mut s, "W3")
+        draft_select(mut s.composer.field, 8, 8)
+        format_apply(mut s, style)
+        format_apply(mut s, style)
+        assert s.composer.rows.is_empty() && mention_wire(s) == "<@W3> "
+    }
+}
+
+test "an inline style keeps a space that carries a combining mark" {
+    for (text, styled) in [(" \u{301}x", " \u{301}**x**"), ("- \u{301}x", "- \u{301}**x**")] {
+        let s = mention_fixture()
+        compose_insert(mut s, false, text)
+        mention_style_all(mut s, .Bold)
+        assert s.composer.field.value == styled
+        mention_history(mut s, .Undo)
+        assert s.composer.field.value == text
+    }
+}

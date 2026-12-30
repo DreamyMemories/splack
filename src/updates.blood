@@ -44,10 +44,14 @@ priv struct Updates {
     flush: bool = false
     reply: UpdateReply = UpdateReply {}
     error: str = ""
+    /// The unsaved message edit that Discard… was pressed for.
+    discard: u64 = 0
+    /// A button among the unsaved edits that the keyboard goes to once it has been scrolled into view.
+    goal: ui.Id = ui.Id.none()
 }
 
 @derive(Copy)
-priv enum UpdateMsg { Show, Version, Find, Check, Download, Install, Reveal, Toggle, Releases }
+priv enum UpdateMsg { Show, Version, Find, Check, Download, Install, Reveal, Toggle, Releases, Edit { serial: u64, act: KeptAct } }
 
 priv struct UpdateTask { req: Request, cancelled: std.sync.Channel<bool>, window: u64, done: std.sync.Sink<bool> }
 priv struct UpdateWorker { verb: str, stop: std.sync.Sink<bool>, done: std.sync.Channel<bool>, job: std.sys.Thread<UpdateReply> }
@@ -85,6 +89,7 @@ priv fn update_update(mut s: State, msg: UpdateMsg) {
             s.updates.error = update_objection(s)
             if s.updates.error.is_empty() { s.updates.phase = .Saving; s.updates.flush = true }
         }
+        .Edit { serial, act } => kept_update(mut s, serial, act)
         .Releases => s.url = if !release_version(s.updates.reply.version) { "https://github.com/DreamyMemories/splack/releases" }
             else { "https://github.com/DreamyMemories/splack/releases/tag/v${s.updates.reply.version}" }
     }
@@ -92,9 +97,13 @@ priv fn update_update(mut s: State, msg: UpdateMsg) {
 
 priv fn update_show(mut s: State) {
     if setup_visible(s) { setup_leave(mut s) }
+    // Puts an open edit with the others, as Escape does, so that it is listed on the page.
+    actions_hide(mut s)
     s.settings = true
     s.shortcuts = false
     s.updates.page = .Version
+    s.updates.discard = 0
+    s.updates.goal = ui.Id.none()
     s.switching = false
     s.search.open = false
     s.profile = .None
@@ -102,11 +111,10 @@ priv fn update_show(mut s: State) {
     if emoji_open(s) { emoji_close(mut s) }
 }
 
-/// Name the conversation, because the edit may be in one that is not open. An account that can't
-/// be read now keeps its conversation names to itself.
-priv fn update_edit(rooms: Vec<Room>, edit: ActionChange, account: str, closed: bool) -> str {
-    let place = if closed { "" } else if rooms.find_index(|room| room.id == edit.target.room) is .Some(i) { " in ${rooms[i].name}" } else { "" }
-    "Save or cancel your message edit$place${if account.is_empty() { "" } else { " ($account)" }} first."
+/// Name the conversation, because the edit may be in one that is not open. `place` is empty when
+/// it can't be read now. See unsaved.blood for the list under it.
+priv fn update_edit(place: str, account: str) -> str {
+    "Save or discard your message edit${if place.is_empty() { "" } else { " in $place" }}${if account.is_empty() { "" } else { " ($account)" }} first.$KEPT_BELOW"
 }
 
 /// Work that quitting would lose. Drafts are saved first, but these can only be finished.
@@ -121,9 +129,9 @@ priv fn update_objection(s: State) -> str {
     if !s.arrivals.failures.is_empty() { return "Copy or dismiss the unconfirmed notification replies before restarting." }
     if cards_signing(s.cards) { return "Wait for your link preview account to finish connecting, then try again." }
     if s.actions.stage == .Edit || s.actions.sent.is_some() { return "Save or cancel your message edit first." }
-    if !s.actions.kept.is_empty() { return update_edit(s.rooms, s.actions.kept[0], "", s.locked || s.expired) }
+    if !s.actions.kept.is_empty() { return update_edit(kept_here(s, s.actions.kept[0]), "") }
     for slot in s.accounts.keys_view() {
-        if s.accounts.get_view(slot) is .Some(a) && !a.edits.is_empty() { return update_edit(a.rooms, a.edits[0], slot_label(s, slot), a.locked || a.expired) }
+        if s.accounts.get_view(slot) is .Some(a) && !a.edits.is_empty() { return update_edit(kept_place(a.rooms, a.edits[0], a.locked || a.expired), slot_label(s, slot)) }
     }
     if !s.prefill.is_empty() { return "Open the conversation for your new draft first." }
     ""

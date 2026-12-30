@@ -11,12 +11,21 @@ If the latest GitHub release has no `splack-update.json`, **Settings → Version
 - **Settings → Version** shows a green tick and **Up to date** once a check confirms that you have the latest signed release. Otherwise it offers the update, or **Retry** if the check failed. The installed version, build number and What’s new list are underneath and work offline. When Splack finds a newer signed release, its highlights replace the installed ones. Splack keeps the signed details from the last check so you can read them again before downloading. If the release has no highlights, the list stays labelled with the installed version.
 - Splack checks once a day and downloads a newer version. Turn this off on the same page. **Check for updates** still works.
 - When a download is ready, **Update ready** appears under your conversations. Nothing is installed until you choose **Install & Restart**.
-- Splack first saves your drafts and confirms that they are on disk. It waits for pending work and refuses to restart if a draft can’t be saved. Send or remove any attachments, save or cancel unfinished message edits and resolve unconfirmed notification replies before restarting.
+- Splack first saves your drafts and confirms that they are on disk. It waits for pending work and refuses to restart if a draft can’t be saved. Send or remove any attachments, save or [discard unsaved message edits](#unsaved-message-edits) and resolve unconfirmed notification replies before restarting.
 - If Splack can’t replace itself, **Show in Finder** reveals the checked ZIP. Quit Splack, unzip the file and drag the new version to Applications.
 
 Splack can’t replace itself when it runs from the disk image, a temporary copy made by macOS or another disk, or when your account can’t change its folder. It never asks for an administrator password. If another copy of Splack is open, quit it first.
 
 After an update, macOS may ask about Keychain access again because the app’s ad-hoc signature changed. See [when a save fails](STORAGE.md#when-a-save-fails).
+
+### Unsaved message edits
+
+**Settings → Version** lists unsaved edits for each account, even if the original message was deleted or isn’t loaded. Use **↑** and **↓** to move between them.
+
+- **Copy text** copies the full text and keeps the edit. Splack still waits for you to save or discard it before restarting.
+- **Discard…**, then **Discard**, removes that edit from Splack. The message you sent doesn’t change.
+
+If you can no longer open a conversation, its name and the edit’s text stay hidden, but **Copy text** still works. If an account’s session has expired or its Keychain access needs approval, you see only a count until you **Reconnect**.
 
 ## What is checked
 

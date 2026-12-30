@@ -5,6 +5,7 @@ priv enum InboxMsg {
     Show(InboxFilter), Cycle(bool)
     Step { down: bool, view: f32 }
     Scroll { dy: f32, view: f32 }
+    Page { down: bool, view: f32 }
     Open { slot: str, key: str }
     Mark { slot: str, key: str, unread: bool }
     /// Open or mark the highlighted row.
@@ -35,9 +36,55 @@ priv fn inbox_scroll(mut s: State, y: f32, view: f32) {
 
 priv fn inbox_reveal(mut s: State, view: f32) {
     if s.inbox.cursor >= s.inbox.shown.len() { return }
-    let top = s.inbox.tops[s.inbox.cursor]
-    let y = std.num.clamp(s.inbox.scroll, std.num.min(top, s.inbox.tops[s.inbox.cursor + 1] - view), top)
+    // In a very small window a row may not fit together with its date. Then the row counts.
+    let least = s.inbox.tops[s.inbox.cursor + 1] - view
+    let y = std.num.clamp(s.inbox.scroll, least, std.num.max(least, s.inbox.tops[s.inbox.cursor]))
     inbox_scroll(mut s, y, view)
+}
+
+/// Whether the highlighted row is entirely in view, with or without its date. `inbox_reveal` always
+/// makes it so. A wheel can leave the row behind.
+priv fn inbox_seen(s: State, view: f32) -> bool {
+    let i = s.inbox.cursor
+    i < s.inbox.shown.len() && s.inbox.tops[i + 1] - INBOX_ROW >= s.inbox.scroll - 0.5 && s.inbox.tops[i + 1] <= s.inbox.scroll + view + 0.5
+}
+
+/// Scroll by most of a view and take the highlight along, so Return never opens a row out of sight.
+priv fn inbox_page(mut s: State, down: bool, view: f32) {
+    let n = s.inbox.shown.len()
+    if n == 0 { return }
+    let before = s.inbox.cursor
+    let y = s.inbox.scroll + (if down { view * 0.85 } else { -view * 0.85 })
+    inbox_scroll(mut s, y, view)
+    let first = inbox_row_at(s, s.inbox.scroll)
+    if s.inbox.tops[first] < s.inbox.scroll - 0.5 && first + 1 < n { first += 1 }
+    let last = inbox_row_at(s, s.inbox.scroll + view)
+    if s.inbox.tops[last + 1] > s.inbox.scroll + view + 0.5 && last > first { last -= 1 }
+    s.inbox.cursor = std.num.clamp(before, first, std.num.max(first, last))
+    // Where a page is about one row, the highlight must still get somewhere.
+    if down && s.inbox.cursor <= before { s.inbox.cursor = std.num.min(before + 1, n - 1) }
+    else if !down && s.inbox.cursor >= before { s.inbox.cursor = before - std.num.min(before, 1u64) }
+    inbox_reveal(mut s, view)
+}
+
+/// Before a key acts on the highlighted row, make sure it can be seen. Returns whether it could.
+priv fn inbox_ready(mut s: State) -> bool {
+    let view = inbox_view(pane_window(s).h)
+    if inbox_seen(s, view) { return true }
+    inbox_reveal(mut s, view)
+    false
+}
+
+/// Keys that work on the list take the keyboard back from a filter or button used before them.
+/// Otherwise Return would press that control again instead of opening the highlighted row.
+priv fn inbox_takes_keys(s: State, msg: Msg) -> bool {
+    let .Inbox(action) = msg else { return false }
+    match action {
+        .Step { .. } | .Page { .. } | .Cycle(_) | .Flip => true
+        // Return on a filter reached with Tab keeps its place among the filters.
+        .Show(_) => !s.control_focused
+        _ => false
+    }
 }
 
 /// Preserve the keyboard selection through a resize unless the user scrolled away from it.
@@ -155,10 +202,11 @@ priv fn inbox_update(mut s: State, move action: InboxMsg) {
             inbox_reveal(mut s, view)
         }
         .Scroll { dy, view } => if std.f32.is_finite(dy) { let y = s.inbox.scroll + dy; inbox_scroll(mut s, y, view) }
+        .Page { down, view } => inbox_page(mut s, down, view)
         .Open { slot, key } => inbox_go(mut s, slot, key)
         .Mark { slot, key, unread } => { inbox_set(mut s, slot, key, unread); inbox_index(mut s) }
-        .Choose => if inbox_chosen(s) is .Some((slot, key, _)) { inbox_go(mut s, slot, key) }
-        .Flip => if inbox_chosen(s) is .Some((slot, key, unread)) { inbox_set(mut s, slot, key, !unread); inbox_index(mut s) }
+        .Choose => if inbox_ready(mut s) && inbox_chosen(s) is .Some((slot, key, _)) { inbox_go(mut s, slot, key) }
+        .Flip => if inbox_ready(mut s) && inbox_chosen(s) is .Some((slot, key, unread)) { inbox_set(mut s, slot, key, !unread); inbox_index(mut s) }
         .Clear { all } => {
             let list: Vec<(str, str)> = []
             for i in 0..s.inbox.rows.len() { if s.inbox.rows[i].unread && (all || inbox_matches(s.inbox.rows[i], s.inbox.filter)) { list.push((s.inbox.rows[i].slot.clone(), s.inbox.rows[i].key.clone())) } }
@@ -182,8 +230,8 @@ priv fn inbox_keys(s: State, mut v: ui.View<Msg>) {
     key_bind(s, mut v, .InboxPrevious, .Inbox(.Step { down: false, view }))
     v.key(.Down, ui.Mods {}, .Inbox(.Step { down: true, view }))
     v.key(.Up, ui.Mods {}, .Inbox(.Step { down: false, view }))
-    v.key(.PageDown, ui.Mods {}, .Inbox(.Scroll { dy: view * 0.85, view }))
-    v.key(.PageUp, ui.Mods {}, .Inbox(.Scroll { dy: -view * 0.85, view }))
+    v.key(.PageDown, ui.Mods {}, .Inbox(.Page { down: true, view }))
+    v.key(.PageUp, ui.Mods {}, .Inbox(.Page { down: false, view }))
     v.key(.Right, ui.Mods {}, .Inbox(.Cycle(false)))
     v.key(.Left, ui.Mods {}, .Inbox(.Cycle(true)))
     key_bind(s, mut v, .InboxMark, .Inbox(.Flip))

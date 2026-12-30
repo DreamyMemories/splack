@@ -29,6 +29,14 @@ Pasting ordinary text works as before. If the clipboard offers both text and a p
 - Folders, apps and empty files are refused. If one file in a selection is refused, none of that selection is attached.
 - macOS may ask once for access to Desktop, Documents or Downloads when you attach a file from there.
 
+## If attaching fails
+
+If a file can’t be prepared, or an app never delivers one you dropped, Splack shows a notice above the draft and holds the caption. A late drop also fails if you’ve lost access to the conversation. The notice stays with the original draft when you switch accounts or panes.
+
+To send without the missing file, first dismiss the notice. Click **×** beside it or focus **×** and press **Space**. **Return** leaves the notice in place. Successfully attaching a new file also clears the notice, even if it’s a different file. Check the attachments before you send. Dismissing the notice or attaching a file never sends the message.
+
+Going over the attachment limit when you choose or paste files doesn’t hold the draft. The notice isn’t saved: after you reopen Splack, a restored caption can be sent as usual.
+
 ## If sending fails
 
 The draft and its attachments stay in place. If the connection dropped at the wrong moment, the message may already be there: check the conversation, then dismiss the notice before sending again. Splack never retries by itself.

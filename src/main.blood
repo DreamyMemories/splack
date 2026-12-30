@@ -8,6 +8,9 @@ priv struct Room {
     active: str = "", seen: str = ""
     /// Where Google says reading stopped, comparable with `active`.
     read: str = ""
+    /// Missing from the last complete list. It only stays for what is unsent in it, or until its
+    /// account opens.
+    gone: bool = false
 }
 @derive(Eq, std.Json)
 priv struct Reaction { name: str, count: u64, glyph: str = "", mine: bool = false }
@@ -88,7 +91,7 @@ priv enum Msg {
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str, ui.Id), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg), Panel(PanelMsg)
     Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg), Viewer(ViewerMsg)
-    Updates(UpdateMsg), Zoom(ZoomMsg), SettingsStep(SettingsSection), Guide(GuideMsg)
+    Updates(UpdateMsg), Zoom(ZoomMsg), ZoomRestore, SettingsStep(SettingsSection), Guide(GuideMsg)
 }
 @derive(Copy, Eq, std.Json)
 priv struct Layout {
@@ -175,6 +178,10 @@ priv struct State {
     vim_view: VimView = VimView {}
     /// A keyboard-focused control takes Return before the page's default action.
     control_focused: bool = false
+    /// The zoom or font size button that had the keyboard in the last frame.
+    stepper: ui.Id = ui.Id.none()
+    /// Appearance has already brought the theme in use into view.
+    themes_shown: bool = false
     account_menu: bool = false
     switching: bool = false
     quick: SwitchResults = SwitchResults {}
@@ -455,7 +462,11 @@ priv fn reveal_match(mut s: State) {
 }
 
 priv fn open_room(mut s: State, i: u64) {
-    if (!s.pending.is_empty() && s.pending != "history") || i >= s.rooms.len() { return }
+    if i >= s.rooms.len() { return }
+    if !s.pending.is_empty() && s.pending != "history" {
+        if i != s.active { pane_refused(mut s) }
+        return
+    }
     remember_position(mut s)
     leave_context(mut s)
     if thread_open(s) { thread_update(mut s, .Close) }
@@ -508,6 +519,7 @@ priv fn update(mut s: State, move msg: Msg) {
     if msg is .Card(.Page) || msg is .Notify(.Show) { s.updates.page = .Hidden }
     let passive = msg is .Sync(_) || msg is .Timeline(.Hover(_)) || msg is .Pane(.Scroll { .. }) || msg is .Zoom(_)
     if !passive && !(msg is .Panel(_)) { s.panel_drag = .None }
+    if !passive && !(msg is .Timeline(_)) && !(msg is .Actions(.Focus)) && !(msg is .Nav(.Scroll { .. })) && !(msg is .Nav(.Tick)) { s.vim.held = false }
     if msg is .Close || msg is .Channels || msg is .Switch || msg is .Search(.Open) || msg is .Settings ||
        msg is .Compose(.Change { .. }) || msg is .Edit(_) || msg is .Thread(.Edit(_)) ||
        msg is .AccountMenu || msg is .Nav(.Menu { .. }) || msg is .Thread(.Jump(_)) {
@@ -526,6 +538,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Guide(action) => guide_update(mut s, action)
         .DismissFailure(key) => {
             if s.failures.remove(key) is .Some(failure) && failure.reason == s.error { s.error = "" }
+            shot_settled(mut s, key)
             s.storage.drafts.changed = true
         }
         .Vim(action) => vim_update(mut s, move action)
@@ -533,6 +546,10 @@ priv fn update(mut s: State, move msg: Msg) {
         .Nav(action) => room_nav_update(mut s, move action)
         .Panel(action) => panel_update(mut s, action)
         .Zoom(action) => zoom_change(mut s, action)
+        .ZoomRestore => {
+            zoom_change(mut s, .Reset)
+            s.keys.focus = .Some(zoom_focus(s))
+        }
         .Card(action) => cards_update(mut s, move action)
         .Notify(action) => notification_update(mut s, move action)
         .Pane(action) => pane_update(mut s, move action)
@@ -547,7 +564,9 @@ priv fn update(mut s: State, move msg: Msg) {
         .Search(action) => {
             let carry = switching && action is .Open
             search_update(mut s, move action)
-            if carry { search_update(mut s, .Edit(std.mem.take(mut s.filter))) }
+            // An empty palette has nothing to look for, so the last search stays.
+            let text = if carry { std.mem.take(mut s.filter) } else { "" }
+            if !text.trim().is_empty() { search_update(mut s, .Edit(move text)) }
         }
         .ReactTo(i) => {
             let target = ""
@@ -556,7 +575,11 @@ priv fn update(mut s: State, move msg: Msg) {
             }
                 if !target.is_empty() { emoji_show(mut s, target) }
         }
-        .Provider(slot) => if setup_available(s, slot) { s.inbox.open = false; setup_connect(mut s, slot) }
+        .Provider(slot) => if setup_available(s, slot) {
+            s.inbox.open = false
+            setup_connect(mut s, slot)
+            if active_slot(s) != slot { pane_refused(mut s) }
+        }
         .Setup(action) => setup_update(mut s, move action)
         .Updates(action) => update_update(mut s, action)
         .SettingsStep(tab) => if s.settings || setup_visible(s) { update(mut s, settings_action(tab)) }
@@ -667,7 +690,11 @@ priv fn update(mut s: State, move msg: Msg) {
         .AccountMenu => s.account_menu = !s.account_menu
         .AccountStep { .. } => {}
         .Pick(i) => s.theme = i
-        .Font(action) => font_update(mut s.fonts, move action)
+        .Font(action) => {
+            // Reset disappears with the custom font, so the keyboard moves to the control beside it.
+            if action is .Reset { s.keys.focus = .Some(shortcut_page().child("font").child("choose")) }
+            font_update(mut s.fonts, move action)
+        }
         .Huddle(web) => if s.live && !id.is_empty() && s.pending.is_empty() { s.pending = if web { "web-huddle" } else { "huddle" } }
         .Emoji => { s.inbox.open = false; emoji_show(mut s, "") }
         .Picker(action) => {
@@ -741,6 +768,10 @@ priv fn update(mut s: State, move msg: Msg) {
     if s.fonts.open && (!s.settings || setup_visible(s) || s.shortcuts || s.notify.page || s.cards.page || s.updates.page != .Hidden) { font_update(mut s.fonts, .Close) }
 }
 
+/// Whether something outside `interact`, such as a notification, moved the keyboard since `moves`.
+/// The window then sends `.Actions(.Focus)` before it takes more input.
+priv fn focus_due(s: State, moves: u64) -> bool { moves != s.actions.moves || s.vim.focus.is_some() }
+
 /// Whether a temporary panel has the keyboard. A finished save or a moved editor must not take it.
 priv fn focus_layered(s: State) -> bool {
     s.switching || s.search.open || emoji_open(s) || s.profile.is_some() || s.account_menu ||
@@ -774,6 +805,9 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     let searching = s.search.open
     let search_shortcuts = msg is .Shortcuts(true)
     let settings_step = msg is .SettingsStep(_)
+    let kept: Option<(u64, KeptAct, Option<u64>)> = .None
+    let install = msg is .Updates(.Install)
+    if msg is .Updates(.Edit { serial, act }) { kept = .Some((serial, act, kept_rows(s).find_index(|row| row.serial == serial))) }
     let palette_tab = msg is .SwitchTab(_) || msg is .SwitchPick { .. } || msg is .SwitchAccept { .. } || msg is .SwitchSave || msg is .SwitchForget { .. }
     let font_picker = msg is .Font(.Show)
     let picker_click = msg is .Picker(.Tone(_)) || msg is .Picker(.Jump(_))
@@ -782,6 +816,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     let open = msg is .Open(_) || msg is .Nav(.Open(_))
     let paned = pane_acts(msg)
     let scope = pane_scope(s)
+    let listing = inbox_takes_keys(s, msg)
     if msg is .Vim(.Toggle) { s.editor = .Default }
     if msg is .Compose(.Change { reply, .. }) { s.editor = if reply { .Reply } else { .Message } }
     else if !(msg is .Timeline(_)) && !(msg is .Sync(_)) && !(msg is .Pane(.Scroll { .. })) && !(msg is .Zoom(_)) { compose_remember(mut s.composer) }
@@ -813,6 +848,11 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         if !was_picker && s.host == "slack" && s.live && !s.emoji_loaded && s.pending.is_empty() { s.pending = "emoji" }
     } else if font_picker && s.fonts.open {
         cmds.focus(font_focus())
+    } else if kept is .Some((serial, act, at)) {
+        if kept_focus(s, serial, act, at) is .Some(target) { s.updates.goal = target; cmds.focus(target) }
+    } else if install && kept_refused(s) is .Some(target) {
+        s.updates.goal = target
+        cmds.focus(target)
     } else if settings_step && (s.settings || setup_visible(s)) {
         cmds.focus(settings_item_id(settings_selected(s)))
     } else if (search_shortcuts || was_switching) && s.settings && s.shortcuts && !setup_visible(s) {
@@ -826,7 +866,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         if !moved && (changed || thread_changed || open) {
             s.editor = if s.threads.selected.is_some() && !s.layout.vim { .Reply } else { .Default }
         } else if !moved && editor is .Some(target) { s.editor = target; s.actions.typing = false }
-        if moved || paned || changed || covered || thread_changed || open || was_picker || was_switching || searching || was_settings || was_profile || was_menu || was_shot || editor.is_some() || resized {
+        if moved || paned || changed || covered || thread_changed || open || was_picker || was_switching || searching || was_settings || was_profile || was_menu || was_shot || editor.is_some() || resized || (listing && s.inbox.open) {
             cmds.focus(editor_focus(s))
         }
     }
@@ -1041,6 +1081,7 @@ priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.describe_dialog()
                 zoom_keys(s, mut v)
                 v.key(.Escape, ui.Mods {}, .AccountMenu)
+                key_bind(s, mut v, .ClosePane, .AccountMenu)
                 for i in 0..items.len() {
                     let (label, msg) = items[i]
                     let item = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(10.0, 0.0) })
@@ -1160,7 +1201,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
         key_bind(s, mut v, .Refresh, .Refresh)
         if actions_inline(s).is_some() { key_bind(s, mut v, .ClosePane, .Actions(.Close)) }
         else { pane_keys(s, mut v) }
-    } else if !setup_visible(s) && s.keys.edit.is_none() && !s.keys.asking {
+    } else if s.keys.edit.is_none() && !s.keys.asking {
         key_bind(s, mut v, .ClosePane, .Settings)
     }
     let escape: Msg = if s.setup.page == .Customize { .Setup(.Back) }
@@ -1170,6 +1211,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
         else if s.panes.grip.is_some() || s.panes.lift.is_some() { .Pane(.Cancel) }
         else if s.inbox.open && !settings && !s.account_menu { .Inbox(.Close) }
         else if !settings && actions_inline(s).is_some() { .Actions(.Close) }
+        else if s.vim.held && !settings && !s.account_menu { .Vim(.Resume) }
         else if !s.layout.vim && message_selected(s) { .Vim(.Insert) }
         else if thread_open(s) && !settings && !(s.account_menu && !focus) { .Thread(.Back) }
         else { .Close }

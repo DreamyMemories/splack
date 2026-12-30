@@ -395,6 +395,41 @@ priv fn pane_focus(mut s: State, id: u64) -> bool {
     true
 }
 
+/// Go to a pane somebody chose. If it cannot open, the keyboard must not fall back to this one.
+priv fn pane_choose(mut s: State, id: u64) -> bool {
+    if pane_focus(mut s, id) { return true }
+    pane_refused(mut s)
+    false
+}
+
+/// Another place was chosen and did not open. Leave the keyboard nowhere, so words meant for it
+/// neither change an edited message nor go to the conversation that is still here. An open edit is
+/// kept. Escape, or a click on a composer, brings the keyboard back.
+priv fn pane_refused(mut s: State) {
+    if s.settings || setup_visible(s) { return }
+    if s.error.is_empty() { s.error = "Splack is still busy. Try again in a moment." }
+    if s.switching { s.quick.problem = s.error.clone() }
+    // A panel in front has the keyboard already.
+    if focus_layered(s) { return }
+    actions_hide(mut s)
+    s.vim = Vim { pane: if s.editor == .Reply { .Replies } else { .Messages }, held: true, focus: .Some(ui.Id.none()) }
+}
+
+/// Go to the next of `ids` after the one at `at`, passing over any that cannot be opened.
+priv fn pane_cycle(mut s: State, ids: Vec<u64>, at: u64, forward: bool) -> bool {
+    let n = ids.len()
+    for k in 1..n {
+        if pane_focus(mut s, ids[if forward { (at + k) % n } else { (at + n - k) % n }]) {
+            // Nobody asked for the ones that were passed over.
+            if k > 1 { s.error = "" }
+            return true
+        }
+        if !s.pending.is_empty() || writes_pending(s) { break }
+    }
+    if n > 1 { pane_refused(mut s) }
+    false
+}
+
 /// Back to one pane. The thread keeps its scroll position under its new ID.
 priv fn pane_collapse(mut s: State) {
     let window = s.panes.window
@@ -418,6 +453,7 @@ priv fn pane_drop_item(mut s: State, id: u64) {
         s.history.insert(gone.room.clone(), move latest)
         s.more.insert(gone.room.clone(), true)
     }
+    lane_hush(mut s, gone)
     lane_fold(mut s, gone.lane)
     if s.panes.items.len() > 1 { lane_release(mut s, gone); return }
     // A window with one pane only has ordinary drafts.
@@ -436,7 +472,7 @@ priv fn pane_close(mut s: State, id: u64) {
     let ends = [p.lane for p in s.panes.items if two || p.id == id]
     let objection = lane_objection(s, ends)
     if !objection.is_empty() { s.error = move objection; return }
-    if id != s.panes.active { pane_drop_item(mut s, id); return }
+    if id != s.panes.active { s.error = ""; pane_drop_item(mut s, id); return }
     // Prefer the panes that take over the space, in reading order.
     let order: Vec<u64> = []
     if tree_find(s.panes.nodes, id) is .Some(at) && tree_parent(s.panes.nodes, at) is .Some(parent) {
@@ -477,6 +513,7 @@ priv fn pane_can_add(mut s: State) -> bool {
     if current(s).is_empty() || !s.pending.is_empty() || setup_visible(s) || pane_dragging(s) { return false }
     if s.panes.items.len() >= PANES_MAX {
         s.error = "You can have up to $PANES_MAX panes across tabs. Close a pane first."
+        pane_refused(mut s)
         return false
     }
     true
@@ -500,8 +537,10 @@ priv fn pane_open(mut s: State, down: bool, room: str = "") {
         s.panes.zoom = zoom
         if first { pane_collapse(mut s) }
         s.error = "There’s no room for another pane. Enlarge the window or close a pane first."
+        pane_refused(mut s)
         return
     }
+    s.error = ""
     pane_settle(mut s)
     let here = current(s)
     let lane = lane_new(s, if room.is_empty() { here } else { room })
@@ -640,31 +679,19 @@ priv fn pane_update(mut s: State, move msg: PaneMsg) {
         .ThreadTab => tab_picker(mut s, true)
         .ThreadList => tab_here(mut s, current(s), "", true)
         .Tab(at) => tab_select(mut s, at)
-        .CycleTab(next) => if tabbed(s) {
-            let n = s.panes.tabs.len()
-            tab_select(mut s, (s.panes.tab + (if next { 1 } else { n - 1 })) % n)
+        .CycleTab(next) => if tabbed(s) && !pane_dragging(s) {
+            let ids = [tab_active(s.panes, at) for at in 0..s.panes.tabs.len()]
+            let here = s.panes.tab
+            if pane_cycle(mut s, ids, here, next) { s.inbox.open = false }
         }
         .Split { down } => pane_open(mut s, down)
         .Close(id) => pane_close(mut s, id ?? s.panes.active)
-        .Focus { id, editor } => if pane_focus(mut s, id) {
-            if editor != .Default { s.editor = editor }
-        } else if actions_inline(s).is_some() {
-            // The other pane could not open. Leave the keyboard nowhere, so words meant for it
-            // neither change the edited message nor go to this conversation.
-            actions_hide(mut s)
-            s.vim = Vim { focus: .Some(ui.Id.none()) }
-        }
-        .Go(side) => if pane_divided(s) && tree_toward(pane_map(s), s.panes.active, side) is .Some(id) { let _ = pane_focus(mut s, id) }
+        .Focus { id, editor } => if pane_choose(mut s, id) && editor != .Default { s.editor = editor }
+        .Go(side) => if pane_divided(s) && tree_toward(pane_map(s), s.panes.active, side) is .Some(id) { let _ = pane_choose(mut s, id) }
         .Next(forward) => if pane_divided(s) {
             let ids = tree_leaves(s.panes.nodes)
-            let n = ids.len()
             let at = ids.find_index(|id| id == s.panes.active) ?? 0
-            // Pass over a pane that cannot be opened.
-            for k in 1..n {
-                let id = ids[if forward { (at + k) % n } else { (at + n - k) % n }]
-                if pane_focus(mut s, id) { break }
-                if !s.pending.is_empty() || writes_pending(s) { break }
-            }
+            let _ = pane_cycle(mut s, ids, at, forward)
         }
         .Swap(side) => if pane_divided(s) && tree_toward(pane_map(s), s.panes.active, side) is .Some(id) { let _ = tree_swap(mut s.panes.nodes, s.panes.active, id) }
         .Zoom => if pane_divided(s) { s.panes.zoom = !s.panes.zoom }
@@ -700,7 +727,7 @@ priv fn pane_update(mut s: State, move msg: PaneMsg) {
         }
         .Drop => if std.mem.replace(mut s.panes.lift, .None) is .Some(lift) {
             // A press that went nowhere is a click on the header.
-            if !lift.live { let _ = pane_focus(mut s, lift.id) }
+            if !lift.live { let _ = pane_choose(mut s, lift.id) }
             else if lift.target is .Some(goal) {
                 let nodes = s.panes.nodes.clone()
                 if tree_move(mut nodes, lift.id, goal.0, goal.1) {

@@ -1,0 +1,310 @@
+namespace splack
+
+/// Two Slack panes and a Google one side by side. A Slack message is still being sent from pane 2,
+/// or from its thread, so the Google account cannot open yet.
+priv fn refused_bench(reply: bool = false, w: f32 = 1800.0, vim: bool = false) -> NavBench {
+    let s = pane_live()
+    s.layout.vim = vim
+    let b = nav_bench(move s, 1800.0, 900.0)
+    editor_input(mut b, .Resize { width: 1800.0, height: 900.0 })
+    editor_action(mut b, .Pane(.Split { down: false }))
+    editor_action(mut b, .Switch)
+    b.s.panes.items.push(Pane { id: 3, slot: "google", account: "google-key", room: "B", lane: 3 })
+    assert tree_insert(mut b.s.panes.nodes, 2, 3, .Right)
+    b.s.panes.next = 4
+    editor_action(mut b, .Pane(.Even))
+    editor_input(mut b, .Resize { width: w, height: 900.0 })
+    if reply { editor_action(mut b, .Thread(.Open(0))) }
+    capture_request(mut b.s)
+    editor_input(mut b, .Focus { id: if reply { thread_focus(b.s) } else { main_focus(b.s) } })
+    editor_input(mut b, .Commit { text: "first" })
+    editor_input(mut b, .Key { key: .Enter })
+    capture_request(mut b.s)
+    assert pane_writes(b.s).len() == 1 && b.s.panes.active == 2 && b.s.host == "slack"
+    move b
+}
+
+/// Words typed now, and Return, must neither be sent nor become a draft here.
+priv fn refused_type(mut b: NavBench) {
+    editor_input(mut b, .Tick { now_ns: b.now })
+    capture_request(mut b.s)
+    let writes = pane_writes(b.s)
+    let (main, side) = (drafted(b.s, false), drafted(b.s, true))
+    let thread = b.s.threads.selected
+    // Typed one key at a time too: in Vim navigation "i" would open the composer for the rest.
+    vim_type(mut b, "tkrjGid/ lhage")
+    assert b.scene.focused().is_none() && b.s.vim.key.is_empty() && b.s.threads.selected == thread
+    assert !b.s.search.open && !b.s.threads.inbox && !actions_visible(b.s) && !emoji_open(b.s)
+    editor_input(mut b, .Commit { text: "for Google only" })
+    editor_input(mut b, .Key { key: .Enter })
+    capture_request(mut b.s)
+    assert pane_writes(b.s) == writes && drafted(b.s, false) == main && drafted(b.s, true) == side
+}
+
+test "words meant for a pane that did not open are never sent to the one still here" {
+    for reply in [false, true] {
+        for way in 0..5u64 {
+            // The last one shows one pane at a time.
+            let b = refused_bench(reply, if way == 4 { 820.0 } else { 1800.0 })
+            match way {
+                0 => nav_click(mut b, pane_body(3).child("main").child("compose"))
+                1 => nav_click(mut b, pane_body(3).child("main").child("top").child("grip"))
+                2 | 4 => pane_key(mut b, .Right, true)
+                _ => pane_key(mut b, .Char { ch: ']' })
+            }
+            assert b.s.panes.active == 2 && b.s.host == "slack" && b.s.error.contains("Wait")
+            refused_type(mut b)
+            // The same choice works once the message has gone, and has the keyboard.
+            b.s.work = []
+            b.s.pending = ""
+            pane_key(mut b, .Right, true)
+            assert b.s.panes.active == 3 && b.s.host == "google" && b.scene.focused() == main_focus(b.s)
+            editor_input(mut b, .Commit { text: "for Google only" })
+            assert drafted(b.s, false) == "for Google only"
+        }
+    }
+}
+
+test "an account chosen in its menu that did not open leaves no composer focused" {
+    let b = refused_bench()
+    editor_action(mut b, .AccountMenu)
+    editor_input(mut b, .Activate { id: account_item_id(0) })
+    assert b.s.host == "slack" && !b.s.account_menu && !b.s.error.is_empty()
+    refused_type(mut b)
+}
+
+test "the palette stays open and says why a conversation in another account cannot open yet" {
+    let b = refused_bench()
+    pane_key(mut b, .Char { ch: 'k' })
+    editor_input(mut b, .Commit { text: "sales" })
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.switching && b.s.host == "slack" && b.s.quick.problem.contains("Wait") && b.scene.focused() == switch_focus()
+    b.s.work = []
+    b.s.pending = ""
+    editor_input(mut b, .Key { key: .Enter })
+    assert !b.s.switching && b.s.host == "google" && current(b.s) == "B" && b.scene.focused() == main_focus(b.s)
+}
+
+test "cycling tabs passes over one whose conversation is gone, both ways" {
+    let b = pane_bench()
+    editor_action(mut b, .Nav(.Tab("B")))
+    editor_action(mut b, .Nav(.Tab("D")))
+    b.s.rooms.retain { r => r.id != "B" }
+    b.s.active = nav_find(b.s, "D") ?? 0
+    nav_frame(mut b)
+    for mods in [M_CTRL | M_SHIFT, M_CTRL] {
+        for at in [0u64, 2] {
+            // From the last tab one step on is the first, so only every other step meets the gap.
+            map_key(mut b, 9, mods)
+            assert b.s.panes.tab == at && b.s.error.is_empty() && b.scene.focused() == main_focus(b.s)
+        }
+    }
+    // Choosing it directly still explains, and its tab can be closed.
+    map_key(mut b, '2', M_CMD)
+    assert b.s.panes.tab == 2 && b.s.error.contains("available") && b.scene.focused().is_none()
+    editor_action(mut b, .Pane(.Close(.Some(tab_active(b.s.panes, 1)))))
+    assert b.s.panes.tabs.len() == 2 && b.s.error.is_empty() && b.scene.focused() == main_focus(b.s)
+}
+
+test "a reason not to split or close goes away once that works" {
+    let b = pane_bench()
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    editor_input(mut b, .Commit { text: "one" })
+    editor_action(mut b, .Nav(.Tab("G")))
+    editor_input(mut b, .Commit { text: "two" })
+    editor_action(mut b, .Pane(.Close(.Some(1))))
+    assert tabbed(b.s) && b.s.error.contains("different unsent drafts")
+    editor_action(mut b, .Edit(""))
+    editor_action(mut b, .Pane(.Close(.Some(1))))
+    assert !tabbed(b.s) && b.s.error.is_empty() && drafted(b.s, false) == "one"
+    editor_input(mut b, .Resize { width: 820.0, height: 420.0 })
+    editor_action(mut b, .Pane(.Split { down: true }))
+    assert !pane_split(b.s) && b.s.error.contains("no room")
+    editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+    editor_action(mut b, .Pane(.Split { down: true }))
+    assert pane_split(b.s) && b.s.error.is_empty()
+}
+
+/// What the window does with a notification that was clicked: it comes from outside `interact`.
+priv fn refused_notice(mut b: NavBench, address: NoticeAddress) {
+    let moves = b.s.actions.moves
+    notification_respond(mut b.s, address, "")
+    actions_sync(mut b.s)
+    if focus_due(b.s, moves) { editor_action(mut b, .Actions(.Focus)) }
+    editor_input(mut b, .Tick { now_ns: b.now })
+}
+
+/// Slack open with one message of your own, and a notification from Google.
+priv fn refused_noticed(vim: bool) -> (NavBench, NoticeAddress) {
+    let s = storage_live()
+    arrival_other(mut s)
+    s.layout.vim = vim
+    s.history.insert("C1", [Post { author: "Me", time: "10:00", mine: true, text: "original", ts: "9.5", thread: "9.5" }])
+    let b = nav_bench(move s, 1440.0, 900.0)
+    editor_input(mut b, .Resize { width: 1440.0, height: 900.0 })
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    (move b, NoticeAddress { slot: "google", account: ARRIVAL_ACCOUNT, room: "spaces/B", post: "spaces/B/messages/1" })
+}
+
+priv fn refused_send(mut b: NavBench) {
+    editor_input(mut b, .Commit { text: "first" })
+    editor_input(mut b, .Key { key: .Enter })
+    capture_request(mut b.s)
+    assert writes_pending(b.s)
+}
+
+test "a notification that cannot open yet takes no words here and keeps an unsaved edit" {
+    for vim in [false, true] {
+        for editing in [false, true] {
+            let (b, address) = refused_noticed(vim)
+            refused_send(mut b)
+            editor_input(mut b, .Commit { text: "half a draft" })
+            let draft = drafted(b.s, false)
+            assert draft.ends_with("half a draft")
+            if editing { pane_edit(mut b, false, 0); editor_input(mut b, .Commit { text: " unfinished" }) }
+            refused_notice(mut b, address)
+            assert b.s.host == "slack" && current(b.s) == "C1" && b.s.error.contains("Finish")
+            refused_type(mut b)
+            assert drafted(b.s, false) == draft
+            // Once the message has gone, the same notification opens with its own draft focused.
+            b.s.work = []
+            b.s.pending = ""
+            refused_notice(mut b, address)
+            assert b.s.host == "google" && current(b.s) == "spaces/B" && b.scene.focused() == (if vim { ui.Id.none() } else { main_focus(b.s) })
+            b.s.work = []
+            b.s.pending = ""
+            switch_provider(mut b.s, "slack")
+            b.s.pending = ""
+            nav_frame(mut b)
+            assert drafted(b.s, false) == draft
+            if editing { pane_edit(mut b, false, 0); assert actions_text(b.s) == "original unfinished" }
+        }
+    }
+}
+
+test "a notification opens over an unsaved edit and keeps it" {
+    let (b, address) = refused_noticed(false)
+    pane_edit(mut b, false, 0)
+    editor_input(mut b, .Commit { text: " unfinished" })
+    refused_notice(mut b, address)
+    assert b.s.host == "google" && !actions_visible(b.s) && b.scene.focused() == main_focus(b.s)
+    capture_request(mut b.s)
+    assert pane_writes(b.s).is_empty()
+    b.s.work = []
+    b.s.pending = ""
+    switch_provider(mut b.s, "slack")
+    b.s.pending = ""
+    nav_frame(mut b)
+    pane_edit(mut b, false, 0)
+    assert actions_text(b.s) == "original unfinished"
+}
+
+test "a notification about a thread moves the keyboard from the conversation beside it" {
+    let (b, _) = refused_noticed(false)
+    editor_input(mut b, .Commit { text: "for the channel" })
+    let at = NoticeAddress { slot: "slack", account: b.s.account.clone(), room: "C1", root: "9.5", post: "9.6" }
+    refused_notice(mut b, at)
+    assert thread_open(b.s) && b.scene.focused() == thread_focus(b.s)
+    editor_input(mut b, .Commit { text: "for the thread" })
+    assert drafted(b.s, true) == "for the thread" && drafted(b.s, false) == "for the channel"
+}
+
+test "a notification whose account or conversation has gone also leaves no composer focused" {
+    for way in 0..3u64 {
+        let (b, address) = refused_noticed(false)
+        if way == 0 { address.room = "spaces/gone" }
+        if way == 1 { address.account = "b".repeat(32) }
+        if way < 2 { refused_notice(mut b, address) }
+        else {
+            // One macOS still showed after Splack had let it go.
+            let moves = b.s.actions.moves
+            notification_event(mut b.s, NOTIFY_OPEN, 99, 0, "")
+            if focus_due(b.s, moves) { editor_action(mut b, .Actions(.Focus)) }
+        }
+        assert !b.s.error.is_empty() && current(b.s) == "C1"
+        refused_type(mut b)
+    }
+}
+
+test "after a refusal Escape or a click brings the composer back, with or without Vim navigation" {
+    for vim in [false, true] {
+        for reply in [false, true] {
+            for click in [false, true] {
+                let b = refused_bench(reply, 1800.0, vim)
+                pane_key(mut b, .Right, true)
+                refused_type(mut b)
+                // Nothing passive ends the guard.
+                editor_input(mut b, .Move { x: 700.0, y: 300.0 })
+                editor_input(mut b, .Wheel { x: 700.0, y: 300.0, dy: -40.0 })
+                refused_type(mut b)
+                let id = if reply { thread_focus(b.s) } else { main_focus(b.s) }
+                if click { nav_click(mut b, id); editor_input(mut b, .Tick { now_ns: b.now }) }
+                else {
+                    editor_input(mut b, .Key { key: .Escape })
+                    if vim { assert b.scene.focused().is_none(); vim_type(mut b, "i") }
+                }
+                assert b.s.panes.active == 2 && thread_open(b.s) == reply && b.scene.focused() == id
+                b.s.work = []
+                b.s.pending = ""
+                editor_input(mut b, .Commit { text: "still here" })
+                assert drafted(b.s, reply).ends_with("still here")
+                editor_input(mut b, .Key { key: .Enter })
+                capture_request(mut b.s)
+                let sent = pane_writes(b.s)
+                assert sent[sent.len() - 1].ends_with("still here")
+                if vim { editor_input(mut b, .Key { key: .Escape }); vim_type(mut b, "k"); assert !b.s.vim.key.is_empty() }
+            }
+        }
+    }
+}
+
+test "a new tab or split that is refused never turns its search into a message" {
+    for way in 0..3u64 {
+        let b = pane_bench()
+        if way == 2 { editor_input(mut b, .Resize { width: 820.0, height: 420.0 }) }
+        else { for _ in 1..PANES_MAX { editor_action(mut b, .Nav(.Tab("G"))) } }
+        editor_input(mut b, .Focus { id: main_focus(b.s) })
+        editor_input(mut b, .Commit { text: "a draft" })
+        let n = (b.s.history.lookup("G") ?? []).len()
+        map_key(mut b, if way == 0 { 't' } else if way == 1 { 'd' } else { '\\' }, M_CMD)
+        assert !b.s.switching && !b.s.error.is_empty()
+        refused_type(mut b)
+        assert (b.s.history.lookup("G") ?? []).len() == n
+        editor_input(mut b, .Key { key: .Escape })
+        assert b.scene.focused() == main_focus(b.s) && drafted(b.s, false) == "a draft"
+    }
+}
+
+test "Close Pane, wherever it is bound, closes the account and conversation menus like Escape" {
+    for custom in [false, true] {
+        for room in [false, true] {
+            let b = pane_three()
+            if custom { key_store(mut b.s.keys, .ClosePane, chord_parse("cmd+y")) }
+            let c: i32 = if custom { 'y' } else { 'w' }
+            let focus = [ui.Id.none(), ui.Id.none()]
+            for k in 0..2u64 {
+                if room { let (x, y) = nav_middle(b, "B"); nav_right_click(mut b, x, y) } else { editor_action(mut b, .AccountMenu) }
+                assert b.s.nav.menu.is_some() == room && b.s.account_menu != room
+                if k == 0 { map_key(mut b, 27) } else { map_key(mut b, c, M_CMD) }
+                assert b.s.nav.menu.is_none() && !b.s.account_menu && b.s.panes.items.len() == 3 && !b.scene.quit
+                focus[k] = b.scene.focused()
+            }
+            assert focus[0] == focus[1]
+            // Only the next press reaches the pane.
+            map_key(mut b, c, M_CMD)
+            assert b.s.panes.items.len() == 2
+        }
+    }
+}
+
+test "a conversation in the sidebar that cannot open yet leaves no composer focused" {
+    let b = pane_bench()
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    b.s.pending = "search"
+    nav_click(mut b, nav_row_id("B"))
+    assert current(b.s) == "G" && b.s.error.contains("busy")
+    b.s.pending = ""
+    refused_type(mut b)
+    nav_click(mut b, nav_row_id("B"))
+    assert current(b.s) == "B" && b.scene.focused() == main_focus(b.s)
+}

@@ -18,7 +18,9 @@ priv struct ShotMark { kind: str, points: Vec<u64> = [] }
 priv struct ShotEdits { crop: Vec<u64> = [], marks: Vec<ShotMark> = [] }
 
 priv struct ShotItem { shot: Shot, edits: ShotEdits = ShotEdits {} }
-priv struct ShotTray { items: Vec<ShotItem> = [], error: str = "" }
+/// `lost` says why a file that was being prepared never arrived. Its caption may be about that file, so
+/// nothing is sent until the notice is dismissed or a file attached after `since` has arrived.
+priv struct ShotTray { items: Vec<ShotItem> = [], error: str = "", lost: str = "", since: u64 = 0 }
 priv struct ShotUpload { id: str, view: bool, image: image.Image }
 priv struct ShotPicker { scope: str, reply: bool }
 
@@ -46,6 +48,8 @@ priv enum ShotMsg {
     Paste { key: str, reply: bool }
     Taken { reply: bool }
     Remove(str), Edit(str), Dismiss(bool)
+    /// Return on the dismiss button of a lost file. Held down, it would go on to send the caption.
+    Stay
     Tool(ShotTool), Down { x: u64, y: u64 }, Move { x: u64, y: u64 }, Up, Undo, Clear, Apply, Cancel
 }
 
@@ -58,6 +62,7 @@ priv const SHOT_UNIT: u64 = 10_000
 priv const SHOT_THUMB: u64 = 128
 priv const SHOT_VIEW: u64 = 1_400
 priv const SHOT_WAIT: str = "Still attaching. Send again in a moment."
+priv const SHOT_DOUBT: str = "This may already have been sent. Check the conversation, then dismiss the notice to send it again."
 
 /// The one place that says whose tray it is. Every caller goes through here.
 priv fn shot_scope(s: State, key: str) -> str { "${shot_owner(s)}$key" }
@@ -121,7 +126,33 @@ priv fn shot_files(s: State, key: str) -> Vec<str> {
 priv fn shot_fail(mut s: State, scope: str, error: str) {
     let tray = s.shots.trays.remove(scope) ?? ShotTray {}
     tray.error = error.clone()
-    if !tray.error.is_empty() || !tray.items.is_empty() { s.shots.trays.insert(scope.clone(), move tray) }
+    if shot_kept(tray) { s.shots.trays.insert(scope.clone(), move tray) }
+}
+
+priv fn shot_kept(tray: ShotTray) -> bool { !tray.items.is_empty() || !tray.error.is_empty() || !tray.lost.is_empty() }
+
+/// A file that was already accepted could not be prepared.
+priv fn shot_lose(mut s: State, scope: str, reason: str) {
+    // Anything attached from here on has a later number.
+    s.serial += 1
+    let tray = s.shots.trays.remove(scope) ?? ShotTray {}
+    tray.error = reason.clone()
+    tray.lost = reason.clone()
+    tray.since = s.serial
+    s.shots.trays.insert(scope.clone(), move tray)
+}
+
+priv fn shot_held(s: State, scope: str) -> bool {
+    if s.shots.trays.get_view(scope) is .Some(tray) { !tray.lost.is_empty() } else { false }
+}
+
+/// A short pane only has room for the start of the reason, because what to do comes after it.
+priv fn shot_notice(tray: ShotTray, short: bool) -> str {
+    if tray.lost.is_empty() { return tray.error.clone() }
+    let first = if short { tray.lost.find_from(". ", 0) ?? tray.lost.len() } else { tray.lost.len() }
+    let reason = thread_cut(tray.lost[0..first].clone(), if short { 80 } else { 160 })
+    let held = "$reason${if reason.ends_with(".") { "" } else { "." }} Dismiss to send without it."
+    if tray.error.is_empty() || tray.error == tray.lost { held } else { "$held ${tray.error}" }
 }
 
 /// These requests touch no account, so they carry none. `scope` keeps the tray they began with.
@@ -143,7 +174,7 @@ priv fn shot_request(mut s: State, call: ShotCall, move files: Vec<str> = [], mo
 priv fn shot_add(mut s: State, key: str, move source: ShotSource) {
     if key.is_empty() { return }
     let scope = shot_scope(s, key)
-    shot_add_to(mut s, scope, move source)
+    let _ = shot_add_to(mut s, scope, move source)
 }
 
 /// The window presents the picker after input. A second command in the same event
@@ -157,26 +188,27 @@ priv fn shot_choose(mut s: State) needs { ui.desktop.Host } {
     })
     match move result {
         .Err(_) => shot_fail(mut s, picker.scope, "Couldn’t open the file picker.")
-        .Ok(paths) => if move paths is .Some(files) && !files.is_empty() { shot_add_to(mut s, picker.scope, .Files(move files)) }
+        .Ok(paths) => if move paths is .Some(files) && !files.is_empty() { let _ = shot_add_to(mut s, picker.scope, .Files(move files)) }
     }
 }
 
-priv fn shot_add_to(mut s: State, scope: str, move source: ShotSource) {
+/// Says whether the copy has begun. If not, the reason is beside the draft.
+priv fn shot_add_to(mut s: State, scope: str, move source: ShotSource) -> bool {
     let wanted = if source is .Files(paths) { paths.len() } else { 1u64 }
     let here = (if s.shots.trays.get_view(scope) is .Some(tray) { tray.items.len() } else { 0u64 }) + shot_adding(s, scope)
     let all: u64 = 0
     for r in s.work { if r.verb == "shots" && r.id.starts_with("add-") { all += std.num.max(1u64, r.files.len()) } }
     for name in s.shots.trays.keys_view() { if s.shots.trays.get_view(name) is .Some(tray) { all += tray.items.len() } }
-    if here + wanted > SHOTS_EACH { shot_fail(mut s, scope, "A message can have up to $SHOTS_EACH attachments."); return }
-    if all + wanted > SHOTS_ALL { shot_fail(mut s, scope, "Too many attachments are waiting in your drafts. Send or remove some first."); return }
+    if here + wanted > SHOTS_EACH { shot_fail(mut s, scope, "A message can have up to $SHOTS_EACH attachments."); return false }
+    if all + wanted > SHOTS_ALL { shot_fail(mut s, scope, "Too many attachments are waiting in your drafts. Send or remove some first."); return false }
     if s.broadcast == scope { s.broadcast = "" }
     shot_fail(mut s, scope, "")
     match move source {
         .Files(paths) => {
             let body = std.json.encode(paths)
-            let _ = shot_request(mut s, ShotCall { op: "add-files", scope: scope.clone(), body }, move paths)
+            shot_request(mut s, ShotCall { op: "add-files", scope: scope.clone(), body }, move paths)
         }
-        .Picture(bytes) => { let _ = shot_request(mut s, ShotCall { op: "add-image", scope: scope.clone() }, [], move bytes) }
+        .Picture(bytes) => shot_request(mut s, ShotCall { op: "add-image", scope: scope.clone() }, [], move bytes)
     }
 }
 
@@ -186,7 +218,7 @@ priv fn shot_discard(mut s: State, scope: str, ids: Vec<str>) {
     if s.shots.trays.remove(scope) is .Some(tray) {
         let kept = move tray
         kept.items.retain { item => !ids.contains(item.shot.id) }
-        if !kept.items.is_empty() || !kept.error.is_empty() { s.shots.trays.insert(scope.clone(), move kept) }
+        if shot_kept(kept) { s.shots.trays.insert(scope.clone(), move kept) }
     }
     for id in ids { if s.shots.images.remove(id) is .Some(image) { s.shots.stale.push(image.id) } }
     s.shots.queue.retain { item => !ids.contains(item.id) }
@@ -205,7 +237,7 @@ priv fn shot_forget(mut s: State) {
     for scope in scopes {
         let ids: Vec<str> = []
         if s.shots.trays.get_view(scope) is .Some(tray) { for item in tray.items { ids.push(item.shot.id.clone()) } }
-        shot_fail(mut s, scope, "")
+        let _ = s.shots.trays.remove(scope)
         shot_discard(mut s, scope, ids)
     }
     shot_close(mut s)
@@ -218,17 +250,25 @@ priv fn shot_doubtful(reason: str) -> bool { reason.contains("may have been") ||
 priv fn shot_ready(mut s: State, key: str) -> bool {
     let scope = shot_scope(s, key)
     if s.shots.picker is .Some(picker) && picker.scope == scope { return false }
+    // The notice already says why, and what to do.
+    if shot_held(s, scope) { return false }
     if shot_promised(s, scope) || shot_adding(s, scope) > 0 { shot_fail(mut s, scope, SHOT_WAIT); return false }
     let files = shot_files(s, key)
-    if files.is_empty() { return true }
+    if files.is_empty() { shot_fail(mut s, scope, ""); return true }
     for id in files { if shot_working(s, "edit", id) { shot_fail(mut s, scope, "Still saving your edits. Send again in a moment."); return false } }
     let doubt = if s.failures.get_view(key) is .Some(failure) { shot_doubtful(failure.reason) } else { false }
     if doubt {
-        shot_fail(mut s, scope, "This may already have been sent. Check the conversation, then dismiss the notice to send it again.")
+        shot_fail(mut s, scope, SHOT_DOUBT)
         return false
     }
     shot_fail(mut s, scope, "")
     true
+}
+
+/// The notice about an uncertain send was dismissed, so the warning that points to it goes too.
+priv fn shot_settled(mut s: State, key: str) {
+    let scope = shot_scope(s, key)
+    if s.shots.trays.get_view(scope) is .Some(tray) && tray.error == SHOT_DOUBT { shot_fail(mut s, scope, "") }
 }
 
 /// The provider accepted the message. Anything attached since then stays for the next one.
@@ -285,9 +325,13 @@ priv fn shot_receive(mut s: State, r: Request, move reply: Reply, move pictures:
     let error = if !reply.error.is_empty() { reply.error.clone() } else if reply.shots.is_empty() && r.id != "drop" { "Couldn’t prepare the attachment. Try again." } else { "" }
     match r.id {
         "add-files" | "add-image" => {
-            if !error.is_empty() { shot_fail(mut s, r.thread, error); return }
+            if !error.is_empty() { shot_lose(mut s, r.thread, error); return }
             let tray = s.shots.trays.remove(r.thread) ?? ShotTray {}
             if tray.error == SHOT_WAIT { tray.error = "" }
+            if !tray.lost.is_empty() && r.serial > tray.since {
+                if tray.error == tray.lost { tray.error = "" }
+                tray.lost = ""
+            }
             for shot in reply.shots { tray.items.push(ShotItem { shot: shot.clone() }) }
             s.shots.trays.insert(r.thread.clone(), move tray)
         }
@@ -349,13 +393,17 @@ priv fn shot_update(mut s: State, move msg: ShotMsg) {
             if s.locked || s.expired || shot_covered(s) || key.is_empty() || key != compose_key(s, reply) || s.shots.picker.is_some() { return }
             s.shots.picker = .Some(ShotPicker { scope: shot_scope(s, key), reply })
         }
-        .Paste { .. } | .Taken { .. } => {}
+        .Paste { .. } | .Taken { .. } | .Stay => {}
         .Remove(id) => if s.shots.editor.is_none() && !shot_sending(s, id) && !shot_working(s, "edit", id) && shot_find(s, id) is .Some((scope, _)) {
             if scope != shot_scope(s, compose_key(s, false)) && scope != shot_scope(s, compose_key(s, true)) { return }
             shot_fail(mut s, scope, "")
             shot_discard(mut s, scope, [id])
         }
-        .Dismiss(reply) => { let scope = shot_scope(s, compose_key(s, reply)); shot_fail(mut s, scope, "") }
+        .Dismiss(reply) => {
+            let scope = shot_scope(s, compose_key(s, reply))
+            if s.shots.trays.remove(scope) is .Some(tray) { tray.lost = ""; s.shots.trays.insert(scope.clone(), move tray) }
+            shot_fail(mut s, scope, "")
+        }
         .Edit(id) => shot_edit(mut s, id)
         action => shot_editor_update(mut s, move action)
     }
@@ -461,27 +509,32 @@ priv fn shot_tray(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bo
     let adding = shot_adding(s, scope) + (if shot_promised(s, scope) { 1 } else { 0 })
     let empty = ShotTray {}
     let tray = s.shots.trays.get_view(scope) ?? empty
-    if tray.items.is_empty() && tray.error.is_empty() && adding == 0 { return }
+    if !shot_kept(tray) && adding == 0 { return }
     let height = pane_height(s, v.width(), v.height()) - FRAME * 2.0 - (if reply && thread_broadcastable(s) { BROADCAST_HEIGHT } else { 0.0 })
     let side = if height < 300.0 { 38.0f32 } else { SHOT_TILE }
     let rows = shot_rows(tray, width, side)
     let caption = if s.composer.key == key && s.composer.reply == reply { draft_height(s, s.composer.field) }
         else { pane_draft_height(s, (if reply { s.threads.drafts.lookup(key) } else { s.drafts.lookup(key) }) ?? "", draft_limit(s, height, true)) }
-    let room = std.num.clamp(height - 144.0 - caption, side, 206.0f32)
+    let room = std.num.clamp(height - 144.0 - caption - (if tray.lost.is_empty() { 0.0 } else { 64.0 }), side, 206.0f32)
+    let notice = shot_notice(tray, height < 300.0)
+    // The reason nothing can be sent comes before the pictures. They return once it is dismissed.
+    let folded = !tray.lost.is_empty() && height < 300.0 && !tray.items.is_empty()
     let scroll = rows.len().to_f32() * (side + 8.0) - 8.0 > room
     // The thread's column has no gaps of its own.
     v.col("shots", ui.Box { gap: 8.0, pad: ui.Insets { bottom: if reply { 10.0 } else { 0.0 } } }) { mut v =>
-        if scroll {
+        if folded { v.text("folded", if tray.items.len() == 1 { "1 attachment" } else { "${tray.items.len()} attachments" }, type_style(mut v, 12.0, p.muted, false)) }
+        else if scroll {
             v.scroll("review${tray.items[0].shot.id}", ui.Box { gap: 8.0, h: .Fixed(room) }) { mut v =>
                 v.describe_label("${tray.items.len()} attachments. Scroll to review.")
                 shot_tiles(s, mut v, p, tray, rows, side)
             }
         } else { shot_tiles(s, mut v, p, tray, rows, side) }
         if adding > 0 { v.text("adding", if adding == 1 { "Attaching…" } else { "Attaching $adding files…" }, type_style(mut v, 12.0, p.muted, false)) }
-        if !tray.error.is_empty() {
+        if !notice.is_empty() {
             v.row("problem", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text_box("text", tray.error, .Fill, .Hug, type_style(mut v, 12.0, p.accent, false))
+                v.text_box("text", notice, .Fill, .Hug, type_style(mut v, 12.0, p.accent, false))
                 icon_action(mut v, p, IconAction { key: "dismiss", label: "Dismiss", symbol: "xmark", size: 20.0, icon: 9.0, tint: p.muted, pressed: p.border }, .Shot(.Dismiss(reply)))
+                if !tray.lost.is_empty() { v.on_key(.Enter, ui.Mods {}, .Shot(.Stay)) }
             }
         }
     }

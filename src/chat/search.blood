@@ -8,6 +8,8 @@ priv struct SearchHit { post: Post, reply: bool = false, before: str = "", found
 priv struct Search {
     open: bool = false
     query: str = ""
+    /// The query's field, with the same text. Opening again selects it, so typing starts a new search.
+    field: ui.TextField = ui.TextField {}
     /// The query Slack was last asked for, until it answers or the query changes.
     submitted: str = ""
     hits: Vec<SearchHit> = []
@@ -24,7 +26,7 @@ priv struct Search {
     generation: u64 = 0
 }
 
-priv enum SearchMsg { Open, Close, Edit(str), Step(bool), Hover(u64), Scroll { dy: f32, y: f32 }, Pick(u64), Choose }
+priv enum SearchMsg { Open, Close, Edit(str), Change(ui.FieldChange), Step(bool), Hover(u64), Scroll { dy: f32, y: f32 }, Pick(u64), Choose }
 
 priv const SEARCH_KEPT: u64 = 50
 priv const SEARCH_ROW: f32 = 54.0
@@ -343,27 +345,46 @@ priv fn search_reveal(mut s: State) {
     search_scroll(mut s, y)
 }
 
+/// The highlighted message, and how far below the top of the list it is.
+priv struct SearchPlace { key: str, thread: str = "", offset: f32 }
+
+priv fn search_chosen(s: State) -> Option<SearchPlace> {
+    let offered: u64 = if search_offers(s) { 1 } else { 0 }
+    if s.search.cursor < offered || s.search.cursor - offered >= s.search.hits.len() { return .None }
+    let hit = s.search.hits[s.search.cursor - offered]
+    .Some(SearchPlace {
+        key: search_key(hit.post), thread: if hit.reply { hit.post.thread.clone() } else { "" }
+        offset: s.search.cursor.to_f32() * SEARCH_ROW - s.search.scroll
+    })
+}
+
+/// Put the highlight back on that message among new results, or on the first row if it is gone.
+/// Either way it is in view, so Return never opens something out of sight.
+priv fn search_keep(mut s: State, chosen: Option<SearchPlace>) {
+    s.search.cursor = 0
+    if chosen is .Some(place) && s.search.hits.find_index(|hit| search_key(hit.post) == place.key) is .Some(i) {
+        s.search.cursor = i + (if search_offers(s) { 1u64 } else { 0u64 })
+        // Slack can leave out that a message is a reply. It still opens in the thread it was found in.
+        if !place.thread.is_empty() && !s.search.hits[i].reply {
+            s.search.hits[i].reply = true
+            s.search.hits[i].post.thread = place.thread.clone()
+        }
+        if s.search.scroll > 0.0 { s.search.scroll = s.search.cursor.to_f32() * SEARCH_ROW - place.offset }
+    }
+    search_reveal(mut s)
+}
+
 /// Repeat the search of loaded messages, keeping the highlight on the same message.
 priv fn search_refresh(mut s: State) {
-    let offered: u64 = if search_offers(s) { 1 } else { 0 }
-    let chosen = ""
-    if s.search.cursor >= offered && s.search.cursor - offered < s.search.hits.len() {
-        chosen = search_key(s.search.hits[s.search.cursor - offered].post)
-    }
+    let chosen = search_chosen(s)
     search_local(mut s)
-    s.search.cursor = 0
-    if !chosen.is_empty() {
-        let now: u64 = if search_offers(s) { 1 } else { 0 }
-        for i in 0..s.search.hits.len() { if search_key(s.search.hits[i].post) == chosen { s.search.cursor = i + now } }
-    }
-    let y = s.search.scroll
-    search_scroll(mut s, y)
+    search_keep(mut s, chosen)
 }
 
 /// Results never outlive the account they came from. Returns whether they were still current.
 priv fn search_check(mut s: State) -> bool {
     if s.search.generation == s.generation { return true }
-    s.search = Search { open: s.search.open, query: s.search.query.clone(), generation: s.generation }
+    s.search = Search { open: s.search.open, query: s.search.query.clone(), field: std.mem.replace(mut s.search.field, ui.TextField {}), generation: s.generation }
     search_local(mut s)
     false
 }
@@ -410,6 +431,8 @@ priv fn search_reply(mut s: State, move reply: Reply) {
     let asked = std.mem.take(mut s.search.submitted)
     // The query changed while Slack was looking, so this answers a different question.
     if !asked.is_empty() && asked == s.search.query.trim() && search_covers(s) {
+        // The highlight can have moved to a loaded match while Slack was looking.
+        let chosen = search_chosen(s)
         s.search.error = reply.error.clone()
         if reply.error.is_empty() || !reply.messages.is_empty() {
             let words = search_words(asked, true)
@@ -431,9 +454,8 @@ priv fn search_reply(mut s: State, move reply: Reply) {
                 if s.search.hits.len() == SEARCH_KEPT { continue }
                 s.search.hits.push(search_hit(post.clone(), threaded, words))
             }
-            s.search.cursor = 0
-            s.search.scroll = 0.0
-        }
+            search_keep(mut s, chosen)
+        } else { search_reveal(mut s) }
     }
 }
 
@@ -445,6 +467,9 @@ priv fn search_update(mut s: State, move action: SearchMsg) {
             if s.search.open { return }
             s.search.open = true
             s.search.error = ""
+            s.search.field.set(s.search.query)
+            let n = s.search.field.value.len()
+            s.search.field.select(0, n)
             s.switching = false
             s.account_menu = false
             s.profile = .None
@@ -452,7 +477,14 @@ priv fn search_update(mut s: State, move action: SearchMsg) {
             if !s.search.remote { search_refresh(mut s) }
         }
         .Close => s.search.open = false
+        .Change(change) => {
+            if change.operation is .Select { let n = s.search.field.value.len(); s.search.field.select(0, n); return }
+            if !(s.search.field.apply_change(change) is .Changed) { return }
+            let next = s.search.field.value.clone()
+            search_update(mut s, .Edit(move next))
+        }
         .Edit(text) => {
+            if s.search.field.value != text { s.search.field.set(text); text = s.search.field.value.clone() }
             if text == s.search.query { return }
             s.search.query = move text
             s.search.error = ""
@@ -529,9 +561,10 @@ priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
                 zoom_keys(s, mut v)
                 v.key(.Escape, ui.Mods {}, .Search(.Close))
                 key_bind(s, mut v, .ClosePane, .Search(.Close))
+                key_bind(s, mut v, .Palette, .Switch)
                 v.row("search", ui.Box { align: .Center, gap: 8.0, h: .Fixed(42.0) }) { mut v =>
                     v.spacer("left", .Fixed(4.0), .Fixed(1.0))
-                    v.field("filter", "Search messages", s.search.query, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move text| .Search(.Edit(move text)))
+                    v.text_field("filter", "Search messages", s.search.field, ui.FieldSpec { h: .Fixed(40.0), style: field }, |move change| .Search(.Change(move change)))
                     v.on_key(.Down, ui.Mods {}, .Search(.Step(true)))
                     v.on_key(.Up, ui.Mods {}, .Search(.Step(false)))
                     v.on_key(.Enter, ui.Mods {}, .Search(.Choose))

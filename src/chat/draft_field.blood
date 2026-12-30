@@ -15,12 +15,16 @@ priv struct DraftField {
     future: DraftHistory = DraftHistory {}
     group: DraftGroup = .Separate
     at: u64 = 0
+    /// Where the last Undo or Redo moved chosen names, if it was of a style change.
+    moved: Vec<(u64, u64)> = []
 }
 
 @derive(Copy, Eq)
 priv enum DraftGroup { Separate, Typing, Backspace, Delete }
 
-priv struct DraftSnapshot { text: str, selection: ui.doc.Selection }
+/// `moves` is set for a style change: where each chosen name starts before and after it. It holds
+/// no identity, so Undo can only move people who are still chosen.
+priv struct DraftSnapshot { text: str, selection: ui.doc.Selection, moves: Vec<(u64, u64)> = [] }
 priv struct DraftHistory { entries: Vec<DraftSnapshot> = [], bytes: u64 = 0 }
 
 /// Large pastes should not pin their full undo history in memory.
@@ -171,15 +175,23 @@ priv fn draft_move(mut f: DraftField, direction: DraftMove, extend: bool) {
 }
 
 priv fn draft_undo(mut f: DraftField, redo: bool) -> ui.FieldAction {
+    f.moved = []
     let prior = if redo { draft_take(mut f.future) } else { draft_take(mut f.past) }
     let .Some(item) = move prior else { return .Handled }
-    let old = DraftSnapshot { text: std.mem.take(mut f.value), selection: f.selection }
+    for (before, after) in item.moves { f.moved.push(if redo { (before, after) } else { (after, before) }) }
+    let old = DraftSnapshot { text: std.mem.take(mut f.value), selection: f.selection, moves: item.moves.clone() }
     if redo { draft_remember(mut f.past, move old) } else { draft_remember(mut f.future, move old) }
     f.value = move item.text
     f.selection = item.selection
     f.group = .Separate
     draft_reindex(mut f)
     .Changed
+}
+
+/// Note on the step just made from `old` where its names moved. A very large draft keeps no step.
+priv fn draft_moved(mut f: DraftField, old: str, move moves: Vec<(u64, u64)>) {
+    let n = f.past.entries.len()
+    if n > 0 && f.past.entries[n - 1].text == old { f.past.entries[n - 1].moves = move moves }
 }
 
 priv fn draft_apply(mut f: DraftField, edit: ui.FieldChange) -> ui.FieldAction {

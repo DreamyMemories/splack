@@ -1,0 +1,204 @@
+namespace splack
+
+// Unsaved message edits, listed where they stop an update. The message of one may be deleted, no
+// longer loaded or in a conversation that was left, so its editor can't be the only way to it.
+// Nothing here sends, and nothing is discarded without being asked about first.
+
+@derive(Copy, Eq)
+priv enum KeptAct { Copy, Ask, Keep, Discard, Up, Down }
+
+priv const KEPT_BELOW: str = " Unsaved edits are listed below."
+
+/// `place` is empty when the conversation can't be opened now. Its name and the text stay hidden.
+priv struct KeptRow { serial: u64, place: str, account: str, text: str }
+
+/// The edits of an account that has to be reconnected first. Only their number is shown.
+priv struct KeptClosed { slot: str, count: u64 }
+
+/// The name of the conversation an edit is in, or empty when this account can't open it now.
+priv fn kept_place(rooms: Vec<Room>, edit: ActionChange, closed: bool) -> str {
+    if closed { return "" }
+    if rooms.find_index(|room| room.id == edit.target.room) is .Some(i) && !rooms[i].gone { return rooms[i].name.clone() }
+    ""
+}
+
+/// The same for the open account. A new list waits while Settings is open, but already counts.
+priv fn kept_here(s: State, edit: ActionChange) -> str {
+    if s.roster is .Some(reply) && reply.error.is_empty() && reply.rooms.find_index(|room| room.id == edit.target.room).is_none() { return "" }
+    kept_place(s.rooms, edit, s.locked || s.expired)
+}
+
+/// Whether the edit is also in the open editor, or on its way. Those have their own buttons.
+priv fn kept_busy(s: State, edit: ActionChange) -> bool {
+    if s.actions.stage == .Edit && s.actions.target is .Some(t) && t.room == edit.target.room && actions_same(s, t.post, edit.target.post) { return true }
+    s.actions.sent is .Some(sent) && sent.target.room == edit.target.room && actions_same(s, sent.target.post, edit.target.post)
+}
+
+priv fn kept_row(edit: ActionChange, move place: str, move account: str) -> KeptRow {
+    let text = if place.is_empty() { "" } else { actions_preview(edit.text) }
+    KeptRow { serial: edit.serial, place: move place, account: move account, text: move text }
+}
+
+priv fn kept_rows(s: State) -> Vec<KeptRow> {
+    let rows: Vec<KeptRow> = []
+    if !s.locked && !s.expired {
+        for edit in s.actions.kept {
+            if edit.target.account == s.account && !kept_busy(s, edit) { rows.push(kept_row(edit, kept_here(s, edit), "")) }
+        }
+    }
+    for slot in s.accounts.keys_view() {
+        if s.accounts.get_view(slot) is .Some(a) && !a.locked && !a.expired {
+            for edit in a.edits {
+                if edit.target.account == a.account { rows.push(kept_row(edit, kept_place(a.rooms, edit, false), slot_label(s, slot))) }
+            }
+        }
+    }
+    move rows
+}
+
+priv fn kept_closed(s: State) -> Vec<KeptClosed> {
+    let list: Vec<KeptClosed> = []
+    if (s.locked || s.expired) && !s.actions.kept.is_empty() { list.push(KeptClosed { slot: active_slot(s), count: s.actions.kept.len() }) }
+    for slot in s.accounts.keys_view() {
+        if s.accounts.get_view(slot) is .Some(a) && (a.locked || a.expired) && !a.edits.is_empty() { list.push(KeptClosed { slot: slot.clone(), count: a.edits.len() }) }
+    }
+    move list
+}
+
+/// Act on one edit. Its serial changes whenever its text is kept again, so a late click can't
+/// reach newer text. The account has to be one that can be read at this moment.
+priv fn kept_update(mut s: State, serial: u64, act: KeptAct) {
+    if kept_rows(s).find_index(|row| row.serial == serial).is_none() { return }
+    match act {
+        .Ask => s.updates.discard = serial
+        .Keep => s.updates.discard = 0
+        .Up | .Down => {}
+        .Copy => {
+            for edit in s.actions.kept { if edit.serial == serial { s.clipboard = edit.text.clone() } }
+            for slot in s.accounts.keys_view() {
+                if s.accounts.get_view(slot) is .Some(a) { for edit in a.edits { if edit.serial == serial { s.clipboard = edit.text.clone() } } }
+            }
+        }
+        .Discard => {
+            if s.updates.discard != serial { return }
+            s.updates.discard = 0
+            // A refusal to install that named this edit is out of date once it is gone.
+            let refused = s.updates.error.ends_with(KEPT_BELOW)
+            s.actions.kept.retain { edit => edit.serial != serial }
+            for i in 0..s.accounts.len() { s.accounts.with_value_mut(i) { mut a => a.edits.retain { edit => edit.serial != serial } } }
+            if refused { s.updates.error = update_objection(s) }
+        }
+    }
+}
+
+priv fn kept_id(serial: u64) -> ui.Id {
+    ui.key("window").child("root").child("settings").child("updates").child("unsaved").child("edit$serial").child("buttons")
+}
+
+/// Where the keyboard goes when the pressed button is replaced. `at` is the row's place before.
+/// It never lands on a button that would discard or copy something with one more press.
+priv fn kept_focus(s: State, serial: u64, act: KeptAct, at: Option<u64>) -> Option<ui.Id> {
+    let .Some(i) = at else { return .None }
+    let rows = kept_rows(s)
+    match act {
+        .Copy => .None
+        .Ask => .Some(kept_id(serial).child("Keep edit"))
+        .Keep => .Some(kept_id(serial).child("Discard…"))
+        // Tab skips what is scrolled out of view, so the arrow keys reach every edit.
+        .Up | .Down => {
+            let to = if act == .Down { std.num.min(i + 1, rows.len() - 1) } else if i > 0 { i - 1 } else { 0u64 }
+            .Some(kept_button(s, rows[to].serial))
+        }
+        .Discard => if rows.is_empty() { .Some(settings_item_id(.Version)) }
+            else { .Some(kept_button(s, rows[std.num.min(i, rows.len() - 1)].serial)) }
+    }
+}
+
+/// A button that is safe to press once: it only asks, or answers no.
+priv fn kept_button(s: State, serial: u64) -> ui.Id { kept_id(serial).child(if s.updates.discard == serial { "Keep edit" } else { "Discard…" }) }
+
+/// The problem to show. A refusal that named a conversation is worded again for every frame,
+/// because its account can lock, or lose access to it, while the page is open.
+priv fn kept_problem(s: State) -> str {
+    if s.updates.error.ends_with(KEPT_BELOW) { update_objection(s) } else { s.updates.error.clone() }
+}
+
+/// The first edit, after it stopped an installation.
+priv fn kept_refused(s: State) -> Option<ui.Id> {
+    if s.updates.phase != .Idle || !s.updates.error.ends_with(KEPT_BELOW) { return .None }
+    let rows = kept_rows(s)
+    if rows.is_empty() { .None } else { .Some(kept_button(s, rows[0].serial)) }
+}
+
+priv fn kept_control(mut v: ui.View<Msg>, p: Palette, label: str, spoken: str, serial: u64, act: KeptAct) {
+    control(mut v, p, label, false, .Updates(.Edit { serial, act }))
+    v.describe_label(spoken)
+    v.on_key(.Up, ui.Mods {}, .Updates(.Edit { serial, act: .Up }))
+    v.on_key(.Down, ui.Mods {}, .Updates(.Edit { serial, act: .Down }))
+}
+
+/// Scroll to the edit the keyboard is going to. A control that is out of view can't take focus, so
+/// that comes after the scroll. Returns whether another frame is needed.
+priv fn kept_reveal(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let id = s.updates.goal
+    if id.is_none() { return false }
+    let list = ui.key("window").child("root").child("settings").child("updates")
+    let end = if scene.rect_of(list.child("changes")).is_some() { list.child("changes") } else { list.child("empty") }
+    for row in kept_rows(s) {
+        if id != kept_button(s, row.serial) { continue }
+        // Its text too, when both fit.
+        let whole = list.child("unsaved").child("edit${row.serial}")
+        let fits = scene.rect_of(whole) is .Some(r) && scene.rect_of(list) is .Some(view) && r.h <= view.h
+        if pane_show(mut scene, list, if fits { whole } else { kept_id(row.serial) }, end) { return true }
+    }
+    s.updates.goal = ui.Id.none()
+    if scene.focused() == id || scene.rect_of(id).is_none() { return false }
+    scene.input_with(mut s, .Focus { id }, draw, on)
+    true
+}
+
+priv fn kept_view(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let rows = kept_rows(s)
+    let closed = kept_closed(s)
+    if rows.is_empty() && closed.is_empty() { return }
+    let small = type_style(mut v, 13.0, p.muted, false)
+    let card = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 12.0, pad: ui.Insets.all(18.0) })
+    v.col("unsaved", ui.Box { style: card, gap: 14.0 }) { mut v =>
+        v.col("about", ui.Box { gap: 5.0 }) { mut v =>
+            v.text_box("title", "Unsaved message edits", .Fill, .Hug, type_style(mut v, 15.0, p.text, true))
+            v.describe_heading()
+            v.text_box("note", "Splack only keeps these while it’s open, so an update has to wait for them. To save one, edit its message again. You can also copy or discard it here.", .Fill, .Hug, small)
+        }
+        for row in rows {
+            let asking = s.updates.discard == row.serial
+            let place = if row.place.is_empty() { "A conversation you can’t open now" } else { row.place.clone() }
+            let title = if row.account.is_empty() { move place } else { "$place · ${row.account}" }
+            v.col("edit${row.serial}", ui.Box { gap: 6.0 }) { mut v =>
+                v.text_box("place", title, .Fill, .Hug, type_style(mut v, 13.0, p.text, true))
+                v.text_box("text", if row.place.is_empty() { "The text is hidden. You can still copy it." } else { row.text }, .Fill, .Hug, small)
+                if asking {
+                    v.text_box("ask", "Discard this edit? This can’t be undone.", .Fill, .Hug, type_style(mut v, 13.0, p.text, false))
+                    v.describe_live_polite()
+                }
+                // Keep takes the place of Discard…, so a double click changes nothing.
+                v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if asking {
+                        kept_control(mut v, p, "Discard", "Discard edit in $title now", row.serial, .Discard)
+                        kept_control(mut v, p, "Keep edit", "Keep edit in $title", row.serial, .Keep)
+                    } else {
+                        kept_control(mut v, p, "Copy text", "Copy edit in $title", row.serial, .Copy)
+                        kept_control(mut v, p, "Discard…", "Discard edit in $title…", row.serial, .Ask)
+                    }
+                }
+            }
+        }
+        for item in closed {
+            let name = slot_label(s, item.slot)
+            v.row("closed${item.slot}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("text", if item.count == 1 { "1 edit in $name. Reconnect to review it." } else { "${item.count} edits in $name. Reconnect to review them." }, .Fill, .Hug, small)
+                control(mut v, p, "Reconnect", false, .Provider(item.slot.clone()))
+                v.describe_label("Reconnect $name")
+            }
+        }
+    }
+}

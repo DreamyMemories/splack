@@ -189,7 +189,7 @@ test "a late file follows its workspace, and is refused once that is no longer a
         b.s.work = []
         drop_files(mut b.s, token)
         if step < 2 { assert drop_scopes(b.s) == ["slack|slack-key|C"] && b.s.error.is_empty() }
-        else { assert drop_scopes(b.s).is_empty() && b.s.shots.trays.is_empty() && b.s.error.is_empty() == (step == 6) }
+        else { assert drop_scopes(b.s).is_empty() && b.s.shots.trays.is_empty() && b.s.error.is_empty() == (step == 2 || step == 6) }
     }
 }
 
@@ -241,4 +241,70 @@ test "a drop that fails says so beside its own draft, and limits still apply" {
     shot_deliver(mut b.s, token, .Some(.Files(["/f$i" for i in 0..11u64])))
     assert b.s.shots.trays.get_view("demo||D") is .Some(full) && full.error.contains("up to 10") && b.s.work.is_empty()
     assert shot_paths([1u8, 2u8]).is_none() && shot_paths([91u8, 93u8]).is_none()
+}
+
+test "a promised file is refused once its room has gone, and its caption waits in its own account" {
+    // Beside the open account: still there, parked before the room went, and parked after it.
+    for step in 0..3u64 {
+        for listed in [true, false] {
+            let s = pane_live()
+            s.drafts.insert("C", "see attached")
+            let scope = shot_scope(s, "C")
+            s.shots.goals.push(ShotGoal { token: 5, slot: "slack", account: s.account.clone(), room: "C", pane: 1, draft: "C" })
+            assert shot_promise(mut s, 0, true)
+            if step == 1 { switch_provider(mut s, "google") }
+            let complete = Reply { account: "slack-key", rooms: [Room { id: "A", name: "general" }] }
+            if step == 1 {
+                if s.accounts.remove("slack") is .Some(a) {
+                    if listed { roster_mark(mut a.rooms, complete) } else { a.rooms.retain { room => room.id != "C" } }
+                    s.accounts.insert("slack", move a)
+                }
+            } else if listed {
+                s.pending = ""
+                s.roster = .Some(move complete)
+                assert roster_apply(mut s)
+                assert nav_find(s, "C") is .Some(i) && s.rooms[i].gone
+            } else { s.rooms.retain { room => room.id != "C" } }
+            if step == 2 { s.pending = ""; switch_provider(mut s, "google") }
+            s.work = []
+            s.error = ""
+            shot_deliver(mut s, 5, .Some(.Files(["/late.png"])))
+            s.shots.goals = []
+            assert drop_scopes(s).is_empty() && s.error.is_empty() == (step > 0)
+            assert shot_held(s, scope)
+            if step > 0 {
+                assert !shot_held(s, shot_scope(s, "C")) && shot_ready(mut s, "C")
+                s.pending = ""
+                switch_provider(mut s, "slack")
+            }
+            assert s.account == "slack-key" && s.drafts.lookup("C") == .Some("see attached")
+            // The room is listed again. Only dismissing the notice lets its caption go.
+            s.rooms = [Room { id: "A", name: "general" }, Room { id: "C", name: "random" }]
+            s.active = 1
+            s.pending = ""
+            queue_do(mut s, .Send)
+            assert pane_writes(s).is_empty() && s.drafts.lookup("C") == .Some("see attached")
+            queue_do(mut s, .Shot(.Dismiss(false)))
+            assert pane_writes(s).is_empty()
+            queue_do(mut s, .Send)
+            assert pane_writes(s) == ["send slack-key C see attached"]
+        }
+    }
+}
+
+test "a complete list that is still waiting to be shown already decides where a late file may go" {
+    for listed in [false, true] {
+        let s = pane_live()
+        s.drafts.insert("C", "caption")
+        s.shots.goals.push(ShotGoal { token: 5, slot: "slack", account: s.account.clone(), room: "C", pane: 1, draft: "C", promised: true })
+        s.rooms[1].gone = listed
+        let rooms: Vec<Room> = [Room { id: "A", name: "general" }]
+        if listed { rooms.push(Room { id: "C", name: "random" }) }
+        s.settings = true
+        s.roster = .Some(Reply { account: "slack-key", rooms: move rooms })
+        assert !roster_apply(mut s)
+        s.work = []
+        shot_deliver(mut s, 5, .Some(.Files(["/late.png"])))
+        assert drop_scopes(s).is_empty() != listed && shot_held(s, shot_scope(s, "C")) != listed
+    }
 }
