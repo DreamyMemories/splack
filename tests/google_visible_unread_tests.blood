@@ -1,0 +1,245 @@
+namespace splack
+
+/// T1 of a group, open and read up to its reply 32. Its requests are answered like the app does.
+priv fn gv_open(ready: bool = true) -> State {
+    let s = tails_live()
+    // The way opening the conversation leaves it.
+    inbox_enter(mut s)
+    s.sync.slots.insert("google", SyncSlot { account: s.account.clone(), epoch: "2026-12-29T09:00:00Z" })
+    s.panes.window = ui.Size { w: 1800.0, h: 1000.0 }
+    // Without its preview, unless a test asks for that.
+    if ready { s.threads.tails = Map.new() }
+    queue_do(mut s, .Thread(.Open(0)))
+    if ready { queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32])) }
+    s.inbox.visit.fresh = false
+    move s
+}
+
+/// A pass with new replies and with what Google lists as unread, after both were decoded.
+priv fn gv_pass(mut s: State, posts: Vec<Post>, unread: Vec<Post>, complete: bool = true) -> bool {
+    let r = Request { helper: "", verb: "sync", id: "", body: "", account: s.account.clone(), slot: "google", background: true }
+    let reply = Reply { account: s.account.clone(), googleUnreadComplete: complete }
+    if !posts.is_empty() { reply.pages.push(SyncPage { room: TAILS_ROOM, messages: posts.clone() }) }
+    for post in unread { reply.googleUnread.push(GoogleUnread { room: TAILS_ROOM, post: post.clone() }) }
+    sync_receive(mut s, r, move reply, T0 + 90 * SYNC_SECOND)
+}
+
+priv fn gv_new(n: u64, thread: str = "T1") -> Post { tails_post(n, thread) }
+priv fn gv_root(thread: str) -> str { "$TAILS_ROOM/threads/$thread" }
+
+/// Whether a thread is unread, once its dot, its rows and its flags agree.
+priv fn gv_unread(s: State, thread: str = "T1") -> bool {
+    let .Some(i) = thread_find(s, TAILS_ROOM, gv_root(thread)) else { return false }
+    let row = s.inbox.rows.find_index(|r| r.unread && r.key.starts_with(TAILS_ROOM) && gv_row(s, r, thread)).is_some()
+    assert row == s.threads.items[i].fresh
+    assert row == inbox_thread_unread(s, "google", TAILS_ROOM, gv_root(thread))
+    row
+}
+priv fn gv_row(s: State, row: InboxRow, thread: str) -> bool {
+    let .Some(book) = s.inbox.books.get_view("google") else { return false }
+    book.items.find_index(|item| inbox_named(item, row.key) && item.root == gv_root(thread)).is_some()
+}
+
+priv fn gv_cover(mut s: State, by: str) {
+    if by == "settings" { queue_do(mut s, .Settings) }
+    else if by == "palette" { queue_do(mut s, .Switch) }
+    else if by == "search" { queue_do(mut s, .Search(.Open)) }
+    else if by == "inbox" { queue_do(mut s, .Inbox(.Toggle)) }
+    else if by == "image" { queue_do(mut s, viewer_action(s, viewer_file(), true)) }
+    else { let _ = inbox_attend(mut s, true) }
+}
+priv fn gv_uncover(mut s: State, by: str) {
+    if by == "settings" { queue_do(mut s, .Settings) }
+    else if by == "palette" { queue_do(mut s, .Switch) }
+    else if by == "inbox" { queue_do(mut s, .Inbox(.Toggle)) }
+    else if by == "image" { queue_do(mut s, .Viewer(.Close)) }
+    else if by == "search" { queue_do(mut s, .Search(.Close)) }
+    else { let _ = inbox_attend(mut s, false) }
+}
+priv const GV_COVERS: Vec<str> = ["settings", "palette", "search", "inbox", "image", "away"]
+
+priv fn gv_solo(mut s: State) {
+    queue_do(mut s, .Pane(.ThreadTab))
+    assert s.panes.solo && s.threads.selected.is_some()
+}
+
+test "a reply that came behind a cover is read once its thread shows again" {
+    for solo in [false, true] { for by in GV_COVERS {
+        let s = gv_open()
+        if solo { gv_solo(mut s) }
+        gv_cover(mut s, by)
+        let jobs = s.work.len()
+        assert gv_pass(mut s, [gv_new(33)], [gv_new(33)])
+        assert tails_ids(s) == "21,22,31,32,33" && gv_unread(s) && s.rooms[0].unread && inbox_badge(s) == 1
+        gv_uncover(mut s, by)
+        assert !gv_unread(s) && inbox_badge(s) == 0
+        assert s.work.len() <= jobs
+        // The same list, and one without it, change nothing any more.
+        assert !gv_pass(mut s, [], [gv_new(33)]) && !gv_pass(mut s, [], []) && inbox_badge(s) == 0
+        assert solo || !s.rooms[0].unread
+    } }
+}
+
+test "a cover hides the order in which the reply, its list and its thread arrive" {
+    for solo in [false, true] { for order in 0..3u64 {
+        let s = gv_open()
+        if solo { gv_solo(mut s) }
+        s.threads.recheck = 0
+        thread_recheck(mut s)
+        capture_request(mut s)
+        gv_cover(mut s, "settings")
+        if order == 0 { let _ = gv_pass(mut s, [], [gv_new(33)]) }
+        if order == 1 { let _ = gv_pass(mut s, [gv_new(33)], [], false) }
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32, 33]))
+        if order == 2 { let _ = gv_pass(mut s, [gv_new(33)], [gv_new(33)]) }
+        assert inbox_badge(s) == 1
+        gv_uncover(mut s, "settings")
+        assert tails_ids(s) == "21,22,31,32,33" && !gv_unread(s) && inbox_badge(s) == 0
+    } }
+}
+
+test "another thread stays unread, and so does the room behind a full-width thread" {
+    for by in GV_COVERS {
+        let s = gv_open()
+        gv_solo(mut s)
+        gv_cover(mut s, by)
+        let top = tails_post(50, "T4", false)
+        let _ = gv_pass(mut s, [gv_new(33), gv_new(34, "T2"), top.clone()], [gv_new(33), gv_new(34, "T2"), top.clone()])
+        assert inbox_badge(s) == 3
+        gv_uncover(mut s, by)
+        assert !gv_unread(s) && gv_unread(s, "T2") && s.rooms[0].unread && inbox_badge(s) == 2
+        assert inbox_unread(s, "google", TAILS_ROOM, "", top)
+    }
+}
+
+test "marking the open thread or its room unread outlasts a cover, a list and a new page" {
+    for room in [false, true] { for by in GV_COVERS {
+        let s = gv_open()
+        if room { inbox_update(mut s, .Room { room: TAILS_ROOM, unread: true }) }
+        else { inbox_from(mut s, TAILS_ROOM, gv_root("T1"), gv_new(32)) }
+        let before = inbox_badge(s)
+        assert before > 0 && s.inbox.visit.held
+        gv_cover(mut s, by)
+        let _ = gv_pass(mut s, [gv_new(33)], [gv_new(33)])
+        gv_uncover(mut s, by)
+        assert inbox_badge(s) >= before && s.rooms[0].unread
+        assert room || inbox_unread(s, "google", TAILS_ROOM, gv_root("T1"), gv_new(32))
+        s.threads.recheck = 0
+        s.pending = ""
+        s.work = []
+        thread_recheck(mut s)
+        capture_request(mut s)
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32, 33, 34]))
+        assert room || inbox_unread(s, "google", TAILS_ROOM, gv_root("T1"), gv_new(32))
+        // Opening it again reads it.
+        queue_do(mut s, .Thread(.Close))
+        queue_do(mut s, .Thread(.Open(0)))
+        assert !inbox_unread(s, "google", TAILS_ROOM, gv_root("T1"), gv_new(32))
+    } }
+}
+
+test "marking another thread unread in the inbox does not hold the open one" {
+    let s = gv_open()
+    let _ = gv_pass(mut s, [], [gv_new(34, "T2")])
+    gv_cover(mut s, "inbox")
+    let _ = gv_pass(mut s, [gv_new(33)], [gv_new(33), gv_new(34, "T2")])
+    for unread in [false, true] { inbox_update(mut s, .Mark { slot: "google", key: "$TAILS_ROOM/$TAILS_ROOM/messages/34", unread }) }
+    gv_uncover(mut s, "inbox")
+    assert !gv_unread(s) && gv_unread(s, "T2") && inbox_badge(s) == 1
+}
+
+test "a reply that the open thread hasn't received stays unread until its page brings it" {
+    // The page is on the way, failed, or only a preview shows.
+    for ready in [false, true] { for failed in [false, true] { for covered in [false, true] {
+        let s = gv_open(ready)
+        if ready { s.threads.recheck = 0; thread_recheck(mut s); capture_request(mut s) }
+        assert waiting(s, "replies", TAILS_ROOM) && thread_peeked(s.threads, s.threads.items[0]) == !ready
+        if failed { queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" }) }
+        if covered { gv_cover(mut s, "away") }
+        assert gv_pass(mut s, [], [gv_new(33)]) && gv_unread(s) && inbox_badge(s) == 1
+        assert !gv_pass(mut s, [], [gv_new(33)])
+        if covered { gv_uncover(mut s, "away") }
+        assert gv_unread(s) && s.rooms[0].unread
+        if failed {
+            s.pending = ""
+            s.work = []
+            s.threads.recheck = 0
+            thread_recheck(mut s)
+            capture_request(mut s)
+        }
+        // A page from before the reply does not have it either.
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31]))
+        assert gv_unread(s)
+        s.pending = ""
+        s.work = []
+        s.threads.recheck = 0
+        thread_recheck(mut s)
+        capture_request(mut s)
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32, 33]))
+        assert !gv_unread(s) && inbox_badge(s) == 0 && !s.rooms[0].unread
+        assert !gv_pass(mut s, [], [gv_new(33)]) && inbox_badge(s) == 0
+    } } }
+}
+
+test "a reply in the preview stays unread until the thread itself has loaded" {
+    let s = gv_open(false)
+    s.threads.tails = Map.new()
+    let book = inbox_take(mut s, "google", s.account.clone())
+    let _ = book.marks.shift_remove(inbox_thread_key(TAILS_ROOM, gv_root("T1")))
+    inbox_put(mut s, "google", move book)
+    assert tails_ids(s) == "21,22,31,32"
+    assert gv_pass(mut s, [], [gv_new(32)]) && gv_unread(s)
+    gv_cover(mut s, "settings")
+    gv_uncover(mut s, "settings")
+    assert gv_unread(s)
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32]))
+    assert !gv_unread(s) && inbox_badge(s) == 0
+}
+
+test "an older reply that is missing stays unread beside a newer one that shows" {
+    let s = gv_open()
+    let _ = gv_pass(mut s, [gv_new(35)], [gv_new(35), gv_new(33)])
+    assert !inbox_unread(s, "google", TAILS_ROOM, gv_root("T1"), gv_new(35))
+    assert inbox_unread(s, "google", TAILS_ROOM, gv_root("T1"), gv_new(33)) && gv_unread(s)
+    s.threads.recheck = 0
+    thread_recheck(mut s)
+    capture_request(mut s)
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 22, 31, 32, 33, 35]))
+    assert !gv_unread(s) && inbox_badge(s) == 0
+}
+
+test "a reply that was listed first is read when sync brings it to the open thread" {
+    for group in [true, false] {
+        for hints in [true, false] {
+            let s = gv_open()
+            s.rooms[0].group = group
+            assert gv_pass(mut s, [], [gv_new(33)]) && gv_unread(s)
+            // Most passes don't ask Google for a new unread list.
+            assert gv_pass(mut s, [gv_new(33)], if hints { [gv_new(33)] } else { [] }, hints)
+            assert tails_ids(s) == "21,22,31,32,33" && !gv_unread(s) && inbox_badge(s) == 0 && !s.rooms[0].unread
+        }
+    }
+}
+
+test "the unread replies of another account stay as they are" {
+    let s = gv_open()
+    let other = InboxBook { account: "another" }
+    other.flags.insert("$TAILS_ROOM/x", InboxFlag { key: "$TAILS_ROOM/x", root: gv_root("T1"), at: inbox_at(gv_new(33)), unread: true, remote: TAILS_ROOM })
+    s.inbox.books.insert("google:2", move other)
+    gv_cover(mut s, "settings")
+    let _ = gv_pass(mut s, [gv_new(33)], [gv_new(33)])
+    gv_uncover(mut s, "settings")
+    assert !gv_unread(s)
+    assert if s.inbox.books.get_view("google:2") is .Some(book) { book.flags.len() == 1 && book.marks.is_empty() } else { false }
+}
+
+test "a waiting reply costs nothing while nothing changes" {
+    let s = gv_open()
+    gv_solo(mut s)
+    let _ = gv_pass(mut s, [], [gv_new(33), gv_new(34, "T2")])
+    s.inbox.visit.due = true
+    s.storage.history.changed = false
+    let jobs = s.work.len()
+    for _ in 0..5u64 { inbox_watch(mut s); assert !gv_pass(mut s, [], [gv_new(33), gv_new(34, "T2")]) }
+    assert !s.storage.history.changed && s.work.len() == jobs && gv_unread(s)
+}

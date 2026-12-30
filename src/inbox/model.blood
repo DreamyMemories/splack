@@ -372,6 +372,11 @@ priv fn inbox_watching(s: State) -> bool {
         !(s.timeline.held && s.timeline.room == current(s))
 }
 
+/// Whether nothing covers the open thread. The conversation beside it can be scrolled away.
+priv fn inbox_thread_shown(s: State) -> bool {
+    !s.inbox.away && !s.inbox.open && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !image_modal(s)
+}
+
 /// The key of the first unread message of a loaded page, going by `from` and the flags.
 priv fn inbox_first(book: InboxBook, posts: Vec<Post>, room: str, from: Option<u64>) -> str {
     let prefix = inbox_room_key(room)
@@ -493,11 +498,15 @@ priv fn inbox_scan_thread(mut s: State, i: u64) {
         inbox_replace(mut book, host, room, t.id, t.replies, found, first, last)
     }
     // An open thread is read even while the conversation beside it is scrolled away.
-    if s.threads.selected == .Some(i) && !s.inbox.away && !s.inbox.open && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !image_modal(s) {
+    if s.threads.selected == .Some(i) && inbox_thread_shown(s) {
         let listed = google_held(book, t.room, t.id)
-        inbox_read(mut book, host, t.room, t.id, last)
+        // Opening a Google thread reads all of it. A page that arrives later reads what it has, unless
+        // the thread was marked unread meanwhile.
+        if host != "google" || !t.loaded { inbox_read(mut book, host, t.room, t.id, last) }
+        else if !(s.inbox.visit.held && google_kept(book, t.room, t.id, true)) { let _ = google_read(mut book, t.room, t.id, t.replies) }
+        let waits = google_held(book, t.room, t.id)
         inbox_put(mut s, slot, move book)
-        if listed {
+        if listed && !waits {
             s.threads.items[i].fresh = false
             s.threads.items[i].ping = false
             google_settle(mut s, at)
@@ -506,6 +515,7 @@ priv fn inbox_scan_thread(mut s: State, i: u64) {
         return
     }
     inbox_put(mut s, slot, move book)
+    if host == "google" && s.threads.selected == .Some(i) && s.inbox.visit.room == t.room && inbox_thread_unread(s, slot, t.room, t.id) { s.inbox.visit.due = true }
     inbox_index(mut s)
 }
 
@@ -537,7 +547,11 @@ priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: s
     if here && room.id == current(s) && s.inbox.visit.room == room.id {
         let shown = !reply || host == "google"
         let open = reply && s.threads.selected is .Some(i) && s.threads.items[i].room == room.id && s.threads.items[i].id == root
-        if inbox_watching(s) && (shown || open) { inbox_read(mut book, host, room.id, if open { root } else { "" }, at) }
+        if open && host == "google" && inbox_watching(s) {
+            inbox_advance(mut book, inbox_thread_key(room.id, root), at)
+            let _ = book.flags.shift_remove(key)
+        }
+        else if inbox_watching(s) && (shown || open) { inbox_read(mut book, host, room.id, if open { root } else { "" }, at) }
         else if shown && inbox_fresh(book, host, room.id, root, post, at) { s.inbox.visit.due = true }
     }
     let unread = inbox_fresh(book, host, room.id, root, post, at) && (!reply || host == "google")
@@ -709,6 +723,8 @@ priv fn inbox_enter(mut s: State) {
 
 /// Read what arrived meanwhile, now that the conversation is in front of someone again.
 priv fn inbox_watch(mut s: State) {
+    // The thread can show without its conversation, which then goes on waiting.
+    if s.inbox.visit.due { google_look(mut s) }
     if !s.inbox.visit.due || !inbox_watching(s) || s.rooms.is_empty() || s.inbox.visit.room != current(s) { return }
     let slot = active_slot(s)
     let id = current(s)
@@ -733,7 +749,8 @@ priv fn inbox_attend(mut s: State, away: bool) -> bool {
     if away { return false }
     let due = s.inbox.visit.due
     inbox_watch(mut s)
-    if s.threads.selected is .Some(i) { inbox_scan_thread(mut s, i) }
+    if s.host == "google" { if !due { google_look(mut s) } }
+    else if s.threads.selected is .Some(i) { inbox_scan_thread(mut s, i) }
     due || s.threads.selected.is_some()
 }
 
