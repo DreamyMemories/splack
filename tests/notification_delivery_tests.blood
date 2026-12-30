@@ -210,6 +210,41 @@ test "a thread behind My threads is not on screen" {
     assert nd_told(s) == "answer"
 }
 
+test "a narrow thread or thread list leaves the hidden conversation unread and its notification in place" {
+    for list in [false, true] { for split in [false, true] {
+        let s = nd_state()
+        nd_talk(mut s)
+        let width = if split { 1180.0f32 } else { 620.0f32 }
+        s.panes.window = ui.Size { w: width, h: 650.0 }
+        if split {
+            queue_do(mut s, .Open(0))
+            queue_answer(mut s, "history", "spaces/A", Reply {})
+            pane_open(mut s, false, ND_ROOM)
+            capture_request(mut s)
+            assert pane_split(s) && current(s) == ND_ROOM
+        }
+        if list { queue_do(mut s, .Thread(.Inbox)) }
+        else {
+            nd_open(mut s)
+            queue_answer(mut s, "replies", ND_ROOM, nd_page([nd_mine("mine", "10:01:00")]))
+        }
+        assert !s.panes.solo && main_covered(s)
+        let top = Post { thread: "$ND_ROOM/threads/new", ..nd_post("new", "10:02:00", false) }
+        nd_pass(mut s, [top.clone()], [top.clone()])
+        notification_retire(mut s)
+        assert nd_told(s) == "new" && notify_badge(s) == "1" && inbox_unread(s, "google", ND_ROOM, "", top)
+        if !list {
+            nd_pass(mut s, [nd_post("seen", "10:03:00")])
+            assert nd_told(s) == "new" && notify_badge(s) == "1"
+        }
+        let b = nav_bench(move s, width, 650.0)
+        if split { editor_action(mut b, .Thread(.Close)) }
+        else { editor_input(mut b, .Resize { width: 900.0, height: 650.0 }) }
+        notification_retire(mut b.s)
+        assert !main_covered(b.s) && !b.s.rooms[b.s.active].unread && notify_badge(b.s).is_empty() && nd_told(b.s).is_empty()
+    } }
+}
+
 test "a conversation that can't load keeps its notification until the message is there" {
     let s = sync_ready()
     s.rooms[1].dm = true
@@ -249,6 +284,31 @@ test "a Slack reply that is also sent to the channel is seen there" {
     let reply = Post { mentioned: true, ..sync_post("102.0", "for the thread", "90.0") }
     let _ = sync_receive(mut s, r, Reply { account: SYNC_ME, pages: [SyncPage { room: "C1", thread: "90.0", messages: [reply] }] }, T0 + 90 * SYNC_SECOND)
     assert nd_told(s) == "102.0"
+}
+
+test "a narrow Slack thread sees its own replies but not a broadcast in the hidden channel" {
+    let s = sync_ready()
+    s.panes.window = ui.Size { w: 620.0, h: 650.0 }
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    s.notify.front = true
+    s.arrivals.window = .Active
+    let root = Post { replies: 1, participating: true, ..sync_post("90.0", "root") }
+    queue_do(mut s, .Open(0))
+    queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), sync_post("95.0", "earlier", "90.0")] })
+    let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_ME, slot: "slack", background: true }
+    let direct = Post { mentioned: true, ..sync_post("101.0", "here", "90.0") }
+    let _ = sync_receive(mut s, r, Reply { account: SYNC_ME, pages: [SyncPage { room: "C1", thread: "90.0", messages: [direct] }] }, T0 + 90 * SYNC_SECOND)
+    assert main_covered(s) && nd_told(s).is_empty() && inbox_badge(s) == 0
+    let broadcast = Post { mentioned: true, broadcast: true, ..sync_post("102.0", "elsewhere", "91.0") }
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { messages: [root.clone(), broadcast] })
+    assert nd_told(s) == "102.0"
+    queue_do(mut s, .Thread(.Close))
+    notification_retire(mut s)
+    assert nd_told(s).is_empty()
 }
 
 test "nothing from before the first pass, an old list, a muted chat or a kind that is off is announced" {
