@@ -11,7 +11,7 @@ Once macOS allows notifications, click **Test notification**. It uses your direc
 
 An inline reply leaves your composer draft alone. It stays in a DM or group conversation, or goes to the original thread for a channel mention or thread reply. A name you type in a banner doesn’t select anyone to mention.
 
-If delivery is unconfirmed, check the conversation before trying again. Splack never retries automatically. **Copy reply** recovers the text in the original account. Splack keeps up to eight failed or refused replies in memory, up to 256 KiB each. Signing out or quitting clears them. An old notification from a previous run can’t be matched to its account.
+If delivery is unconfirmed, check the conversation before trying again. Splack never retries automatically. If Google sends a reply outside its thread, Splack says so and there is nothing to send again. **Copy reply** recovers the text in the original account. Splack keeps up to eight failed or refused replies in memory, up to 256 KiB each. Signing out or quitting clears them. An old notification from a previous run can’t be matched to its account.
 
 ## Sounds
 

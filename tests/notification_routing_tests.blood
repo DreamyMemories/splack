@@ -1,0 +1,241 @@
+namespace splack
+
+// From a simulated macOS callback to the queued request and back. Nothing here runs a helper.
+
+priv const ROUTE_ROOM: str = "spaces/DM"
+priv const ROUTE_THREAD: str = "spaces/DM/threads/T"
+
+priv fn route_post(name: str, reply: bool = false) -> Post {
+    Post {
+        author: "Bea", user: "users/2", room: ROUTE_ROOM, text: "message $name", reply
+        ts: "$ROUTE_ROOM/messages/$name", thread: ROUTE_THREAD, time: "10:00", date: "2026-12-30"
+        created: "2026-12-30T10:00:00.000", createTime: "2026-12-30T10:00:00Z"
+    }
+}
+
+priv fn route_rooms() -> Vec<Room> {
+    [Room { id: "spaces/HOME", name: "home" }, Room { id: ROUTE_ROOM, name: "Bea", dm: true }]
+}
+
+/// Google is `active`, or waits behind Slack.
+priv fn route_state(active: bool) -> State {
+    let s = storage_live()
+    if active {
+        s.host = "google"
+        s.helper = "/helpers/google"
+        s.account = INBOX_GOOGLE
+        s.rooms = route_rooms()
+        s.history = Map.new()
+        s.threads = Threads { seeded: true }
+    } else { s.accounts.insert("google", people_account(INBOX_GOOGLE, route_rooms())) }
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    move s
+}
+
+/// Announce a message of the direct conversation and return the ID macOS has for it.
+priv fn route_announce(mut s: State, root: str, post: Post) -> u64 {
+    activity_arrived(mut s, "google", INBOX_GOOGLE, route_rooms()[1], root, post)
+    assert !s.notify.targets.is_empty()
+    s.notify.targets[s.notify.targets.len() - 1].id
+}
+
+priv fn route_event(mut s: State, kind: u32, id: u64, text: str = "") {
+    notification_event(mut s, kind, id, 0, text)
+    capture_request(mut s)
+}
+
+priv fn route_gone(mut s: State, active: bool) {
+    if active { s.rooms[1].gone = true; s.drafts.insert(ROUTE_ROOM.clone(), "unsent") }
+    else { let _ = s.accounts.modify("google", { mut a => a.rooms[1].gone = true; a.drafts.insert(ROUTE_ROOM.clone(), "unsent") }) }
+}
+
+test "a Google direct message and an unmentioned reply in its thread are answered in their own places" {
+    for active in [true, false] {
+        let s = route_state(active)
+        let first = route_announce(mut s, "", route_post("T.T"))
+        let second = route_announce(mut s, ROUTE_THREAD, route_post("T.R", true))
+        assert first != second && s.notify.targets.len() == 2
+        let front = active_slot(s)
+        let here = current(s)
+        s.drafts.insert(here.clone(), "still typing")
+        route_event(mut s, NOTIFY_REPLY, second, "in the thread")
+        route_event(mut s, NOTIFY_REPLY, first, "in the room")
+        assert s.work.len() == 2 && s.arrivals.failures.is_empty()
+        for r in s.work { assert r.slot == "google" && r.account == INBOX_GOOGLE && r.helper == "/helpers/google" && r.id == ROUTE_ROOM }
+        assert s.work[0].verb == "inline-reply" && s.work[0].thread == ROUTE_THREAD && s.work[0].argument == ROUTE_THREAD
+        assert s.work[1].verb == "inline-send" && s.work[1].thread.is_empty() && s.work[1].argument == "--mentions="
+        // A callback that macOS repeats finds nothing to answer.
+        route_event(mut s, NOTIFY_REPLY, second, "in the thread")
+        route_event(mut s, NOTIFY_REPLY, first, "in the room")
+        assert s.work.len() == 2
+        assert active_slot(s) == front && current(s) == here && s.drafts.lookup(here) == .Some("still typing")
+    }
+}
+
+test "a click opens the direct message or its thread and keeps the drafts of both" {
+    for active in [true, false] {
+        for threaded in [true, false] {
+            let s = route_state(active)
+            let id = route_announce(mut s, if threaded { ROUTE_THREAD } else { "" }, route_post(if threaded { "T.R" } else { "T.T" }, threaded))
+            let key = "$ROUTE_ROOM/$ROUTE_THREAD"
+            let marks: Vec<Mention> = [Mention { start: 0, end: 4, person: Person { id: "users/2", name: "Bea" } }]
+            if active {
+                s.drafts.insert(ROUTE_ROOM.clone(), "@Bea room")
+                s.threads.drafts.insert(key.clone(), "@Bea thread")
+                s.mentions.marks.insert(ROUTE_ROOM.clone(), marks.clone())
+            } else {
+                let _ = s.accounts.modify("google", { mut a =>
+                    a.drafts.insert(ROUTE_ROOM.clone(), "@Bea room")
+                    a.threads.drafts.insert(key.clone(), "@Bea thread")
+                    a.mentions.marks.insert(ROUTE_ROOM.clone(), marks.clone())
+                })
+            }
+            route_event(mut s, NOTIFY_OPEN, id)
+            assert active_slot(s) == "google" && s.account == INBOX_GOOGLE && current(s) == ROUTE_ROOM && !writes_pending(s)
+            if threaded {
+                let .Some(i) = s.threads.selected else { assert false; return }
+                assert s.threads.items[i].room == ROUTE_ROOM && s.threads.items[i].id == ROUTE_THREAD && s.editor == .Reply
+                assert waiting(s, "replies", ROUTE_ROOM)
+            } else { assert s.threads.selected.is_none() && s.editor == .Default && waiting(s, "history", ROUTE_ROOM) }
+            assert s.drafts.lookup(ROUTE_ROOM) == .Some("@Bea room") && s.threads.drafts.lookup(key) == .Some("@Bea thread")
+            assert s.mentions.marks.contains(ROUTE_ROOM)
+        }
+    }
+}
+
+test "a click reads the room again when its prefetched page is older than the message" {
+    for ahead in [true, false] {
+        let s = route_state(true)
+        let post = route_post("T.T")
+        let id = route_announce(mut s, "", post)
+        s.prefetch.now = 10 * SYNC_SECOND
+        let old = Post { ts: "$ROUTE_ROOM/messages/OLD", thread: "$ROUTE_ROOM/threads/OLD", ..route_post("OLD") }
+        s.prefetch.pages.insert(ROUTE_ROOM.clone(), Prefetched { posts: if ahead { [old, post] } else { [old] }, more: false, active: "2027", at: s.prefetch.now })
+        route_event(mut s, NOTIFY_OPEN, id)
+        assert current(s) == ROUTE_ROOM && s.history.contains(ROUTE_ROOM)
+        assert waiting(s, "history", ROUTE_ROOM) != ahead
+    }
+}
+
+test "a room kept only for its draft gets no notification reply, and the text can be copied" {
+    for active in [true, false] {
+        for retired in [true, false] {
+            let s = route_state(active)
+            let id = route_announce(mut s, "", route_post("T.T"))
+            let address = s.notify.targets[0].at.clone()
+            route_gone(mut s, active)
+            if retired { notification_retire(mut s); assert s.notify.targets.is_empty() }
+            route_event(mut s, NOTIFY_REPLY, id, "my only copy")
+            assert s.work.is_empty() && s.arrivals.failures.len() == 1 && s.arrivals.failures[0].refused
+            assert s.arrivals.failures[0].text == "my only copy" && s.arrivals.failures[0].account == INBOX_GOOGLE
+            // Also when the room went away between the two checks.
+            notification_respond(mut s, address, "second")
+            assert s.work.is_empty() && s.arrivals.failures.len() == 2
+            let here = current(s)
+            notification_respond(mut s, address, "")
+            assert s.work.is_empty() && s.error == ROOM_GONE && current(s) == here
+        }
+    }
+}
+
+test "a stopped, replaced or removed Google account never sends a notification reply" {
+    for active in [true, false] {
+        for how in 0..4u64 {
+            let s = route_state(active)
+            let id = route_announce(mut s, ROUTE_THREAD, route_post("T.R", true))
+            if active {
+                match how { 0 => s.locked = true, 1 => s.expired = true, 2 => s.account = ARRIVAL_ACCOUNT, _ => { let _ = s.rooms.try_remove(1) } }
+            } else {
+                let _ = s.accounts.modify("google", { mut a =>
+                    match how { 0 => a.locked = true, 1 => a.expired = true, 2 => a.account = ARRIVAL_ACCOUNT, _ => { let _ = a.rooms.try_remove(1) } }
+                })
+            }
+            route_event(mut s, NOTIFY_REPLY, id, "private")
+            assert s.work.is_empty() && !s.error.is_empty() && !s.error.contains("private")
+            // The next person must not find it.
+            assert s.arrivals.failures.len() == (if how == 2 { 0u64 } else { 1u64 })
+        }
+    }
+}
+
+test "a confirmed notification reply shows in its thread and leaves the thread's draft" {
+    let s = route_state(true)
+    s.active = 1
+    s.history.insert(ROUTE_ROOM.clone(), [route_post("T.T")])
+    let i = thread_add(mut s, Thread { id: ROUTE_THREAD, room: ROUTE_ROOM, root: route_post("T.T") })
+    thread_select(mut s, i)
+    let key = thread_draft_key(s.threads.items[i])
+    s.threads.drafts.insert(key.clone(), "on it")
+    let id = route_announce(mut s, ROUTE_THREAD, route_post("T.R", true))
+    // The same text as the draft is still a different message.
+    route_event(mut s, NOTIFY_REPLY, id, "on it")
+    let sent = Receipt { room: ROUTE_ROOM, ts: "$ROUTE_ROOM/messages/T.MINE", thread: ROUTE_THREAD, user: "users/1", date: "2026-12-30", time: "10:01", created: "2026-12-30T10:01:00.000" }
+    queue_answer(mut s, "inline-reply", ROUTE_ROOM, Reply { sent: .Some(sent) })
+    let .Some(at) = thread_find(s, ROUTE_ROOM, ROUTE_THREAD) else { assert false; return }
+    assert thread_has(s.threads.items[at], "$ROUTE_ROOM/messages/T.MINE")
+    assert (s.history.lookup(ROUTE_ROOM) ?? []).len() == 1
+    assert s.threads.drafts.lookup(key) == .Some("on it") && s.arrivals.failures.is_empty() && !writes_pending(s)
+}
+
+test "a reply Google put outside its thread is reported as sent, with nothing to send again" {
+    for active in [true, false] {
+        let s = route_state(active)
+        if active { s.active = 1 }
+        let id = route_announce(mut s, ROUTE_THREAD, route_post("T.R", true))
+        s.notify.queue = []
+        route_event(mut s, NOTIFY_REPLY, id, "already there")
+        queue_answer(mut s, "inline-reply", ROUTE_ROOM, Reply { error: "message sent, but Google did not put it in the thread; do not resend" })
+        assert !writes_pending(s) && s.arrivals.failures.len() == 1
+        assert s.arrivals.failures[0].misplaced && s.arrivals.failures[0].text.is_empty()
+        assert s.notify.queue.len() == 1 && s.notify.queue[0].title == "Reply sent outside its thread"
+        assert !s.notify.queue[0].body.contains("already there")
+        // The room is where it went.
+        assert waiting(s, "history", ROUTE_ROOM) == active
+        let serial = s.arrivals.failures[0].serial
+        if !active { switch_provider(mut s, "google") }
+        s.clipboard = "mine"
+        notice_problem(mut s, serial, true)
+        assert s.clipboard == "mine"
+        notice_problem(mut s, serial, false)
+        assert s.arrivals.failures.is_empty()
+    }
+}
+
+test "a reply that fails while its account has no conversations can still be copied" {
+    for same in [true, false] {
+        let s = route_state(true)
+        let id = route_announce(mut s, "", route_post("T.T"))
+        route_event(mut s, NOTIFY_REPLY, id, "my only copy")
+        // An empty list closes the account without signing it out.
+        s.pending = "list"
+        apply_reply(mut s, Reply { account: if same { INBOX_GOOGLE } else { ARRIVAL_ACCOUNT } })
+        s.pending = ""
+        assert !s.live
+        queue_answer(mut s, "inline-send", ROUTE_ROOM, Reply { error: "network error: offline" })
+        assert s.arrivals.failures.len() == (if same { 1u64 } else { 0u64 })
+        if !same { continue }
+        s.pending = "list"
+        apply_reply(mut s, Reply { account: INBOX_GOOGLE, rooms: route_rooms() })
+        notice_problem(mut s, s.arrivals.failures[0].serial, true)
+        assert s.live && s.clipboard == "my only copy"
+    }
+}
+
+test "the same conversation ID in two Google accounts keeps each reply and failure apart" {
+    let s = route_state(true)
+    s.accounts.insert("google:2", people_account(ARRIVAL_ACCOUNT, route_rooms()))
+    let room = route_rooms()[1].clone()
+    let first = route_announce(mut s, "", route_post("T.T"))
+    activity_arrived(mut s, "google:2", ARRIVAL_ACCOUNT, room, ROUTE_THREAD, route_post("T.R", true))
+    let second = s.notify.targets[1].id
+    route_event(mut s, NOTIFY_REPLY, second, "from the second")
+    route_event(mut s, NOTIFY_REPLY, first, "from the first")
+    assert slot_list(helper_args(s.work[0])) == "--slot=google:2 --account=$ARRIVAL_ACCOUNT reply $ROUTE_ROOM $ROUTE_THREAD --mentions="
+    assert slot_list(helper_args(s.work[1])) == "--account=$INBOX_GOOGLE send $ROUTE_ROOM --mentions="
+    let serial = s.work[0].serial
+    receive(mut s, serial, Reply { error: "Google Chat error: invalid_grant" })
+    assert !s.expired && account_stopped(s, "google:2") == (false, true)
+    notice_problem(mut s, serial, true)
+    assert s.clipboard.is_empty() && s.arrivals.failures[0].slot == "google:2"
+}

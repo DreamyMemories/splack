@@ -17,6 +17,8 @@ priv struct NoticeFailure {
     serial: u64, slot: str, account: str, text: str
     /// It never left the Mac, so sending it again can't repeat it.
     refused: bool = false
+    /// It was sent, but not to its thread. There is no text to send again.
+    misplaced: bool = false
 }
 
 priv struct Arrivals {
@@ -126,6 +128,11 @@ priv fn notification_respond(mut s: State, address: NoticeAddress, text: str) {
         notice_open(mut s, address)
         return
     }
+    // A room that left the account is still listed while it holds a draft.
+    if room_gone(s, address.slot, address.room) {
+        notice_refused(mut s, address, text, ROOM_GONE)
+        return
+    }
     let .Some(i) = s.arrivals.recent.find_index(|r| r.address == address) else {
         notification_unsent(mut s, "This notification has expired. Open the conversation to reply.")
         return
@@ -194,6 +201,9 @@ priv fn notice_open(mut s: State, address: NoticeAddress) {
         timeline_update(mut s, .Show(i))
     } else if s.host == "slack" && !post.is_empty() {
         jump_to_message(mut s, Post { author: "", time: "", text: "Loading message…", room: room.clone(), ts: post.clone() }, false)
+    } else if !post.is_empty() && s.pending.is_empty() {
+        // A page read ahead of time can be recent and still older than this message.
+        s.pending = "history"
     }
     // The composer that had the keyboard can still be on screen, beside the thread that opened.
     s.editor = if s.threads.selected.is_some() && !s.layout.vim { .Reply } else { .Default }
@@ -201,12 +211,26 @@ priv fn notice_open(mut s: State, address: NoticeAddress) {
     capture_request(mut s)
 }
 
+/// Tell someone who may not be looking at Splack how their reply went, without repeating it.
+priv fn notice_tell(mut s: State, title: str, body: str) {
+    if !s.notify.prefs.enabled || s.notify.access != .Allowed { return }
+    s.notify.serial += 1
+    s.notify.queue.push(NotifyNote { id: s.notify.serial, group: s.notify.serial, title: title.clone(), body: body.clone() })
+}
+
 priv fn inline_received(mut s: State, move r: Request, move reply: Reply) {
     let active = r.slot == active_slot(s)
+    // An empty list closes the account but keeps its owner, who may need the text back.
     if active {
-        if !s.live || s.account != r.account { return }
+        if s.account != r.account { return }
     } else if !(s.accounts.get_view(r.slot) is .Some(a) && a.account == r.account) { return }
-    if reply.needsApproval || reply.accountChanged || !reply.error.is_empty() {
+    // Google can deliver a reply outside its thread. It is an error, but it was sent.
+    let misplaced = reply.error.starts_with("message sent, but")
+    if misplaced {
+        notice_keep(mut s, NoticeFailure { serial: r.serial, slot: r.slot.clone(), account: r.account.clone(), text: "", misplaced: true })
+        notice_tell(mut s, "Reply sent outside its thread", "It’s in the conversation. Don’t send it again.")
+        if !active { s.error = "A notification reply was sent outside its thread in ${slot_label(s, r.slot)}." }
+    } else if reply.needsApproval || reply.accountChanged || !reply.error.is_empty() {
         let expired = reply.accountChanged || signed_out(reply.error)
         if active {
             if reply.needsApproval { s.locked = true; s.paused = true }
@@ -218,10 +242,7 @@ priv fn inline_received(mut s: State, move r: Request, move reply: Reply) {
             }
         }
         notice_keep(mut s, NoticeFailure { serial: r.serial, slot: r.slot.clone(), account: r.account.clone(), text: move r.body })
-        if s.notify.prefs.enabled && s.notify.access == .Allowed {
-            s.notify.serial += 1
-            s.notify.queue.push(NotifyNote { id: s.notify.serial, group: s.notify.serial, title: "Reply unconfirmed", body: "Check the conversation in Splack before sending again." })
-        }
+        notice_tell(mut s, "Reply unconfirmed", "Check the conversation in Splack before sending again.")
         if expired || reply.needsApproval { inbox_index(mut s) }
         if !active { s.error = "Check the notification reply in ${slot_label(s, r.slot)}." }
         return
@@ -229,7 +250,7 @@ priv fn inline_received(mut s: State, move r: Request, move reply: Reply) {
     if reply.sent is .Some(receipt) && receipt.room == r.id { recent_note(mut s, r.slot, r.id, receipt_at(receipt)) }
     // A parked conversation will refresh on its next read. An acknowledgement
     // in the active workspace should be visible before that read finishes.
-    if !active { return }
+    if !active || !s.live { return }
     let _ = s.prefetch.pages.shift_remove(r.id)
     let slot = request_slot(s)
     s.work.retain { old => old.slot != slot || old.id != r.id || (old.verb != "history" &&
@@ -251,7 +272,7 @@ priv fn inline_received(mut s: State, move r: Request, move reply: Reply) {
 priv fn notice_problem(mut s: State, serial: u64, copy: bool) {
     let slot = active_slot(s)
     let .Some(i) = s.arrivals.failures.find_index(|f| f.serial == serial && f.slot == slot && f.account == s.account) else { return }
-    if copy { s.clipboard = s.arrivals.failures[i].text.clone() }
+    if copy { if !s.arrivals.failures[i].misplaced { s.clipboard = s.arrivals.failures[i].text.clone() } }
     else { let _ = s.arrivals.failures.try_remove(i) }
 }
 
@@ -261,8 +282,8 @@ priv fn notice_failure_view(s: State, mut v: ui.View<Msg>, p: Palette) {
     for f in s.arrivals.failures {
         if f.slot != slot || f.account != s.account { continue }
         v.row("notice-error", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            v.text_box("reason", if f.refused { "Notification reply not sent." } else { "Notification reply unconfirmed. Check before retrying." }, .Fill, .Hug, type_style(mut v, 12.0, p.text, false))
-            control(mut v, p, "Copy reply", false, .NoticeProblem { serial: f.serial, copy: true })
+            v.text_box("reason", if f.misplaced { "Notification reply sent outside its thread. Don’t send it again." } else if f.refused { "Notification reply not sent." } else { "Notification reply unconfirmed. Check before retrying." }, .Fill, .Hug, type_style(mut v, 12.0, p.text, false))
+            if !f.misplaced { control(mut v, p, "Copy reply", false, .NoticeProblem { serial: f.serial, copy: true }) }
             icon_button(mut v, p, "xmark", "Dismiss notification error", .NoticeProblem { serial: f.serial, copy: false }, TOOLBAR_BUTTON)
         }
         break
