@@ -461,18 +461,20 @@ priv fn sync_view(s: State, slot: str, account: str, now: u64) -> SyncView {
     move view
 }
 
-priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) {
+/// Empty pages update cursors and scheduling without invalidating a measured thread or drawing a frame.
+priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> bool {
     let slot = r.slot.clone()
     // The account can have been closed, replaced or locked since the request was made.
-    if r.account.is_empty() || sync_account(s, slot) != r.account { return }
+    if r.account.is_empty() || sync_account(s, slot) != r.account { return false }
     if reply.needsApproval || reply.accountChanged || signed_out(reply.error) {
         sync_stop(mut s, slot, reply.needsApproval)
         inbox_index(mut s)
-        return
+        return true
     }
-    let .Some(rec) = s.sync.slots.remove(slot) else { return }
-    if rec.account != r.account { s.sync.slots.insert(slot, move rec); return }
+    let .Some(rec) = s.sync.slots.remove(slot) else { return false }
+    if rec.account != r.account { s.sync.slots.insert(slot, move rec); return false }
     let news: Vec<SyncNews> = []
+    let posts = reply.pages.find_index(|page| !page.messages.is_empty()).is_some()
     let active = sync_active(s, slot)
     if r.verb == "sync-list" {
         if !active && reply.account == r.account {
@@ -493,11 +495,11 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) {
         if active && (s.nav.drag.is_some() || s.nav.menu.is_some()) { reply.rooms = [] }
         let pages = std.mem.take(mut reply.pages)
         let view = sync_view(s, slot, r.account, now)
-        if !pages.is_empty() { pane_reflow(mut s.panes) }
+        if posts { pane_reflow(mut s.panes) }
         if active {
             sync_rooms(mut s.rooms, reply.rooms)
             for page in pages { sync_merge(mut rec, view, page, mut s.rooms, mut s.history, mut s.threads, mut news) }
-            if !pages.is_empty() { s.storage.history.changed = s.storage.history.changed || !news.is_empty(); s.viewport = ThreadWindow {} }
+            if posts { s.storage.history.changed = s.storage.history.changed || !news.is_empty(); s.viewport = ThreadWindow {} }
         } else {
             let _ = s.accounts.modify(slot, { mut a =>
                 sync_rooms(mut a.rooms, reply.rooms)
@@ -510,6 +512,7 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) {
     sync_schedule(mut s, slot, mut rec, reply, !news.is_empty(), now)
     s.sync.slots.insert(slot.clone(), move rec)
     sync_announce(mut s, slot, r.account, move news)
+    posts || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
 }
 
 /// Only an explicit reconnect in Settings may continue from here.
