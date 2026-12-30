@@ -143,6 +143,17 @@ priv fn pane_draft(s: State, pane: Pane, reply: bool) -> str {
     (if reply { a.threads.drafts.lookup(key) } else { a.drafts.lookup(key) }) ?? ""
 }
 
+/// Only the active pane has attachment controls. Leave a count beside the caption in other panes.
+priv fn pane_files(s: State, pane: Pane, reply: bool) -> str {
+    if !s.shots.used && s.shots.trays.is_empty() && s.shots.goals.is_empty() { return "" }
+    let scope = shot_place(pane.slot, pane.account, pane_key_of(s, pane, reply))
+    if shot_promised(s, scope) || shot_adding(s, scope) > 0 { return "Attaching…" }
+    let .Some(tray) = s.shots.trays.get_view(scope) else { return "" }
+    let n = tray.items.len()
+    if n == 0 { return "" }
+    if n == 1 { "1 attachment" } else { "$n attachments" }
+}
+
 /// Everything here reads the account the pane belongs to. A click makes the pane active and does
 /// nothing else, so the first click can never send, react or open something by accident.
 priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: ui.Rect) {
@@ -164,7 +175,8 @@ priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: u
                     pane_shut(mut v, p, pane.id)
                 }
                 let draft = if known.is_some() { pane_draft(s, pane, false) } else { "" }
-                let limit = draft_limit(s, rect.h, false)
+                let files = if known.is_some() { pane_files(s, pane, false) } else { "" }
+                let limit = draft_limit(s, rect.h, !files.is_empty())
                 let field = pane_draft_height(s, draft, limit)
                 let view = std.num.max(40.0f32, rect.h - HEADER - 36.0 - field)
                 if known.is_some() && pane_posts(s, pane) is .Some(posts) && !posts.is_empty() {
@@ -176,7 +188,7 @@ priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: u
                         v.text_box("note", fit_line(mut v, note, 12.0, false, main - 40.0), .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))
                     }
                 }
-                if known.is_some() { pane_field(s, mut v, p, pane.id, draft, "Message $title", false, main - 32.0, limit) }
+                if known.is_some() { pane_field(s, mut v, p, pane.id, draft, files, "Message $title", false, main - 32.0, limit) }
             }
         }
         if thread is .Some(i) {
@@ -274,7 +286,8 @@ priv fn pane_replies(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, t: T
         }
         v.spacer("above", .Fill, .Fixed(8.0))
         v.row("composeInset", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 } }) { mut v =>
-            pane_field(s, mut v, p, pane.id, pane_draft(s, pane, true), "Reply in thread", true, width - 32.0, draft_limit(s, height, false))
+            let files = pane_files(s, pane, true)
+            pane_field(s, mut v, p, pane.id, pane_draft(s, pane, true), files, "Reply in thread", true, width - 32.0, draft_limit(s, height, !files.is_empty()))
         }
     }
 }
@@ -289,19 +302,29 @@ priv fn pane_draft_height(s: State, text: str, limit: u64) -> f32 {
 }
 
 /// An unsent draft, or the prompt. It is a picture of the editor and takes no text.
-priv fn pane_field(s: State, mut v: ui.View<Msg>, p: Palette, id: u64, text: str, prompt: str, reply: bool, width: f32, limit: u64) {
+priv fn pane_field(s: State, mut v: ui.View<Msg>, p: Palette, id: u64, text: str, files: str, prompt: str, reply: bool, width: f32, limit: u64) {
     let style = v.style(ui.Style { bg: .Some(ink(p.panel)), border_w: 1.0, border: .Some(ink(if shot_over(s, id, reply) { p.accent } else { p.border })), radius: 12.0, pad: ui.Insets.xy(14.0, 7.0) })
     let empty = text.is_empty()
     v.col("compose", ui.Box { style, h: .Fixed(pane_draft_height(s, text, limit)), justify: if text.contains("\n") { .Start } else { .Center } }) { mut v =>
         v.on_click(.Pane(.Focus { id, editor: if reply { .Reply } else { .Message } }))
-        v.describe_label(if empty { prompt.clone() } else { "Draft: ${thread_cut(text, 120)}" })
+        let label = if empty { prompt.clone() } else { "Draft: ${thread_cut(text, 120)}" }
+        v.describe_label(if files.is_empty() { label } else { "$label, $files" })
         let ink_style = message_style(s, mut v, message_size(s), if empty { p.muted } else { p.text }, false)
         let source = if empty { prompt } else { text }
         let start: u64 = 0
         for i in 0..limit {
             let end = source.find_from("\n", start) ?? source.len()
-            v.row_ix(i, ui.Box { h: .Fixed(draft_leading(s)), align: .Center }) { mut v =>
-                v.text_box("line", fit_line(mut v, thread_cut(source[start..end].clone(), 200), message_size(s), false, width - 32.0), .Hug, .Hug, ink_style)
+            v.row_ix(i, ui.Box { h: .Fixed(draft_leading(s)), align: .Center, gap: 6.0 }) { mut v =>
+                let attached = i == 0 && !files.is_empty()
+                if !empty || !attached {
+                    let space = width - 32.0 - (if attached { 124.0 } else { 0.0 })
+                    v.text_box("line", fit_line(mut v, thread_cut(source[start..end].clone(), 200), message_size(s), false, space), .Hug, .Hug, ink_style)
+                }
+                if attached {
+                    if !empty { v.space() }
+                    v.icon("clip", "paperclip", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                    v.text_box("files", files, .Hug, .Hug, type_style(mut v, 12.0, p.soft, false))
+                }
             }
             if end == source.len() { break }
             start = end + 1

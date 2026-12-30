@@ -441,7 +441,25 @@ priv fn sync_announce(mut s: State, slot: str, account: str, move news: Vec<Sync
 // Merging a pass
 
 /// What the merge has to know about the screen.
-priv struct SyncView { host: str, here: str, frozen: bool, thread: str, panes: Vec<str>, now: u64 }
+priv struct SyncView {
+    host: str, here: str, frozen: bool, thread: str, panes: Vec<str>, now: u64
+    /// Preserve the full reply history of threads in other panes, even under a different account.
+    open: Vec<str> = []
+    /// File-only drafts have no entry in the account's text drafts.
+    attached: Vec<str> = []
+}
+
+priv fn sync_view(s: State, slot: str, account: str, now: u64) -> SyncView {
+    let active = sync_active(s, slot)
+    let shown = if active && !s.inbox.away && !s.inbox.open && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && s.shots.editor.is_none() &&
+        s.threads.selected is .Some(i) { thread_draft_key(s.threads.items[i]) } else { "" }
+    let view = SyncView { host: slot_host(slot), here: if active { current(s) } else { "" }, frozen: !s.context.is_empty(), thread: shown, panes: pane_targets(s, slot), now }
+    for pane in s.panes.items {
+        if pane.id != s.panes.active && pane.slot == slot && pane.account == account && !pane.thread.is_empty() { view.open.push("${pane.room}/${pane.thread}") }
+    }
+    view.attached = shot_destinations(s, shot_place(slot, account, ""))
+    move view
+}
 
 priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) {
     let slot = r.slot.clone()
@@ -474,9 +492,7 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) {
         // A row under the pointer or in a menu must not move. A new conversation is found again later.
         if active && (s.nav.drag.is_some() || s.nav.menu.is_some()) { reply.rooms = [] }
         let pages = std.mem.take(mut reply.pages)
-        let shown = if active && !s.inbox.away && !s.inbox.open && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && s.shots.editor.is_none() &&
-            s.threads.selected is .Some(i) { thread_draft_key(s.threads.items[i]) } else { "" }
-        let view = SyncView { host: slot_host(slot), here: if active { current(s) } else { "" }, frozen: !s.context.is_empty(), thread: shown, panes: pane_targets(s, slot), now }
+        let view = sync_view(s, slot, r.account, now)
         if active {
             sync_rooms(mut s.rooms, reply.rooms)
             for page in pages { sync_merge(mut rec, view, page, mut s.rooms, mut s.history, mut s.threads, mut news) }
@@ -667,7 +683,7 @@ priv fn sync_thread(mut threads: Threads, mut history: Map<str, Vec<Post>>, view
             let root = parent.clone() ?? Post { author: posts[0].author.clone(), time: posts[0].time.clone(), text: "Loading original message…", ts: if view.host == "slack" { id.clone() } else { "" }, thread: id.clone() }
             let t = Thread { id: id.clone(), room: room.clone(), count: if view.host == "google" { root.replies } else { 0u64 }, root: move root }
             thread_note(mut t)
-            at = sync_thread_add(mut threads, move t)
+            at = sync_thread_add(mut threads, view, move t)
         }
     }
     let added = posts.len()
@@ -685,11 +701,15 @@ priv fn sync_thread(mut threads: Threads, mut history: Map<str, Vec<Post>>, view
         if named { threads.items[i].named = true }
         let counted = threads.items[i].root.replies
         threads.items[i].count = if view.host == "slack" && counted > 0 { std.num.max(threads.items[i].count, counted) } else { threads.items[i].count + added }
-        let open = view.thread == "$room/$id"
+        let key = "$room/$id"
+        let open = view.thread == key
         if incoming && !open { threads.items[i].fresh = true; if ping { threads.items[i].ping = true } }
         let n = threads.items[i].replies.len()
-        let keep = if threads.selected == .Some(i) { REPLIES_KEPT } else { REPLIES_RESTING }
-        if n > keep { threads.items[i].replies = threads.items[i].replies.slice(n - keep, n) }
+        let keep = if threads.selected == .Some(i) || view.open.contains(key) { REPLIES_KEPT } else { REPLIES_RESTING }
+        if n > keep {
+            threads.items[i].replies = threads.items[i].replies.slice(n - keep, n)
+            if keep == REPLIES_RESTING { threads.items[i].loaded = false }
+        }
         if more { threads.items[i].loaded = false; threads.items[i].asked = false }
         threads.items[i].root.replies = threads.items[i].count
     }
@@ -700,7 +720,7 @@ priv fn sync_thread(mut threads: Threads, mut history: Map<str, Vec<Post>>, view
 }
 
 /// `thread_add` for an account that may not be open. Drafts and the open thread are never replaced.
-priv fn sync_thread_add(mut threads: Threads, move t: Thread) -> Option<u64> {
+priv fn sync_thread_add(mut threads: Threads, view: SyncView, move t: Thread) -> Option<u64> {
     if threads.items.len() < THREADS_KEPT {
         threads.items.push(move t)
         return .Some(threads.items.len() - 1)
@@ -709,6 +729,10 @@ priv fn sync_thread_add(mut threads: Threads, move t: Thread) -> Option<u64> {
     for i in 0..threads.items.len() {
         let old = threads.items[i]
         if threads.selected == .Some(i) || (old.id == threads.target && old.room == threads.target_room) || thread_drafted(threads.drafts, old) { continue }
+        if !view.open.is_empty() || !view.attached.is_empty() {
+            let key = thread_draft_key(old)
+            if view.open.contains(key) || view.attached.contains(key) { continue }
+        }
         if at is .Some(j) { if thread_lesser(old, threads.items[j]) { at = .Some(i) } } else { at = .Some(i) }
     }
     let .Some(i) = at else { return .None }
