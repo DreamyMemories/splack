@@ -177,7 +177,7 @@ Every other successful command that changes something returns an empty `error` a
 
 ## Limits
 
-- **Rate limits** are reported, not retried: `rate limited by Slack (users.info); retry after 30s`. Wait that long before running the command again.
+- **Rate limits:** the helper reports an error such as `rate limited by Slack (users.info); retry after 30s`. Wait that long before running the command again. The Mac app pauses history requests across conversations for the affected account and retries the active conversation automatically. It never retries a send for you.
 - **Uncertain changes:** if the connection fails during `send`, `reply`, `upload`, `edit`, `delete`, `react` or `unreact`, the error says the change may have happened. Check Slack before retrying.
 - **Unlisted distributed apps** get at most 15 messages per `conversations.history` or `conversations.replies` request and one request per minute, so `history` and `replies` may return partial data with a rate limit error. Internal apps, created in your own workspace as above, are not affected.
 - **File transfers** time out after an hour. File contents go only to and from `files.slack.com`, redirects are refused, and your token is never sent anywhere else. Files that an app keeps outside Slack must be opened in Slack.

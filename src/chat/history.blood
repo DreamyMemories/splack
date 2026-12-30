@@ -30,6 +30,7 @@ priv fn history_retry(error: str, previous: HistoryRetry) -> HistoryRetry {
         // A failure can arrive just before the next tick. Skip that one too.
         let interval = SYNC_INTERVAL / 1_000_000_000
         skip = std.num.max(skip, seconds / interval + (if seconds % interval == 0 { 0u64 } else { 1u64 }))
+        if previous.limited { skip = std.num.max(skip, previous.skip) }
     }
     HistoryRetry { failures, skip, limited }
 }
@@ -46,12 +47,9 @@ priv fn history_receive(mut s: State, move reply: Reply, background: bool) {
     // A sync that finishes behind an action must not erase that action's error.
     if !background || s.error.is_empty() || s.error == s.history_error { s.error = reply.error.clone() }
     s.history_error = move reply.error
-    s.paused = failed || s.locked || s.expired
-    if failed {
-        s.retry = history_retry(s.history_error, s.retry)
-        return
-    }
-    s.retry = HistoryRetry {}
+    if !s.retry.limited { s.retry = if failed { history_retry(s.history_error, s.retry) } else { HistoryRetry {} } }
+    s.paused = failed || s.locked || s.expired || s.retry.limited
+    if failed { return }
     let room = current(s)
     // A quiet conversation usually has the same page on each refresh.
     // Keep the measured thread rows, including any reply still being loaded.
@@ -67,7 +65,7 @@ priv fn history_receive(mut s: State, move reply: Reply, background: bool) {
 }
 
 priv fn timeline_has_older(s: State, id: str) -> bool {
-    if !s.live || s.host != "slack" || !(s.more.lookup(id) ?? false) { return false }
+    if !s.live || s.host != "slack" || s.retry.limited || !(s.more.lookup(id) ?? false) { return false }
     let .Some(posts) = s.history.get_view(id) else { return false }
     !posts.is_empty() && !posts[0].ts.is_empty() && posts.len() < HISTORY_LIMIT
 }
