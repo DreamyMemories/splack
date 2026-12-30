@@ -127,8 +127,12 @@ test "empty and unchanged edits send nothing" {
     actions_update(mut s, .Edit)
     actions_update(mut s, .Type { line: 0, text: "  " })
     actions_update(mut s, .Save)
-    assert s.pending.is_empty() && !s.actions.error.is_empty()
-    actions_update(mut s, .Type { line: 0, text: "root" })
+    // No text left means deleting, which is asked first.
+    assert s.pending.is_empty() && s.actions.stage == .Delete
+    actions_update(mut s, .Cancel)
+    actions_open(mut s, 2)
+    actions_update(mut s, .Edit)
+    assert s.actions.lines == ["root"]
     actions_update(mut s, .Save)
     assert s.pending.is_empty() && !actions_visible(s)
 }
@@ -323,64 +327,46 @@ test "a preview stays short" {
     assert actions_preview("1\n2\n3\n4\n5\n6\n7") == "1\n2\n3\n4\n5\n6…"
 }
 
-priv fn actions_test_draw(s: State, mut v: ui.View<Msg>) {
-    v.stack("window", ui.Box.fill()) { mut v => if actions_visible(s) { actions_panel(s, mut v, palette(s.theme)) } }
-}
-
-priv fn actions_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    let moves = s.actions.moves
-    match move msg { .Actions(action) => actions_update(mut s, move action), _ => {} }
-    if s.actions.moves != moves { cmds.focus(actions_focus(s)) }
-    move cmds
-}
-
-priv fn actions_press(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, key: ui.KeyIn, shift: bool) {
-    scene.input_with(mut s, .Key { key, mods: ui.Mods { shift } }, actions_test_draw, actions_test_on)
-    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, actions_test_draw)
-}
-
-test "the whole dialog works from the keyboard and stays in the smallest window" {
+test "editing works from the keyboard and stays in view in the smallest window" {
     let s = actions_live()
     let long: Vec<str> = []
     for i in 0..40u64 { long.push("line $i") }
     let posts = actions_posts(s)
     posts[1].text = std.text.join(long, "\n")
     s.history.insert("C1", move posts)
-    actions_open(mut s, 1)
-    let scene = ui.Scene.open<Msg>(256, 820.0, 520.0)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, actions_test_draw)
-    let panel = ui.key("window").child("actions").child("center").child("panel")
-    scene.input_with(mut s, .Focus { id: actions_focus(s) }, actions_test_draw, actions_test_on)
-    assert scene.focused() == panel.child("menu").child("copy")
-    actions_press(mut scene, mut s, mut shell, .Down, false)
-    assert scene.focused() == panel.child("menu").child("edit")
-    actions_press(mut scene, mut s, mut shell, .Enter, false)
-    assert s.actions.stage == .Edit && scene.focused() == panel.child("lines").child("line0")
-    let .Some(box) = scene.rect_of(panel) else { assert false; return }
-    assert box.x >= 0.0 && box.x + box.w <= 820.0 && box.y >= 0.0 && box.y + box.h <= 520.0
-    let .Some(view) = scene.rect_of(panel.child("lines")) else { assert false; return }
+    let b = nav_bench(move s, 820.0, 520.0)
+    editor_action(mut b, .More(1))
+    let menu = popover_id("actions").child("menu")
+    assert b.scene.focused() == menu.child("copy")
+    editor_input(mut b, .Key { key: .Down })
+    assert b.scene.focused() == menu.child("edit")
+    editor_input(mut b, .Key { key: .Enter })
+    let box = actions_root(b.s)
+    let lines = box.child("lines")
+    assert b.s.actions.stage == .Edit && b.scene.rect_of(popover_id("actions")).is_none()
+    assert b.scene.focused() == lines.child("line39")
+    let pane = nav_rect(b, vim_list(b.s, .Messages))
+    let r = nav_rect(b, box)
+    assert r.h > 0.0 && r.y + 0.5 >= pane.y && r.y + r.h <= pane.y + pane.h + 0.5
     for _ in 0..39u64 {
-        actions_press(mut scene, mut s, mut shell, .Down, false)
-        let .Some(row) = scene.rect_of(scene.focused()) else { assert false; return }
-        assert row.y + 0.5 >= view.y && row.y + row.h <= view.y + view.h + 0.5
+        editor_input(mut b, .Key { key: .Up })
+        let view = nav_rect(b, lines)
+        let row = nav_rect(b, b.scene.focused())
+        assert row.h > 0.0 && row.y + 0.5 >= view.y && row.y + row.h <= view.y + view.h + 0.5
     }
-    assert scene.focused() == panel.child("lines").child("line39")
-    actions_press(mut scene, mut s, mut shell, .Enter, true)
-    assert s.actions.lines.len() == 41 && scene.focused() == panel.child("lines").child("line40")
-    scene.input_with(mut s, .Commit { text: "more" }, actions_test_draw, actions_test_on)
-    assert s.actions.lines[40] == "more"
-    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, actions_test_draw)
-    actions_press(mut scene, mut s, mut shell, .Backspace, false)
-    assert s.actions.lines[40] == "mor" && s.actions.lines.len() == 41
-    actions_press(mut scene, mut s, mut shell, .Tab, false)
-    assert scene.focused() == panel.child("buttons").child("cancel")
-    actions_press(mut scene, mut s, mut shell, .Escape, false)
-    assert !actions_visible(s) && s.actions.kept.is_some()
+    assert b.scene.focused() == lines.child("line0")
+    editor_input(mut b, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+    assert b.s.actions.lines.len() == 41 && b.scene.focused() == lines.child("line1")
+    editor_input(mut b, .Commit { text: "more" })
+    assert b.s.actions.lines[1] == "more"
+    editor_input(mut b, .Key { key: .Backspace })
+    assert b.s.actions.lines[1] == "mor" && b.s.actions.lines.len() == 41
+    editor_input(mut b, .Key { key: .Escape })
+    assert !actions_visible(b.s) && b.s.actions.kept.is_some() && b.scene.focused() == main_focus(b.s)
 }
 
 priv fn actions_more(b: NavBench, reply: bool, at: u64) -> ui.Id {
-    if reply { vim_list(b.s, .Replies).index(at).child("content").child("meta").child("more") }
+    if reply { vim_list(b.s, .Replies).index(at).child("post").child("content").child("meta").child("more") }
     else { vim_list(b.s, .Messages).child("feed").child("rows").index(at).child("tools").child("bar").child("More actions") }
 }
 
@@ -400,11 +386,11 @@ test "every stage is attached to the clicked message, in the timeline and the th
             let b = nav_bench(demo(), w, h)
             if reply { editor_action(mut b, .Thread(.Open(2))); editor_action(mut b, .Thread(.Edit("mine"))); editor_action(mut b, .Thread(.Send)) }
             let more = actions_more(b, reply, if reply { 1 } else { 2 })
-            for edit in [true, false] {
+            for confirm in [false, true] {
                 editor_input(mut b, .Activate { id: more })
                 assert b.s.actions.stage == .Menu && actions_attached(b, more)
-                editor_action(mut b, .Actions(if edit { .Edit } else { .Delete }))
-                assert b.s.actions.stage != .Menu && actions_attached(b, more)
+                if confirm { editor_action(mut b, .Actions(.Delete)) }
+                assert (b.s.actions.stage == .Delete) == confirm && actions_attached(b, more)
                 // A new window size moves the message, and the panel goes with it.
                 editor_input(mut b, .Resize { width: w + 90.0, height: h + 60.0 })
                 assert actions_attached(b, more)

@@ -2,6 +2,8 @@ namespace splack
 
 /// Text entry is owned by Blood's focused field. The navigation cursor only
 /// stores identities, so a refresh cannot move a reply to the next message.
+priv const VIM_GLOW: f32 = 2.0
+
 @derive(Copy, Eq)
 priv enum VimPane { Messages, Replies, Inbox }
 @derive(Copy, Eq)
@@ -9,6 +11,14 @@ priv enum VimMove { Up, Down, First, Last }
 priv enum VimMsg {
     Toggle, Normal(bool), Move(VimMove), Left(f32), Right, Insert, Reply, Inbox
     Room { id: str, write: bool }
+    /// Select the newest message, or reply, from an empty composer. Works without Vim navigation.
+    Newest(bool)
+    /// Edit the selected message, when it is your own.
+    Edit
+    /// Ask to delete the selected message, when it is your own.
+    Delete
+    /// Choose a reaction for the selected message.
+    React
 }
 
 priv struct Vim {
@@ -36,6 +46,11 @@ priv fn vim_enabled(s: State) -> bool {
     s.layout.vim && nav_ready(s) && s.nav.menu.is_none()
 }
 
+/// Whether navigation keys apply: always in Vim navigation, otherwise while a message is selected.
+priv fn vim_active(s: State) -> bool {
+    vim_enabled(s) || (!s.vim.key.is_empty() && nav_ready(s) && s.nav.menu.is_none())
+}
+
 /// Temporary menus, searches and settings leave the navigation cursor in
 /// place. A new pane or a text edit takes over from it.
 priv fn vim_leaves_row(s: State, msg: Msg) -> bool {
@@ -54,7 +69,19 @@ priv fn main_focus(s: State) -> ui.Id {
 }
 
 priv fn vim_keys(s: State, mut v: ui.View<Msg>) {
-    if !vim_enabled(s) { return }
+    if !vim_active(s) { return }
+    if !s.vim.key.is_empty() {
+        v.key(.Up, ui.Mods {}, .Vim(.Move(.Up)))
+        v.key(.Down, ui.Mods {}, .Vim(.Move(.Down)))
+        v.key(.Char { ch: 'e' }, ui.Mods {}, .Vim(.Edit))
+        v.key(.Char { ch: 'd' }, ui.Mods {}, .Vim(.Delete))
+    }
+    if !s.layout.vim {
+        // Vim navigation has its own meaning for these two.
+        v.key(.Char { ch: 'r' }, ui.Mods {}, .Vim(.React))
+        v.key(.Char { ch: 't' }, ui.Mods {}, .Vim(.Reply))
+        return
+    }
     v.key(.Char { ch: 'h' }, ui.Mods {}, .Vim(.Left(nav_view(s, v.height()))))
     v.key(.Char { ch: 'l' }, ui.Mods {}, .Vim(.Right))
     v.key(.Char { ch: 'j' }, ui.Mods {}, .Vim(.Move(.Down)))
@@ -143,6 +170,8 @@ priv fn vim_step(at: Option<u64>, n: u64, motion: VimMove) -> u64 {
 
 priv fn vim_move(mut s: State, pane: VimPane, motion: VimMove) {
     if pane == .Replies { s.threads.reveal = .None }
+    // The tools follow the selection until the pointer moves again.
+    s.timeline.hover = .None
     let at = vim_index(s, pane)
     if vim_edge(s, pane, at, motion) is .Some(near) {
         s.vim = Vim { pane, key: near, focus: .Some(ui.Id.none()) }
@@ -210,6 +239,63 @@ priv fn vim_normal(mut s: State, pane: VimPane) {
     s.vim = Vim { pane, key, focus: .Some(ui.Id.none()) }
 }
 
+/// Select the newest message or reply. An empty conversation leaves the keyboard in the composer.
+priv fn vim_newest(mut s: State, pane: VimPane) {
+    let any = if pane == .Replies { s.threads.selected.is_some() }
+        else if s.history.get_view(current(s)) is .Some(posts) { !posts.is_empty() } else { false }
+    if any { vim_move(mut s, pane, .Last) }
+}
+
+/// Whether the selection is the newest item and still in view, so there is nothing below it.
+priv fn vim_at_end(s: State, pane: VimPane) -> bool {
+    let at = vim_index(s, pane)
+    let .Some(i) = at else { return false }
+    if vim_edge(s, pane, at, .Down).is_some() { return false }
+    match pane {
+        .Messages => if s.history.get_view(current(s)) is .Some(posts) { i + 1 == posts.len() } else { false }
+        .Replies => if s.threads.selected is .Some(t) { i == s.threads.items[t].replies.len() } else { false }
+        .Inbox => false
+    }
+}
+
+/// The selected message, unless the cursor is on a thread in the inbox.
+priv fn vim_post(s: State) -> Option<Post> {
+    let i = vim_index(s, s.vim.pane) ?? return .None
+    match s.vim.pane {
+        .Messages => if s.history.get_view(current(s)) is .Some(posts) { .Some(posts[i].clone()) } else { .None }
+        .Replies => if s.threads.selected is .Some(at) {
+            let t = s.threads.items[at]
+            .Some(if i == 0 { t.root.clone() } else { t.replies[i - 1].clone() })
+        } else { .None }
+        .Inbox => .None
+    }
+}
+
+/// Edit the selected message in place. Messages that cannot be edited are left alone.
+priv fn vim_edit(mut s: State) {
+    if vim_post(s) is .Some(post) && actions_editable(s, post) { vim_act(mut s, .Edit) }
+}
+
+/// Ask to delete the selected message. Only your own can be deleted.
+priv fn vim_delete(mut s: State) {
+    if vim_post(s) is .Some(post) && actions_own(s, post) { vim_act(mut s, .Delete) }
+}
+
+priv fn vim_act(mut s: State, move action: ActionMsg) {
+    let pane = s.vim.pane
+    let .Some(i) = vim_index(s, pane) else { return }
+    if pane == .Replies { actions_thread(mut s, i) } else { actions_open(mut s, i) }
+    actions_update(mut s, move action)
+}
+
+/// Open the emoji picker for the selected message.
+priv fn vim_react(mut s: State) {
+    let pane = s.vim.pane
+    let .Some(i) = vim_index(s, pane) else { return }
+    if pane == .Replies { thread_pick_emoji(mut s, .Post(i)) }
+    else if pane == .Messages { update(mut s, .ReactTo(i)) }
+}
+
 priv fn vim_open(mut s: State, write: bool) {
     let pane = vim_pane(s)
     if pane == .Replies { vim_insert(mut s, true); return }
@@ -229,11 +315,23 @@ priv fn vim_update(mut s: State, move action: VimMsg) {
         s.vim = Vim {}
         return
     }
-    if !vim_enabled(s) { return }
+    if action is .Newest(reply) {
+        if nav_ready(s) { vim_newest(mut s, if reply { .Replies } else { .Messages }) }
+        return
+    }
+    if !vim_active(s) { return }
     match move action {
-        .Toggle => {}
+        .Toggle | .Newest(_) => {}
+        .Edit => vim_edit(mut s)
+        .Delete => vim_delete(mut s)
+        .React => vim_react(mut s)
         .Normal(reply) => vim_normal(mut s, if reply { .Replies } else { .Messages })
-        .Move(motion) => vim_move(mut s, vim_pane(s), motion)
+        .Move(motion) => {
+            let pane = vim_pane(s)
+            // Without Vim navigation, going down from the newest message leads back to the composer.
+            if !s.layout.vim && motion == .Down && vim_at_end(s, pane) { vim_insert(mut s, pane == .Replies) }
+            else { vim_move(mut s, pane, motion) }
+        }
         .Left(view) => vim_left(mut s, view)
         .Right => vim_open(mut s, false)
         .Reply => vim_open(mut s, true)
@@ -309,7 +407,7 @@ priv fn view_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     } else { actions_attach(mut s, mut scene) }
     let replies = thread_reveal(mut s, mut scene)
     let cursor = vim_reveal(mut s, mut scene)
-    if !cursor && vim_enabled(s) {
+    if !cursor && vim_active(s) {
         s.vim_view = VimView {
             main: vim_see(s, scene, .Messages)
             side: if thread_open(s) { vim_see(s, scene, if s.threads.inbox { .Inbox } else { .Replies }) } else { VimSeen {} }
@@ -320,7 +418,8 @@ priv fn view_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     let control = vim_enabled(s) && !scene.focused().is_none() && scene.focus_visible()
     let switched = control != s.vim_view.control
     if switched { s.vim_view.control = control; scene.invalidate() }
-    let window = if replies || cursor { false } else { thread_window(mut s, mut scene) }
+    let editing = edit_reveal(mut s, mut scene)
+    let window = if replies || cursor || editing { false } else { thread_window(mut s, mut scene) }
     if s.live && s.threads.selected.is_some() && !s.settings && !setup_visible(s) {
         let y = scene.eph.scroll_at(vim_list(s, .Replies), scene.now_ns).x
         if s.storage.thread_scroll != .Some(y) {
@@ -328,7 +427,7 @@ priv fn view_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
             s.storage.history.changed = true
         }
     }
-    editor || attached || replies || cursor || window || switched
+    editor || attached || replies || cursor || editing || window || switched
 }
 
 /// Move the viewport only when the cursor reaches an edge, and show the top of a message that is
@@ -371,7 +470,26 @@ priv fn vim_reveal(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     true
 }
 
-priv fn vim_highlight(mut v: ui.View<Msg>, p: Palette, active: bool) -> ui.StyleId {
-    if active { v.style(ui.Style { bg: .Some(ink(p.accent).with_alpha(0.13)), radius: 8.0 }) }
-    else { ui.StyleId.none() }
+/// `part` percent of `over` on top of `base`, mixed as the theme colors are written.
+priv fn ink_mix(base: u32, over: u32, part: u32) -> ui.Color {
+    let mixed: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let a = (base >> shift) & 255
+        let b = (over >> shift) & 255
+        mixed = mixed | (((a * (100 - part) + b * part) / 100) << shift)
+    }
+    ink(mixed)
+}
+
+/// The selected message: a faint fill with a thin accent outline.
+priv fn vim_outline(mut v: ui.View<Msg>, p: Palette, editing: bool) -> ui.StyleId {
+    if editing { return ui.StyleId.none() }
+    v.style(ui.Style { bg: .Some(ink_mix(p.bg, p.text, 6)), border: .Some(ink(p.accent)), border_w: 1.0, radius: 8.0 })
+}
+
+/// The soft ring around the outline, `VIM_GLOW` points wide.
+/// A message being edited has a plain tinted band instead.
+priv fn vim_glow(mut v: ui.View<Msg>, p: Palette, editing: bool) -> ui.StyleId {
+    if editing { return v.style(ui.Style { bg: .Some(ink_mix(p.bg, p.accent, 14)), radius: 8.0 + VIM_GLOW }) }
+    v.style(ui.Style { bg: .Some(ink_mix(p.bg, p.accent, 30)), radius: 8.0 + VIM_GLOW, pad: ui.Insets.all(VIM_GLOW) })
 }

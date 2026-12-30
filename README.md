@@ -42,6 +42,8 @@ For **Slack**, ask a teammate for the workspace’s public Client ID or [create 
 | **⌘K** | Open the palette. Start with `@` for people and groups, `#` for channels and spaces, or `>` for actions. |
 | **Tab** · **⇧Tab** | Cycle through All, Conversations, Messages and Actions in the palette. |
 | **⌘F** | Find messages, including the query you started in ⌘K. |
+| **↑** | From an empty message field, select the newest message. **↑** / **↓** move the selection and **Esc** returns to the field. |
+| **E** · **D** · **R** · **T** | With a message selected, edit it or delete it if it’s yours · Add a reaction · Reply in its thread. Saving an edit with no text also offers to delete the message. |
 | **⇧Return** · **⇧⌘E** | Add a line or continue a list · Preview the draft. |
 | **⌘B** · **⌘I** · **⇧⌘C** | Bold · Italic · Inline code. |
 | **⌘⇧P** · **⌘⇧H** | Pin or unpin · Hide or restore a conversation. |

@@ -48,6 +48,8 @@ priv struct TimelineRow {
     lead: f32 = TIMELINE_PAD
     lines: Vec<Vec<RichRun>> = []
     long: bool = false
+    /// The editor is shown instead of the message.
+    editing: bool = false
     opened: bool = false
     chips: Vec<Vec<TimelineChip>> = []
     /// Height of the date, the author and the space around them.
@@ -77,9 +79,15 @@ priv const TIMELINE_REPLIES: f32 = 22.0
 priv const TIMELINE_GAP: f32 = 6.0
 /// The avatar and the space after it.
 priv const TIMELINE_AVATAR: f32 = 30.0
+/// How far the outline of a selected message reaches above, below and beside it.
+priv const TIMELINE_REACH: f32 = 8.0
+priv const TIMELINE_BLEED: f32 = 12.0
 priv const TIMELINE_GUTTER: f32 = 40.0
 /// Kept free at the top right for the actions, so revealing them covers nothing.
-priv const TIMELINE_TOOLS: f32 = 92.0
+priv const TIMELINE_TOOLS: f32 = 116.0
+/// Size of an action. A message of one line without an author only has room for a lower one.
+priv const TIMELINE_TOOL: f32 = 32.0
+priv const TIMELINE_TOOL_LOW: f32 = 24.0
 /// Height of everything else in the window: frame, header, composer and gaps.
 priv const TIMELINE_CHROME: f32 = 138.0
 
@@ -763,7 +771,8 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         row.day = timeline_day(post.date, if newest.len() < 4 || !newest.is_char_boundary(4) { "" } else { newest[0..4] })
         row.height += TIMELINE_DAY
     }
-    row.full = i == 0 || post.edited || !timeline_joined(posts[i - 1], post)
+    row.editing = actions_editing(s, .Messages) == .Some(i)
+    row.full = i == 0 || row.editing || post.edited || !timeline_joined(posts[i - 1], post)
     if row.full {
         row.lead += TIMELINE_LEAD
         row.height += TIMELINE_META
@@ -773,6 +782,11 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         if !last.files.is_empty() || !last.reactions.is_empty() || last.replies > 0 { row.lead += TIMELINE_GAP }
     }
     row.head = row.height + row.lead
+    if row.editing {
+        row.head -= TIMELINE_META
+        row.height = row.head + edit_height(s, mut v, body) + TIMELINE_PAD
+        return move row
+    }
     row.height = row.head + TIMELINE_PAD
     row.opened = s.timeline.room == current(s) && s.timeline.opened.contains(timeline_key(post, i))
     // Two lines more are shown at once: a button to see them would take as much space.
@@ -897,10 +911,21 @@ priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, 
         v.key(.PageUp, ui.Mods {}, timeline_scrolled(timeline_shift(heights, lo, n, spot, -page, room, crown), heads, lo, room, .None))
         v.key(.PageDown, ui.Mods {}, timeline_scrolled(timeline_shift(heights, lo, n, spot, page, room, crown), heads, lo, room, .None))
     }
-    v.stack("timeline", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+    v.stack("timeline", ui.Box { h: .Fill }) { mut v =>
+        let j = actions_editing(s, .Messages) ?? vim_index(s, .Messages) ?? n
+        if j >= first && j < end {
+            let next = TIMELINE_REACH
+            if j + 1 < n {
+                let _ = timeline_height(s, mut v, posts, mut m, j + 1)
+                if m.rows[j + 1] is .Some(row) { next = row.lead }
+            }
+            let y = top
+            for k in first..j { if m.rows[k] is .Some(row) { y -= row.height } }
+            if m.rows[j] is .Some(row) { timeline_outline(mut v, p, row, width, y, next) }
+        }
         // The list is as tall as the window and ends where the view ends, so rows can be placed
         // from the bottom without knowing the height of the view.
-        v.col("feed", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.col("feed", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             let at = ui.ListAt { first, end, anchor: spot.at, top: window - spot.lift, sticky: .None, count: n }
             v.list("rows", ui.Box { h: .Fixed(window) }, at) { mut v =>
                 for j in first..end {
@@ -960,12 +985,35 @@ priv fn timeline_scrolled(spot: Option<TimelineSpot>, heads: Vec<f32>, lo: u64, 
     .Timeline(.Scroll { at: to.at, lift: to.lift, head, view, hover })
 }
 
+/// Outline the selected message behind the rows, reaching into the margins of the pane. `top` is the
+/// distance of the row's top edge above the bottom of the view and `next` the space the message below
+/// leaves above its text, so the outline never crosses the text of a message in the same group.
+priv fn timeline_outline(mut v: ui.View<Msg>, p: Palette, row: TimelineRow, width: f32, top: f32, next: f32) {
+    let day = if row.day.is_empty() { 0.0f32 } else { TIMELINE_DAY }
+    let above = std.num.min(row.lead, TIMELINE_REACH)
+    let below = std.num.min(next, TIMELINE_REACH)
+    let height = row.height - day - row.lead + above + below + VIM_GLOW * 2.0
+    // Placed like the rows, so it can be partly scrolled out of view.
+    let window = std.num.max(v.height(), 1.0)
+    let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: window - top + day + row.lead - above - VIM_GLOW, sticky: .None, count: 1 }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("selected", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.col("clip", ui.Box { w: .Fixed(width + TIMELINE_BLEED * 2.0), h: .Fill, justify: .End, style: clip }) { mut v =>
+            v.list("rows", ui.Box { h: .Fixed(window) }, at) { mut v =>
+                v.col("glow", ui.Box { h: .Fixed(height), style: vim_glow(mut v, p, row.editing) }) { mut v =>
+                    v.rect("outline", ui.Box { h: .Fill, style: vim_outline(mut v, p, row.editing) })
+                }
+            }
+        }
+    }
+}
+
 /// One message. `top` is the distance of its top edge above the bottom of the view.
 priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, top: f32, hover: bool) {
     let small = type_style(mut v, 11.0, p.muted, false)
     let person = s.host == "slack" && !post.user.is_empty()
     let selected = !s.vim.key.is_empty() && s.vim.pane == .Messages && vim_post_key(post) == s.vim.key
-    v.stack_ix(i, ui.Box { h: .Fixed(row.height), style: vim_highlight(mut v, p, selected) }) { mut v =>
+    v.stack_ix(i, ui.Box { h: .Fixed(row.height) }) { mut v =>
         v.on_right_click(.More(i))
         v.col("post", ui.Box { h: .Fill }) { mut v =>
             if !row.day.is_empty() {
@@ -989,16 +1037,20 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                     }
                 }
                 v.col("content", ui.Box {}) { mut v =>
+                    if row.editing { edit_box(s, mut v, p, width - TIMELINE_GUTTER); return }
                     if row.full {
                         v.row("meta", ui.Box { h: .Fixed(TIMELINE_META), gap: 7.0 }) { mut v =>
                             let color = author_color(p, post.user, post.author)
                             let name = thread_fit(mut v, post.author, 13.0, true, width - TIMELINE_GUTTER - TIMELINE_TOOLS - (if post.edited { 114.0 } else { 70.0 }))
                             v.text_box("name", name, .Hug, .Hug, type_style(mut v, 13.0, color, true))
                             if person { v.on_click(.Profile(post.user.clone(), v.scope_id().child("name"))) }
-                            v.row("when", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v => v.text_box("time", post.time, .Hug, .Hug, small) }
-                            if post.edited { v.text_box("edited", "edited", .Hug, .Hug, small) }
+                            v.row("when", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                                v.text_box("time", if post.edited { "${post.time} · edited" } else { post.time.clone() }, .Hug, .Hug, small)
+                            }
                             if post.mentioned && !post.mine && !post.text.contains("@You") {
-                                v.text_box("ping", "@", .Hug, .Hug, type_style(mut v, 12.0, p.emphasis ?? p.accent, true))
+                                v.row("mention", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                                    v.text_box("ping", "@", .Hug, .Hug, type_style(mut v, 12.0, p.emphasis ?? p.accent, true))
+                                }
                             }
                         }
                     }
@@ -1015,17 +1067,25 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                 }
             }
         }
+        if row.editing { return }
         let offset = row.lead - TIMELINE_PAD + (if row.day.is_empty() { 0.0 } else { TIMELINE_DAY })
         let menu = if s.actions.target is .Some(t) { t.thread.is_empty() && (if s.live { actions_same(s, t.post, post) } else { t.at == i }) } else { false }
         let reaction = emoji_open(s) && s.picker.thread.is_empty() && !s.picker.target.is_empty() &&
             s.picker.target == (if s.live { post.ts.clone() } else { thread_id(post) })
         let shown = hover || selected || menu || reaction
-        v.row("tools", ui.Box { justify: .End, pad: ui.Insets { top: std.num.max(0.0, offset) } }) { mut v =>
-            let bar = v.style(ui.Style { bg: .Some(if shown { ink(p.panel) } else { ui.Color.clear() }), radius: 12.0 })
-            v.row("bar", ui.Box { w: .Hug, h: .Fixed(24.0), style: bar }) { mut v =>
-                timeline_tool(mut v, p, "face.smiling", "React", shown, .ReactTo(i))
-                timeline_tool(mut v, p, "bubble.left", "Reply in thread", shown, .Thread(.Open(i)))
-                timeline_tool(mut v, p, "ellipsis", "More actions", shown, .More(i))
+        // On a selected message the tools sit across the top of its outline.
+        // Otherwise they end where the text starts.
+        offset = std.num.max(0.0, offset - (if selected { TIMELINE_TOOL / 2.0 + 4.0 } else if row.full { TIMELINE_TOOL - TIMELINE_META } else { 0.0 }))
+        let tall = std.num.clamp(row.height - offset, TIMELINE_TOOL_LOW, TIMELINE_TOOL)
+        v.row("tools", ui.Box { justify: .End, pad: ui.Insets { top: offset } }) { mut v =>
+            let bar = v.style(ui.Style {
+                bg: .Some(if shown { ink(p.panel) } else { ui.Color.clear() }), radius: tall / 2.0
+                border: if selected { .Some(ink(p.border)) } else { .None }, border_w: if selected { 1.0 } else { 0.0 }
+            })
+            v.row("bar", ui.Box { w: .Hug, h: .Fixed(tall), style: bar }) { mut v =>
+                timeline_tool(mut v, p, "face.smiling", "React", tall, shown, .ReactTo(i))
+                timeline_tool(mut v, p, "bubble.left", "Reply in thread", tall, shown, .Thread(.Open(i)))
+                timeline_tool(mut v, p, "ellipsis", "More actions", tall, shown, .More(i))
             }
         }
     }
@@ -1033,9 +1093,9 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
 
 /// An action of the message under the pointer. The others have the color of the page until they are
 /// focused. With no opacity instead, they could not be used with the keyboard or VoiceOver.
-priv fn timeline_tool(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, shown: bool, move msg: Msg) {
+priv fn timeline_tool(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, tall: f32, shown: bool, move msg: Msg) {
     icon_action(mut v, p, IconAction {
-        key: label.clone(), label: label.clone(), symbol: symbol.clone(), size: 24.0
+        key: label.clone(), label: label.clone(), symbol: symbol.clone(), size: tall, width: .Some(TIMELINE_TOOL), icon: 18.0
         tint: if shown { p.muted } else { p.bg }, pressed: if shown { p.border } else { p.muted }
     }, move msg)
 }
