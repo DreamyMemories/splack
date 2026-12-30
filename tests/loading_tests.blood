@@ -1,0 +1,158 @@
+namespace splack
+
+/// Three rooms, with only the first loaded, at 1100 by 760.
+priv fn wave_bench(host: str) -> NavBench {
+    let s = queue_live()
+    s.host = host.clone()
+    s.helper = "/helpers/$host"
+    s.history.insert("C1", [queue_post("1", "Already here")])
+    s.history.insert("C3", [])
+    nav_bench(move s, 1100.0, 760.0)
+}
+
+priv fn wave_do(mut b: NavBench, move msg: Msg) {
+    queue_do(mut b.s, move msg)
+    nav_frame(mut b)
+}
+
+priv fn wave_seen(b: NavBench, reply: bool = false) -> bool { nav_rect(b, wave_id(b.s, reply)).w > 0.0 }
+
+/// How far each dot in the finished frame is above where it was declared.
+priv fn wave_lifts(b: NavBench) -> Vec<f32> {
+    let list: Vec<f32> = []
+    for i in 0..b.scene.slab.shown.live.len() {
+        list.push(std.simd.f32x4.to_array(b.scene.slab.v.decl.strokes[i].ctrl)[1] - std.simd.f32x4.to_array(b.scene.slab.shown.live[i].ctrl)[1])
+    }
+    move list
+}
+
+priv fn wave_resting(b: NavBench) -> bool {
+    let lifts = wave_lifts(b)
+    !lifts.is_empty() && lifts.find_index(|y| y != 0.0).is_none()
+}
+
+test "a cold conversation shows the dots in the middle of its empty space, for Slack and Google, whole, split and zoomed" {
+    for host in ["slack", "google"] {
+        for shape in 0..3u64 {
+            let b = wave_bench(host)
+            if shape > 0 { wave_do(mut b, .Pane(.Split { down: false })); wave_do(mut b, .Close) }
+            if shape == 2 { wave_do(mut b, .Pane(.Zoom)) }
+            wave_do(mut b, .Open(1))
+            assert current(b.s) == "C2" && wave_seen(b) && activity(b.s, "C2").is_empty()
+            let dots = nav_rect(b, wave_id(b.s, false))
+            let space = nav_rect(b, vim_list(b.s, .Messages))
+            let editor = nav_rect(b, main_focus(b.s))
+            assert std.f32.abs(dots.x + dots.w / 2.0 - space.x - space.w / 2.0) <= 1.0
+            assert std.f32.abs(dots.y + dots.h / 2.0 - space.y - space.h / 2.0) <= 1.0
+            assert editor.w > 0.0 && editor.y >= space.y + space.h
+            // Typing works meanwhile, and the answer moves nothing but the messages.
+            editor_input(mut b, .Focus { id: main_focus(b.s) })
+            editor_input(mut b, .Commit { text: "early" })
+            assert b.s.drafts.lookup("C2") == .Some("early") && wave_seen(b)
+            queue_answer(mut b.s, "history", "C2", Reply { messages: [queue_post("2", "Here")] })
+            nav_frame(mut b)
+            assert !wave_seen(b) && b.scene.slab.shown.live.is_empty()
+            assert nav_rect(b, main_focus(b.s)) == editor && b.s.drafts.lookup("C2") == .Some("early")
+        }
+    }
+}
+
+test "only the conversation that waits for its first messages shows the dots" {
+    let b = wave_bench("slack")
+    // Loaded, refreshing, known to be empty, or read ahead for another room.
+    assert !wave_seen(b)
+    wave_do(mut b, .Refresh)
+    assert waiting(b.s, "history", "C1") && !wave_seen(b)
+    wave_do(mut b, .Open(2))
+    assert waiting(b.s, "history", "C3") && !wave_seen(b)
+    b.s.work = [Request { helper: "/helpers/slack", verb: "history", id: "C2", body: "", serial: 90, prefetch: true, background: true }]
+    nav_frame(mut b)
+    assert !wave_seen(b) && !room_loading(b.s, "C2")
+    // Opening that room makes the same read the one to wait for.
+    wave_do(mut b, .Open(1))
+    assert b.s.work.len() == 1 && wave_seen(b)
+    // A send, a sign-in and a paused or locked account are not a load.
+    let read = b.s.work[0].clone()
+    for verb in ["send", "login", "upload"] {
+        b.s.work = [Request { helper: "/helpers/slack", verb: verb.clone(), id: "C2", body: "", serial: 91 }]
+        assert !room_loading(b.s, "C2")
+    }
+    b.s.work = [read]
+    assert room_loading(b.s, "C2")
+    b.s.paused = true
+    assert !room_loading(b.s, "C2")
+    b.s.paused = false
+    b.s.locked = true
+    assert !room_loading(b.s, "C2")
+    b.s.locked = false
+    // A failure ends it.
+    queue_answer(mut b.s, "history", "C2", Reply { error: "offline" })
+    nav_frame(mut b)
+    assert !wave_seen(b) && !b.s.history.contains("C2") && b.s.error == "offline"
+}
+
+test "the dots rise from left to right without a draw, and stop with the load" {
+    let b = wave_bench("slack")
+    wave_do(mut b, .Open(1))
+    let w = Wave {}
+    let start: u64 = 5_000_000_000
+    assert !wave_sync(mut w, b.s, mut b.scene, start, .Active) && w.running && wave_resting(b)
+    let tops: Vec<u64> = [0, 0, 0]
+    let best: Vec<f32> = [0.0, 0.0, 0.0]
+    for step in 1..56u64 {
+        let _ = wave_sync(mut w, b.s, mut b.scene, start + step * 16_000_000, .Active)
+        let lifts = wave_lifts(b)
+        assert lifts.len() == 3
+        for i in 0..3u64 { if lifts[i] > best[i] { best[i] = lifts[i]; tops[i] = step } }
+    }
+    assert tops[0] < tops[1] && tops[1] < tops[2]
+    // A rebuild in the middle, as when typing, continues the same wave.
+    let at = start + 300_000_000
+    let _ = wave_sync(mut w, b.s, mut b.scene, at, .Active)
+    let before = wave_lifts(b)
+    nav_frame(mut b)
+    let _ = wave_sync(mut w, b.s, mut b.scene, at, .Active)
+    assert wave_lifts(b) == before && !wave_resting(b)
+    queue_answer(mut b.s, "history", "C2", Reply { messages: [queue_post("2", "Here")] })
+    nav_frame(mut b)
+    assert !wave_sync(mut w, b.s, mut b.scene, at + 16_000_000, .Active) && !w.running
+}
+
+test "the dots stay still and ask for no frames with Reduce Motion or in an inactive window" {
+    let b = wave_bench("google")
+    wave_do(mut b, .Open(1))
+    let w = Wave {}
+    let start: u64 = 5_000_000_000
+    let _ = wave_sync(mut w, b.s, mut b.scene, start, .Active)
+    assert wave_sync(mut w, b.s, mut b.scene, start + 300_000_000, .Active) && !wave_resting(b)
+    // Losing focus puts them back once.
+    assert wave_sync(mut w, b.s, mut b.scene, start + 310_000_000, .Inactive) && !w.running && wave_resting(b)
+    assert !wave_sync(mut w, b.s, mut b.scene, start + 700_000_000, .Inactive)
+    // Coming back starts from rest.
+    assert !wave_sync(mut w, b.s, mut b.scene, start + 5_300_000_000, .Active) && w.running && wave_resting(b)
+    b.s.guide.reduced = true
+    nav_frame(mut b)
+    for ms in [0u64, 300, 700] {
+        assert !wave_sync(mut w, b.s, mut b.scene, start + 6_000_000_000 + ms * 1_000_000, .Active)
+        assert wave_seen(b) && !w.running && wave_resting(b)
+    }
+}
+
+test "a thread without replies yet shows the dots below its first message" {
+    let b = wave_bench("slack")
+    let post = queue_post("1", "The question")
+    post.replies = 2
+    b.s.history.insert("C1", [post.clone()])
+    wave_do(mut b, .Thread(.Open(0)))
+    assert b.s.threads.selected is .Some(_) && wave_seen(b, true) && !wave_seen(b)
+    let parent = nav_rect(b, vim_list(b.s, .Replies).index(0))
+    let dots = nav_rect(b, wave_id(b.s, true))
+    assert parent.h > 0.0 && dots.y >= parent.y + parent.h && dots.y + dots.h <= nav_rect(b, thread_focus(b.s)).y
+    let w = Wave {}
+    let _ = wave_sync(mut w, b.s, mut b.scene, 1_000_000_000, .Active)
+    assert w.running && wave_sync(mut w, b.s, mut b.scene, 1_300_000_000, .Active)
+    let serial = queue_serial(b.s, "replies", "C1")
+    receive(mut b.s, serial, Reply { messages: [post, Post { thread: "1", ..queue_post("1.5", "An answer") }] })
+    nav_frame(mut b)
+    assert !wave_seen(b, true) && !wave_sync(mut w, b.s, mut b.scene, 1_400_000_000, .Active) && !w.running
+}
