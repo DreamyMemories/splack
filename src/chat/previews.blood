@@ -4,7 +4,8 @@ namespace splack
 /// texture and its replacement use the same box, even across a reflow.
 @derive(Copy)
 priv struct Preview { id: ui.ImageId, w: f32, h: f32, sharp: bool }
-priv struct PreviewNeed { file: str, tiny: str, visible: bool }
+/// `direct` pictures have no tiny version to ask for first.
+priv struct PreviewNeed { file: str, tiny: str, visible: bool, direct: bool = false }
 priv struct PreviewUpload { file: str, sharp: bool, image: image.Image }
 @derive(Copy)
 priv struct PreviewRetry { until: u64, failures: u64 }
@@ -19,7 +20,8 @@ priv struct Previews {
     /// Uploads the window refused. The next scan knows the time and backs off.
     failed: Vec<str> = []
     drop: u64 = 0
-    limited: u64 = 0
+    /// When each rate-limited account may ask again. One provider's limit never holds back another.
+    limited: Map<str, u64> = Map.new()
 }
 
 // Each display image is at most 720 × 540 RGBA. Tiny images are at most
@@ -28,16 +30,63 @@ priv const PREVIEW_MAX: u64 = 10
 priv const PREVIEW_TINY_MAX: u64 = 24
 priv const PREVIEW_RETRY: u64 = 120_000_000_000
 priv const PREVIEW_DROP: u64 = 1_000_000_000
+/// Google Chat does not say how large a picture is, so every one gets the same box, at most
+/// this wide. Its shape stays the same in a narrow list and when the picture arrives.
+priv const PREVIEW_BOX: f32 = 300.0
+priv const PREVIEW_SHAPE: f32 = 7.0 / 12.0
 
 priv fn preview_clear(mut c: ArtCache) {
     if c.previews.viewer is .Some(view) && view.picture is .Some(picture) { c.stale.push(picture.id) }
     for file in c.previews.images.keys_view() {
         if c.previews.images.get_view(file) is .Some(item) { c.stale.push(item.id) }
     }
-    c.previews = Previews { limited: c.previews.limited }
+    c.previews = Previews { limited: std.mem.take(mut c.previews.limited) }
 }
 
+/// Where the run of Google ID characters at `at` ends, after at most `most` of them. Message IDs
+/// may contain dots, but not start with one.
+priv fn google_run(id: str, at: u64, most: u64, dots: bool) -> u64 {
+    let end = at
+    while end < id.len() && end - at < most {
+        let b = id.byte(end)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && !(dots && b == '.' && end > at) { break }
+        end += 1
+    }
+    end
+}
+
+/// The length of the message name in `spaces/S/messages/M/attachments/A`, or 0 for any other ID.
+/// Accepts exactly what `messageID(ofFile:)` in the Google helper does.
+priv fn google_message(id: str) -> u64 {
+    if !id.starts_with("spaces/") { return 0 }
+    let room = google_run(id, 7, 128, false)
+    if room == 7 || !id[room..id.len()].starts_with("/messages/") { return 0 }
+    let end = google_run(id, room + 10, 256, true)
+    if end == room + 10 || !id[end..id.len()].starts_with("/attachments/") { return 0 }
+    let first = end + 13
+    if id.len() == first || id.len() - first > 1024 { return 0 }
+    for i in first..id.len() { if id.byte(i) < 33 || id.byte(i) > 126 || id.byte(i) == '/' { return 0 } }
+    end
+}
+
+priv fn google_file(id: str) -> bool { google_message(id) > 0 }
+
+/// A Google Chat upload whose type the helper has checked. A filename alone never counts.
+priv fn google_picture(file: FileInfo) -> bool { file.image && google_file(file.id) }
+
+/// Whether `file` was uploaded with this very message. Nothing else may load by itself.
+priv fn google_upload(post: Post, file: FileInfo) -> bool {
+    file.image && !post.ts.is_empty() && google_message(file.id) == post.ts.len() && file.id.starts_with(post.ts)
+}
+
+/// Whether this file has a box for its picture. Slack gives a size for every picture it can show.
+priv fn preview_boxed(file: FileInfo) -> bool { (file.width > 0 && file.height > 0) || google_picture(file) }
+
 priv fn preview_size(file: FileInfo, width: f32) -> Option<ui.Size> {
+    if (file.width == 0 || file.height == 0) && width > 0.0 && google_picture(file) {
+        let w = std.num.min(width, PREVIEW_BOX)
+        return .Some(ui.Size { w, h: w * PREVIEW_SHAPE })
+    }
     if file.width == 0 || file.height == 0 || file.width > 20000 || file.height > 20000 || width <= 0.0 { return .None }
     let w = file.width.to_f32()
     let h = file.height.to_f32()
@@ -46,10 +95,10 @@ priv fn preview_size(file: FileInfo, width: f32) -> Option<ui.Size> {
 }
 
 priv fn preview_want(mut files: Vec<PreviewNeed>, file: FileInfo, visible: bool) {
-    if file.width == 0 || file.height == 0 || file.id.is_empty() { return }
+    if file.id.is_empty() || !preview_boxed(file) { return }
     if files.find_index(|n| n.file == file.id) is .Some(i) { files[i].visible = visible || files[i].visible; return }
     if files.len() < PREVIEW_TINY_MAX || visible {
-        files.push(PreviewNeed { file: file.id.clone(), tiny: file.tiny.clone(), visible })
+        files.push(PreviewNeed { file: file.id.clone(), tiny: file.tiny.clone(), visible, direct: google_picture(file) })
     }
 }
 
@@ -59,7 +108,7 @@ priv fn preview_find(mut files: Vec<PreviewNeed>, scene: ui.Scene<Msg>, post: Po
     let bottom = view.y + view.h
     for j in 0..post.files.len() {
         let file = post.files[j]
-        if file.width == 0 || file.height == 0 { continue }
+        if !preview_boxed(file) || (google_picture(file) && !google_upload(post, file)) { continue }
         let .Some(box) = scene.rect_of(content.child("file$j").child("preview")) else { continue }
         if box.y >= bottom + view.h { break }
         if box.y + box.h <= view.y - view.h { continue }
@@ -71,6 +120,71 @@ priv fn preview_near(mut files: Vec<PreviewNeed>, post: Post) {
     for file in post.files {
         if file.width > 0 { preview_want(mut files, file, false); break }
     }
+}
+
+priv fn preview_google_in(post: Post) -> bool {
+    for file in post.files { if google_upload(post, file) { return true } }
+    false
+}
+
+/// A room the account no longer lists stays open only for unsent text.
+priv fn preview_google_listed(s: State, room: str) -> bool { nav_find(s, room) is .Some(i) && !s.rooms[i].gone }
+
+/// The pictures on screen in one pane's conversation and thread.
+priv fn preview_google_pane(s: State, scene: ui.Scene<Msg>, mut files: Vec<PreviewNeed>, body: ui.Id, room: str, thread: Option<u64>) {
+    let timeline = body.child("main").child("timeline")
+    let feed = timeline.child("feed").child("rows")
+    if preview_google_listed(s, room) && s.history.get_view(room) is .Some(posts) && scene.rect_of(timeline) is .Some(rect) {
+        for row in pane_rows(s, scene, .Messages, feed) {
+            if row.at >= posts.len() || !preview_google_in(posts[row.at]) { continue }
+            preview_find(mut files, scene, posts[row.at], feed.index(row.at).child("post").child("message").child("content"), rect)
+        }
+    }
+    let .Some(i) = thread else { return }
+    let t = s.threads.items[i]
+    if !preview_google_listed(s, t.room) { return }
+    let list = body.child("thread").child("feed${thread_draft_key(t)}")
+    let .Some(rect) = scene.rect_of(list) else { return }
+    for row in pane_rows(s, scene, .Replies, list) {
+        if row.at > t.replies.len() { continue }
+        let post = if row.at == 0 { t.root } else { t.replies[row.at - 1] }
+        if preview_google_in(post) { preview_find(mut files, scene, post, list.index(row.at).child("content"), rect) }
+    }
+}
+
+/// Only what is on screen: each picture costs a download of the original file.
+priv fn preview_google_visible(s: State, scene: ui.Scene<Msg>) -> Vec<PreviewNeed> {
+    let files: Vec<PreviewNeed> = []
+    preview_google_pane(s, scene, mut files, pane_scope(s), current(s), s.threads.selected)
+    if pane_split(s) {
+        for pane in s.panes.items {
+            if pane.id == s.panes.active || pane.slot != active_slot(s) || pane_room(s, pane).is_none() { continue }
+            preview_google_pane(s, scene, mut files, pane_body(pane.id), pane.room, thread_find(s, pane.room, pane.thread))
+        }
+    }
+    files.retain { file => file.visible }
+    move files
+}
+
+/// Forget Google pictures that have not started to load, or all of them.
+priv fn preview_google_drop(mut s: State, all: bool) {
+    s.work.retain { r => r.verb != "thumbnail" || (r.started && !all) }
+}
+
+/// Stop loading for rooms that are no longer open. This does not wait for the next scan.
+priv fn preview_google_leave(mut s: State) {
+    if !waiting(s, "thumbnail", "") { return }
+    let rooms: Vec<str> = [current(s)]
+    if s.threads.selected is .Some(i) { rooms.push(s.threads.items[i].room.clone()) }
+    if pane_split(s) { for pane in s.panes.items { if pane.slot == active_slot(s) { rooms.push(pane.room.clone()) } } }
+    rooms.retain { room => preview_google_listed(s, room) }
+    s.work.retain { r => r.verb != "thumbnail" || rooms.find_index(|room| r.id.starts_with("$room/messages/")).is_some() }
+}
+
+/// Access ended: private pictures leave memory. Rate limits stay.
+priv fn preview_google_end(mut s: State) {
+    viewer_close(mut s)
+    if s.art.previews.images.len() > 0 || !s.art.previews.queue.is_empty() { preview_clear(mut s.art) }
 }
 
 /// Display images are decoded on a background worker, before waking the UI.
@@ -145,14 +259,14 @@ priv fn preview_scan(mut s: State, files: Vec<PreviewNeed>, now: u64) {
                 have = true
             } else { preview_fail(mut c, "inline:$id", now) }
         }
-        let sharp = have || failed
+        let sharp = have || failed || need.direct
         if !full && sharp { continue }
         let size = if sharp { "display" } else { "tiny" }
-        if c.limited > now || preview_blocked(c, "$size:$id", now) { continue }
+        if (c.limited.lookup(s.account) ?? 0) > now || preview_blocked(c, "$size:$id", now) { continue }
         if running >= 2 && need.visible && preview_drop(mut s, mut c, files, now) { running -= 1 }
         if running >= 2 || s.work.len() >= MAX_WORKERS - 1 { continue }
         s.serial += 1
-        s.work.push(Request { slot: request_slot(s), helper: s.helper.clone(), account: s.account.clone(), verb: "thumbnail"
+        s.work.push(Request { slot: request_slot(s), helper: helper_path(s), account: s.account.clone(), verb: "thumbnail"
             id: id.clone(), argument: size, body: "", background: true, serial: s.serial })
         running += 1
     }
@@ -169,7 +283,9 @@ priv fn preview_receive(mut c: Previews, r: Request, error: str, move decoded: O
     if error.starts_with("rate limited") {
         // The limit holds back every picture. This one did nothing wrong.
         let skip = history_retry(error, HistoryRetry {}).skip
-        c.limited = std.num.max(c.limited, now + std.num.min(skip, (std.u64.MAX - now) / SYNC_INTERVAL) * SYNC_INTERVAL)
+        let until = now + std.num.min(skip, (std.u64.MAX - now) / SYNC_INTERVAL) * SYNC_INTERVAL
+        c.limited.retain { _, last => last > now }
+        c.limited.insert(r.account.clone(), std.num.max(until, c.limited.lookup(r.account) ?? 0))
         return
     }
     preview_fail(mut c, key, now, error.starts_with("network error"))
@@ -217,13 +333,16 @@ priv fn file_picture(file: FileInfo) -> bool {
     for suffix in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tif", ".tiff", ".bmp"] {
         if name.ends_with(suffix) { return true }
     }
-    false
+    // Slack has no picture of these, but Google's helper can draw a safe one.
+    name.ends_with(".svg") && google_file(file.id)
 }
 
 priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j: u64, width: f32, top: f32, reader: Reader, reply: bool = false) {
     let size = preview_size(file, width)
     let image = file_picture(file)
     let active = reader == .Active && s.live && !s.locked && !s.expired
+    // The frame that shows a paused account can come before its pictures are released.
+    let shown = reader != .Foreign && !((s.locked || s.expired) && google_picture(file))
     v.col("file$j", ui.Box { pad: ui.Insets { top }, gap: TIMELINE_GAP }) { mut v =>
         let box = v.style(ui.Style { bg: if size.is_some() { .None } else { .Some(ink(p.panel)) }, hover_bg: .Some(ink(p.selected)), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
         v.row("open", ui.Box { w: .Hug, h: .Fixed(TIMELINE_FILE), gap: 7.0, align: .Center, style: box }) { mut v =>
@@ -238,13 +357,19 @@ priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j:
             let tile = v.style(ui.Style { radius: 9.0, clip_children: true, bg: .Some(ink(p.panel)) })
             v.col("preview", ui.Box { style: tile, w: .Fixed(area.w), h: .Fixed(area.h), align: .Center, justify: .Center }) { mut v =>
                 if active { v.on_click(viewer_action(s, file, reply)); v.describe_label("Preview image ${file.name}") }
-                if reader != .Foreign && s.art.previews.images.get_view(file.id) is .Some(picture) {
+                if shown && s.art.previews.images.get_view(file.id) is .Some(picture) {
                     let scale = std.num.min(area.w / picture.w, area.h / picture.h)
+                    // Without a known size, a small icon must not be blown up to fill the box.
+                    if file.width == 0 || file.height == 0 { scale = std.num.min(1.0f32, scale) }
                     let fit = if picture.sharp { ui.Size { w: picture.w * scale, h: picture.h * scale } } else { area }
                     v.image("picture", fit, picture.id)
                     v.describe_image(file.name)
                 } else if area.w >= 32.0 && area.h >= 32.0 {
                     v.icon("waiting", "photo", ui.Size { w: 24.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                    // The box keeps its size, so nothing moves. Opening the image tries again.
+                    if shown && google_picture(file) && s.art.previews.retry.contains("display:${file.id}") {
+                        v.text("failed", fit_line(mut v, "Preview unavailable", 12.0, false, area.w - 16.0), type_style(mut v, 12.0, p.muted, false))
+                    }
                 }
             }
         }
