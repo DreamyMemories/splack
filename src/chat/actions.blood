@@ -8,6 +8,8 @@ priv struct PostLink { at: u64, text: str, raw: str }
 /// found again by server ID; demo messages, which have none, by place and content.
 priv struct ActionTarget {
     generation: u64
+    /// Whose message it is. Reconnecting changes the generation, but not this.
+    account: str = ""
     room: str
     /// The open thread, or empty for a message in the timeline.
     thread: str = ""
@@ -49,8 +51,9 @@ priv struct Actions {
     error: str = ""
     popover: Popover = Popover {}
     sent: Option<ActionChange> = .None
-    /// The last unsaved edit, offered again when the same message is edited.
-    kept: Option<ActionChange> = .None
+    /// This account's unsaved edits, one per message, offered again when that message is edited.
+    /// They move with the account when another one opens, and are never written to disk.
+    kept: Vec<ActionChange> = []
     /// Goes up whenever keyboard focus should move to `actions_focus`.
     moves: u64 = 0
 }
@@ -75,6 +78,8 @@ priv enum ActionMsg {
 
 priv const ACTIONS_LINE: f32 = 32.0
 priv const ACTIONS_LINES: f32 = 256.0
+/// Unsaved edits per account. A new one is refused at the limit, so none is dropped.
+priv const ACTIONS_KEPT: u64 = 20
 priv const ACTIONS_GONE: str = "This message was deleted."
 priv const ACTIONS_BLOCKED: str = "Edit this message in Slack. Saving it here would remove content that Splack can’t keep."
 priv const ACTIONS_FLATTENS: str = "Some formatting, such as lists, dates or special links, becomes plain text when you save."
@@ -86,7 +91,7 @@ priv fn actions_visible(s: State) -> bool {
 }
 
 priv fn actions_here(s: State, t: ActionTarget) -> bool {
-    if t.generation != s.generation || t.room != current(s) { return false }
+    if t.generation != s.generation || t.account != s.account || t.room != current(s) { return false }
     if t.thread.is_empty() { return true }
     if s.threads.selected is .Some(i) { s.threads.items[i].id == t.thread && s.threads.items[i].room == t.room } else { false }
 }
@@ -255,7 +260,7 @@ priv fn actions_choices(s: State) -> Vec<str> {
     let .Some(t) = s.actions.target else { return move names }
     if !t.post.text.is_empty() { names.push("copy") }
     if actions_own(s, t.post) {
-        if actions_editable(s, t.post) { names.push("edit") }
+        if actions_editable(s, t.post) || actions_kept(s, t).is_some() { names.push("edit") }
         names.push("delete")
     } else if !t.post.mine && t.post.text != ACTIONS_GONE { names.push("unread") }
     move names
@@ -352,6 +357,8 @@ priv fn actions_saving(s: State) -> bool {
 
 priv fn actions_show(mut s: State, move t: ActionTarget) {
     actions_hide(mut s)
+    if s.actions.sent is .Some(sent) && sent.verb == "edit" && sent.target.account == t.account && sent.target.room == t.room &&
+       actions_same(s, sent.target.post, t.post) { actions_base(mut t.post, sent.target.post) }
     s.actions.target = .Some(move t)
     s.actions.stage = .Menu
     s.actions.popover = Popover {}
@@ -375,7 +382,7 @@ priv fn actions_open(mut s: State, index: u64) {
     if s.history.get_view(room) is .Some(posts) && index < posts.len() { picked = .Some(posts[index].clone()) }
     let .Some(post) = picked else { return }
     if post.text == ACTIONS_GONE && !post.mine { return }
-    actions_show(mut s, ActionTarget { generation: s.generation, room, at: index, post: move post })
+    actions_show(mut s, ActionTarget { generation: s.generation, account: s.account.clone(), room, at: index, post: move post })
 }
 
 /// Open the dialog for a message in the open thread: 0 is the first message, n is reply n - 1.
@@ -384,16 +391,20 @@ priv fn actions_thread(mut s: State, at: u64) {
     if at > s.threads.items[i].replies.len() { return }
     let post = if at == 0 { s.threads.items[i].root.clone() } else { s.threads.items[i].replies[at - 1].clone() }
     if post.text == ACTIONS_GONE && !post.mine { return }
-    let t = ActionTarget { generation: s.generation, room: s.threads.items[i].room.clone(), thread: s.threads.items[i].id.clone(), at, post: move post }
+    let t = ActionTarget { generation: s.generation, account: s.account.clone(), room: s.threads.items[i].room.clone(), thread: s.threads.items[i].id.clone(), at, post: move post }
     if actions_here(s, t) { actions_show(mut s, move t) }
 }
 
 /// Close the dialog. An edit in progress is kept.
 priv fn actions_hide(mut s: State) {
     if s.actions.stage == .Hidden { return }
-    if s.actions.stage == .Edit && !s.actions.lines.is_empty() && s.actions.target is .Some(t) {
+    if s.actions.stage == .Edit && !s.actions.lines.is_empty() && s.actions.target is .Some(open) {
+        let t = open.clone()
         let text = actions_text(s)
-        if text != actions_split(s, t.post.text).0 { s.actions.kept = .Some(ActionChange { verb: "edit", target: t.clone(), text: move text, links: s.actions.links.clone() }) }
+        let links = s.actions.links.clone()
+        // Typing the original text again leaves nothing to keep.
+        if text == actions_split(s, t.post.text).0 { actions_forget(mut s, t) }
+        else { actions_keep(mut s, ActionChange { verb: "edit", target: move t, text: move text, links: move links }) }
     }
     s.actions.stage = .Hidden
     s.actions.browsing = false
@@ -406,6 +417,13 @@ priv fn actions_hide(mut s: State) {
     s.actions.typing = false
     s.actions.place = .None
     s.actions.moves += 1
+}
+
+/// Another person can sign in to the same slot. Call it when a list names the account, before that
+/// becomes the open one. An empty name says nothing about who it is.
+priv fn actions_identity(mut s: State, account: str) {
+    actions_hide(mut s)
+    if !account.is_empty() { s.actions.kept.retain { edit => edit.target.account == account } }
 }
 
 /// Close a dialog whose room, thread or account is no longer open, so it cannot come back later.
@@ -421,11 +439,29 @@ priv fn actions_sync(mut s: State) {
     }
 }
 
-priv fn actions_kept(s: State, t: ActionTarget) -> Option<ActionChange> {
-    let .Some(kept) = s.actions.kept else { return .None }
-    let same = kept.target.generation == t.generation && kept.target.room == t.room && actions_same(s, kept.target.post, t.post) &&
-        (s.live || (kept.target.thread == t.thread && kept.target.at == t.at))
-    if same { .Some(kept.clone()) } else { .None }
+/// The kept edit of a message. The generation is left out, because an edit outlives a switch to
+/// another account and back.
+priv fn actions_kept(s: State, t: ActionTarget) -> Option<u64> {
+    s.actions.kept.find_index(|edit| edit.target.account == t.account && edit.target.room == t.room && actions_same(s, edit.target.post, t.post) &&
+        (s.live || (edit.target.thread == t.thread && edit.target.at == t.at)))
+}
+
+/// Go on from the message an edit started from, so that `actions_ready` notices a change made
+/// since then. Everything else about the message is as it is now.
+priv fn actions_base(mut post: Post, old: Post) {
+    post.text = old.text.clone()
+    post.formatted = old.formatted.clone()
+    post.links = old.links.clone()
+    post.editing = old.editing.clone()
+}
+
+priv fn actions_keep(mut s: State, move change: ActionChange) {
+    if actions_kept(s, change.target) is .Some(i) { s.actions.kept[i] = move change; return }
+    s.actions.kept.push(move change)
+}
+
+priv fn actions_forget(mut s: State, t: ActionTarget) {
+    if actions_kept(s, t) is .Some(i) { let _ = s.actions.kept.try_remove(i) }
 }
 
 /// Check the message once more just before changing it. Returns none, with the reason shown,
@@ -492,13 +528,21 @@ priv fn actions_line(mut a: Actions, line: u64) {
 priv fn actions_edit(mut s: State, browsing: bool = false, down: bool = false) {
     if s.actions.stage != .Menu || !actions_choices(s).contains("edit") { return }
     let .Some(t) = s.actions.target else { return }
-    if s.live && t.post.editing == "blocked" {
+    // An unsaved edit still opens, so it can be read and given up. Saving checks again.
+    if s.live && t.post.editing == "blocked" && actions_kept(s, t).is_none() {
         s.actions.error = ACTIONS_BLOCKED.clone()
         return
     }
-    if actions_kept(s, t) is .Some(kept) {
+    if actions_kept(s, t) is .Some(i) {
+        let kept = s.actions.kept[i].clone()
+        let next = t.clone()
+        actions_base(mut next.post, kept.target.post)
+        s.actions.target = .Some(move next)
         s.actions.lines = kept.text.split("\n")
         s.actions.links = kept.links.clone()
+    } else if s.actions.kept.len() >= ACTIONS_KEPT {
+        s.actions.error = "You have $ACTIONS_KEPT unsaved edits. Save or cancel one before editing another message."
+        return
     } else {
         s.actions.lines = actions_split(s, t.post.text).0.split("\n")
         s.actions.links = t.post.links.clone()
@@ -590,6 +634,7 @@ priv fn actions_insert(mut s: State, added: str) {
 
 priv fn actions_send(mut s: State, move t: ActionTarget, verb: str, move text: str) {
     if !s.live {
+        actions_forget(mut s, t)
         actions_apply(mut s, t, if verb == "edit" { .Some(text.clone()) } else { .None }, [])
         s.actions.lines = []
         actions_hide(mut s)
@@ -610,7 +655,7 @@ priv fn actions_delete(mut s: State, t: ActionTarget) {
         s.actions.reveal = s.actions.stage == .Edit
         return
     }
-    if s.actions.stage == .Edit && actions_kept(s, t).is_some() { s.actions.kept = .None }
+    if s.actions.stage == .Edit { actions_forget(mut s, t) }
     s.actions.browsing = false
     s.actions.stage = .Delete
     s.actions.lines = []
@@ -717,7 +762,7 @@ priv fn actions_update(mut s: State, move action: ActionMsg) {
             s.actions.moves += 1
         }
         .Cancel => {
-            if s.actions.stage == .Edit && actions_kept(s, t).is_some() { s.actions.kept = .None }
+            if s.actions.stage == .Edit { actions_forget(mut s, t) }
             s.actions.lines = []
             actions_hide(mut s)
         }
@@ -812,7 +857,8 @@ priv fn actions_apply(mut s: State, t: ActionTarget, text: Option<str>, links: V
 priv fn actions_reply(mut s: State, verb: str, move reply: Reply) {
     let sent = std.mem.take(mut s.actions.sent)
     let .Some(change) = move sent else { s.error = move reply.error; return }
-    if change.verb != verb || change.target.generation != s.generation { s.error = move reply.error; return }
+    // An answer belongs to the session that sent it. The text of an edit is still among the kept ones.
+    if change.verb != verb || change.target.generation != s.generation || change.target.account != s.account { s.error = move reply.error; return }
     if change.target.room == current(s) { s.error = "" }
     let open = false
     if actions_visible(s) && s.actions.target is .Some(t) { open = t.room == change.target.room && actions_same(s, t.post, change.target.post) }
@@ -822,10 +868,10 @@ priv fn actions_reply(mut s: State, verb: str, move reply: Reply) {
             s.actions.reveal = true
             s.actions.moves += 1
         } else { s.error = move reply.error }
-        if verb == "edit" { s.actions.kept = .Some(move change) }
+        if verb == "edit" { actions_keep(mut s, move change) }
         return
     }
-    if actions_kept(s, change.target).is_some() { s.actions.kept = .None }
+    actions_forget(mut s, change.target)
     if open { s.actions.lines = []; actions_hide(mut s) }
     let t = change.target.clone()
     actions_apply(mut s, t, if verb == "edit" { .Some(change.text.clone()) } else { .None }, change.links)

@@ -351,3 +351,139 @@ test "the palette and the room menu split the active pane" {
     pane_commands(b.s, mut list)
     assert list.len() > 6
 }
+
+/// Change a message through its menu, the way a person does, and leave the caret in the edit.
+priv fn pane_edit(mut b: NavBench, reply: bool, at: u64) {
+    editor_input(mut b, .Activate { id: actions_more(b, reply, at) })
+    assert b.s.actions.stage == .Menu
+    editor_input(mut b, .Activate { id: popover_id("actions").child("menu").child("edit") })
+    assert actions_inline(b.s) == .Some(at) && b.s.actions.typing && b.scene.focused() == actions_focus(b.s)
+}
+
+/// Two panes on one Slack conversation, with one thread open in both if `reply`. Pane 2 is active.
+priv fn pane_same(reply: bool) -> NavBench {
+    let s = twin_live(reply)
+    if reply {
+        let i = s.threads.selected ?? 0
+        s.threads.items[i].replies = [Post { author: "Me", time: "10:01", mine: true, text: "original", ts: "2", thread: "1" }]
+        s.threads.items[i].count = 1
+        s.threads.items[i].loaded = true
+        // The conversation counts the reply too. Without that, returning to a pane drops it as deleted.
+        s.history.insert("C1", [Post { replies: 1, ..queue_post("1", "root") }])
+        s.threads.items[i].root = Post { replies: 1, ..queue_post("1", "root") }
+    } else { s.history.insert("C1", [Post { author: "Me", time: "10:00", mine: true, text: "original", ts: "9.5", thread: "9.5" }]) }
+    let b = nav_bench(move s, 1800.0, 900.0)
+    editor_input(mut b, .Resize { width: 1800.0, height: 900.0 })
+    editor_input(mut b, .Focus { id: if reply { thread_focus(b.s) } else { main_focus(b.s) } })
+    move b
+}
+
+test "a click on the composer of another pane never types into an edit of the same message" {
+    for reply in [false, true] {
+        let b = pane_same(reply)
+        assert b.s.panes.active == 2 && current(b.s) == "C1"
+        pane_edit(mut b, reply, if reply { 1 } else { 0 })
+        editor_input(mut b, .Commit { text: " unfinished" })
+        assert actions_text(b.s) == "original unfinished"
+        let other = pane_body(1)
+        nav_click(mut b, if reply { other.child("thread").child("composeInset").child("compose") } else { other.child("main").child("compose") })
+        editor_input(mut b, .Tick { now_ns: b.now })
+        assert b.s.panes.active == 1 && current(b.s) == "C1" && thread_open(b.s) == reply && !actions_visible(b.s)
+        assert b.scene.focused() == (if reply { thread_focus(b.s) } else { main_focus(b.s) })
+        capture_request(mut b.s)
+        editor_input(mut b, .Commit { text: "new words" })
+        assert drafted(b.s, reply) == "new words"
+        editor_input(mut b, .Key { key: .Enter })
+        capture_request(mut b.s)
+        assert twin_sent(b.s, "new words") != 0
+        for r in b.s.work { assert r.verb != "edit" && r.verb != "delete" }
+    }
+}
+
+test "an edit left for another pane comes back only when it is opened again" {
+    for reply in [false, true] {
+        let b = pane_same(reply)
+        let at: u64 = if reply { 1 } else { 0 }
+        pane_edit(mut b, reply, at)
+        editor_input(mut b, .Commit { text: " unfinished" })
+        nav_click(mut b, pane_body(1).child("main"))
+        editor_input(mut b, .Tick { now_ns: b.now })
+        assert b.s.panes.active == 1 && !actions_visible(b.s)
+        // Going back does not open it either.
+        pane_key(mut b, .Right, true)
+        assert b.s.panes.active == 2 && !actions_visible(b.s)
+        assert b.scene.focused() == (if reply { thread_focus(b.s) } else { main_focus(b.s) })
+        editor_input(mut b, .Commit { text: "a draft" })
+        assert drafted(b.s, reply) == "a draft"
+        pane_edit(mut b, reply, at)
+        assert actions_text(b.s) == "original unfinished" && drafted(b.s, reply) == "a draft"
+        assert pane_writes(b.s).is_empty() && b.s.pending.is_empty()
+    }
+}
+
+test "Escape and the pane keys leave an edit for the composer of the other pane" {
+    let b = pane_same(false)
+    pane_edit(mut b, false, 0)
+    editor_input(mut b, .Commit { text: " unfinished" })
+    // While the edit has the keyboard, the pane keys never take it along.
+    pane_key(mut b, .Left, true)
+    assert b.s.panes.active == 2 && actions_text(b.s) == "original unfinished"
+    editor_input(mut b, .Key { key: .Escape })
+    assert !actions_visible(b.s) && b.scene.focused() == main_focus(b.s)
+    pane_key(mut b, .Left, true)
+    assert b.s.panes.active == 1 && b.scene.focused() == main_focus(b.s)
+    editor_input(mut b, .Commit { text: "by keyboard" })
+    assert drafted(b.s, false) == "by keyboard" && !actions_visible(b.s)
+    pane_edit(mut b, false, 0)
+    assert actions_text(b.s) == "original unfinished" && pane_writes(b.s).is_empty()
+}
+
+test "a tab with the same conversation does not take over an edit" {
+    let b = pane_bench()
+    editor_action(mut b, .Nav(.Tab("G")))
+    assert tabbed(b.s) && b.s.panes.tab == 1 && current(b.s) == "G"
+    pane_edit(mut b, false, 2)
+    editor_input(mut b, .Commit { text: " Unfinished" })
+    let text = actions_text(b.s)
+    assert text.ends_with(" Unfinished")
+    nav_click(mut b, ui.key("window").child("root").child("panes").child("strip").index(0).child("select"))
+    editor_input(mut b, .Tick { now_ns: b.now })
+    assert b.s.panes.tab == 0 && current(b.s) == "G" && !actions_visible(b.s) && b.scene.focused() == main_focus(b.s)
+    editor_input(mut b, .Commit { text: "in the first tab" })
+    assert drafted(b.s, false) == "in the first tab"
+    map_key(mut b, '2', M_CMD)
+    assert b.s.panes.tab == 1 && !actions_visible(b.s) && drafted(b.s, false).is_empty()
+    pane_edit(mut b, false, 2)
+    assert actions_text(b.s) == text
+}
+
+test "a new split of the same conversation starts in its composer and keeps the edit for later" {
+    let b = pane_bench()
+    pane_edit(mut b, false, 2)
+    editor_input(mut b, .Commit { text: " Unfinished" })
+    let text = actions_text(b.s)
+    nav_click(mut b, ui.key("window").child("root").child("main").child("top").child("Split right"))
+    assert b.s.panes.active == 2 && b.s.switching && !actions_visible(b.s) && b.scene.focused() == switch_focus()
+    editor_input(mut b, .Key { key: .Escape })
+    assert !b.s.switching && current(b.s) == "G" && !actions_visible(b.s) && b.scene.focused() == main_focus(b.s)
+    editor_input(mut b, .Commit { text: "beside it" })
+    assert drafted(b.s, false) == "beside it"
+    pane_edit(mut b, false, 2)
+    assert actions_text(b.s) == text
+}
+
+test "words typed after a pane refused to open go nowhere and the edit is kept" {
+    let b = pane_same(false)
+    pane_edit(mut b, false, 0)
+    editor_input(mut b, .Commit { text: " unfinished" })
+    b.s.pending = "history"
+    nav_click(mut b, pane_body(1).child("main").child("compose"))
+    editor_input(mut b, .Tick { now_ns: b.now })
+    assert b.s.panes.active == 2 && !actions_visible(b.s) && b.scene.focused().is_none()
+    capture_request(mut b.s)
+    editor_input(mut b, .Commit { text: "new words" })
+    editor_input(mut b, .Key { key: .Enter })
+    assert drafted(b.s, false).is_empty() && b.s.drafts.is_empty() && b.s.pending.is_empty() && pane_writes(b.s).is_empty()
+    pane_edit(mut b, false, 0)
+    assert actions_text(b.s) == "original unfinished"
+}
