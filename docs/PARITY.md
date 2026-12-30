@@ -14,7 +14,7 @@ Splack connects up to eight accounts: any mix of Slack workspaces and Google Cha
 | Emoji and reactions | Standard emoji, skin tones, workspace images and aliases | Standard emoji and skin tones. Custom reactions require an existing reaction on that message. |
 | Edits and deletion | Your own messages. Complex blocks can prevent a safe edit. | Your own messages. Google refuses deletion when it would remove replies. |
 | Files | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread. Click an image or its name to preview it, then choose Download to save. | Same attachment tools. Click an image filename to preview it. Open Drive links separately. |
-| People | Avatars, profiles and active or away indicators when available | Names where available. The Chat API does not expose other people’s availability. |
+| People | Avatars, profiles and active or away indicators when available | Names where available. Click a person for their name and your existing direct message. The Chat API does not expose other people’s availability. |
 | Link previews | GitHub pull requests and issues, and Linear issues, [when you ask for them](LINKS.md) | Same |
 | Unread activity | Local unread markers for conversations, mentions, DMs and threads. Slack’s API can’t give Splack complete unread counts for the workspace. | Local unread markers plus room badges from Google read times, with permission. Opening a room in Splack leaves Google’s read state unchanged. |
 | Notifications | Opt-in [macOS notifications](NOTIFICATIONS.md) with sound choices and inline replies | Same |

@@ -1,0 +1,111 @@
+namespace splack
+
+/// Two people called Ava Reed. Only users/11 has a direct message.
+priv fn google_people() -> State {
+    let s = queue_live()
+    s.host = "google"
+    s.helper = "/helpers/google"
+    s.rooms = [
+        Room { id: "spaces/ONE", name: "Launch" }
+        Room { id: "spaces/AVA", name: "Ava Reed", dm: true, user: "users/11" }
+        Room { id: "spaces/GROUP", name: "Ava Reed, Ben", dm: true, group: true, user: "users/12" }
+    ]
+    s.history.insert("spaces/ONE", [
+        Post { author: "Ava Reed", user: "users/11", time: "09:00", date: "2026-12-30", text: "Plan", ts: "spaces/ONE/messages/a", thread: "spaces/ONE/threads/a" }
+        Post { author: "Ava Reed", user: "users/12", time: "09:01", date: "2026-12-30", text: "Other", ts: "spaces/ONE/messages/b", thread: "spaces/ONE/threads/b" }
+    ])
+    move s
+}
+
+priv fn google_action() -> ui.Id { popover_id("profile").child("Open direct message") }
+
+test "a Google name or photo opens the profile at once in the timeline and a thread, and asks for nothing" {
+    for reply in [false, true] {
+        let s = google_people()
+        if reply { queue_do(mut s, .Thread(.Open(0))) }
+        let b = nav_bench(move s, 1100.0, 760.0)
+        let row = if reply { pane_scope(b.s).child("thread").child("feedspaces/ONE/spaces/ONE/threads/a").index(0) } else { feed_row(0).child("post").child("message") }
+        for part in [if reply { row.child("avatar") } else { row.child("gutter").child("person") }, row.child("content").child("meta").child("name")] {
+            let work = b.s.work.len()
+            profile_press(mut b, part)
+            let .Some(person) = b.s.profile else { assert false; return }
+            assert person.id == "users/11" && person.name == "Ava Reed" && person.title.is_empty() && person.presence.is_empty()
+            assert b.s.work.len() == work && b.s.pending.is_empty() && !waiting(b.s, "profile", "")
+            assert b.scene.focused() == profile_focus() && nav_rect(b, google_action()).w > 0.0
+            let details = popover_id("profile").child("person").child("details")
+            assert nav_rect(b, details.child("account")).w > 0.0 && nav_rect(b, details.child("presence")).w == 0.0
+            editor_input(mut b, .Key { key: .Escape })
+            assert b.s.profile.is_none() && b.scene.focused() == editor_focus(b.s)
+        }
+    }
+}
+
+test "opening a direct message from a Google profile keeps both drafts, pins and hidden rooms, and types there" {
+    let s = google_people()
+    s.nav.prefs.pins = ["spaces/ONE"]
+    s.nav.prefs.hidden = ["spaces/AVA"]
+    s.drafts.insert("spaces/ONE", "for the team")
+    s.drafts.insert("spaces/AVA", "for Ava")
+    let b = nav_bench(move s, 1100.0, 760.0)
+    profile_press(mut b, feed_row(0).child("post").child("message").child("gutter").child("person"))
+    profile_press(mut b, google_action())
+    assert current(b.s) == "spaces/AVA" && b.s.profile.is_none() && b.scene.focused() == main_focus(b.s)
+    assert b.s.drafts.lookup("spaces/ONE") == .Some("for the team") && b.s.drafts.lookup("spaces/AVA") == .Some("for Ava")
+    assert b.s.nav.prefs.pins == ["spaces/ONE"] && b.s.nav.prefs.hidden == ["spaces/AVA"]
+    assert waiting(b.s, "history", "spaces/AVA") && !waiting(b.s, "profile", "") && !writes_pending(b.s)
+}
+
+test "a direct message is offered only for one accessible conversation with exactly that person" {
+    let s = google_people()
+    assert profile_direct(s, "users/11") == .Some(1)
+    // The same name, and a group, are not enough.
+    assert profile_direct(s, "users/12").is_none()
+    for id in ["", "users/", "users/all", "users/ava@example.com", "users/11x", "11", "Ava Reed"] {
+        s.rooms[1].user = id.clone()
+        assert !profile_opens(s, id) && profile_direct(s, id).is_none()
+        queue_do(mut s, .Profile(id.clone(), ui.Id.none()))
+        assert s.profile.is_none() && s.work.is_empty()
+    }
+    s.rooms[1].user = "users/11"
+    s.active = 1
+    assert profile_direct(s, "users/11").is_none()
+    s.active = 0
+    s.rooms[1].gone = true
+    assert profile_direct(s, "users/11").is_none()
+    s.rooms[1].gone = false
+    s.rooms.push(Room { id: "spaces/AVA2", name: "Ava Reed", dm: true, user: "users/11" })
+    assert profile_direct(s, "users/11").is_none()
+    s.active = 1
+    assert profile_direct(s, "users/11").is_none()
+    s.active = 0
+    s.rooms[3].gone = true
+    assert profile_direct(s, "users/11") == .Some(1)
+    s.host = "slack"
+    assert profile_direct(s, "users/11").is_none()
+}
+
+test "a direct message that changed while the profile was open is checked again and never opened" {
+    for how in 0..3u64 {
+        let s = google_people()
+        queue_do(mut s, .Profile("users/11", ui.Id.none()))
+        assert s.profile.is_some()
+        if how == 0 { s.rooms[1].gone = true }
+        else if how == 1 { s.rooms[1].user = "users/12" }
+        else { s.rooms.push(Room { id: "spaces/AVA2", name: "Ava Reed", dm: true, user: "users/11" }) }
+        queue_do(mut s, .ProfileMessage)
+        assert current(s) == "spaces/ONE" && s.profile.is_none() && s.work.is_empty() && !s.error.is_empty()
+    }
+}
+
+test "a locked or expired Google account opens no profile and no direct message" {
+    for locked in [true, false] {
+        let s = google_people()
+        s.locked = locked
+        s.expired = !locked
+        let b = nav_bench(move s, 1100.0, 760.0)
+        nav_click(mut b, feed_row(0).child("post").child("message").child("gutter").child("person"))
+        assert b.s.profile.is_none() && profile_direct(b.s, "users/11").is_none()
+        queue_do(mut b.s, .Profile("users/11", ui.Id.none()))
+        assert b.s.profile.is_none() && b.s.work.is_empty()
+    }
+}
