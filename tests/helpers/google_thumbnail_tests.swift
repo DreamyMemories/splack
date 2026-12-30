@@ -63,6 +63,31 @@ func sample(_ width: Int, _ height: Int, type: UTType = .png, frames: Int = 1, o
     return data as Data
 }
 
+/// Noise compresses about as badly as a detailed photo, so the file is as large as a real one.
+func photo(_ width: Int, _ height: Int, type: UTType, quality: Double = 0.9) -> Data {
+    var seed: UInt64 = 7
+    var bytes = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            let start = (y * width + x) * 4, grain = Int(seed >> 60)
+            bytes[start] = UInt8(x * 200 / width + grain)
+            bytes[start + 1] = UInt8(y * 200 / height + grain)
+            bytes[start + 2] = UInt8(100 + grain)
+        }
+    }
+    let image = bytes.withUnsafeMutableBytes {
+        CGContext(
+            data: $0.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!.makeImage()!
+    }
+    let data = NSMutableData()
+    let output = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(output, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+    CGImageDestinationFinalize(output)
+    return data as Data
+}
+
 func shape(_ output: Output?) -> [Int] {
     guard let data = output?.thumbnail.flatMap({ Data(base64Encoded: $0) }), data.starts(with: [0x89, 0x50, 0x4E, 0x47]),
           let image = NSBitmapImageRep(data: data) else { return [] }
@@ -300,25 +325,73 @@ for changes in [["contentType": "application/pdf"], ["source": "DRIVE_FILE"], ["
     }
 }
 
+// Photos and screenshots of an ordinary size
+let camera = photo(4_032, 3_024, type: .jpeg), screenshot = photo(1_800, 1_100, type: .png)
+for (name, changes, body, wanted) in [
+    ("camera photo", ["contentType": "image/jpeg"], camera, [720, 540]), ("screenshot", [:], screenshot, [720, 440]),
+] as [(String, [String: Any?], Data, [Int])] {
+    check((2 * 1024 * 1024 + 1...PictureLimit.bytes).contains(body.count), "\(name) has a realistic size: \(body.count)")
+    serve(attached(changes), Stub.Answer(body: body, headers: ["Content-Length": "\(body.count)"]))
+    let start = Date()
+    let output = await outcome { try await thumbnail(fileID, client: client) }
+    check(shape(output) == wanted, "\(name): \(shape(output)) \(output.error)")
+    check((output.thumbnail ?? "").utf8.count <= 2_796_204, "\(name) fits the app's limit")
+    check(Date().timeIntervalSince(start) < 10, "\(name) took too long")
+}
+
+// Left for a click. The app compares this text exactly.
+let wait = "Open this image to preview it."
+for type in ["image/heic", "image/tiff", "IMAGE/BMP; x=y"] {
+    serve(attached(["contentType": type]), Stub.Answer(body: sample(9, 9)))
+    let output = await outcome { try await thumbnail(fileID, client: client) }
+    check(output.error == wait && output.thumbnail == nil && Stub.paths == ["/v1/spaces/A/messages/M.M"], "\(type) is not downloaded: \(output.error)")
+}
+serve(attached(["contentType": "image/tiff"]), Stub.Answer(body: sample(9, 9, type: .tiff)))
+check(shape(await outcome { try await previewFile(fileID, client: client) }) == [9, 9], "a click opens TIFF")
+for (name, changes, answer) in [
+    ("announced size", [:], Stub.Answer(body: sample(9, 9), headers: ["Content-Length": "\(PictureLimit.bytes + 1)"])),
+    ("actual size", [:], Stub.Answer(body: sample(9, 9) + Data(count: PictureLimit.bytes))),
+    ("too many pixels", [:], Stub.Answer(body: sample(16_001, 1_000))),
+    ("too long", [:], Stub.Answer(body: sample(20_001, 1))),
+    ("TIFF called PNG", [:], Stub.Answer(body: sample(9, 9, type: .tiff))),
+    ("large SVG", vector, Stub.Answer(body: logo + Data(repeating: 0x20, count: PictureLimit.svgBytes))),
+] as [(String, [String: Any?], Stub.Answer)] {
+    serve(attached(changes), answer)
+    let output = await outcome { try await thumbnail(fileID, client: client) }
+    check(output.error == wait && output.thumbnail == nil && Stub.paths.count == 2, "\(name) waits for a click: \(output.error)")
+}
+let exact = sample(9, 9)
+serve(attached(), Stub.Answer(body: exact + Data(count: PictureLimit.bytes - exact.count)))
+check(shape(await outcome { try await thumbnail(fileID, client: client) }) == [9, 9], "exactly the limit is allowed")
+
+// Real failures keep their own text
+for (status, body, text) in [
+    (401, "{}", "UNAUTHENTICATED"), (403, #"{"error":{"status":"PERMISSION_DENIED"}}"#, "PERMISSION_DENIED"),
+    (429, "{}", "rate limited"), (503, "", "HTTP 503"),
+] {
+    serve(attached(), Stub.Answer(status: status, body: Data(body.utf8)))
+    let output = await outcome { try await thumbnail(fileID, client: client) }
+    check(output.error.contains(text) && output.error != wait, "\(status): \(output.error)")
+}
+let message = try JSONSerialization.data(withJSONObject: ["attachment": [attached()]])
+Stub.answer { $0.path().hasPrefix("/v1/media/") ? nil : Stub.Answer(body: message) }
+check(await outcome { try await thumbnail(fileID, client: client) }.error.contains("connection lost"), "a dropped connection")
+
 // Refused afterwards
 let padding = Data(repeating: 0x20, count: PictureLimit.svgBytes)
 for (name, changes, answer) in [
     ("redirect", [:], Stub.Answer(status: 302, headers: ["Location": "https://untrusted.example/x"])),
     ("web page", [:], Stub.Answer(body: Data("<html>".utf8), headers: ["Content-Type": "text/html"])),
     ("forbidden", [:], Stub.Answer(status: 403, body: Data(#"{"error":{"status":"PERMISSION_DENIED","message":"private detail"}}"#.utf8))),
-    ("announced size", [:], Stub.Answer(body: sample(9, 9), headers: ["Content-Length": "\(PictureLimit.bytes + 1)"])),
-    ("actual size", [:], Stub.Answer(body: sample(9, 9) + Data(count: PictureLimit.bytes))),
-    ("too many pixels", [:], Stub.Answer(body: sample(16_001, 1_000))),
+    ("more than a click allows", [:], Stub.Answer(body: sample(30_001, 1))),
     ("not an image", [:], Stub.Answer(body: Data("hello".utf8))),
-    ("TIFF without a click", ["contentType": "image/tiff"], Stub.Answer(body: sample(9, 9, type: .tiff))),
     ("SVG called PNG", [:], Stub.Answer(body: logo)),
     ("PNG called SVG", vector, Stub.Answer(body: sample(9, 9))),
-    ("large SVG", vector, Stub.Answer(body: logo + padding)),
     ("active SVG", vector, Stub.Answer(body: Data(svg("<script/>").utf8))),
 ] as [(String, [String: Any?], Stub.Answer)] {
     serve(attached(changes), answer)
     let output = await outcome { try await thumbnail(fileID, client: client) }
-    check(output.thumbnail == nil && !output.error.isEmpty && Stub.paths.count == 2, "\(name): \(output.error)")
+    check(output.thumbnail == nil && !output.error.isEmpty && output.error != wait && Stub.paths.count == 2, "\(name): \(output.error)")
     check(!["untrusted", "private detail", "secret-token", "Ab+"].contains { output.error.contains($0) }, "\(name) leaks: \(output.error)")
 }
 serve(attached(vector), Stub.Answer(body: logo + padding))
