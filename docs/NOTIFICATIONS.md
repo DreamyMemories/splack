@@ -7,11 +7,15 @@ Once macOS allows notifications, click **Test notification**. It uses your direc
 - **What you hear about:** direct and group messages, mentions, and replies in threads you follow or took part in. Turn each one on or off and give it its own sound.
 - **Mute:** right-click a conversation and choose **Mute notifications**. A muted conversation stays quiet even when someone mentions you.
 - **Reply:** choose **Reply** on the notification, type and press **Send**. macOS asks you to unlock the Mac first. If the account or conversation is gone, Splack sends nothing and tells you.
-- **Click:** opens the message. Splack takes a notification back once you have opened its conversation or thread and the message has loaded.
+- **Click:** opens the conversation or thread for that message. If you open the conversation yourself, Splack takes the notification back when the message loads in the active window. A reply can keep its notification until you open its thread.
 
-An inline reply leaves your composer draft alone. It stays in a DM or group conversation, or goes to the original thread for a channel mention or thread reply. A name you type in a banner doesn’t select anyone to mention.
+An inline reply leaves your composer draft alone. Replying to a thread notification keeps the reply in that thread, including in a DM. A reply to a top-level DM or group message goes to the conversation. A reply to a channel mention starts or continues the thread under that message. A name you type in a banner doesn’t select anyone to mention.
 
-If delivery is unconfirmed, check the conversation before trying again. Splack never retries automatically. If Google sends a reply outside its thread, Splack says so and there is nothing to send again. **Copy reply** recovers the text in the original account. Splack keeps up to eight failed or refused replies in memory, up to 256 KiB each. Signing out or quitting clears them. An old notification from a previous run can’t be matched to its account.
+If delivery is unconfirmed, check the conversation before trying again. Splack won’t send the reply again after reporting a failure. If Google sends a reply outside its thread, Splack tells you where it went. Don’t send it again.
+
+**Copy reply** recovers unsent or unconfirmed text in the original account. Splack keeps up to eight failed or refused replies in memory, up to 256 KiB each. Signing out or quitting clears them. An old notification from a previous run can’t be matched to its account.
+
+The **Dock badge** has its own switch. It counts unread Inbox items across connected accounts, including muted conversations. An older unread item that Google reports during sync can appear in Inbox without triggering a new alert.
 
 ## Sounds
 
