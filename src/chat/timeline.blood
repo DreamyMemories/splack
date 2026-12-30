@@ -13,7 +13,7 @@ priv struct Timeline {
     /// Height of the date and author above the text of message `at`. They can disappear when
     /// older messages are added before it, and its text should then stay where it is.
     head: Option<f32> = .None
-    /// Height of the view when it was last scrolled.
+    /// Last measured height while reading earlier messages.
     view: f32 = 0.0
     hover: Option<u64> = .None
     /// Keys of the long messages shown in full.
@@ -844,12 +844,14 @@ priv fn timeline_height(s: State, mut v: ui.View<Msg>, t: Timeline, posts: Vec<P
 }
 
 /// The open room's messages: one continuous list that only builds the rows in view.
-priv fn conversation(s: State, mut v: ui.View<Msg>, id: str, p: Palette) {
-    let empty = true
-    if s.history.get_view(id) is .Some(posts) {
-        if !posts.is_empty() { timeline_list(s, mut v, id, posts, timeline_has_older(s, id), p); empty = false }
+priv fn conversation(s: State, mut v: ui.View<Msg>, id: str, p: Palette, focus: bool) {
+    if s.history.get_view(id) is .Some(posts) && !posts.is_empty() {
+        // Skip the rows always hidden by the header and shortest composer.
+        // Focus mode omits the lower frame.
+        let height = pane_height(s, v.width(), v.height()) - TIMELINE_CHROME + (if focus { FRAME } else { 0.0 })
+        timeline_list(s, mut v, id, posts, timeline_has_older(s, id), p, std.num.max(100.0f32, height))
+        return
     }
-    if !empty { return }
     v.col("timeline", ui.Box { h: .Fill, pad: ui.Insets { top: 8.0 } }) { mut v =>
         if s.history.contains(id) || (!s.live && s.pending.is_empty() && s.error.is_empty()) {
             v.text("empty", "No messages yet.", type_style(mut v, 13.0, p.muted, false))
@@ -909,14 +911,22 @@ priv fn timeline_span(s: State, mut v: ui.View<Msg>, t: Timeline, id: str, posts
     TimelineSpan { spot, hover, first, end, lo, top, latest, heights: move heights, heads: move heads }
 }
 
-priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, more: bool, p: Palette) {
+/// The draft and notices can change height independently of the window.
+/// Keep the exact viewport for the top scroll limit and page keys.
+priv fn timeline_fit(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if !s.timeline.held || s.timeline.room != current(s) { return false }
+    let .Some(view) = scene.rect_of(vim_list(s, .Messages)) else { return false }
+    if view.h <= 0.0 || s.timeline.view == view.h { return false }
+    s.timeline.view = view.h
+    scene.invalidate()
+    true
+}
+
+priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, more: bool, p: Palette, window: f32) {
     let n = posts.len()
-    let window = std.num.max(pane_height(s, v.width(), v.height()), 1.0)
     let width = timeline_width(s, v.width())
-    // A little under the real height of the view, which is not known here. Input uses the real one.
-    let room = std.num.max(100.0, window - TIMELINE_CHROME - (if s.pending.is_empty() && s.error.is_empty() { 0.0 } else { 90.0 }))
-    // Something more may be shown above or below the list.
-    if s.timeline.room == id && s.timeline.view > 0.0 { room = std.num.min(room, s.timeline.view) }
+    let room = if s.timeline.room == id && s.timeline.held && s.timeline.view > 0.0 { std.num.min(window, s.timeline.view) }
+        else { std.num.max(100.0, window - (if s.pending.is_empty() && s.error.is_empty() { 0.0 } else { 90.0 })) }
     let m = TimelineRows { rows: Vec.with_capacity(n), width }
     let loading = waiting(s, "earlier", id)
     let older = loading || more
@@ -931,8 +941,8 @@ priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, 
         v.key(.PageDown, ui.Mods {}, timeline_scrolled(timeline_shift(heights, lo, n, spot, page, room, crown), heads, lo, room, .None))
     }
     v.stack("timeline", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        // The list is as tall as the window and ends where the view ends, so rows can be placed
-        // from the bottom without knowing the height of the view.
+        // The list ends where the view ends. The header, banners and composer
+        // can make the view shorter, but never taller than this list.
         v.col("feed", ui.Box { h: .Fill, justify: .End }) { mut v =>
             let at = ui.ListAt { first, end, anchor: spot.at, top: window - spot.lift, sticky: .None, count: n }
             v.list("rows", ui.Box { h: .Fixed(window) }, at) { mut v =>
