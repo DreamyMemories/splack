@@ -40,6 +40,8 @@ priv struct SavedInbox {
     items: Vec<InboxItem> = [], marks: Vec<InboxMark> = [], flags: Vec<InboxFlag> = []
     /// When each conversation was last active. Unlike `marks`, this has nothing to do with reading.
     recent: Vec<InboxMark> = []
+    /// Older Google thread marks discarded the last three digits of the reply's time.
+    thread_micros: bool = false
 }
 
 /// One workspace. `account` is the confirmed identity its contents belong to.
@@ -220,12 +222,18 @@ priv fn inbox_named(item: InboxItem, key: str) -> bool {
     key.len() == item.room.len() + 1 + ts.len() && key.starts_with(item.room) && key.ends_with(ts) && key.byte(item.room.len()) == '/'
 }
 
+/// A millisecond read time covers that entire millisecond, including the reply it came from.
+priv fn inbox_millisecond(at: u64) -> u64 {
+    if at > 0 && at % 1000 == 0 && at <= std.u64.MAX - 999 { at + 999 } else { at }
+}
+
 priv fn inbox_reached(book: InboxBook, host: str, room: str, root: str) -> Option<u64> {
     let whole = book.marks.get_cloned(room)
     if root.is_empty() { return whole }
     let thread = book.marks.get_cloned(inbox_thread_key(room, root))
     // Older history used the conversation's position for Google replies. Individual flags win.
     if host != "google" { return thread }
+    if whole is .Some(at) { whole = .Some(inbox_millisecond(at)) }
     if whole is .Some(a) && thread is .Some(b) { return .Some(std.num.max(a, b)) }
     if whole.is_some() { whole } else { thread }
 }
@@ -1028,7 +1036,7 @@ priv fn inbox_filter(mut s: State, chosen: Option<(str, str)>) {
 // ---- saving
 
 priv fn inbox_save(s: State, slot: str) -> SavedInbox {
-    let saved = SavedInbox {}
+    let saved = SavedInbox { thread_micros: true }
     let .Some(book) = s.inbox.books.get_view(slot) else { return move saved }
     saved.items = book.items.clone()
     for key in book.marks.keys_view() { saved.marks.push(InboxMark { key: key.clone(), at: book.marks.get_cloned(key) ?? 0 }) }
@@ -1067,7 +1075,11 @@ priv fn inbox_restore(mut s: State, move saved: SavedInbox, allowed: Set<str>) {
         if !allowed.contains(item.room) || item.post.room != item.room || have.contains(inbox_item_key(item)) { continue }
         book.items.push(move item)
     }
-    for mark in saved.marks { inbox_advance(mut book, mark.key, mark.at) }
+    let legacy = !saved.thread_micros && slot_host(slot) == "google"
+    for mark in saved.marks {
+        let at = if legacy && mark.key.contains("/threads/") { inbox_millisecond(mark.at) } else { mark.at }
+        inbox_advance(mut book, mark.key, at)
+    }
     for flag in move saved.flags {
         if !flag.remote.is_empty() && !allowed.contains(flag.remote) { continue }
         if !book.flags.contains(flag.key) { book.flags.insert(flag.key.clone(), move flag) }

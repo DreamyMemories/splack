@@ -316,6 +316,96 @@ test "a Google reply in the same millisecond as a read one can still be newer" {
     assert gd_waits(s) && !gd_unread(s, 33)
 }
 
+priv fn gd_precise(n: u64, fraction: str = "123456") -> Post {
+    let post = gv_new(n, "T4")
+    post.created = "2026-12-29T09:$n:00.123"
+    post.createTime = "2026-12-29T09:$n:00.${fraction}Z"
+    move post
+}
+
+test "Google thread marks from 0.2.0 cover the last reply even when Google lists it again" {
+    let s = gd_live()
+    gu_saving(mut s)
+    gd_open(mut s, "threads")
+    let page = tails_full("T4", [55])
+    page.messages[1] = gd_precise(55)
+    queue_answer(mut s, "replies", TAILS_ROOM, move page)
+    queue_do(mut s, .Thread(.Close))
+    // The old history held a millisecond mark and no per-message flag.
+    let files = storage_read(mut s)
+    let history = local_history(s)
+    history.activity = SavedInbox { marks: [
+        InboxMark { key: TAILS_ROOM, at: inbox_moment("2026-12-29T09:20:00.000") }
+        InboxMark { key: inbox_thread_key(TAILS_ROOM, gv_root("T4")), at: inbox_moment(gd_precise(55).created) }
+    ] }
+    files.savedHistory = local_history_json(move history).replace(",\"thread_micros\":false", "")
+    assert !files.savedHistory.contains("thread_micros")
+    s = storage_reopen(s, move files)
+    assert inbox_badge(s) == 0 && !inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gd_precise(55))
+    s.sync.slots.insert("google", SyncSlot { account: s.account.clone(), epoch: "2026-12-29T09:00:00Z" })
+    let _ = gv_pass(mut s, [], [gd_precise(55)])
+    assert inbox_badge(s) == 0 && !inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gd_precise(55))
+}
+
+test "a Google conversation read time includes the whole millisecond unless a reply has its own flag" {
+    let s = gd_live()
+    let _ = gv_pass(mut s, [], [])
+    let book = inbox_take(mut s, "google", s.account.clone())
+    book.flags = Map.new()
+    book.marks.insert(TAILS_ROOM.clone(), inbox_moment(gd_precise(33).created))
+    inbox_put(mut s, "google", move book)
+    assert !inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gd_precise(33))
+    let _ = gv_pass(mut s, [], [gd_precise(33)])
+    assert inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gd_precise(33))
+}
+
+test "a new Google thread mark exactly on a millisecond keeps its precision after relaunch" {
+    let s = gd_live()
+    gu_saving(mut s)
+    gd_open(mut s, "threads")
+    let page = tails_full("T4", [33])
+    page.messages[1] = gd_precise(33, "123000")
+    queue_answer(mut s, "replies", TAILS_ROOM, move page)
+    queue_do(mut s, .Thread(.Close))
+    let files = storage_read(mut s)
+    s = storage_reopen(s, move files)
+    s.sync.slots.insert("google", SyncSlot { account: s.account.clone(), epoch: "2026-12-29T09:00:00Z" })
+    let next = gd_precise(33, "123001")
+    next.ts = "$TAILS_ROOM/messages/next"
+    let _ = gv_pass(mut s, [], [next.clone()])
+    assert inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), next)
+    assert !inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gd_precise(33, "123000"))
+}
+
+test "duplicate Google sync replies stay unread once until a complete list clears them" {
+    let s = gd_live()
+    let _ = gv_pass(mut s, [gv_new(32)], [], false)
+    for _ in 0..2u64 { let _ = gv_pass(mut s, [gd_precise(34)], [], false) }
+    assert inbox_badge(s) == 2 && gv_unread(s, "T4")
+    let _ = gv_pass(mut s, [], [gv_new(33, "T4")])
+    assert inbox_badge(s) == 1
+    let _ = gv_pass(mut s, [gd_precise(34)], [], false)
+    assert inbox_badge(s) == 1
+    let _ = gv_pass(mut s, [], [])
+    assert inbox_badge(s) == 0 && !gv_unread(s, "T4")
+}
+
+test "individual Google deliveries survive a relaunch alongside an older unread reply" {
+    let s = gd_failed()
+    gu_saving(mut s)
+    let _ = gv_pass(mut s, [gd_precise(35)], [gv_new(33, "T4"), gd_precise(35)])
+    queue_do(mut s, .Thread(.Close))
+    assert gd_unread(s, 33) && !inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gd_precise(35))
+    let files = storage_read(mut s)
+    s = storage_reopen(s, move files)
+    s.sync.slots.insert("google", SyncSlot { account: s.account.clone(), epoch: "2026-12-29T09:00:00Z" })
+    let _ = gv_pass(mut s, [], [gv_new(33, "T4"), gd_precise(35)])
+    assert gd_unread(s, 33) && !inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gd_precise(35))
+    inbox_from(mut s, TAILS_ROOM, gv_root("T4"), gd_precise(35))
+    let _ = gv_pass(mut s, [], [])
+    assert inbox_unread(s, "google", TAILS_ROOM, gv_root("T4"), gd_precise(35)) && !gd_unread(s, 33)
+}
+
 test "a new Google reply on screen respects an earlier mark unread from here" {
     let s = gv_open()
     inbox_from(mut s, TAILS_ROOM, gv_root("T1"), gv_new(31))
