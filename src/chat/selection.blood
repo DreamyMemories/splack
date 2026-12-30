@@ -548,58 +548,105 @@ priv fn pick_line(window: ui.Window, scene: ui.Scene<Msg>, node: u32) -> PickLin
     let shaped = ui.host_field_offsets(window.host_handle(), std.bytes.of_str(text), font.effective_pt(), font.face.to_u64(), l.stops, mut x) == n + 1
     if !shaped { x = [pick_width(window, scene, node, stop) for stop in l.stops] }
     l.back = shaped && x[0] > x[n]
-    l.turns = if shaped { pick_turns(text, l.stops, l.back) } else { [false for _ in 0..n] }
-    let edges = x.clone()
+    // A single byte per grapheme is all ASCII.
+    let runs: Vec<ui.tokens.BidiRun> = []
+    if shaped && n < text.len() { runs = pick_bidi(text, l.stops, l.back) }
+    else { runs.push(ui.tokens.BidiRun { start: 0, len: n, level: 0u8 }) }
+    // Where two runs meet in the text, `x` has an edge of the outer one. Together these are all the
+    // edges between runs on the line, so in order they are the sides of each run from the left.
+    let edges = [x[r.start] for r in runs]
+    edges.push(x[n])
     edges.sort_by(|a, b| if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal })
-    for k in 0..n {
-        let turn = l.turns[k]
-        // Where the direction changes, `x` has the edge of the text around it. The other edge of the
-        // first or last character is its own, and the character ends at the next edge.
-        let first = if k == 0 { turn != l.back } else { turn != l.turns[k - 1] }
-        let last = k + 1 == n || turn != l.turns[k + 1]
-        if x[k] == x[k + 1] || (first && last) || (!first && !last) { l.cells.push((std.num.min(x[k], x[k + 1]), std.num.max(x[k], x[k + 1]))) }
-        else if turn == first { let left = if first { x[k + 1] } else { x[k] }; l.cells.push((left, pick_edge(edges, left, true))) }
-        else { let right = if first { x[k + 1] } else { x[k] }; l.cells.push((pick_edge(edges, right, false), right)) }
+    l.cells = [(0.0, 0.0) for _ in 0..n]
+    l.turns = [false for _ in 0..n]
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let turn = r.is_rtl()
+        let (first, last) = if turn { (edges[i + 1], edges[i]) } else { (edges[i], edges[i + 1]) }
+        for k in r.start..r.start + r.len {
+            let a = if k == r.start { first } else { x[k] }
+            let b = if k + 1 == r.start + r.len { last } else { x[k + 1] }
+            l.cells[k] = (std.num.min(a, b), std.num.max(a, b))
+            l.turns[k] = turn
+        }
     }
     move l
 }
 
-/// The next edge to the right or left of `x`.
-priv fn pick_edge(edges: Vec<f32>, x: f32, right: bool) -> f32 {
-    let best = x
-    for e in edges {
-        if right && e > x { return e }
-        if !right && e < x { best = e }
+/// The parts of a line that read in one direction, from the left.
+priv fn pick_bidi(text: str, stops: Vec<u64>, back: bool) -> Vec<ui.tokens.BidiRun> {
+    let levels: Vec<u8> = []
+    for k in 0..stops.len() - 1 {
+        let c = ui.tokens.BidiCluster.new()
+        for ch in text[stops[k]..stops[k + 1]].chars() { c.push(ch) }
+        levels.push(c.finish())
     }
-    best
+    let paired = text.contains(")") || text.contains("]") || text.contains("}")
+    let classes: Vec<u8> = if paired { levels.clone() } else { [] }
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, back)
+    if paired { pick_brackets(text, stops, classes, back, mut levels) }
+    let runs: Vec<ui.tokens.BidiRun> = []
+    ui.tokens.bidi_coalesce_and_reorder(levels.view_of(), mut runs)
+    move runs
 }
 
-/// Which characters read from right to left. Numbers never do. Blanks and signs go with the text on
-/// both sides of them, or else with the line.
-priv fn pick_turns(text: str, stops: Vec<u64>, back: bool) -> Vec<bool> {
-    let n = stops.len() - 1
-    // The classes of `ui.bidi_class`: 0 is left to right, 1 and 2 right to left, 3 and 4 numbers.
-    let kinds: Vec<u8> = []
-    for k in 0..n { kinds.push(ui.bidi_class(std.text.decode_char(text, stops[k]).c)) }
-    for k in 1..n { if k + 1 < n && kinds[k] == 7u8 && kinds[k - 1] == 3u8 && kinds[k + 1] == 3u8 { kinds[k] = 3u8 } }
-    let out: Vec<bool> = []
-    let side = back
+/// Core Text resolves paired brackets (UAX #9 N0). Blood's implicit levels leave them neutral.
+/// Track the last strong positions to avoid scanning the whole line for each pair.
+priv fn pick_brackets(text: str, stops: Vec<u64>, classes: Vec<u8>, back: bool, mut levels: Vec<u8>) {
+    // Each opening bracket remembers the direction of the text before it.
+    let open: Vec<(u64, u64, bool)> = []
     let strong = back
-    let k: u64 = 0
-    while k < n {
-        let end = k
-        while end < n && kinds[end] > 4u8 { end += 1 }
-        let next = back
-        if end < n {
-            if kinds[end] < 3u8 { strong = kinds[end] != 0u8 }
-            next = strong || kinds[end] == 4u8
+    let prior = back
+    let last: u64 = 0
+    let same: u64 = 0
+    for k in 0..classes.len() {
+        let cls = classes[k] & ui.tokens.BIDI_CLASS_MASK
+        if cls <= ui.tokens.BIDI_AN {
+            if cls <= ui.tokens.BIDI_AL { strong = cls != ui.tokens.BIDI_L }
+            prior = strong || cls == ui.tokens.BIDI_AN
+            last = k
+            if prior == back { same = k }
+            continue
         }
-        for _ in k..end { out.push(if side == next { side } else { back }) }
-        if end < n { out.push(kinds[end] == 1u8 || kinds[end] == 2u8) }
-        side = next
-        k = end + 1
+        let c = text[stops[k]..stops[k + 1]]
+        let kind = "([{".find(c) ?? 3
+        if kind < 3 {
+            if open.len() == 63 { return } // UAX #9 BD16 limits pending brackets.
+            open.push((kind, k, prior))
+            continue
+        }
+        kind = ")]}".find(c) ?? 3
+        if kind == 3 { continue }
+        let pair = open.len()
+        while pair > 0 && open[pair - 1].0 != kind { pair -= 1 }
+        if pair == 0 { continue }
+        let (_, at, before) = open[pair - 1]
+        open.truncate(pair - 1)
+        if last <= at { continue }
+        // Follow the line if any text inside the brackets does; otherwise follow the preceding text.
+        prior = if same > at { back } else { before }
+        last = k
+        if prior != back {
+            levels[at] = if back { 2u8 } else { 1u8 }
+            levels[k] = levels[at]
+            continue
+        }
+        same = k
+        // Blanks and signs beside a bracket that goes with the line do so too.
+        for from in [at, k] {
+            let lo = from
+            while lo > 0 && pick_loose(text, stops, classes, lo - 1) { lo -= 1 }
+            let hi = from + 1
+            while hi < classes.len() && pick_loose(text, stops, classes, hi) { hi += 1 }
+            for i in lo..hi { levels[i] = if back { 1u8 } else { 0u8 } }
+        }
     }
-    move out
+}
+
+/// A blank or sign that is not a bracket or part of a number.
+priv fn pick_loose(text: str, stops: Vec<u64>, classes: Vec<u8>, k: u64) -> bool {
+    let c = classes[k] & ui.tokens.BIDI_CLASS_MASK
+    c > ui.tokens.BIDI_AN && c != ui.tokens.BIDI_ET && !"()[]{}".contains(text[stops[k]..stops[k + 1]])
 }
 
 /// `at`, or the end of the character it is inside of. Markup can end between a letter and its accent.
@@ -636,7 +683,11 @@ priv fn pick_offset(window: ui.Window, scene: ui.Scene<Msg>, f: PickFlat, x: f32
     let local = x - run.x
     if seg.image { return pick_whole(f, best, if local < run.w / 2.0 { seg.at } else { seg.at + seg.len }) }
     let l = pick_line(window, scene, seg.node)
-    if local <= 0.0 || local >= run.w { return pick_whole(f, best, if (local <= 0.0) == l.back { seg.at + seg.len } else { seg.at }) }
+    // At the edge keep the direction of the actual letter, which can differ from the line.
+    // Native pointer coordinates are rounded to sixteenths of a point.
+    if l.cells.is_empty() || local < -0.0625 || local > run.w + 0.0625 {
+        return pick_whole(f, best, if (local <= 0.0) == l.back { seg.at + seg.len } else { seg.at })
+    }
     let near: u64 = 0
     let gap = std.f32.MAX
     for k in 0..l.cells.len() {
