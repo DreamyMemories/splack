@@ -49,14 +49,28 @@ priv fn history_resume(mut s: State) {
     if !s.retry.limited { s.retry = HistoryRetry {}; s.history_error = "" }
 }
 
+/// What the Google helper says when it found no first message to show.
+priv const HISTORY_REPLIES: str = "only thread replies in the latest messages"
+
 priv fn history_receive(mut s: State, move reply: Reply, background: bool) {
     let failed = !reply.error.is_empty() && reply.messages.is_empty()
     // A sync that finishes behind an action must not erase that action's error.
-    if !background || s.error.is_empty() || s.error == s.history_error { s.error = reply.error.clone() }
+    // Nor may a room that answers after its Google thread, which was read at the same time.
+    let thread = s.host == "google" && reply.error.is_empty() && !s.error.is_empty() && s.error == s.threads.error
+    if !thread && (!background || s.error.is_empty() || s.error == s.history_error) { s.error = reply.error.clone() }
     s.history_error = move reply.error
     if !s.retry.limited { s.retry = if failed { history_retry(s.history_error, s.retry) } else { HistoryRetry {} } }
     s.paused = failed || s.locked || s.expired || s.retry.limited
-    if failed { return }
+    if failed {
+        thread_landed(mut s)
+        // The latest messages of a busy Google group chat can all be replies. That is not retried,
+        // and the open thread can still be read. After any other failure it is left alone.
+        if s.host == "google" && s.history_error == HISTORY_REPLIES && !s.retry.limited && !s.locked && !s.expired {
+            thread_load(mut s)
+            if s.pending == "replies" { s.background_sync = true }
+        }
+        return
+    }
     let room = current(s)
     // A quiet conversation usually has the same page on each refresh.
     // Keep the measured thread rows, including any reply still being loaded.
@@ -68,6 +82,7 @@ priv fn history_receive(mut s: State, move reply: Reply, background: bool) {
         reveal_match(mut s)
         thread_sync(mut s, true)
     }
+    thread_landed(mut s)
     s.inbox.visit.fresh = false
     if background && s.pending == "replies" { s.background_sync = true }
     thread_recheck(mut s)

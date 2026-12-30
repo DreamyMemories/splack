@@ -66,6 +66,8 @@ priv struct Threads {
     target_room: str = ""
     submitted: str = ""
     seeded: bool = false
+    /// What the last read of the open thread said, so that its room's answer doesn't erase it.
+    error: str = ""
     /// Sync ticks to the next check for edits to replies, and to quota recovery.
     recheck: u64 = 3
     limited: u64 = 0
@@ -138,6 +140,74 @@ priv fn thread_id(post: Post) -> str {
     if !post.thread.is_empty() { post.thread.clone() }
     else if !post.ts.is_empty() { post.ts.clone() }
     else { "local/${post.author}/${post.time}/${post.text}" }
+}
+
+priv const THREAD_LOADING: str = "Loading original message…"
+
+/// Stands in for a first message that hasn't loaded. Slack names a thread after that message.
+/// Google doesn't, so there its ID stays empty instead of naming something that is no message.
+priv fn thread_stand_in(host: str, id: str) -> Post {
+    Post { author: "", time: "", text: THREAD_LOADING, ts: if host == "google" { "" } else { id.clone() }, thread: id.clone() }
+}
+
+/// Whether the first message of a Google thread is still unknown. Version 0.2.0 could save a
+/// stand-in with the thread's name as its ID.
+priv fn thread_orphan(host: str, t: Thread) -> bool { host == "google" && (t.root.ts.is_empty() || t.root.ts == t.id) }
+
+/// Give threads the first message that a page of their Google room has. Call it before anything
+/// tells first messages and replies apart.
+priv fn thread_adopt(mut s: State, room: str) {
+    if s.host != "google" { return }
+    for i in 0..s.threads.items.len() {
+        if s.threads.items[i].room != room || !thread_orphan(s.host, s.threads.items[i]) { continue }
+        let root: Option<Post> = .None
+        if s.history.get_view(room) is .Some(posts) && posts.find_index(|p| !p.reply && !p.ts.is_empty() && p.thread == s.threads.items[i].id) is .Some(at) {
+            root = .Some(posts[at].clone())
+        }
+        let .Some(post) = root else { continue }
+        let ts = post.ts.clone()
+        s.threads.items[i].replies.retain { r => r.ts != ts }
+        // The thread can answer before its room. The room's higher count is then no reason to read it again.
+        if s.threads.items[i].loaded { s.threads.items[i].count = std.num.max(s.threads.items[i].count, post.replies) }
+        s.threads.items[i].root = move post
+    }
+}
+
+/// Google has no page around a search result, so the chosen message stays in a card over the room.
+/// Once its thread shows it, go to the first message in the room and put the second copy away.
+priv fn thread_landed(mut s: State) {
+    if s.host != "google" { return }
+    let .Some(hit) = s.found else { return }
+    let .Some(i) = s.threads.selected else { return }
+    let t = s.threads.items[i]
+    if t.room != hit.room || t.id != hit.thread || !thread_has(t, hit.ts) || waiting(s, "history", t.room) { return }
+    reveal_match(mut s)
+    s.found = .None
+}
+
+/// Read the thread a Google reply was just opened in now, ahead of its room, instead of after it.
+/// The caller still captures the room's read. Reads already running are used, not repeated.
+priv fn thread_hurry(mut s: State) {
+    if s.host != "google" || !s.live || s.locked || s.expired || s.retry.limited || s.threads.limited > 0 || changing_account(s) { return }
+    let .Some(i) = s.threads.selected else { return }
+    if !s.pending.is_empty() && s.pending != "history" && s.pending != "replies" { return }
+    let room = s.threads.items[i].room.clone()
+    let id = s.threads.items[i].id.clone()
+    // Reads of threads that were passed by on the way here, and that no helper has started.
+    let idle: Vec<u64> = []
+    for r in s.work {
+        if r.verb == "replies" && !r.started && (r.id != room || r.thread != id) && !pane_shows(s, r.id, r.thread) { idle.push(r.serial) }
+    }
+    if !idle.is_empty() { s.work.retain { r => !idle.contains(r.serial) } }
+    let after = s.pending == "history"
+    let quiet = s.background_sync
+    if after { s.pending = ""; s.background_sync = false }
+    thread_load(mut s)
+    capture_request(mut s)
+    for j in 0..s.work.len() {
+        if s.work[j].verb == "replies" && s.work[j].id == room && s.work[j].thread == id { s.work[j].background = false }
+    }
+    if after { s.pending = "history"; s.background_sync = quiet }
 }
 
 priv fn thread_find(s: State, room: str, id: str) -> Option<u64> {
@@ -293,7 +363,12 @@ priv fn thread_merge(mut s: State, i: u64, move t: Thread) {
     let previous = s.threads.items[i].count
     if t.count > previous || (s.live && t.root.ts == s.threads.items[i].root.ts && t.count < previous) {
         s.threads.items[i].count = t.count
-        if s.live { s.threads.items[i].loaded = false; s.threads.items[i].asked = false }
+        if s.live {
+            // A Google thread that just failed waits for the person, also when its room answers later.
+            let failed = s.host == "google" && s.threads.selected == .Some(i) && s.threads.items[i].asked && !s.threads.items[i].loaded && !s.threads.error.is_empty()
+            s.threads.items[i].loaded = false
+            s.threads.items[i].asked = failed
+        }
         // Slack leaves ordinary replies out of history.
         let mine = last > 0 && t.replies[last - 1].mine
         if t.count > previous && s.threads.selected != .Some(i) && !mine {
@@ -435,6 +510,7 @@ priv fn thread_select(mut s: State, i: u64) {
     if s.threads.selected != .Some(i) { thread_rest(mut s) }
     s.threads.inbox = false
     s.threads.from_inbox = false
+    s.threads.error = ""
     s.threads.selected = .Some(i)
     s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), wait: s.live })
     s.threads.items[i].ping = false
@@ -445,6 +521,8 @@ priv fn thread_select(mut s: State, i: u64) {
 }
 
 priv fn thread_hide(mut s: State) {
+    // A reply chosen in Google belongs to the thread being closed.
+    if s.host == "google" && s.threads.selected is .Some(i) && s.found is .Some(hit) && hit.thread == s.threads.items[i].id { s.found = .None }
     s.storage.history.changed = true
     s.storage.thread_scroll = .None
     s.viewport = ThreadWindow {}
@@ -453,6 +531,7 @@ priv fn thread_hide(mut s: State) {
     s.threads.inbox = false
     s.threads.from_inbox = false
     s.threads.reveal = .None
+    s.threads.error = ""
     s.threads.selected = .None
 }
 
@@ -678,7 +757,7 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
             if thread_find(s, room, id) is .Some(i) { thread_select(mut s, i) }
             else {
                 if post.broadcast {
-                    post = Post { author: "", time: "", text: "Loading original message…", ts: id.clone(), thread: id.clone() }
+                    post = thread_stand_in(s.host, id)
                     if s.history.get_view(room) is .Some(page) && page.find_index(|p| p.ts == id) is .Some(root) {
                         post = page[root].clone()
                     }
@@ -724,6 +803,8 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
         .Load => if s.live && s.pending.is_empty() {
             if s.threads.selected is .Some(i) {
                 s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), wait: true })
+                // The first try can have failed before the chosen reply was reached.
+                if s.host == "google" && s.found is .Some(hit) && hit.thread == s.threads.items[i].id { thread_seek(mut s, hit) }
                 thread_request(mut s, i, "replies")
             }
         }
@@ -765,7 +846,10 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     }
     let .Some(i) = thread_find(s, room, id) else { return }
     let selected = s.threads.selected == .Some(i) && current(s) == room
-    if selected && (!background || s.error.is_empty()) { s.error = reply.error.clone() }
+    if selected && verb == "replies" { s.threads.error = reply.error.clone() }
+    // The room is read at the same time in Google, and its problem isn't solved by this answer.
+    let other = s.host == "google" && verb == "replies" && reply.error.is_empty() && !s.error.is_empty() && s.error == s.history_error
+    if selected && !other && (!background || s.error.is_empty()) { s.error = reply.error.clone() }
     let key = thread_draft_key(s.threads.items[i])
     let aimed = if s.threads.reveal is .Some(goal) { goal.key == key } else { false }
     if !reply.error.is_empty() && reply.messages.is_empty() {
@@ -781,10 +865,11 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         s.background_sync = background || !selected
         return
     }
+    let orphan = thread_orphan(s.host, s.threads.items[i])
     let parent = !reply.messages.is_empty() && !reply.messages[0].ts.is_empty() && (reply.messages[0].ts == s.threads.items[i].root.ts ||
         (s.host == "slack" && reply.messages[0].ts == id) ||
         // A Google mention in an unknown thread arrives before the thread's first message is known.
-        (s.host == "google" && s.threads.items[i].root.ts.is_empty() && !reply.messages[0].reply))
+        (orphan && !reply.messages[0].reply))
     if background && !aimed && s.threads.items[i].loaded && parent && reply.messages[0] == s.threads.items[i].root &&
        reply.messages.len() == s.threads.items[i].replies.len() + 1 {
         let same = for j in 1..reply.messages.len() {
@@ -799,7 +884,15 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         else { replies.push(reply.messages[j].clone()) }
     }
     // Never lower the count: a shortened page would look like new activity on the next refresh.
-    s.threads.items[i].count = std.num.max(s.threads.items[i].count, replies.len())
+    // A whole Google thread has the exact count. A stand-in's can include the first message, so it says nothing.
+    let whole = s.host == "google" && parent && reply.error.is_empty()
+    let known = if whole { reply.messages[0].replies } else if orphan { 0u64 } else { s.threads.items[i].count }
+    s.threads.items[i].count = std.num.max(known, replies.len())
+    let complete = reply.error.is_empty() || reply.error.starts_with("thread truncated")
+    if orphan && !parent && complete && s.threads.items[i].root.text == THREAD_LOADING {
+        // It was deleted, or is older than the longest page.
+        s.threads.items[i].root = Post { text: "The original message isn’t available.", ..thread_stand_in(s.host, id) }
+    }
     let keep = if s.threads.selected == .Some(i) || pane_shows(s, room, id) { REPLIES_KEPT } else { REPLIES_RESTING }
     let n = replies.len()
     s.threads.items[i].replies = if n > keep { replies.slice(n - keep, n) } else { move replies }
@@ -818,7 +911,9 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         return
     }
     thread_sync(mut s)
-    if selected && s.live && s.pending.is_empty() && !s.history.contains(room) { s.pending = "history" }
+    if selected { thread_landed(mut s) }
+    // A Google room that couldn't be read is retried on its own clock, or not at all.
+    if selected && s.live && s.pending.is_empty() && !(s.paused && s.host == "google") && !s.history.contains(room) { s.pending = "history" }
 }
 
 /// Put thread `i` in its place in the rows, which keep only the first `most`.
