@@ -27,7 +27,11 @@ priv struct InboxFlag { key: str, root: str = "", at: u64 = 0, unread: bool }
 
 /// The part of the encrypted history file that belongs to the inbox.
 @derive(std.Default, std.Json)
-priv struct SavedInbox { items: Vec<InboxItem> = [], marks: Vec<InboxMark> = [], flags: Vec<InboxFlag> = [] }
+priv struct SavedInbox {
+    items: Vec<InboxItem> = [], marks: Vec<InboxMark> = [], flags: Vec<InboxFlag> = []
+    /// When each conversation was last active. Unlike `marks`, this has nothing to do with reading.
+    recent: Vec<InboxMark> = []
+}
 
 /// One workspace. `account` is the confirmed identity its contents belong to.
 priv struct InboxBook {
@@ -372,7 +376,11 @@ priv fn inbox_scan(mut s: State, id: str) {
             unread = false
         } else if unread { s.inbox.visit.due = true }
     }
-    if unread { s.rooms[at].unread = true }
+    if unread { room_unread(mut s, at, true) }
+    if s.history.get_view(id) is .Some(posts) {
+        let last = recent_post(posts)
+        if room_heard(mut s.rooms[at], last) { s.moves.recent += 1; s.storage.history.changed = true }
+    }
     inbox_put(mut s, slot, move book)
     inbox_index(mut s)
 }
@@ -435,6 +443,7 @@ priv fn inbox_scan_thread(mut s: State, i: u64) {
     let host = slot_host(slot)
     let .Some(at) = nav_find(s, t.room) else { return }
     let book = inbox_take(mut s, slot, inbox_account(s))
+    if room_heard(mut s.rooms[at], recent_post(t.replies)) { s.moves.recent += 1 }
     let room = s.rooms[at]
     let involved = thread_involved(t)
     let first = std.u64.MAX
@@ -509,7 +518,7 @@ priv fn inbox_owner(s: State, slot: str) -> Option<str> {
 /// Show or clear the unread dot of a conversation in the sidebar.
 priv fn inbox_bold(mut s: State, slot: str, room: str, unread: bool) {
     if slot == active_slot(s) {
-        if nav_find(s, room) is .Some(i) { s.rooms[i].unread = unread }
+        if nav_find(s, room) is .Some(i) { room_unread(mut s, i, unread) }
     } else if (try s.accounts.index_of(slot)) is .Ok(at) {
         s.accounts.with_value_mut(at) { mut account =>
             if account.rooms.find_index(|r| r.id == room) is .Some(i) { account.rooms[i].unread = unread }
@@ -554,7 +563,7 @@ priv fn inbox_relisted(mut s: State, slot: str, before: Map<str, str>) {
         let book = inbox_take(mut s, slot, inbox_account(s))
         let (quiet, fresh) = inbox_reconcile(mut book, host, s.rooms, s.history, before)
         inbox_put(mut s, slot, move book, quiet)
-        inbox_embolden(mut s.rooms, fresh)
+        if inbox_embolden(mut s.rooms, fresh) { s.moves.unread += 1 }
     } else if (try s.accounts.index_of(slot)) is .Ok(at) {
         let account = if s.accounts.get_view(slot) is .Some(a) { a.account.clone() } else { "" }
         let book = inbox_take(mut s, slot, account)
@@ -562,7 +571,7 @@ priv fn inbox_relisted(mut s: State, slot: str, before: Map<str, str>) {
         s.accounts.with_value_mut(at) { mut a =>
             let (same, fresh) = inbox_reconcile(mut book, host, a.rooms, a.history, before)
             quiet = same
-            inbox_embolden(mut a.rooms, fresh)
+            let _ = inbox_embolden(mut a.rooms, fresh)
         }
         inbox_put(mut s, slot, move book, quiet)
     }
@@ -589,9 +598,12 @@ priv fn inbox_reconcile(mut book: InboxBook, host: str, rooms: Vec<Room>, histor
     (quiet, move fresh)
 }
 
-priv fn inbox_embolden(mut rooms: Vec<Room>, fresh: Set<str>) {
-    if fresh.is_empty() { return }
-    for i in 0..rooms.len() { if !rooms[i].unread && fresh.contains(rooms[i].id) { rooms[i].unread = true } }
+/// Returns whether any of them was read before.
+priv fn inbox_embolden(mut rooms: Vec<Room>, fresh: Set<str>) -> bool {
+    if fresh.is_empty() { return false }
+    let changed = false
+    for i in 0..rooms.len() { if !rooms[i].unread && fresh.contains(rooms[i].id) { rooms[i].unread = true; changed = true } }
+    changed
 }
 
 /// Forget conversations this account can no longer see.
@@ -738,7 +750,7 @@ priv fn inbox_mark_room(mut s: State, id: str, unread: bool) {
     }
     if id == s.inbox.visit.room { s.inbox.visit.held = unread; s.inbox.visit.due = false; if !unread { s.inbox.visit.line = "" } }
     inbox_put(mut s, slot, move book)
-    if unread { s.rooms[i].unread = true }
+    if unread { room_unread(mut s, i, true) }
     else {
         let latest = s.rooms[i].active.clone()
         roster_seen(mut s, i, latest)
@@ -935,12 +947,33 @@ priv fn inbox_save(s: State, slot: str) -> SavedInbox {
     saved.items = book.items.clone()
     for key in book.marks.keys_view() { saved.marks.push(InboxMark { key: key.clone(), at: book.marks.get_cloned(key) ?? 0 }) }
     for key in book.flags.keys_view() { if book.flags.get_view(key) is .Some(flag) { saved.flags.push(flag.to_owned()) } }
+    for room in inbox_rooms(s, slot) {
+        let at = room_recent(room)
+        if at > 0 && saved.recent.len() < INBOX_MARKS { saved.recent.push(InboxMark { key: room.id.clone(), at }) }
+    }
     move saved
+}
+
+/// Files from before `recent` still date the conversations that have items.
+priv fn inbox_recall(mut s: State, saved: SavedInbox) {
+    let last: Map<str, u64> = Map.new()
+    for mark in saved.recent { last.insert(mark.key.clone(), mark.at) }
+    for item in saved.items { if item.at > (last.get_cloned(item.room) ?? 0) { last.insert(item.room.clone(), item.at) } }
+    if room_recall(mut s.rooms, last) { s.moves.recent += 1 }
+}
+
+/// Take over newer dates, in one pass over the rooms.
+priv fn room_recall(mut rooms: Vec<Room>, last: Map<str, u64>) -> bool {
+    if last.is_empty() { return false }
+    let news = false
+    for i in 0..rooms.len() { if last.get_cloned(rooms[i].id) is .Some(at) && room_heard(mut rooms[i], at) { news = true } }
+    news
 }
 
 /// Add what an earlier launch saved. Later marks win, so reading is never undone.
 priv fn inbox_restore(mut s: State, move saved: SavedInbox, allowed: Set<str>) {
     let slot = active_slot(s)
+    inbox_recall(mut s, saved)
     let book = inbox_take(mut s, slot, inbox_account(s))
     let have: Set<str> = Set.new()
     for item in book.items { let _ = have.insert(inbox_item_key(item)) }

@@ -67,6 +67,9 @@ priv struct SyncSlot {
     list: u64 = 0
     /// An inactive account's own history limit was taken into account.
     held: bool = false
+    /// The pass being merged changed when a conversation was last active, or its unread state.
+    heard: bool = false
+    bold: bool = false
 }
 
 priv struct SyncState {
@@ -476,6 +479,8 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
     let news: Vec<SyncNews> = []
     let posts = reply.pages.find_index(|page| !page.messages.is_empty()).is_some()
     let active = sync_active(s, slot)
+    rec.heard = false
+    rec.bold = false
     if r.verb == "sync-list" {
         if !active && reply.account == r.account {
             let reads = if s.accounts.get_view(slot) is .Some(a) { inbox_reads(a.rooms) } else { Map.new() }
@@ -495,7 +500,7 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
         }
     } else if reply.account == r.account || reply.account.is_empty() {
         // A row under the pointer or in a menu must not move. A new conversation is found again later.
-        if active && (s.nav.drag.is_some() || s.nav.menu.is_some()) { reply.rooms = [] }
+        if active && (s.nav.drag.is_some() || s.nav.menu.is_some() || s.nav.pressed) { reply.rooms = [] }
         let pages = std.mem.take(mut reply.pages)
         let view = sync_view(s, slot, r.account, now)
         if posts { pane_reflow(mut s.panes) }
@@ -512,6 +517,14 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
         if reply.hintsFailed { rec.hints = now + SYNC_NO_HINTS }
         sync_trim(mut rec)
     }
+    if r.verb == "sync" && slot_host(slot) == "slack" && (reply.account == r.account || reply.account.is_empty()) {
+        if active { if sync_dms(mut s.rooms, reply.dmRecent) { rec.heard = true } }
+        else { let _ = s.accounts.modify(slot, { mut a => if sync_dms(mut a.rooms, reply.dmRecent) { rec.heard = true } }) }
+    }
+    if active {
+        if rec.heard { s.moves.recent += 1; s.storage.history.changed = true }
+        if rec.bold { s.moves.unread += 1 }
+    } else if rec.heard { let _ = s.accounts.modify(slot, { mut a => a.storage.history.changed = true }) }
     sync_schedule(mut s, slot, mut rec, reply, !news.is_empty(), now)
     s.sync.slots.insert(slot.clone(), move rec)
     sync_announce(mut s, slot, r.account, move news)
@@ -563,11 +576,23 @@ priv fn sync_schedule(mut s: State, slot: str, mut rec: SyncSlot, reply: Reply, 
     if reply.hasMore && rec.failures == 0 && rec.penalty == 0 { rec.due = std.num.min(rec.due, now + 5 * SYNC_SECOND) }
 }
 
+/// Dates of direct messages only. They are no messages: cursors, unread states and the inbox stay as
+/// they are.
+priv fn sync_dms(mut rooms: Vec<Room>, hints: Vec<DMRecent>) -> bool {
+    if hints.is_empty() { return false }
+    let last: Map<str, u64> = Map.new()
+    for hint in hints { last.insert(hint.room.clone(), std.num.max(hint.recent, last.get_cloned(hint.room) ?? 0)) }
+    for room in rooms { if !room.dm || room.group || room.gone { let _ = last.remove(room.id) } }
+    room_recall(mut rooms, last)
+}
+
 /// Conversations are only added, so indexes elsewhere stay valid.
 priv fn sync_rooms(mut rooms: Vec<Room>, found: Vec<Room>) {
     for room in found {
         if room.id.is_empty() || rooms.len() >= 1000 || rooms.find_index(|r| r.id == room.id).is_some() { continue }
-        rooms.push(room.clone())
+        let added = room.clone()
+        added.late = true
+        rooms.push(move added)
     }
 }
 
@@ -577,7 +602,12 @@ priv fn sync_list(mut a: Account, reply: Reply) {
     let places: Map<str, u64> = Map.new()
     for i in 0..a.rooms.len() { places.insert(a.rooms[i].id.clone(), i) }
     for room in reply.rooms {
-        if places.get_cloned(room.id) is .Some(i) { a.rooms[i] = roster_merge(a.rooms[i], room, reply.error.is_empty()) }
+        if places.get_cloned(room.id) is .Some(i) {
+            // It is not moved to where the list has it.
+            let late = a.rooms[i].late
+            a.rooms[i] = roster_merge(a.rooms[i], room, reply.error.is_empty())
+            a.rooms[i].late = late
+        }
     }
     sync_rooms(mut a.rooms, reply.rooms)
     roster_mark(mut a.rooms, reply)
@@ -639,12 +669,17 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
         mark.count = if page.more { 0u64 } else { std.num.max(mark.count, threads.items[i].count) }
         if page.more && !page.messages.is_empty() { mark.turn.checked = 0 }
     }
+    let before = room_recent(rooms[at])
     if view.host == "google" && page.thread.is_empty() {
         mark.active = page.active.clone()
         if !top.is_empty() && top[top.len() - 1].created > rooms[at].active { rooms[at].active = top[top.len() - 1].created.clone() }
     }
+    // Your own messages from elsewhere count, and so do replies.
+    let _ = room_heard(mut rooms[at], std.num.max(recent_post(page.messages), inbox_moment(page.active)))
+    // Compared with the date before `active` moved as well.
+    if room_recent(rooms[at]) > before { rec.heard = true }
     for item in fresh {
-        if !on && (item.root.is_empty() || item.post.mentioned) { rooms[at].unread = true }
+        if !on && !rooms[at].unread && (item.root.is_empty() || item.post.mentioned) { rooms[at].unread = true; rec.bold = true }
         if sync_wanted(threads, item.room, item.root, item.post) { news.push(SyncNews { room: rooms[at].clone(), root: item.root.clone(), post: item.post.clone() }) }
     }
     mark.after = move newest

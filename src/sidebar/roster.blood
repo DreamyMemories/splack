@@ -60,7 +60,7 @@ priv fn roster_tick(mut s: State) {
 
 /// Whether something on screen refers to rooms by place, or would move under the pointer.
 priv fn roster_blocked(s: State) -> bool {
-    s.switching || s.search.open || s.settings || setup_visible(s) || s.account_menu || s.nav.drag.is_some() || s.nav.menu.is_some() ||
+    s.switching || s.search.open || s.settings || setup_visible(s) || s.account_menu || s.nav.drag.is_some() || s.nav.menu.is_some() || s.nav.pressed ||
         s.panel_drag.is_some() || pane_dragging(s) || format_open(s) || s.actions.stage != .Hidden || emoji_open(s) || s.profile.is_some() ||
         !s.composer.rows.is_empty() || !s.pending.is_empty() || viewer_open(s)
 }
@@ -92,9 +92,46 @@ priv fn roster_receive(mut s: State, move reply: Reply) {
     let _ = roster_apply(mut s)
 }
 
+/// When something was last said here, as far as known. Google's list has its own time.
+priv fn room_recent(room: Room) -> u64 { std.num.max(room.recent, inbox_moment(room.active)) }
+
+/// Something was said at `at`. Returns whether that is news. Dates never go back.
+priv fn room_heard(mut room: Room, at: u64) -> bool {
+    if at <= room.recent { return false }
+    let news = at > room_recent(room)
+    room.recent = at
+    news
+}
+
+/// The same for a room of any connected account. Never call it for reading, typing or opening.
+priv fn recent_note(mut s: State, slot: str, id: str, at: u64) {
+    if at == 0 { return }
+    if slot == active_slot(s) {
+        if nav_find(s, id) is .Some(i) && room_heard(mut s.rooms[i], at) { s.moves.recent += 1; s.storage.history.changed = true }
+    } else if (try s.accounts.index_of(slot)) is .Ok(k) {
+        s.accounts.with_value_mut(k) { mut a =>
+            if a.rooms.find_index(|r| r.id == id) is .Some(i) && room_heard(mut a.rooms[i], at) { a.storage.history.changed = true }
+        }
+    }
+}
+
+/// Every unread change of the open account goes through here, except in a list being replaced.
+priv fn room_unread(mut s: State, i: u64, unread: bool) {
+    if s.rooms[i].unread == unread { return }
+    s.rooms[i].unread = unread
+    s.moves.unread += 1
+}
+
+/// The newest message of a page, leaving out lines that nobody wrote.
+priv fn recent_post(posts: Vec<Post>) -> u64 {
+    let last: u64 = 0
+    for post in posts { if !post.notice { last = std.num.max(last, inbox_at(post)) } }
+    last
+}
+
 /// Remember that a room was read here up to `active`. Providers do not know about it.
 priv fn roster_seen(mut s: State, i: u64, active: str) {
-    s.rooms[i].unread = false
+    room_unread(mut s, i, false)
     if active > s.rooms[i].seen { s.rooms[i].seen = active.clone() }
 }
 
@@ -108,6 +145,9 @@ priv fn roster_merge(old: Room, new: Room, complete: bool) -> Room {
     if roster_unnamed(new) || (!complete && !roster_unnamed(old)) { room.name = old.name.clone() }
     if room.user.is_empty() && room.dm && !room.group { room.user = old.user.clone() }
     if room.active.is_empty() { room.active = old.active.clone() }
+    // A list can be older than what arrived meanwhile, so the later date stays, whoever gave it.
+    room.recent = std.num.max(room.recent, room_recent(old))
+    room.late = !complete && old.late
     room.seen = old.seen.clone()
     // The unread state may be what could not be read.
     if !complete && old.unread { room.unread = true }
@@ -163,6 +203,7 @@ priv fn roster_apply(mut s: State) -> bool {
             if roster_keeps(s, room.id, attached) {
                 let kept = room.clone()
                 kept.gone = true
+                kept.late = true
                 rooms.push(move kept)
             } else { gone.insert(room.id.clone(), true) }
         }
@@ -173,17 +214,19 @@ priv fn roster_apply(mut s: State) -> bool {
         }
         for i in 0..reply.rooms.len() {
             let room = reply.rooms[i]
-            if !known.contains(room.id) && listed.get_cloned(room.id) == .Some(i) { rooms.push(room.clone()) }
+            if !known.contains(room.id) && listed.get_cloned(room.id) == .Some(i) {
+                let added = room.clone()
+                added.late = true
+                rooms.push(move added)
+            }
         }
     }
 
     // The rows hold places in the old list. Find one to line the new rows up with.
     let nav = std.mem.replace(mut s.nav, RoomNav {})
-    let anchor: Option<(str, f32)> = .None
-    if nav.offset > 0.0 && nav.built == .Some(nav_stamp(s, nav)) {
-        for r in nav_at(nav, nav.offset)..nav.rows.len() {
-            if nav.rows[r] is .Room(i) && !gone.contains(s.rooms[i].id) { anchor = .Some((s.rooms[i].id.clone(), nav.tops[r] - nav.offset)); break }
-        }
+    let shelf: Vec<(str, f32)> = []
+    if nav.offset > 0.0 && nav.built is .Some(old) && old.generation == s.generation && old.rooms == s.rooms.len() {
+        for (i, above) in nav_shelf(nav) { if !gone.contains(s.rooms[i].id) { shelf.push((s.rooms[i].id.clone(), above)) } }
     }
     let shown = nav.shown.clone()
     let offset = nav.offset
@@ -205,7 +248,12 @@ priv fn roster_apply(mut s: State) -> bool {
     nav_build(s, mut nav, "")
     nav.shown = move shown
     nav.offset = offset
-    if anchor is .Some((id, above)) && nav_find(s, id) is .Some(i) && nav.spots[i] != NAV_NONE { nav.offset = nav.tops[nav.spots[i]] - above }
+    let seen: Vec<(u64, f32)> = []
+    for (id, above) in shelf { if nav_find(s, id) is .Some(i) && nav.spots[i] != NAV_NONE { seen.push((i, above)) } }
+    if !seen.is_empty() {
+        let (i, above) = seen[nav_steady(nav, seen) ?? 0]
+        nav.offset = nav.tops[nav.spots[i]] - above
+    }
     nav.offset = std.num.clamp(nav.offset, 0.0f32, nav_most(nav, nav.view))
     s.nav = move nav
     true

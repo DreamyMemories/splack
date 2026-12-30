@@ -1,0 +1,165 @@
+namespace splack
+
+/// Channels in the helper's order, DMs and groups with their own activity.
+priv fn sort_rooms() -> State {
+    let s = State { live: true, host: "slack", generation: 7 }
+    s.rooms = [
+        Room { id: "C0", name: "alpha", recent: 10 }, Room { id: "C1", name: "beta", recent: 30 }
+        Room { id: "C2", name: "gamma", unread: true }, Room { id: "C3", name: "zeta", recent: 20, unread: true }
+        Room { id: "D0", name: "Ada", dm: true }, Room { id: "D1", name: "Bea", dm: true, recent: 5 }
+        Room { id: "D2", name: "Cy", dm: true, recent: 9 }, Room { id: "D3", name: "Di", dm: true }
+        Room { id: "P0", name: "Ada, Bea", dm: true, group: true, recent: 1 }, Room { id: "P1", name: "Cy, Di", dm: true, group: true, recent: 2 }
+    ]
+    move s
+}
+
+priv fn sort_pick(mut s: State, section: RoomSection, by: NavSort) { room_nav_update(mut s, .Sort { section, by, view: 600.0 }) }
+
+priv fn sort_panel() -> ui.Id { ui.key("window").child("roomMenu").child("place").child("panel") }
+
+test "each section sorts by its own choice, and equal rooms keep the list's order" {
+    let s = sort_rooms()
+    assert nav_order(s, .Channels) == "C0 C1 C2 C3" && nav_order(s, .Groups) == "P0 P1"
+    assert nav_order(s, .Direct) == "D2 D1 D0 D3"
+    sort_pick(mut s, .Channels, .Recent)
+    assert nav_order(s, .Channels) == "C1 C3 C0 C2" && nav_order(s, .Groups) == "P0 P1" && s.nav.revision == 1
+    sort_pick(mut s, .Channels, .Unread)
+    assert nav_order(s, .Channels) == "C3 C2 C1 C0"
+    sort_pick(mut s, .Channels, .Name)
+    assert nav_order(s, .Channels) == "C0 C1 C2 C3" && nav_order(s, .Direct) == "D2 D1 D0 D3"
+    // The same choice again is no change to save.
+    sort_pick(mut s, .Channels, .Name)
+    assert s.nav.revision == 3
+    room_nav_update(mut s, .Pin("C3"))
+    room_nav_update(mut s, .Pin("C0"))
+    sort_pick(mut s, .Pinned, .Name)
+    assert nav_order(s, .Pinned) == "C3 C0" && s.nav.revision == 5
+}
+
+test "Custom keeps what is on screen the first time and brings a dragged order back later" {
+    let s = sort_rooms()
+    sort_pick(mut s, .Direct, .Custom)
+    assert nav_order(s, .Direct) == "D2 D1 D0 D3" && nav_sort(s.nav.prefs, .Groups) == .Name
+    s.rooms[4].recent = 99
+    room_nav_update(mut s, .Move { room: "D3", down: false, view: 600.0 })
+    assert nav_order(s, .Direct) == "D2 D1 D3 D0"
+    sort_pick(mut s, .Direct, .Recent)
+    assert nav_order(s, .Direct) == "D0 D2 D1 D3"
+    sort_pick(mut s, .Direct, .Custom)
+    assert nav_order(s, .Direct) == "D2 D1 D3 D0"
+    // Another section's order does not count as this one's.
+    sort_pick(mut s, .Channels, .Recent)
+    sort_pick(mut s, .Channels, .Custom)
+    assert nav_order(s, .Channels) == "C1 C3 C0 C2" && nav_order(s, .Direct) == "D2 D1 D3 D0"
+}
+
+test "only a move that changes the order makes its section Custom" {
+    let b = nav_bench(sort_rooms(), 1100.0, 760.0)
+    room_nav_update(mut b.s, .Move { room: "D2", down: false, view: 600.0 })
+    nav_drag(mut b, "D1", 40.0)
+    nav_input(mut b, .Key { key: .Escape })
+    let (cx, cy) = nav_middle(b, "D1")
+    nav_input(mut b, .Up { x: cx, y: cy })
+    nav_drag(mut b, "D1", 10.0)
+    let (sx, sy) = nav_middle(b, "D1")
+    nav_input(mut b, .Up { x: sx, y: sy })
+    assert nav_sort(b.s.nav.prefs, .Direct) == .Recent && b.s.nav.revision == 0
+    nav_drag(mut b, "D1", 40.0)
+    let (x, y) = nav_middle(b, "D1")
+    nav_input(mut b, .Up { x, y })
+    assert nav_order(b.s, .Direct) == "D2 D0 D1 D3" && nav_sort(b.s.nav.prefs, .Direct) == .Custom
+    assert nav_sort(b.s.nav.prefs, .Channels) == .Name && nav_sort(b.s.nav.prefs, .Groups) == .Name
+}
+
+test "older preferences keep sections that were arranged by hand and sort the others" {
+    let old = "{\"order\":[\"gone\",\"C2\",\"C0\"],\"pins\":[\"C1\"],\"hidden\":[],\"collapsed\":[\"hidden\"]}"
+    let s = sort_rooms()
+    // The preferences can arrive before the rooms.
+    let rooms = std.mem.take(mut s.rooms)
+    room_nav_load(mut s, std.json.decode<RoomPrefs>(old)?)
+    nav_refresh(mut s)
+    s.rooms = move rooms
+    nav_refresh(mut s)
+    assert nav_sort(s.nav.prefs, .Channels) == .Custom && nav_order(s, .Channels) == "C2 C0 C3"
+    assert nav_sort(s.nav.prefs, .Direct) == .Recent && nav_sort(s.nav.prefs, .Groups) == .Name
+    assert s.nav.revision == 0 && nav_order(s, .Pinned) == "C1"
+    sort_pick(mut s, .Channels, .Recent)
+    let json = std.json.encode(s.nav.prefs)
+    assert !json.contains("alpha") && !json.contains("Ada")
+    let next = sort_rooms()
+    room_nav_load(mut next, std.json.decode<RoomPrefs>(json)?)
+    // The hand-made order is still saved, but no longer decides.
+    assert nav_order(next, .Channels) == "C3 C0 C2" && nav_sort(next.nav.prefs, .Channels) == .Recent
+    // A choice from a newer version falls back without losing the rest.
+    let newer = std.json.decode<RoomPrefs>("{\"pins\":[\"C1\"],\"sorts\":{\"direct\":\"someday\"}}")?
+    assert nav_sort(newer, .Direct) == .Recent && newer.pins == ["C1"]
+}
+
+test "the sort button opens its menu without closing the section, and the keyboard drives it" {
+    let b = nav_bench(sort_rooms(), 1100.0, 760.0)
+    let button = nav_sort_id(.Direct)
+    assert hint_label(b.scene, button) == "Sort Direct messages by most recent"
+    assert b.scene.rect_of(nav_sort_id(.Pinned)).is_none() && b.scene.rect_of(nav_sort_id(.Hidden)).is_none()
+    nav_input(mut b, .Focus { id: button })
+    nav_input(mut b, .Key { key: .Enter })
+    assert b.s.nav.menu.is_some() && !b.s.nav.prefs.collapsed.contains("direct") && b.scene.focused() == nav_item_id(0)
+    room_chord(mut b, 'p')
+    assert b.s.nav.menu.is_some() && b.s.nav.revision == 0
+    nav_input(mut b, .Key { key: .Up })
+    assert b.scene.focused() == nav_item_id(3)
+    nav_input(mut b, .Key { key: .Escape })
+    assert b.s.nav.menu.is_none() && b.scene.focused() == button && b.s.nav.revision == 0
+    nav_input(mut b, .Key { key: .Space })
+    nav_input(mut b, .Key { key: .Down })
+    nav_input(mut b, .Key { key: .Down })
+    nav_input(mut b, .Key { key: .Space })
+    assert b.s.nav.menu.is_none() && nav_sort(b.s.nav.prefs, .Direct) == .Name && b.scene.focused() == button
+    assert nav_order(b.s, .Direct) == "D0 D1 D2 D3" && current(b.s) == "C0"
+    // It opens on the active choice.
+    nav_input(mut b, .Key { key: .Enter })
+    assert b.scene.focused() == nav_item_id(2)
+}
+
+test "the sort menu follows the pointer, closes outside and leaves the heading where it was" {
+    let s = nav_many(200)
+    for i in 0..200u64 { s.rooms[i].recent = i }
+    let b = nav_bench(move s, 1100.0, 760.0)
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 6000.0, precise: true })
+    let head = nav_list_id().child("headgroups")
+    let at = nav_rect(b, head)
+    nav_click(mut b, nav_sort_id(.Groups))
+    assert b.s.nav.menu.is_some() && !b.s.nav.prefs.collapsed.contains("groups")
+    nav_input(mut b, .Down { x: 800.0, y: 200.0 })
+    nav_input(mut b, .Up { x: 800.0, y: 200.0 })
+    assert b.s.nav.menu.is_none() && b.s.nav.revision == 0 && !b.scene.focus_visible()
+    nav_click(mut b, nav_sort_id(.Groups))
+    nav_click(mut b, nav_item_id(1))
+    assert nav_sort(b.s.nav.prefs, .Groups) == .Unread && nav_rect(b, head) == at && b.scene.focused() == nav_sort_id(.Groups)
+    // Sorting a long section shows its new start instead of following a room.
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: -1.0e9, precise: true })
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 66.0, precise: true })
+    let top = nav_rect(b, nav_list_id().child("headchannels"))
+    nav_click(mut b, nav_sort_id(.Channels))
+    nav_click(mut b, nav_item_id(0))
+    assert nav_rect(b, nav_list_id().child("headchannels")) == top && nav_seen(b, "C199") && !nav_drawn(b, "C0")
+}
+
+test "the sort menu stays in a small zoomed window" {
+    for zoom in [100u64, 200] {
+        for expanded in [false, true] {
+            let s = sort_rooms()
+            s.layout.expanded = expanded
+            let scale = zoom.to_f32() / 100.0
+            let w = 820.0f32 / scale
+            let h = 520.0f32 / scale
+            let b = nav_bench(move s, w, h)
+            for section in [RoomSection.Channels, RoomSection.Groups, RoomSection.Direct] {
+                room_nav_update(mut b.s, .SortMenu { section, view: nav_view(b.s, h) })
+                nav_frame(mut b)
+                let panel = nav_rect(b, sort_panel())
+                assert panel.h == 132.0 && panel.x >= 8.0 && panel.x + panel.w <= w - 8.0 && panel.y >= 8.0 && panel.y + panel.h <= h - 8.0
+                room_nav_update(mut b.s, .DismissMenu)
+            }
+        }
+    }
+}
