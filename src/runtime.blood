@@ -34,7 +34,7 @@ priv struct Worker {
     job: std.sys.Thread<WorkerResult>
 }
 
-priv struct WorkerResult { reply: Reply, picture: Option<image.Image> = .None, restored: Option<Restored> = .None }
+priv struct WorkerResult { reply: Reply, picture: Option<image.Image> = .None, restored: Option<Restored> = .None, shots: Vec<Option<image.Image>> = [] }
 
 priv struct WindowTask { task: Task, host: u64, done: std.sync.Sink<bool> }
 
@@ -57,18 +57,25 @@ priv fn helper_args(r: Request) -> Vec<str> {
     let args: Vec<str> = []
     if !r.slot.is_empty() && r.slot != "slack" && r.slot != "google" { args.push("--slot=${r.slot}") }
     if !r.account.is_empty() { args.push("--account=${r.account}") }
-    args.push(match r.verb {
+    let sharing = (r.verb == "send" || r.verb == "reply") && !r.files.is_empty()
+    args.push(if sharing { "share" } else { match r.verb {
         "earlier" | "around" => "history", "roster" | "resume-slot" | "sync-list" => "list"
         "inline-send" => "send", "inline-reply" => "reply", _ => r.verb.clone()
-    })
-    for part in [r.id.clone(), r.argument.clone(), r.extra.clone()] { if !part.is_empty() { args.push(part.clone()) } }
+    } })
+    if !r.id.is_empty() { args.push(r.id.clone()) }
+    // Files follow the destination, before the allowlist of selected mentions.
+    if sharing && r.verb == "send" { args.push("--files=${std.text.join(r.files, ",")}") }
+    if !r.argument.is_empty() { args.push(r.argument.clone()) }
+    if sharing && r.verb == "reply" { args.push("--files=${std.text.join(r.files, ",")}") }
+    if !r.extra.is_empty() { args.push(r.extra.clone()) }
     move args
 }
 
 priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(r.helper)
     for arg in helper_args(r) { std.sys.arg(mut cmd, arg) }
-    let seconds: u64 = match r.verb { "login" | "unlock" => 360, "upload" | "download" => 3700, "state-load" | "state-save" => 4, "card" => 30, _ => 75 }
+    let seconds: u64 = if !r.files.is_empty() && (r.verb == "send" || r.verb == "reply") { 3700 }
+        else { match r.verb { "login" | "unlock" => 360, "upload" | "download" => 3700, "state-load" | "state-save" => 4, "card" => 30, _ => 75 } }
     std.sys.timeout(mut cmd, seconds * 1_000_000_000)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let posting = r.verb == "send" || r.verb == "reply" || inline_write(r.verb)
@@ -77,6 +84,12 @@ priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { s
         std.sys.IoChild.abort(move child)
         return ""
     } }
+    if !r.blob.is_empty() {
+        child.write_all(r.blob.view_of()) catch { std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            return ""
+        } }
+    }
     child.close_stdin()
     loop {
         if cancelled.is_closed() {
@@ -131,7 +144,7 @@ priv fn activity(s: State, id: str) -> str {
             "login" => return "Waiting for browser authorization…"
             "logout" => return "Signing out…"
             "list" => return "Loading conversations…"
-            "send" => if r.id == id { return "Sending…" }
+            "send" => if r.id == id { return if r.files.len() > 1 { "Sending ${r.files.len()} attachments…" } else if r.files.len() == 1 { "Sending an attachment…" } else { "Sending…" } }
             "history" => if r.id == id && !s.history.contains(id) { return "Loading messages…" }
             "upload" => if r.id == id { return "Attaching a file…" }
             _ => {}
@@ -206,9 +219,10 @@ priv fn capture_request(mut s: State) {
 }
 
 /// Find what is new in an answer first, and announce it once the answer has been applied.
-priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None) {
+priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None, move shots: Vec<Option<image.Image>> = []) {
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return }
     let .Some(r) = s.work.try_remove(index) else { return }
+    if r.verb == "shots" { shot_receive(mut s, r, move reply, move shots); return }
     if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, now); return }
     if inline_write(r.verb) { inline_received(mut s, move r, move reply); return }
     if sync_work(r) { sync_receive(mut s, r, move reply, now); return }
@@ -264,7 +278,7 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
         let key = delivery_key(r)
         // Google can deliver a reply outside its thread. It is an error, but it was sent.
         let misplaced = reply.error.starts_with("message sent, but")
-        if reply.error.is_empty() || misplaced { delivery_settle(mut s, mut r) }
+        if reply.error.is_empty() || misplaced { shot_sent(mut s, r); delivery_settle(mut s, mut r) }
         if reply.error.is_empty() { let _ = s.failures.remove(key) }
         else {
             s.failures.insert(key.clone(), SendFailure { room: r.id.clone(), reply: r.verb == "reply", reason: reply.error.clone() })
@@ -354,6 +368,8 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     let limited = reply.error.starts_with("rate limited")
     let loaded = r.verb == "history" && reply.error.is_empty()
     apply_reply(mut s, move reply)
+    // Slack can acknowledge a share before it appears in conversations.replies.
+    if r.verb == "reply" && !r.files.is_empty() && loaded_share(s, r) { s.threads.recheck = 1 }
     if r.verb == "list" && r.argument == LIST_RESUME && s.live { roster_owed(mut s, limited) }
     if move restored is .Some(data) {
         if restore { local_restore(mut s, move data, prefill) }
@@ -363,6 +379,10 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     search_sync(mut s)
     capture_request(mut s)
     if loaded { roster_settle(mut s) }
+}
+
+priv fn loaded_share(s: State, r: Request) -> bool {
+    s.host == "slack" && s.pending == "replies" && s.threads.target == r.thread
 }
 
 priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Process, WindowInbox } {
@@ -383,17 +403,22 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
     }
     let picture: Option<image.Image> = if preview && reply.error.is_empty() { preview_decode(reply.thumbnail, sharp) } else { .None }
     reply.thumbnail = ""
+    let shots = if req.verb == "shots" { shot_decode_all(req.id, mut reply.shots) } else { [] }
     // Signal completion before posting. The main thread may handle the event
     // before this thread finishes returning.
     std.sync.Sink.release(move done)
     let _ = WindowInbox.post_event(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
-    WorkerResult { reply: move reply, picture: move picture, restored: move restored }
+    WorkerResult { reply: move reply, picture: move picture, restored: move restored, shots: move shots }
 }
 
-priv fn start_worker(r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+priv fn start_worker(mut r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
     let cancelled = std.sync.Channel.new<bool>(1)
     let stop = cancelled.sink()
-    let task = Task { req: r.clone(), cancelled: move cancelled }
+    // A pasted picture can be large, and only the worker needs it.
+    let blob = std.mem.take(mut r.blob)
+    let req = r.clone()
+    req.blob = move blob
+    let task = Task { req: move req, cancelled: move cancelled }
     let done = std.sync.Channel.new<bool>(1)
     let work = WindowTask { task: move task, host, done: done.sink() }
     match std.sys.Thread.spawn(move work, std.sys.Thread.Options {}, fetch_and_wake) {
@@ -448,8 +473,8 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, no
                 let Worker { serial, stop, done, job } = move item
                 std.sync.Sink.release(move stop)
                 std.sync.Channel.release(move done)
-                let WorkerResult { reply, picture, restored } = std.sys.Thread.join(move job)
-                receive(mut s, serial, move reply, now, move picture, move restored)
+                let WorkerResult { reply, picture, restored, shots } = std.sys.Thread.join(move job)
+                receive(mut s, serial, move reply, now, move picture, move restored, move shots)
                 dirty = true
             } else {
                 let serial = item.serial
@@ -461,7 +486,7 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, no
     while jobs.len() < MAX_WORKERS {
         let .Some(i) = next_work(s, jobs.len()) else { break }
         s.work[i].started = true
-        if start_worker(s.work[i], host) is .Some(job) { enqueue(jobs, move job) }
+        if start_worker(mut s.work[i], host) is .Some(job) { enqueue(jobs, move job) }
         else {
             receive(mut s, s.work[i].serial, Reply { error: "Couldn’t start the account worker." }, now)
             dirty = true
@@ -559,7 +584,7 @@ priv fn draft_clipboard(window: ui.Window, mut scene: ui.Scene<Msg>, mut s: Stat
 
 /// Use the same step driver as Window.poll_inputs_with. In particular a burst
 /// of keys can change focus before the paste, all in one native event batch.
-priv fn window_event(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+priv fn window_event(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost, ui.desktop.Host } {
     let (driver, pump) = ui.engine.RouteDriver.begin_step(mut window, ev, mut scene)
     let done = false
     defer { if !done { driver.abort(mut scene) } }
@@ -573,10 +598,12 @@ priv fn window_event(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: 
                 pump = move action
             }
             .On { msg } => {
-                if msg is .Compose(.Draft { .. }) { let _ = editor_settle(mut s, mut scene) }
+                if msg is .Compose(.Draft { .. }) || msg is .Shot(.Paste { .. }) { let _ = editor_settle(mut s, mut scene) }
+                msg = original_paste(move msg, scene.clipboard)
+                msg = shot_paste(window, scene.clipboard, mut s, move msg)
                 if draft_clipboard(window, mut scene, mut s, msg) {
                     let sink = ui.dispatch_prepare(mut scene)
-                    let next = on(mut s, original_paste(move msg, scene.clipboard), move sink)
+                    let next = on(mut s, move msg, move sink)
                     ui.dispatch_enqueue(mut scene, move next)
                 }
                 pump = driver.after_on(mut scene)
@@ -587,7 +614,7 @@ priv fn window_event(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: 
     driver.alive()
 }
 
-priv fn window_inputs(mut window: ui.Window, wait: u64, mut events: [ui.engine.HostEvent], mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+priv fn window_inputs(mut window: ui.Window, wait: u64, mut events: [ui.engine.HostEvent], mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost, ui.desktop.Host } {
     if scene.quit { return false }
     let n = window.poll_window(wait, mut events, mut scene, ui.OutlineText {})
     for i in 0..n {
@@ -606,7 +633,7 @@ priv fn today_sync(mut s: State, now: u64) needs { std.sys.Clock } {
 
 /// Let macOS block until input arrives. Network deadlines never keep the display
 /// link running; only motion requests another frame.
-priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, WindowInbox, NotifySys, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, WindowInbox, NotifySys, DropHost, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     NotifySys.window(window.host_handle())
     let scene = ui.Scene.open<Msg>(256, 1100.0, 760.0)
     let _ = window.font(MD_ITALIC, "HelveticaNeue-Italic", ui.FACE_REGULAR)
@@ -636,6 +663,8 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
     let provider = active_slot(s)
     let room = current(s)
     let first = true
+    let drops = DropHost.attach(window.host_handle(), ui.engine.EV_TICK.to_u64()) == 1
+    defer DropHost.close()
     capture_request(mut s)
     loop {
         let now = std.sys.Clock.now()
@@ -682,6 +711,7 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
             art_sync(mut s.art, window.host_handle())
             scene.invalidate()
         }
+        if shot_sync(mut s, window.host_handle()) { scene.invalidate() }
         sidebar_sync(mut s)
         key_sync(mut s)
         pane_save(mut s)
@@ -755,6 +785,7 @@ priv fn run_window(mut window: ui.Window, mut s: State) needs { ui.WindowHost, W
         wait = hint_wait(s.hint, time, caret_wait(caret, time, wait))
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
         if !window_inputs(mut window, wait, mut into, mut scene, mut s) { break }
+        if drops && shot_drops(mut s, scene.slab.v.vw) { scene.invalidate() }
         let previous_focus = caret.window
         caret_events(mut caret, mut into)
         s.arrivals.window = caret.window

@@ -30,7 +30,7 @@ Allow every permission on the consent screen. Without the read state permission,
 | `openid` | Non-sensitive | your user ID, for `mine` and `mentioned` |
 | `https://www.googleapis.com/auth/chat.spaces.readonly` | Sensitive | `list` |
 | `https://www.googleapis.com/auth/chat.memberships.readonly` | Sensitive | names of direct messages and group chats, and mentions |
-| `https://www.googleapis.com/auth/chat.messages` | Restricted | reading, sending, editing, deleting, reacting, `upload` and `download` |
+| `https://www.googleapis.com/auth/chat.messages` | Restricted | reading, sending, editing, deleting, reacting, `upload`, `share` and `download` |
 | `https://www.googleapis.com/auth/chat.users.readstate.readonly` | Sensitive | `unread` (optional) |
 
 Google offers no narrower scope for editing and deleting than `chat.messages`. It includes reading, sending and reactions, so it replaces `chat.messages.readonly` and `chat.messages.create`. If you signed in with an older build, run `login` again.
@@ -107,6 +107,7 @@ Every command takes a leading `--slot=google:N`, with N from 2 to 8, for a furth
 - **`delete`** deletes a message without asking. Google refuses if the message has thread replies, because deleting it would delete those too.
 - **`react`** and **`unreact`** accept an emoji, a shortcode Splack knows, or a custom emoji name. Adding a reaction twice, or removing one that is not there, succeeds. A custom emoji can be added only if it is already on the message.
 - **`upload ROOM [THREAD]`** opens a file chooser and shares one file, in a thread if you give one. Nothing appears in Google Chat until the whole file has been sent. Folders, apps, empty files and files over 200 MB are refused.
+- **`share ROOM [THREAD] --files=ID,ID`** sends up to ten prepared [attachments](ATTACHMENTS.md) in one message, with an optional caption from stdin.
 - **`download FILE_ID`** opens a save dialog and downloads the file. `FILE_ID` is the `id` of a file in a message. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
 
 Google shows the app's name beside messages sent this way. In Splack, use **Aa** for formatting and **⇧⌘E** to preview a draft or reply. Shortcodes such as `:tada:` become emoji outside code. Splack turns suitable pipe tables into aligned monospace text. See [writing messages](PARITY.md#writing-messages) for limits.

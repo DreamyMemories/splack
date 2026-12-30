@@ -113,6 +113,7 @@ struct Output: Encodable, Sendable {
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
     var historyRevision: String?
     var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
+    var shots: [Shot]?  // only from `shots`: attachments waiting in the composer
 }
 
 // MARK: - Errors
@@ -168,7 +169,8 @@ enum SlackError: Error {
 }
 
 func describe(_ error: any Error) -> String {
-    (error as? SlackError)?.text ?? (error as? SavedState.Failure)?.text ?? "internal error"
+    (error as? SlackError)?.text ?? (error as? SavedState.Failure)?.text ?? (error as? Shots.Failure)?.text
+        ?? "internal error"
 }
 
 // MARK: - Slack payloads
@@ -821,6 +823,12 @@ struct Client: Sendable {
 
     func postForm<Reply: Decodable>(_ method: String, _ fields: KeyValuePairs<String, String>) async throws -> Reply {
         try await post(method, body: Data(formEncode(fields).utf8), type: "application/x-www-form-urlencoded")
+    }
+
+    /// For fields that depend on the request. Sorted, so the same request is always the same bytes.
+    func postForm<Reply: Decodable>(_ method: String, fields: [String: String]) async throws -> Reply {
+        let body = fields.sorted { $0.key < $1.key }.map { formEncode([$0.key: $0.value]) }.joined(separator: "&")
+        return try await post(method, body: Data(body.utf8), type: "application/x-www-form-urlencoded")
     }
 
     private func post<Reply: Decodable>(_ method: String, body: Data, type: String) async throws -> Reply {
@@ -1534,9 +1542,12 @@ func readInput() throws -> String {
     return text
 }
 
-func readMessage(limit: Int = Limit.sendCharacters, mentions: [String] = []) throws -> String {
+func readMessage(limit: Int = Limit.sendCharacters, mentions: [String] = [], optional: Bool = false) throws -> String {
     let text = try readInput()
-    guard text.contains(where: { !$0.isWhitespace }) else { throw SlackError.usage("message is empty") }
+    guard text.contains(where: { !$0.isWhitespace }) else {
+        guard optional, mentions.isEmpty else { throw SlackError.usage("message is empty") }
+        return ""
+    }
     let escaped = try outgoing(text, mentions: mentions)
     guard escaped.unicodeScalars.count <= limit else { throw SlackError.usage("message too long") }
     return escaped
@@ -2692,6 +2703,7 @@ func run(_ input: [String]) async -> Output {
 private func runInSlot(_ input: [String]) async -> Output {
     do {
         let request = try AccountCommand(input)
+        if let shots = try Shots.run(request) { return Output(shots: shots) }
         let arguments = request.arguments
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }

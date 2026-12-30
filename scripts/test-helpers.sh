@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 mkdir -p .build
 dir=$(mktemp -d .build/fixtures.XXXXXXXX)
 trap 'rm -rf "$dir"' EXIT
-for suite in slack slack_feature slack_thumbnail state slot; do
+for suite in slack slack_feature slack_thumbnail shots state slot; do
     cat src/helpers/slack/main.swift "tests/helpers/${suite}_tests.swift" > "$dir/main.swift"
     swiftc -D SLACK_TESTS "$dir/main.swift" src/helpers/slack/features.swift src/helpers/slack/sync.swift src/helpers/slack/thumbnails.swift src/helpers/*.swift -o "$dir/test"
     "$dir/test"

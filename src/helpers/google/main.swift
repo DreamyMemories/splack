@@ -106,6 +106,7 @@ struct Output: Encodable, Sendable {
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
     var historyRevision: String?
     var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
+    var shots: [Shot]?  // only from `shots`: attachments waiting in the composer
 }
 
 // MARK: - Errors
@@ -171,7 +172,8 @@ enum GoogleError: Error {
 }
 
 func describe(_ error: any Error) -> String {
-    (error as? GoogleError)?.text ?? (error as? SavedState.Failure)?.text ?? "internal error"
+    (error as? GoogleError)?.text ?? (error as? SavedState.Failure)?.text ?? (error as? Shots.Failure)?.text
+        ?? "internal error"
 }
 
 // MARK: - Google payloads
@@ -358,8 +360,10 @@ struct Posted: Decodable {
     var name: String
     var thread: RawMessage.Thread?
     var createTime: String?
+    var attached: Int?  // when the reply lists the attachments
 
-    private enum Key: CodingKey { case name, thread, createTime }
+    private struct Attached: Decodable { var name: String? }
+    private enum Key: CodingKey { case name, thread, createTime, attachment }
 
     init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: Key.self)
@@ -367,6 +371,7 @@ struct Posted: Decodable {
         thread = try values.decodeIfPresent(RawMessage.Thread.self, forKey: .thread)
         // An optional display field must never trigger a retry of a successful send.
         createTime = try? values.decode(String.self, forKey: .createTime)
+        attached = (try? values.decode([Attached].self, forKey: .attachment))?.count
     }
 }
 
@@ -1353,14 +1358,14 @@ func unreact(message: String, emoji: Emoji, me: String, client: Client) async th
 
 /// Posts to `thread`, or at the top level when it is nil.
 func send(
-    room: String, thread: String? = nil, text: String?, markup: String? = nil, file: Uploaded? = nil, me: String = "", client: Client
+    room: String, thread: String? = nil, text: String?, markup: String? = nil, files: [Uploaded] = [], me: String = "", client: Client
 ) async -> Output {
     // Google ignores a repeated request ID, so one retry cannot post the message twice.
-    var query = [("requestId", UUID().uuidString.lowercased()), ("fields", "name,thread/name,createTime")]
+    var query = [("requestId", UUID().uuidString.lowercased()), ("fields", "name,thread/name,createTime" + (files.count > 1 ? ",attachment/name" : ""))]
     if thread != nil { query.append(("messageReplyOption", "REPLY_MESSAGE_OR_FAIL")) }
     let body = PostBody(
         text: text, markupSyntax: markup, thread: thread.map { RawMessage.Thread(name: $0) },
-        attachment: file.map { [$0] })
+        attachment: files.isEmpty ? nil : files)
     var ambiguous = false
     do {
         let posted: Posted
@@ -1373,8 +1378,12 @@ func send(
         if let thread, posted.thread?.name != thread {
             return Output(error: "message sent, but Google did not put it in the thread; do not resend")
         }
+        // The API describes a list of attachments but no limit, so check rather than lose one silently.
+        if files.count > 1, let attached = posted.attached, attached < files.count {
+            return Output(error: "message sent, but Google attached only \(attached) of \(files.count) files; do not resend")
+        }
         var output = Output()
-        if file == nil, let time = posted.createTime, isChild(posted.name, "messages", of: room),
+        if files.isEmpty, let time = posted.createTime, isChild(posted.name, "messages", of: room),
            let root = posted.thread?.name, isChild(root, "threads", of: room) {
             let local = Clock().read(time)
             if !local.time.isEmpty {
@@ -1389,7 +1398,7 @@ func send(
     }
 }
 
-func readMessage(from input: FileHandle = .standardInput) throws -> String {
+func readMessage(from input: FileHandle = .standardInput, optional: Bool = false) throws -> String {
     var data = Data()
     do {
         while data.count <= Limit.sendBytes,
@@ -1401,7 +1410,10 @@ func readMessage(from input: FileHandle = .standardInput) throws -> String {
     }
     guard data.count <= Limit.sendBytes else { throw GoogleError.usage("message too long") }
     guard let text = String(data: data, encoding: .utf8) else { throw GoogleError.usage("message is not valid UTF-8") }
-    guard text.contains(where: { !$0.isWhitespace }) else { throw GoogleError.usage("message is empty") }
+    guard text.contains(where: { !$0.isWhitespace }) else {
+        guard optional else { throw GoogleError.usage("message is empty") }
+        return ""
+    }
     return text
 }
 
@@ -1410,8 +1422,14 @@ func readMessage(from input: FileHandle = .standardInput) throws -> String {
 /// Google takes a file in two steps. Nobody sees it until the message is posted.
 /// `client` is asked for again after the transfer, which can outlast an access token.
 func upload(_ file: URL, room: String, thread: String?, client: () async throws -> Client) async throws -> Output {
+    let uploaded = try await transferFile(file, name: file.lastPathComponent, room: room, client: client)
+    return await send(room: room, thread: thread, text: nil, files: [uploaded], client: try await client())
+}
+
+/// Gives Google one file for `room`. Nobody can see it yet.
+func transferFile(_ file: URL, name: String, room: String, client: () async throws -> Client) async throws -> Uploaded {
     let boundary = "splack-" + UUID().uuidString
-    let package = try multipart(file, boundary: boundary)
+    let package = try multipart(file, name: name, boundary: boundary)
     defer { try? FileManager.default.removeItem(at: package) }
     let uploaded: Uploaded = try await client().upload(
         "media.upload", room + "/attachments:upload", file: package, type: "multipart/related; boundary=\(boundary)")
@@ -1419,18 +1437,36 @@ func upload(_ file: URL, room: String, thread: String?, client: () async throws 
     guard firstNonEmpty(reference.attachmentUploadToken, reference.resourceName) != nil else {
         throw GoogleError.badResponse(method: "media.upload")
     }
-    return await send(room: room, thread: thread, text: nil, file: uploaded, client: try await client())
+    return uploaded
+}
+
+/// Sends everything in the composer as one message. Mentions are checked before any file leaves the Mac.
+func shareFiles(
+    _ files: [(file: URL, name: String)], room: String, thread: String?, caption: String, mentions: [String]?,
+    cache: inout Cache, client: () async throws -> Client
+) async throws -> Output {
+    var post: (text: String, markup: String?)?
+    if !caption.isEmpty {
+        let text = try await compose(caption, mentions: mentions, room: room, client: try await client(), cache: &cache)
+        post = googlePost(text, mentions: mentions)
+    } else if mentions?.isEmpty == false {
+        throw GoogleError.usage("message is empty")
+    }
+    var uploaded: [Uploaded] = []
+    for item in files { uploaded.append(try await transferFile(item.file, name: item.name, room: room, client: client)) }
+    return await send(
+        room: room, thread: thread, text: post?.text, markup: post?.markup, files: uploaded, client: try await client())
 }
 
 /// Writes the request body to a private temporary file, copying a little at a time.
-func multipart(_ file: URL, boundary: String) throws -> URL {
+func multipart(_ file: URL, name: String, boundary: String) throws -> URL {
     let values = try? file.resourceValues(forKeys: [.isRegularFileKey])
     guard values?.isRegularFile == true, let input = try? FileHandle(forReadingFrom: file) else {
         throw GoogleError.usage("only ordinary files can be uploaded, not folders or apps")
     }
     defer { try? input.close() }
-    let name = safeFileName(file.lastPathComponent.precomposedStringWithCanonicalMapping)
-    let type = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+    let name = safeFileName(name.precomposedStringWithCanonicalMapping)
+    let type = UTType(filenameExtension: (name as NSString).pathExtension)?.preferredMIMEType ?? "application/octet-stream"
     let head = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
         + (try JSONEncoder().encode(["filename": name]))
         + Data("\r\n--\(boundary)\r\nContent-Type: \(type)\r\n\r\n".utf8)
@@ -2097,7 +2133,7 @@ enum Command {
     private static let usage = """
         usage: google login | logout | forget | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
-        upload ROOM [THREAD] | download FILE_ID
+        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID
         """
 
     init(_ arguments: [String]) throws {
@@ -2225,6 +2261,7 @@ func run(_ input: [String]) async -> Output {
 private func runInSlot(_ input: [String]) async -> Output {
     do {
         let request = try AccountCommand(input)
+        if let shots = try Shots.run(request) { return Output(shots: shots) }
         let arguments = request.arguments
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
@@ -2246,6 +2283,28 @@ private func runInSlot(_ input: [String]) async -> Output {
             }
             try await login(from: file)
             return Output()
+        }
+        if let share = try ShareCommand(arguments) {
+            let room: String, thread: String?, mentions: [String]?
+            switch try Command(share.post) {
+            case .send(let space, let chosen): (room, thread, mentions) = (space, nil, chosen)
+            case .reply(let space, let root, let chosen): (room, thread, mentions) = (space, root, chosen)
+            default: throw GoogleError.usage("this command cannot share files")
+            }
+            let caption = try readMessage(optional: true)
+            let shots = try Shots.current()
+            let files = try share.files.map(shots.outgoing)
+            let session = try await request.session()
+            let before = Cache.load(account: session.me)
+            var cache = before
+            defer {
+                if cache != before {
+                    cache.prune()
+                    cache.save()
+                }
+            }
+            return try await shareFiles(
+                files, room: room, thread: thread, caption: caption, mentions: mentions, cache: &cache, client: request.signedIn)
         }
         let command = try Command(arguments)
         var text = ""

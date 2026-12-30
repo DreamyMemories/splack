@@ -338,6 +338,45 @@ for (step, answer, expected, last, doubt) in [
     check(refusal.error.contains("may have been shared") == doubt, "\(step), whether it was shared: \(refusal.error)")
 }
 
+// Several attachments and a caption are one message.
+let other = folder.appendingPathComponent("src")
+try Data("second".utf8).write(to: other)
+func shareBoth(_ caption: String = "", thread: String? = nil) async -> Output {
+    Cache.removeAll()
+    do {
+        let command = try AccountCommand(["--account=" + ann, "share"])
+        return try await shareFiles(
+            [(document, "a.txt"), (other, "b/c.png")], room: "C1", thread: thread, caption: caption, command: command)
+    } catch is AccountCommand.Changed {
+        return Output(accountChanged: true)
+    } catch {
+        return Output(error: describe(error))
+    }
+}
+for (caption, thread) in [("", nil), ("look &lt;here&gt; <@U9>", threadID)] as [(String, String?)] {
+    signIn("ann", id: "one", account: ann)
+    serve()
+    let result = await shareBoth(caption, thread: thread)
+    check(result.error.isEmpty && sent.filter { $0 != "auth.test" } == [ticketStep, bytesStep, ticketStep, bytesStep, shareStep], "one share for two files: \(sent) \(result.error)")
+    var share = form(call(shareStep))
+    let shared = try JSONDecoder().decode([[String: String]].self, from: Data((share.removeValue(forKey: "files") ?? "").utf8))
+    check(shared.map { $0["title"] } == ["a.txt", "b-c.png"], "names, not the names of the copies: \(shared)")
+    var wanted = ["channel_id": "C1"]
+    if let thread { wanted["thread_ts"] = thread }
+    if !caption.isEmpty { wanted["initial_comment"] = caption }
+    check(share == wanted, "caption and destination: \(share)")
+}
+for (step, answer, doubt) in [(bytesStep, nil, false), (ticketStep, (500, Data()), false), (shareStep, nil, true)] as [(String, Stub.Answer?, Bool)] {
+    signIn("ann", id: "one", account: ann)
+    serve(replacing: [step: answer])
+    let result = await shareBoth("x")
+    check(!result.error.isEmpty && result.error.contains("may have been shared") == doubt && sent.contains(shareStep) == doubt, "\(step): \(result.error)")
+}
+signIn("ann", id: "one", account: ann)
+serve(during: { signIn("bob", id: "two", account: bob) })
+let switched = await shareBoth("x")
+check(switched.accountChanged == true && !sent.contains(shareStep), "another account shares nothing: \(sent)")
+
 setenv("SLACK_TOKEN", "xoxp-fixed", 1)
 serve()
 refusal = await upload { signIn("bob", id: "two", account: bob) }

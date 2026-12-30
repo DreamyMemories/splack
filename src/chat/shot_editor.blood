@@ -1,0 +1,282 @@
+namespace splack
+
+@derive(Copy, Eq)
+priv enum ShotTool { Crop, Box, Arrow, Pen, Cover }
+
+/// One image, open over the window. Edits stay here until Apply; the helper always draws them on the
+/// original, so cropping again or taking a mark away loses nothing.
+priv struct ShotEditor {
+    shot: str
+    name: str
+    reply: bool
+    edits: ShotEdits
+    past: Vec<ShotEdits> = []
+    tool: ShotTool = .Crop
+    /// The shape under the pointer, from where it was pressed.
+    drag: Option<ShotMark> = .None
+    /// Upright pixels of the original.
+    width: u64 = 0
+    height: u64 = 0
+    picture: Option<Preview> = .None
+    error: str = ""
+}
+
+priv const SHOT_MARKS: u64 = 100
+priv const SHOT_PEN: u64 = 240
+
+priv fn shot_kind(tool: ShotTool) -> str { match tool { .Crop => "crop", .Box => "box", .Arrow => "arrow", .Pen => "pen", .Cover => "redact" } }
+
+priv fn shot_copy(e: ShotEdits) -> ShotEdits { ShotEdits { crop: e.crop.clone(), marks: e.marks.clone() } }
+
+priv fn shot_plain(e: ShotEdits) -> bool { e.crop.is_empty() && e.marks.is_empty() }
+
+priv fn shot_focus() -> ui.Id { ui.key("window").child("shot").child("panel").child("bar").child("apply") }
+
+priv fn shot_edit(mut s: State, id: str) {
+    if shot_sending(s, id) || shot_working(s, "edit", id) { return }
+    let .Some((scope, i)) = shot_find(s, id) else { return }
+    let main = shot_scope(s, compose_key(s, false))
+    let reply = scope != main
+    // Only what is on screen can be opened.
+    if reply && scope != shot_scope(s, compose_key(s, true)) { return }
+    let .Some(tray) = s.shots.trays.get_view(scope) else { return }
+    if !tray.items[i].shot.editable { return }
+    let name = tray.items[i].shot.name.clone()
+    let edits = shot_copy(tray.items[i].edits)
+    if !shot_request(mut s, ShotCall { op: "view", id: id.clone(), scope }) { return }
+    s.shots.editor = .Some(ShotEditor { shot: id.clone(), name, reply, edits })
+}
+
+priv fn shot_close(mut s: State) {
+    if std.mem.replace(mut s.shots.editor, .None) is .Some(e) {
+        if e.picture is .Some(picture) { s.shots.stale.push(picture.id) }
+        s.work.retain { r => r.verb != "shots" || r.id != "view" || r.argument != e.shot }
+    }
+}
+
+priv fn shot_edit_failed(mut s: State, id: str, error: str) {
+    if std.mem.replace(mut s.shots.editor, .None) is .Some(e) {
+        let here = e.shot == id
+        if here { e.error = error.clone() }
+        s.shots.editor = .Some(move e)
+        if here { return }
+    }
+    if shot_find(s, id) is .Some((scope, _)) { shot_fail(mut s, scope, error) }
+}
+
+priv fn shot_near(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Halve a long stroke instead of refusing the rest of it.
+priv fn shot_thin(mut points: Vec<u64>) {
+    let kept: Vec<u64> = []
+    let n = points.len() / 2
+    for i in 0..n { if i % 2 == 0 || i + 1 == n { kept.push(points[i * 2]); kept.push(points[i * 2 + 1]) } }
+    points = move kept
+}
+
+priv fn shot_commit(mut e: ShotEditor, move mark: ShotMark) {
+    let n = mark.points.len()
+    if n < 4 { return }
+    let w = shot_near(mark.points[0], mark.points[n - 2])
+    let h = shot_near(mark.points[1], mark.points[n - 1])
+    // A stray click is not a mark.
+    if mark.kind != "pen" && (if mark.kind == "arrow" { w < 60 && h < 60 } else { w < 60 || h < 60 }) { return }
+    if mark.kind != "crop" && e.edits.marks.len() >= SHOT_MARKS { e.error = "One image can have up to $SHOT_MARKS marks."; return }
+    if e.past.len() >= 100 { let _ = e.past.try_remove(0) }
+    e.past.push(shot_copy(e.edits))
+    if mark.kind == "crop" {
+        let p = mark.points
+        e.edits.crop = [std.num.min(p[0], p[2]), std.num.min(p[1], p[3]), std.num.max(p[0], p[2]), std.num.max(p[1], p[3])]
+    } else { e.edits.marks.push(move mark) }
+}
+
+priv fn shot_editor_update(mut s: State, move msg: ShotMsg) {
+    if msg is .Cancel { shot_close(mut s); return }
+    let id = if s.shots.editor is .Some(e) { e.shot.clone() } else { return }
+    if shot_working(s, "edit", id) { return }
+    if msg is .Apply {
+        let .Some((scope, i)) = shot_find(s, id) else { shot_close(mut s); return }
+        let .Some(e) = s.shots.editor else { return }
+        let same = if s.shots.trays.get_view(scope) is .Some(tray) { tray.items[i].edits == e.edits } else { true }
+        let body = std.json.encode(e.edits)
+        if same { shot_close(mut s); return }
+        if !shot_request(mut s, ShotCall { op: "edit", id: id.clone(), scope, body }) { shot_edit_failed(mut s, id, "Several requests are still running. Try again in a moment.") }
+        return
+    }
+    let .Some(e) = std.mem.replace(mut s.shots.editor, .None) else { return }
+    shot_change(mut e, move msg)
+    s.shots.editor = .Some(move e)
+}
+
+priv fn shot_change(mut e: ShotEditor, move msg: ShotMsg) {
+    e.error = ""
+    match move msg {
+        .Tool(tool) => { e.tool = tool; e.drag = .None }
+        .Down { x, y } => if e.picture.is_some() { e.drag = .Some(ShotMark { kind: shot_kind(e.tool), points: [x, y, x, y] }) }
+        .Move { x, y } => if std.mem.replace(mut e.drag, .None) is .Some(mark) {
+            let n = mark.points.len()
+            if mark.kind != "pen" { mark.points[2] = x; mark.points[3] = y }
+            else if shot_near(mark.points[n - 2], x) + shot_near(mark.points[n - 1], y) >= 25 {
+                mark.points.push(x)
+                mark.points.push(y)
+                if mark.points.len() >= SHOT_PEN * 2 { shot_thin(mut mark.points) }
+            }
+            e.drag = .Some(move mark)
+        }
+        .Up => if std.mem.replace(mut e.drag, .None) is .Some(mark) { shot_commit(mut e, move mark) }
+        .Undo => if e.drag.is_some() { e.drag = .None }
+            else if !e.past.is_empty() && e.past.try_remove(e.past.len() - 1) is .Some(last) { e.edits = move last }
+        .Clear => if !shot_plain(e.edits) {
+            e.past.push(shot_copy(e.edits))
+            e.edits = ShotEdits {}
+        }
+        _ => {}
+    }
+}
+
+/// The picture's place in the window: as large as fits, but never enlarged past twice its size.
+priv fn shot_area(e: ShotEditor, w: f32, h: f32) -> ui.Rect {
+    let .Some(picture) = e.picture else { return ui.Rect.zero() }
+    let top: f32 = 84.0
+    let scale = std.num.min(2.0f32, std.num.min((w - 64.0) / picture.w, (h - top - 32.0) / picture.h))
+    let size = ui.Size { w: std.num.max(8.0f32, picture.w * scale), h: std.num.max(8.0f32, picture.h * scale) }
+    ui.Rect { x: (w - size.w) / 2.0, y: top + (h - top - 32.0 - size.h) / 2.0, w: size.w, h: size.h }
+}
+
+priv fn shot_at(at: f32, side: f32) -> u64 {
+    if side <= 0.0 || !std.f32.is_finite(at) { return 0 }
+    std.num.clamp(at / side * SHOT_UNIT.to_f32(), 0.0f32, SHOT_UNIT.to_f32()).round().to_u64()
+}
+
+/// One thick line, because the two triangles of a rectangle leave a visible seam between them.
+priv fn shot_fill(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, color: ui.Color) {
+    if x1 <= x0 || y1 <= y0 { return }
+    let x = (x0 + x1) / 2.0
+    let y = (y0 + y1) / 2.0
+    if x1 - x0 >= y1 - y0 { c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), ui.canvas.StrokeStyle { width: y1 - y0, ink: color }) }
+    else { c.line(ui.canvas.Pt.new(x, y0), ui.canvas.Pt.new(x, y1), ui.canvas.StrokeStyle { width: x1 - x0, ink: color }) }
+}
+
+priv fn shot_point(mark: ShotMark, i: u64, size: ui.Size) -> ui.canvas.Pt {
+    let unit = SHOT_UNIT.to_f32()
+    ui.canvas.Pt.new(mark.points[i * 2].to_f32() / unit * size.w, mark.points[i * 2 + 1].to_f32() / unit * size.h)
+}
+
+/// The same shapes and proportions as `Shots.draw` in src/helpers/Shots.swift.
+priv fn shot_paint(mut c: ui.canvas.Ctx, mark: ShotMark, size: ui.Size) {
+    c.set_overlay(true)
+    let n = mark.points.len() / 2
+    if n < 2 { return }
+    let a = shot_point(mark, 0, size)
+    let b = shot_point(mark, 1, size)
+    let x0 = std.num.min(a.x, b.x)
+    let y0 = std.num.min(a.y, b.y)
+    let x1 = std.num.max(a.x, b.x)
+    let y1 = std.num.max(a.y, b.y)
+    let width = std.num.max(1.5f32, std.num.max(size.w, size.h) / 250.0)
+    let pen = ui.canvas.StrokeStyle { width, ink: ink(0xff3b30), caps: ui.CAP_ROUND }
+    match mark.kind {
+        "crop" => {
+            let shade = ink(0x000000).with_alpha(0.6)
+            shot_fill(mut c, 0.0, 0.0, size.w, y0, shade)
+            shot_fill(mut c, 0.0, y1, size.w, size.h, shade)
+            shot_fill(mut c, 0.0, y0, x0, y1, shade)
+            shot_fill(mut c, x1, y0, size.w, y1, shade)
+            shot_frame(mut c, x0, y0, x1, y1, ui.canvas.StrokeStyle { width: 1.5, ink: ink(0xffffff) })
+        }
+        "redact" => shot_fill(mut c, x0, y0, x1, y1, ink(0x000000))
+        "box" => shot_frame(mut c, x0, y0, x1, y1, pen)
+        "arrow" => {
+            let length = ui.canvas.Pt.dist(a, b)
+            c.line(a, b, pen)
+            if length > 0.0 {
+                let head = std.num.min(width * 6.0, length / 2.0)
+                let back = ui.canvas.Pt.new(b.x - (b.x - a.x) / length * head, b.y - (b.y - a.y) / length * head)
+                c.line(b, back.rotate(b, 0.5235988), pen)
+                c.line(b, back.rotate(b, -0.5235988), pen)
+            }
+        }
+        _ => for i in 1..n { c.line(shot_point(mark, i - 1, size), shot_point(mark, i, size), pen) }
+    }
+}
+
+priv fn shot_frame(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    let a = ui.canvas.Pt.new(x0, y0)
+    let b = ui.canvas.Pt.new(x1, y0)
+    let d = ui.canvas.Pt.new(x1, y1)
+    let e = ui.canvas.Pt.new(x0, y1)
+    c.line(a, b, st)
+    c.line(b, d, st)
+    c.line(d, e, st)
+    c.line(e, a, st)
+}
+
+priv fn shot_editor(s: State, mut v: ui.View<Msg>, theme: Palette) {
+    let .Some(e) = s.shots.editor else { return }
+    let p = readable(theme.clone())
+    let saving = shot_working(s, "edit", e.shot)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(p.bg)) })
+    let area = shot_area(e, v.width(), v.height())
+    v.stack("shot", ui.Box { style: layer, h: .Fill }) { mut v =>
+        v.col("panel", ui.Box { style: panel, h: .Fill }) { mut v =>
+            v.describe_dialog()
+            v.describe_label("Edit ${e.name}")
+            v.key(.Escape, ui.Mods {}, .Shot(.Cancel))
+            v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Shot(.Undo))
+            // Clear of the window's own buttons.
+            v.row("bar", ui.Box { h: .Fixed(68.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 92.0, right: 16.0, top: 8.0 } }) { mut v =>
+                for (tool, label, symbol) in [(ShotTool.Crop, "Crop", "crop"), (ShotTool.Box, "Draw a box", "rectangle"), (ShotTool.Arrow, "Draw an arrow", "arrow.up.right"),
+                    (ShotTool.Pen, "Draw freehand", "pencil"), (ShotTool.Cover, "Cover an area", "rectangle.fill")] {
+                    let on = e.tool == tool
+                    icon_action(mut v, p, IconAction { key: label.clone(), label: label.clone(), symbol: symbol.clone(), size: 30.0, icon: 16.0
+                        tint: if on { p.accent } else { p.muted }, pressed: p.border, checked: .Some(on) }, .Shot(.Tool(tool)))
+                }
+                if !e.past.is_empty() { control(mut v, p, "Undo", false, .Shot(.Undo)) }
+                if !shot_plain(e.edits) { control(mut v, p, "Start again", false, .Shot(.Clear)) }
+                let note = if saving { "Saving…" } else if !e.error.is_empty() { e.error.clone() } else if e.picture.is_none() { "Opening…" } else { "" }
+                v.text_box("note", note, .Fill, .Hug, type_style(mut v, 12.0, p.muted, false))
+                control(mut v, p, "Cancel", false, .Shot(.Cancel))
+                let style = v.style(ui.Style { bg: .Some(ink(p.accent)), hover_bg: .Some(ink(p.accent_hover)), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
+                v.row("apply", ui.Box { w: .Hug, style }) { mut v => v.text("label", "Apply", type_style(mut v, 13.0, p.on_accent, true)) }
+                v.on_click(.Shot(.Apply))
+            }
+        }
+        if e.picture is .Some(picture) {
+            let size = ui.Size { w: area.w, h: area.h }
+            v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: area.x, top: area.y } }) { mut v =>
+                v.stack("image", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, clip_children: true }), w: .Fixed(area.w), h: .Fixed(area.h) }) { mut v =>
+                    v.image("picture", size, picture.id)
+                    v.describe_image(e.name)
+                    // Covers go under the other marks, as in the finished image.
+                    for covers in [true, false] {
+                        for i in 0..e.edits.marks.len() {
+                            let mark = e.edits.marks[i]
+                            if (mark.kind == "redact") == covers { v.canvas("mark$i", size, |mut c, _| { shot_paint(mut c, mark, size) }) }
+                        }
+                    }
+                    let cropping = e.drag is .Some(mark) && mark.kind == "crop"
+                    if !cropping && e.edits.crop.len() == 4 {
+                        let crop = ShotMark { kind: "crop", points: e.edits.crop.clone() }
+                        v.canvas("crop", size, |mut c, _| { shot_paint(mut c, crop, size) })
+                    }
+                    if e.drag is .Some(mark) { v.canvas("drag", size, |mut c, _| { shot_paint(mut c, mark, size) }) }
+                }
+                let active = e.drag.is_some()
+                if !saving {
+                    v.on_input_masked(ui.InputMask.pointer()) { move at =>
+                        let x = shot_at(at.x, at.rect.w)
+                        let y = shot_at(at.y, at.rect.h)
+                        match at.kind {
+                            .Down { button: .Left, .. } => .Send(.Shot(.Down { x, y }))
+                            .Move => if active { .Send(.Shot(.Move { x, y })) } else { .Pass }
+                            .Up { button: .Left } => .Send(.Shot(.Up))
+                            .Cancel => .Send(.Shot(.Up))
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

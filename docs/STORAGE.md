@@ -44,6 +44,8 @@ Each account has 2 MiB for drafts and 8 MiB for history, including encoded metad
 
 These preferences and caches are outside the encrypted message files. The original Google OAuth client JSON stays where you put it. Keep it private. Files you download and content you copy to the clipboard are outside Splack’s storage.
 
+Images and files waiting in a draft are copied to a private temporary folder until you send or remove them, or quit. See [images and files](ATTACHMENTS.md#how-it-works).
+
 Private Slack attachment previews stay in memory. History can contain file names, identifiers and image dimensions. A page fetched speculatively stays in memory until you open that conversation or Splack evicts the page. While Splack is open, anyone using your unlocked Mac may be able to read the chats on screen.
 
 ## When a save fails

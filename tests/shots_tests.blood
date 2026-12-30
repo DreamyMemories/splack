@@ -1,0 +1,296 @@
+namespace splack
+
+priv fn shot_named(id: str, name: str = "a.png") -> Shot { Shot { id: id.clone(), name: name.clone(), size: 900, width: 400, height: 200, editable: true } }
+
+/// Put attachments in a tray the way an answer from the helper does.
+priv fn shot_put(mut s: State, key: str, ids: Vec<str>) {
+    shot_add(mut s, key, .Files([id.clone() for id in ids]))
+    receive(mut s, s.serial, Reply { shots: [shot_named(id) for id in ids] })
+}
+
+priv fn shot_ids(s: State, key: str) -> str { std.text.join(shot_files(s, key), ",") }
+priv fn shot_error(s: State, key: str) -> str { if s.shots.trays.get_view(shot_scope(s, key)) is .Some(tray) { tray.error.clone() } else { "" } }
+priv fn shot_work(s: State, op: str) -> u64 { for r in s.work { if r.verb == "shots" && r.id == op { return r.serial } }; 0 }
+priv fn shot_request_of(s: State, verb: str) -> str { for r in s.work { if r.verb == verb { return std.text.join(helper_args(r), " ") } }; "" }
+
+test "Command-V attaches files, then text, then a picture, and sends nothing" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } { check_shot_paste() }
+}
+
+priv fn check_shot_paste() needs { ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
+    for reply in [false, true] {
+        let b = suggest_bench(reply)
+        let key = compose_key(b.s, reply)
+        ui.desktop.MemoryDesktopCtrl.reset()
+        editor_input(mut b, .Commit { text: "see " })
+        // A document offers its text and a picture of it.
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([137u8, 80u8, 78u8]))
+        draft_paste(mut b, "one\ntwo")
+        assert drafted(b.s, reply) == "see one\ntwo" && b.s.work.is_empty()
+        draft_paste(mut b, "")
+        assert drafted(b.s, reply) == "see one\ntwo" && b.s.work.len() == 1
+        assert b.s.work[0].verb == "shots" && b.s.work[0].id == "add-image" && b.s.work[0].blob.len() == 3
+        assert b.s.work[0].account.is_empty() && b.s.work[0].thread == shot_scope(b.s, key)
+        // Finder also copies the name as text.
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_files(["/tmp/a b.pdf", "/tmp/ü.png"])
+        draft_paste(mut b, "a b.pdf")
+        assert drafted(b.s, reply) == "see one\ntwo" && b.s.work.len() == 2
+        assert b.s.work[1].id == "add-files" && b.s.work[1].body == "[\"/tmp/a b.pdf\",\"/tmp/ü.png\"]"
+        assert b.scene.focused() == draft_focus(b.s, key, reply)
+        // Return straight after the paste must not send the text alone.
+        editor_input(mut b, .Key { key: .Enter })
+        assert drafted(b.s, reply) == "see one\ntwo" && shot_error(b.s, key).contains("Still attaching")
+        receive(mut b.s, b.s.work[0].serial, Reply { shots: [shot_named("p")] })
+        receive(mut b.s, b.s.work[0].serial, Reply { shots: [shot_named("q"), Shot { id: "r", name: "a b.pdf", size: 5 }] })
+        nav_frame(mut b)
+        assert shot_ids(b.s, key) == "p,q,r" && shot_ids(b.s, compose_key(b.s, !reply)).is_empty() && b.s.work.is_empty()
+        ui.desktop.MemoryDesktopCtrl.reset()
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Failed { message: "x" }))
+        draft_paste(mut b, "text")
+        assert drafted(b.s, reply) == "see one\ntwotext"
+    }
+}
+
+test "attachments stay with the room, thread and account they were added to" {
+    let s = queue_live()
+    let account = s.account.clone()
+    shot_put(mut s, "C1", ["a"])
+    shot_add(mut s, "C1", .Picture([1u8]))
+    let late = s.serial
+    queue_do(mut s, .Open(1))
+    shot_put(mut s, "C2", ["b"])
+    shot_put(mut s, "C1/1.000001", ["t"])
+    assert shot_ids(s, "C1") == "a" && shot_ids(s, "C2") == "b" && shot_ids(s, "C1/1.000001") == "t"
+    s.work.retain { r => r.verb == "shots" }
+    s.pending = ""
+    switch_provider(mut s, "google")
+    assert shot_ids(s, "C1").is_empty() && s.work.len() == 1 && s.work[0].blob.len() == 1
+    // The picture was still being copied when the account changed.
+    receive(mut s, late, Reply { shots: [shot_named("p")] })
+    assert shot_ids(s, "C1").is_empty()
+    s.pending = ""
+    switch_provider(mut s, "slack")
+    assert s.account == account && shot_ids(s, "C1") == "a,p" && shot_ids(s, "C2") == "b"
+    // Another account in the same workspace shares no trays.
+    s.account = "99992222333344445555666677778888"
+    assert shot_ids(s, "C1").is_empty()
+    s.account = account
+    shot_forget(mut s)
+    assert s.shots.trays.is_empty() && shot_work(s, "drop") != 0
+}
+
+test "sending shares the caption and attachments once, and later ones wait for the next message" {
+    for reply in [false, true] {
+        let s = queue_live()
+        let key = "C1"
+        if reply {
+            s.history.insert("C1", [queue_post("1.000001", "root")])
+            thread_sync(mut s)
+            queue_do(mut s, .Thread(.Open(0)))
+            s.work = []
+            key = compose_key(s, true)
+            assert key == "C1/1.000001"
+        }
+        shot_put(mut s, key, ["a", "b"])
+        compose_insert(mut s, reply, "look")
+        queue_do(mut s, if reply { .Thread(.Send) } else { .Send })
+        let verb = if reply { "reply" } else { "send" }
+        assert shot_request_of(s, verb) == (if reply { "--account=${s.account} share C1 1.000001 --files=a,b" } else { "--account=${s.account} share C1 --files=a,b" })
+        assert shot_sending(s, "a")
+        queue_do(mut s, .Shot(.Remove("a")))
+        queue_do(mut s, .Shot(.Edit("a")))
+        shot_put(mut s, key, ["c"])
+        assert shot_ids(s, key) == "a,b,c" && s.shots.editor.is_none()
+        queue_answer(mut s, verb, "C1", Reply {})
+        assert shot_ids(s, key) == "c" && drafted(s, reply).is_empty() && !shot_sending(s, "a")
+        let dropped = shot_work(s, "drop")
+        assert s.work.find_index(|r| r.serial == dropped && r.argument == "a,b").is_some()
+        assert queue_serial(s, if reply { "replies" } else { "history" }, "C1") != 0
+        // An attachment needs no caption.
+        queue_do(mut s, if reply { .Thread(.Send) } else { .Send })
+        assert shot_request_of(s, verb).contains("--files=c")
+    }
+}
+
+test "a failed share keeps everything, and an uncertain one is not repeated by accident" {
+    for (error, kept, blocked) in [("not_in_channel", true, false), ("offline; files may have been shared, check before retrying", true, true),
+        ("Couldn’t confirm the change. Check the conversation before retrying.", true, true),
+        ("message sent, but Google attached only 1 of 2 files; do not resend", false, false)] {
+        let s = queue_live()
+        shot_put(mut s, "C1", ["a", "b"])
+        compose_insert(mut s, false, "look")
+        queue_do(mut s, .Send)
+        queue_answer(mut s, "send", "C1", Reply { error: error.clone() })
+        assert shot_ids(s, "C1") == (if kept { "a,b" } else { "" }) && drafted(s, false) == (if kept { "look" } else { "" })
+        assert send_failure(s, "C1") == .Some("C1")
+        s.work = []
+        queue_do(mut s, .Send)
+        assert (queue_serial(s, "send", "C1") != 0) == (kept && !blocked)
+        assert shot_error(s, "C1").contains("already have been sent") == blocked
+        if blocked {
+            queue_do(mut s, .DismissFailure("C1"))
+            queue_do(mut s, .Send)
+            assert queue_serial(s, "send", "C1") != 0
+        }
+    }
+}
+
+test "text alone is still an ordinary message" {
+    let s = queue_live()
+    compose_insert(mut s, false, "hello")
+    queue_do(mut s, .Send)
+    assert shot_request_of(s, "send") == "--account=${s.account} send C1"
+    let r = queue_live()
+    queue_do(mut r, .Send)
+    assert r.work.is_empty()
+}
+
+test "attachments are limited, and a refused file is explained beside the draft" {
+    let s = queue_live()
+    shot_add(mut s, "C1", .Files(["/f$i" for i in 0..11u64]))
+    assert s.work.is_empty() && shot_error(s, "C1").contains("up to 10")
+    shot_put(mut s, "C1", ["a$i" for i in 0..9u64])
+    assert shot_error(s, "C1").is_empty()
+    shot_add(mut s, "C1", .Picture([1u8]))
+    shot_add(mut s, "C1", .Picture([2u8]))
+    assert shot_error(s, "C1").contains("up to 10")
+    receive(mut s, shot_work(s, "add-image"), Reply { error: "empty files cannot be attached" })
+    assert shot_error(s, "C1") == "empty files cannot be attached" && shot_files(s, "C1").len() == 9 && s.error.is_empty()
+    for i in 2..12u64 { shot_put(mut s, "C$i", ["b$i-$j" for j in 0..6u64]) }
+    let all: u64 = 0
+    for key in s.shots.trays.keys_view() { if s.shots.trays.get_view(key) is .Some(tray) { all += tray.items.len() } }
+    assert all <= SHOTS_ALL
+}
+
+test "a thumbnail must be a small PNG" {
+    assert shot_decode("", false).is_none() && shot_decode("bm90IGEgcGljdHVyZQ==", false).is_none() && shot_decode("%%%", true).is_none()
+    let dot = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    assert shot_decode(dot, false) is .Some(picture) && picture.w == 1
+    assert shot_decode("$dot${" ".repeat(200_000)}", false).is_none()
+}
+
+test "editing keeps the marks apart from the original and sends only what changed" {
+    for reply in [false, true] {
+        let b = suggest_bench(reply)
+        let key = compose_key(b.s, reply)
+        shot_put(mut b.s, key, ["a"])
+        nav_frame(mut b)
+        let root = ui.key("window").child("root")
+        let tray = if reply { root.child("thread").child("shotInset").child("shots") } else { root.child("main").child("shots") }
+        nav_click(mut b, tray.child("line0").child("a").child("open"))
+        assert b.s.shots.editor is .Some(e) && e.shot == "a" && e.reply == reply && shot_working(b.s, "view", "a")
+        assert b.scene.focused() == shot_focus()
+        // Nothing underneath answers while it is open.
+        editor_action(mut b, .Open(1))
+        editor_action(mut b, .Provider("google"))
+        assert current(b.s) == "G" && b.s.host == "demo"
+        receive(mut b.s, shot_work(b.s, "view"), Reply { shots: [shot_named("a")] })
+        if std.mem.replace(mut b.s.shots.editor, .None) is .Some(e) {
+            e.picture = .Some(Preview { id: ui.ImageId.none(), w: 400.0, h: 200.0, sharp: true })
+            b.s.shots.editor = .Some(move e)
+        }
+        nav_frame(mut b)
+        let place = nav_rect(b, ui.key("window").child("shot").child("place").child("image"))
+        assert place.w == 800.0 && place.h == 400.0
+        shot_drag(mut b, place, 0.25, 0.5, 0.75, 1.5)
+        assert b.s.shots.editor is .Some(e) && e.edits.crop == [2500, 5000, 7500, 10000] && e.drag.is_none()
+        editor_action(mut b, .Shot(.Tool(.Cover)))
+        shot_drag(mut b, place, 0.6, 0.6, 0.5, 0.55)
+        shot_drag(mut b, place, 0.3, 0.3, 0.3, 0.3)
+        editor_action(mut b, .Shot(.Tool(.Arrow)))
+        shot_drag(mut b, place, 0.1, 0.1, 0.2, 0.1)
+        assert b.s.shots.editor is .Some(e) && e.edits.marks.len() == 2 && e.past.len() == 3
+        editor_input(mut b, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+        nav_click(mut b, shot_focus())
+        let at = b.s.work.find_index(|r| r.id == "edit")
+        assert at is .Some(i) && b.s.work[i].body == "{\"crop\":[2500,5000,7500,10000],\"marks\":[{\"kind\":\"redact\",\"points\":[6000,6000,5000,5500]}]}"
+        // A draft cannot leave with the picture as it was before.
+        assert !shot_ready(mut b.s, key)
+        receive(mut b.s, shot_work(b.s, "edit"), Reply { shots: [Shot { id: "a", name: "a.png", width: 200, height: 100, editable: true, edited: true }] })
+        nav_frame(mut b)
+        assert b.s.shots.editor.is_none() && b.s.shots.trays.get_view(shot_scope(b.s, key)) is .Some(held) && held.items[0].shot.width == 200 && held.items[0].edits.marks.len() == 1
+        // Opening it again offers the same edits, and leaving without a change asks for nothing.
+        editor_action(mut b, .Shot(.Edit("a")))
+        assert b.s.shots.editor is .Some(e) && e.edits.crop.len() == 4
+        editor_action(mut b, .Shot(.Apply))
+        assert b.s.shots.editor.is_none() && b.s.work.is_empty()
+        editor_action(mut b, .Shot(.Edit("a")))
+        editor_input(mut b, .Key { key: .Escape })
+        assert b.s.shots.editor.is_none() && b.s.work.is_empty() && shot_ids(b.s, key) == "a"
+        assert b.scene.focused() == draft_focus(b.s, key, reply)
+        nav_click(mut b, tray.child("line0").child("a").child("corner").child("remove"))
+        assert shot_ids(b.s, key).is_empty() && b.scene.focused() == draft_focus(b.s, key, reply)
+    }
+}
+
+priv fn shot_drag(mut b: NavBench, place: ui.Rect, x0: f32, y0: f32, x1: f32, y1: f32) {
+    nav_input(mut b, .Move { x: place.x + place.w * x0, y: place.y + place.h * y0 })
+    nav_input(mut b, .Down { x: place.x + place.w * x0, y: place.y + place.h * y0 })
+    nav_input(mut b, .Move { x: place.x + place.w * x1, y: place.y + place.h * y1 })
+    nav_input(mut b, .Up { x: place.x + place.w * x1, y: place.y + place.h * y1 })
+}
+
+test "a freehand stroke and the number of marks stay bounded" {
+    let e = ShotEditor { shot: "a", name: "a", reply: false, edits: ShotEdits {}, tool: .Pen, picture: .Some(Preview { id: ui.ImageId.none(), w: 9.0, h: 9.0, sharp: true }) }
+    shot_change(mut e, .Down { x: 0, y: 0 })
+    for i in 0..5000u64 { shot_change(mut e, .Move { x: i * 37 % 10_000, y: i * 91 % 10_000 }) }
+    shot_change(mut e, .Up)
+    assert e.edits.marks.len() == 1 && e.edits.marks[0].points.len() < SHOT_PEN * 2 && e.edits.marks[0].points.len() > SHOT_PEN / 2
+    for i in 0..120u64 { shot_commit(mut e, ShotMark { kind: "box", points: [0, 0, 500 + i, 500] }) }
+    assert e.edits.marks.len() == SHOT_MARKS && e.error.contains("100") && e.past.len() <= 100
+}
+
+test "the tray wraps in a narrow thread and leaves the composer on screen" {
+    let b = suggest_bench(true, 820.0, 520.0)
+    let key = compose_key(b.s, true)
+    shot_put(mut b.s, key, ["a$i" for i in 0..10u64])
+    nav_frame(mut b)
+    let pane = nav_rect(b, ui.key("window").child("root").child("thread"))
+    for (line, id) in [("line0", "a0"), ("line2", "a8")] {
+        let tile = nav_rect(b, ui.key("window").child("root").child("thread").child("shotInset").child("shots").child(line).child(id))
+        assert tile.w == SHOT_TILE && tile.x >= pane.x && tile.x + tile.w <= pane.x + pane.w
+    }
+    let box = nav_rect(b, draft_root(b.s, true))
+    assert box.h == 50.0 && box.y + box.h <= 520.0
+}
+
+test "the demo shows attachments in the conversation and forgets the copies" {
+    for reply in [false, true] {
+        let b = suggest_bench(reply)
+        let key = compose_key(b.s, reply)
+        shot_put(mut b.s, key, ["a", "b"])
+        editor_input(mut b, .Key { key: .Enter })
+        let post = if reply {
+            let i = b.s.threads.selected ?? 0
+            let replies = b.s.threads.items[i].replies
+            replies[replies.len() - 1].clone()
+        } else {
+            let posts = b.s.history.lookup("G") ?? []
+            posts[posts.len() - 1].clone()
+        }
+        assert post.mine && post.text.is_empty() && post.files.len() == 2 && post.files[0].width == 400
+        assert b.s.shots.trays.is_empty() && shot_work(b.s, "drop") != 0
+    }
+}
+
+test "a drop goes to the composer under the pointer, and nowhere else" {
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("1.000001", "root")])
+    thread_sync(mut s)
+    queue_do(mut s, .Thread(.Open(0)))
+    s.work = []
+    let key = compose_key(s, true)
+    let left = 1100.0f32 - panel_sizes(s, 1100.0).thread
+    assert shot_target(s, 400.0, 1100.0) == .Some(false) && shot_target(s, left + 5.0, 1100.0) == .Some(true)
+    shot_dropped(mut s, left + 5.0, 1100.0, .Files(["/a.png"]))
+    shot_dropped(mut s, 400.0, 1100.0, .Picture([1u8]))
+    assert s.work.len() == 2 && s.work[0].thread == shot_scope(s, key) && s.work[1].thread == shot_scope(s, "C1")
+    // The list of threads has no composer.
+    s.threads.selected = .None
+    s.threads.inbox = true
+    assert shot_target(s, left + 5.0, 1100.0).is_none() && shot_target(s, 400.0, 1100.0) == .Some(false)
+    s.settings = true
+    assert shot_target(s, 400.0, 1100.0).is_none()
+    shot_dropped(mut s, 400.0, 1100.0, .Files(["/a.png"]))
+    assert s.work.len() == 2
+}

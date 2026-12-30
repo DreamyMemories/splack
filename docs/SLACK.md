@@ -83,7 +83,7 @@ All are user scopes, and the manifest already includes them.
 | `emoji:read` | `emoji`, and workspace emoji in `art` |
 | `search:read` | `search` |
 | `files:read` | `download` and `thumbnail` |
-| `files:write` | `upload` |
+| `files:write` | `upload`, `share` |
 | `users.profile:read` | `profile`, together with `users:read` for presence |
 | `reactions:read` | not used yet; requested now so that later features need no new sign-in |
 | none | `huddle` |
@@ -144,6 +144,7 @@ Every command takes a leading `--slot=slack:N`, with N from 2 to 8, for a furthe
 - **`emoji`** returns standard and workspace emoji, saved for an hour. If Slack cannot be reached or `emoji:read` is missing, it returns the last saved list, or a built-in standard one, along with `error`.
 - **`search`** reads a query from stdin and returns up to 50 matching messages, newest first. Slack's search syntax works, such as `in:general` or `from:<@U0123456789>`. `rooms` names the conversations found, which may include channels you have not joined. Results have no reactions or reply counts.
 - **`upload ROOM [THREAD]`** opens a file chooser and shares one file, in a thread if you give one. Nothing appears in Slack until the whole file has been sent. Folders, apps and empty files are refused.
+- **`share ROOM [THREAD] --files=ID,ID`** sends up to ten prepared [attachments](ATTACHMENTS.md) in one message, with an optional caption from stdin.
 - **`download FILE_ID`** opens a save dialog and downloads the file. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
 - **`thumbnail FILE_ID tiny|display`** fetches a bounded preview of a supported Slack-hosted image. The app reserves space for it before loading the sharp copy.
 - **`profile USER_ID`** returns a person's name, title, pronouns, status, presence and photo.
@@ -207,7 +208,7 @@ Successful sends and replies can include `sent` with the accepted room, thread a
 
 - **Rate limits:** the helper reports an error such as `rate limited by Slack (users.info); retry after 30s`. Wait that long before running the command again. The Mac app pauses history requests across conversations for the affected account and retries the active conversation automatically. It never retries a send for you.
 - **Background refresh:** Slack has no request for what changed, so conversations take turns: at most about eight history and three thread reads per pass, plus up to four suggested by search. A quiet channel in a large workspace can be minutes behind. Direct messages, pinned and recently active conversations come first. If more than 100 messages (15 for unlisted apps) arrive in a channel between two reads, only the newest are announced. After a rate limit, Splack waits as long as Slack asks and then reads less for a while.
-- **Uncertain changes:** if the connection fails during `send`, `reply`, `upload`, `edit`, `delete`, `react` or `unreact`, the error says the change may have happened. Check Slack before retrying.
+- **Uncertain changes:** if the connection fails during `send`, `reply`, `upload`, `share`, `edit`, `delete`, `react` or `unreact`, the error says the change may have happened. Check Slack before retrying.
 - **Unlisted distributed apps** get at most 15 messages per `conversations.history` or `conversations.replies` request and one request per minute, so `history` and `replies` may return partial data with a rate limit error. Internal apps, created in your own workspace as above, are not affected.
 - **File transfers** time out after an hour. File contents go only to and from `files.slack.com`, redirects are refused, and your token is never sent anywhere else. Files that an app keeps outside Slack must be opened in Slack.
 - **Avatars and emoji** come from `emoji.slack-edge.com`, `avatars.slack-edge.com` and `a.slack-edge.com`, without your token and without following redirects. For Gravatar links with a Slack-hosted default, only that validated default is fetched. Splack never contacts Gravatar. Each image may be up to 2 MB as PNG, JPEG, GIF or WebP.

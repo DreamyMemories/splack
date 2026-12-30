@@ -1,0 +1,55 @@
+namespace splack
+
+/// The dragging half of src/native/drop_mac.m. Main thread only.
+extern service DropHost {
+    fn attach(host: u64, wake: u64) -> u64 = "splack_drop_attach"
+    /// Zero, or one more than the pointer's position while something acceptable is over the window.
+    fn hover() -> u64 = "splack_drop_hover"
+    fn size() -> u64 = "splack_drop_size"
+    /// Zero for a JSON list of paths, one for a PNG.
+    fn kind() -> u64 = "splack_drop_kind"
+    fn x() -> u64 = "splack_drop_x"
+    fn take(mut out: [u8]) -> u64 = "splack_drop_take"
+    fn close() = "splack_drop_close"
+}
+
+/// Which composer a drop at `x` is for, or none where there is no composer to receive it.
+priv fn shot_target(s: State, x: f32, window: f32) -> Option<bool> {
+    if s.settings || setup_visible(s) || s.switching || s.search.open || emoji_open(s) || actions_visible(s) || s.shots.editor.is_some() || current(s).is_empty() { return .None }
+    let side = panel_sizes(s, window).thread
+    if side > 0.0 && x >= window - side - FRAME {
+        // My threads lists conversations, and has no composer of its own.
+        return if s.threads.selected.is_some() { .Some(true) } else { .None }
+    }
+    .Some(false)
+}
+
+priv fn shot_dropped(mut s: State, x: f32, window: f32, move source: ShotSource) {
+    let .Some(reply) = shot_target(s, x, window) else { return }
+    let key = compose_key(s, reply)
+    shot_add(mut s, key, move source)
+}
+
+/// Take what was dropped since the last pass, and follow a drag that is still over the window.
+priv fn shot_drops(mut s: State, window: f32) -> bool needs { DropHost } {
+    let over = DropHost.hover()
+    let hover = if over == 0 { Option<bool>.None } else { shot_target(s, (over - 1).to_f32(), window) }
+    let changed = s.shots.hover != hover
+    s.shots.hover = hover
+    while DropHost.size() > 0 {
+        let x = DropHost.x().to_f32()
+        let picture = DropHost.kind() == 1
+        let size = DropHost.size()
+        let raw = std.bytes.Bytes.zeroed(size)
+        let into: [u8] = raw.slice_mut(0, size)
+        let n = DropHost.take(mut into)
+        let bytes = raw.into_vec()
+        if n == 0 { continue }
+        changed = true
+        if picture { shot_dropped(mut s, x, window, .Picture(move bytes)); continue }
+        let text: Option<str> = try bytes.view_of().to_str()
+        let paths = std.json.decode<Vec<str>>(text ?? "") catch { std.json.Bad { .. } => continue }
+        shot_dropped(mut s, x, window, .Files(move paths))
+    }
+    changed
+}

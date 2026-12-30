@@ -843,6 +843,44 @@ getrusage(RUSAGE_SELF, &usage)
 check(usage.ru_maxrss < 150 * 1024 * 1024, "copying 200 MB stays in bounded memory: \(usage.ru_maxrss >> 20) MB")
 check(leftovers() == before, "temporary files are removed")
 
+// Several attachments and a caption are one message.
+let second = folder.appending(path: "src")
+try Data("second".utf8).write(to: second)
+@MainActor func shareBoth(_ caption: String = "", thread: String? = nil, mentions: [String]? = []) async -> String {
+    var local = cache
+    do {
+        return try await shareFiles(
+            [(picture, "a.png"), (second, "b.pdf")], room: "spaces/A", thread: thread, caption: caption, mentions: mentions,
+            cache: &local, client: { api }).error
+    } catch { return describe(error) }
+}
+let token: [String: Any] = ["attachmentDataRef": ["attachmentUploadToken": "tok"]]
+Stub.answer(uploadServer)
+failure = await shareBoth("two :tada:", thread: "spaces/A/threads/T")
+check(failure.isEmpty && Stub.calls.map { $0.url.path } == ["/upload/v1/spaces/A/attachments:upload", "/upload/v1/spaces/A/attachments:upload", "/v1/spaces/A/messages"], "one message for two files \(failure)")
+check(Stub.calls[1].body.range(of: Data("{\"filename\":\"b.pdf\"}\r\n".utf8)) != nil && Stub.calls[1].body.range(of: Data("application/pdf".utf8)) != nil, "the shown name and its type")
+check(Stub.calls.last?.json == ["text": "two 🎉", "markupSyntax": chat, "thread": ["name": "spaces/A/threads/T"], "attachment": [token, token]] as NSDictionary, "caption and files together")
+Stub.answer(uploadServer)
+failure = await shareBoth()
+check(failure.isEmpty && Stub.calls.last?.json == ["attachment": [token, token]] as NSDictionary, "no caption")
+Stub.answer(roomServer(namesakes))
+failure = await shareBoth("hi <users/77>", mentions: ["users/77"])
+check(failure.contains("not found") && Stub.calls.allSatisfy { $0.method == "GET" }, "a stranger is refused before any file is sent")
+Stub.answer { call in
+    call.url.path.hasPrefix("/upload/") ? (200, #"{"attachmentDataRef":{"attachmentUploadToken":"tok"}}"#)
+        : (200, #"{"name":"spaces/A/messages/9","thread":{"name":"spaces/A/threads/T"},"attachment":[{"name":"x"}]}"#)
+}
+failure = await shareBoth("x")
+check(failure.hasPrefix("message sent, but") && failure.contains("1 of 2"), "a dropped attachment is reported: \(failure)")
+Stub.answer { call in call.url.path.hasPrefix("/upload/") ? nil : (200, "{}") }
+failure = await shareBoth("x")
+check(!failure.contains("may have been") && Stub.calls.count == 1, "a failed upload posts nothing: \(failure)")
+Stub.answer { call in call.url.path.hasPrefix("/upload/") ? (200, #"{"attachmentDataRef":{"attachmentUploadToken":"tok"}}"#) : nil }
+failure = await shareBoth("x")
+let attempts = Stub.calls.filter { $0.url.path.hasSuffix("/messages") }
+check(failure.contains("may have been sent") && attempts.count == 2 && attempts[0].query("requestId") == attempts[1].query("requestId"), "a lost reply is retried once under the same ID: \(failure)")
+check(leftovers() == before, "temporary files are removed after sharing")
+
 // Cache file
 let cacheFile = folder.appending(path: "new/names.json")
 cache.save(to: cacheFile)

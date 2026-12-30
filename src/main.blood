@@ -53,6 +53,7 @@ priv struct Reply {
     stateConflict: bool = false
     /// From `sync`: messages after each cursor, the time of the first pass, and whether search worked.
     pages: Vec<SyncPage> = [], clock: str = "", hintsFailed: bool = false
+    shots: Vec<Shot> = []
 }
 priv struct Request {
     helper: str, verb: str, id: str, body: str, argument: str = "", extra: str = ""
@@ -66,6 +67,10 @@ priv struct Request {
     restore: bool = false
     /// How the draft changed since a message or reply was sent.
     trail: Vec<DraftStep> = []
+    /// Attachments sent with a message, or the files being attached.
+    files: Vec<str> = []
+    /// A pasted picture for the helper. Moved to the worker, never copied.
+    blob: Vec<u8> = []
 }
 priv enum Msg {
     NoticeProblem { serial: u64, copy: bool }
@@ -77,7 +82,7 @@ priv enum Msg {
     Inbox(InboxMsg)
     Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str, ui.Id), ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg), Panel(PanelMsg)
-    Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg)
+    Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg)
 }
 @derive(Copy, Eq, std.Json)
 priv struct Layout {
@@ -173,6 +178,7 @@ priv struct State {
     mentions: Mentions = Mentions {}
     composer: Composer = Composer {}
     cards: Cards = Cards {}
+    shots: Shots = Shots {}
     editor: Editor = .Default
     history: Map<str, Vec<Post>> = Map.new()
     filter: str = ""
@@ -313,6 +319,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
     }
     if verb == "upload" { s.pending = "history"; return }
     if verb == "logout" {
+        if reply.error.is_empty() || reply.error.starts_with("signed out on this Mac") { shot_forget(mut s) }
         setup_logged_out(mut s, reply.error)
     } else if verb == "login" {
         forget_arrivals(mut s)
@@ -321,14 +328,14 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.setup.google_file = ""
         s.setup.client_id = ""
         // Reads that began with the old session say nothing about the new one.
-        s.work.retain { r => changes_server(r.verb) }
+        s.work.retain { r => changes_server(r.verb) || r.verb == "shots" }
         for i in 0..s.threads.items.len() { s.threads.items[i].asked = false }
         s.search.submitted = ""
         s.pending = "list"
     } else if verb == "list" && setup_resume(mut s, mut reply) {
         // The same account is open again with its drafts.
     } else if verb == "list" {
-        if s.live && reply.account != s.account { setup_replace(mut s) }
+        if s.live && reply.account != s.account { shot_forget(mut s); setup_replace(mut s) }
         s.live = !reply.rooms.is_empty()
         s.locked = false
         s.expired = false
@@ -455,6 +462,11 @@ priv fn open_room(mut s: State, i: u64) {
 }
 
 priv fn update(mut s: State, move msg: Msg) {
+    // The image editor covers the window. Nothing under it may move, or its image could be left behind.
+    if s.shots.editor.is_some() && !(msg is .Shot(_)) && !(msg is .Sync(_)) {
+        if msg is .Close || msg is .Thread(.Back) { shot_close(mut s) }
+        return
+    }
     if setup_holds(mut s, msg) { return }
     if (s.locked || s.expired) && (msg is .Send || msg is .Thread(.Send) || msg is .Upload || msg is .Thread(.Upload)) { return }
     let id = current(s)
@@ -488,6 +500,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Card(action) => cards_update(mut s, move action)
         .Notify(action) => notification_update(mut s, move action)
         .Pane(action) => pane_update(mut s, move action)
+        .Shot(action) => shot_update(mut s, move action)
         .Earlier => request_earlier(mut s)
         .Timeline(action) => timeline_update(mut s, move action)
         .More(i) => actions_open(mut s, i)
@@ -649,10 +662,11 @@ priv fn update(mut s: State, move msg: Msg) {
         }
         .Send => {
             let body = s.drafts.lookup(id) ?? ""
-            if id.is_empty() || !s.pending.is_empty() || body.trim().is_empty() || waiting(s, "send", id) { return }
+            if id.is_empty() || !s.pending.is_empty() || (body.trim().is_empty() && shot_files(s, id).is_empty()) || waiting(s, "send", id) || !shot_ready(mut s, id) { return }
             if !s.live {
+                let files = shot_demo(mut s, id)
                 let posts = s.history.remove(id) ?? []
-                posts.push(Post { author: "You", time: "Now", text: body, mine: true })
+                posts.push(Post { author: "You", time: "Now", text: body, mine: true, files: move files })
                 if posts.len() > 40 { posts = posts.slice(1, posts.len()) }
                 s.history.insert(id.clone(), move posts)
                 let _ = s.drafts.remove(id)
@@ -678,6 +692,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     let was_settings = s.settings || setup_visible(s)
     let was_profile = s.profile.is_some()
     let was_menu = s.account_menu
+    let was_shot = s.shots.editor.is_some()
     let menu_step = msg is .AccountStep { .. }
     let menu_item = if s.account_menu && msg is .AccountStep { from, down } {
         let n = account_options(s).len()
@@ -704,7 +719,8 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     else if !(msg is .Timeline(_)) && !(msg is .Sync(_)) && !(msg is .Pane(.Scroll { .. })) { compose_remember(mut s.composer) }
     update(mut s, move msg)
     actions_sync(mut s)
-    let changed = previous_generation != s.generation || previous_room != s.active || was_unified != s.inbox.open
+    let changed = previous_generation != s.generation || previous_room != s.active
+    let covered = was_unified != s.inbox.open
     let moved = scope != pane_scope(s)
     let thread_changed = previous_thread != s.threads.selected || was_inbox != s.threads.inbox
     if std.mem.replace(mut s.vim.focus, .None) is .Some(target) {
@@ -712,6 +728,8 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         cmds.focus(target)
     } else if moves != s.actions.moves && !s.settings && !setup_visible(s) {
         cmds.focus(actions_focus(s))
+    } else if s.shots.editor.is_some() {
+        if !was_shot { cmds.focus(shot_focus()) }
     } else if format_open(s) {
         s.editor = if s.composer.reply { .Reply } else { .Message }
         cmds.focus(format_focus(s))
@@ -732,11 +750,10 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         cmds.focus(switch_focus())
     } else if !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !emoji_open(s) && !actions_visible(s) && s.profile.is_none() {
         // A pane brings back the editor it was left with.
-        if moved { }
-        else if changed || thread_changed || open {
+        if !moved && (changed || thread_changed || open) {
             s.editor = if s.threads.selected.is_some() && !s.layout.vim { .Reply } else { .Default }
-        } else if editor is .Some(target) { s.editor = target }
-        if moved || paned || changed || thread_changed || open || was_picker || was_switching || searching || was_settings || was_profile || was_menu || editor.is_some() || resized {
+        } else if !moved && editor is .Some(target) { s.editor = target }
+        if moved || paned || changed || covered || thread_changed || open || was_picker || was_switching || searching || was_settings || was_profile || was_menu || was_shot || editor.is_some() || resized {
             cmds.focus(editor_focus(s))
         }
     }
@@ -1097,6 +1114,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         if emoji_open(s) { emoji_panel(s, mut v, palette(s.theme)) }
         if s.profile is .Some(person) { profile_panel(s, person, mut v, palette(s.theme)) }
         if actions_visible(s) { actions_panel(s, mut v, palette(s.theme)) }
+        if s.shots.editor.is_some() { shot_editor(s, mut v, palette(s.theme)) }
         hint_view(s, mut v, palette(s.theme))
     }
 }
@@ -1260,6 +1278,8 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
             v.text("pending", busy, hint)
         }
         if !id.is_empty() {
+            let width = panel_sizes(s, v.width()).main - 32.0
+            shot_tray(s, mut v, p, id, false, width)
             compose_field(s, mut v, p, id, "Message $title", false)
         }
     }
@@ -1269,7 +1289,7 @@ pub fn main() -> u8 {
     let s = provide { std.sys.Host } {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") {
-            std.sys.Stdio.write_out("Splack [--welcome | --demo [--blood-red] [--thread] [--expanded] [--panes] [--unified-inbox] [--cards] | --compose slack[:N]|google[:N] ROOM < draft.txt]\n") catch { std.sys.IoError { .. } => return 1 }
+            std.sys.Stdio.write_out("Splack [--welcome | --demo [--blood-red] [--thread] [--expanded] [--panes] [--unified-inbox] [--cards] [--shots | --shot-editor] | --compose slack[:N]|google[:N] ROOM < draft.txt]\n") catch { std.sys.IoError { .. } => return 1 }
             return 0
         }
         let preview = args.contains("--headless-render") || args.contains("--demo")
@@ -1304,6 +1324,7 @@ pub fn main() -> u8 {
                 let reply = state.threads.selected.is_some()
                 compose_change(mut state, compose_key(state, reply), reply, ui.FieldChange { operation: .Commit, selection: ui.doc.Selection {}, text: "Morning @" })
             }
+            if args.contains("--shots") || args.contains("--shot-editor") { shot_sample(mut state, args.contains("--shot-editor")) }
             if args.contains("--inbox") { thread_update(mut state, .Inbox) }
             if args.contains("--panes") { pane_demo(mut state) }
             if args.contains("--unified-inbox") { update(mut state, .Inbox(.Toggle)) }
@@ -1352,12 +1373,13 @@ pub fn main() -> u8 {
         }
         move state
     }
-    provide { ui.WindowHost, WindowInbox, NotifySys, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { ui.WindowHost, WindowInbox, NotifySys, DropHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
         if s.notify.prefs.enabled { notification_attach(mut s) }
         let window = ui.Window.open(1100.0, 760.0, "Splack", .Dark, .Standard { unified_toolbar: true, min_w_pt: 820.0, min_h_pt: 520.0 })
         if window.is_open() {
             defer window.close()
             run_window(mut window, mut s)
+            shot_clear(s)
             0u8
         } else { 2u8 }
     }

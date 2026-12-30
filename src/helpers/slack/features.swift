@@ -168,6 +168,18 @@ func slackFeature(_ command: AccountCommand) async throws -> Output? {
             throw SlackError.usage("THREAD must be a `thread` value from `slack history`")
         }
         return try await upload(room: arguments[1], thread: thread, command: command) { try await chooseUpload() }
+    case ("share", _):
+        guard let share = try ShareCommand(arguments) else { return nil }
+        let room: String, thread: String?, mentions: [String]
+        switch try Command(share.post) {
+        case .send(let channel, let chosen): (room, thread, mentions) = (channel, nil, chosen)
+        case .reply(let channel, let root, let chosen): (room, thread, mentions) = (channel, root, chosen)
+        default: return nil
+        }
+        let caption = try readMessage(mentions: mentions, optional: true)
+        let shots = try Shots.current()
+        return try await shareFiles(
+            try share.files.map(shots.outgoing), room: room, thread: thread, caption: caption, command: command)
     case ("download", 2):
         guard isSlackID(arguments[1], kinds: "F") else {
             throw SlackError.usage("FILE_ID must be a file ID from `slack history`")
@@ -196,7 +208,7 @@ func slackFeature(_ command: AccountCommand) async throws -> Output? {
         return try await profile(arguments[1], client: Client(token: try await command.access().token), includePresence: arguments.count == 2)
     case ("search", _), ("upload", _), ("download", _), ("thumbnail", _), ("art", _), ("profile", _), ("presence", _):
         throw SlackError.usage(
-            "usage: slack search | upload ROOM [THREAD] | download FILE_ID | thumbnail FILE_ID tiny|display | art | profile USER_ID [--no-presence] | presence USER_IDS")
+            "usage: slack search | upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | thumbnail FILE_ID tiny|display | art | profile USER_ID [--no-presence] | presence USER_IDS")
     default:
         return nil
     }
@@ -410,13 +422,30 @@ func upload(
 ) async throws -> Output {
     let account = try await UploadAccount(command)
     let file = try await choose()
+    let ticket = try await transferFile(file, name: file.lastPathComponent, account: account)
+    return try await complete([ticket], room: room, thread: thread, caption: "", account: account)
+}
+
+/// Sends everything in the composer as one message, with its text as the caption. Slack shows nothing
+/// until the last request, so a file that fails on the way leaves no trace in the conversation.
+func shareFiles(
+    _ files: [(file: URL, name: String)], room: String, thread: String?, caption: String, command: AccountCommand
+) async throws -> Output {
+    let account = try await UploadAccount(command)
+    var tickets: [[String: String]] = []
+    for item in files { tickets.append(try await transferFile(item.file, name: item.name, account: account)) }
+    return try await complete(tickets, room: room, thread: thread, caption: caption, account: account)
+}
+
+/// Gives Slack one file. Nobody can see it yet.
+private func transferFile(_ file: URL, name: String, account: UploadAccount) async throws -> [String: String] {
     let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
     guard values?.isRegularFile == true, let size = values?.fileSize else {
         throw SlackError.usage("only ordinary files can be uploaded, not folders or apps")
     }
     guard size > 0 else { throw SlackError.usage("Slack does not accept empty files") }
 
-    let name = safeFileName(file.lastPathComponent.precomposedStringWithCanonicalMapping)
+    let name = safeFileName(name.precomposedStringWithCanonicalMapping)
     let ticket: UploadTicket = try await account.client().postForm(
         "files.getUploadURLExternal", ["filename": name, "length": String(size)])
     guard isSlackID(ticket.file_id, kinds: "F"),
@@ -432,17 +461,21 @@ func upload(
         try await transferSession().upload(for: request, fromFile: file, delegate: NoRedirects())
     }
 
-    // Nothing is shared until this call, so earlier failures are safe to retry.
-    let files = String(decoding: try JSONEncoder().encode([["id": ticket.file_id, "title": name]]), as: UTF8.self)
+    return ["id": ticket.file_id, "title": name]
+}
+
+/// Nothing is shared until this call, so earlier failures are safe to retry.
+private func complete(
+    _ tickets: [[String: String]], room: String, thread: String?, caption: String, account: UploadAccount
+) async throws -> Output {
+    var form = ["files": String(decoding: try JSONEncoder().encode(tickets), as: UTF8.self), "channel_id": room]
+    if let thread { form["thread_ts"] = thread }
+    // `caption` has passed outgoing(), so only the people chosen can be notified.
+    if !caption.isEmpty { form["initial_comment"] = ChatFormatting.usesMarkdown(unescapeMarkup(caption)) ? ChatFormatting.chat(caption) : caption }
     let client = try await account.client()
-    return await change("file may have been shared") {
-        if let thread {
-            let _: Ignored = try await client.postForm(
-                "files.completeUploadExternal", ["files": files, "channel_id": room, "thread_ts": thread])
-        } else {
-            let _: Ignored = try await client.postForm(
-                "files.completeUploadExternal", ["files": files, "channel_id": room])
-        }
+    let request = form
+    return await change("\(tickets.count == 1 ? "file" : "files") may have been shared") {
+        let _: Ignored = try await client.postForm("files.completeUploadExternal", fields: request)
     }
 }
 
