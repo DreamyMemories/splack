@@ -82,9 +82,9 @@ priv fn google_last(book: InboxBook, room: str) -> u64 {
 
 /// A complete page may confirm that an older unread message disappeared. It cannot say that
 /// about a message which arrived after the request.
-priv fn google_known(s: State) -> u64 {
-    if !s.live || s.host != "google" || s.rooms.is_empty() { return 0 }
-    let room = s.rooms[s.active]
+priv fn google_known(s: State, i: u64) -> u64 {
+    if !s.live || s.host != "google" || i >= s.rooms.len() { return 0 }
+    let room = s.rooms[i]
     let at = inbox_moment(room.active)
     if s.inbox.books.get_view(active_slot(s)) is .Some(book) && book.account == s.account {
         at = std.num.max(at, google_last(book, room.id))
@@ -98,12 +98,14 @@ priv fn google_known(s: State) -> u64 {
 priv fn google_reached(s: State, book: InboxBook, i: u64) -> bool {
     if s.host != "google" || !s.live { return true }
     let room = s.rooms[i]
-    let .Some(posts) = s.history.get_view(room.id) else { return false }
+    let here = s.inbox.visit.room == room.id && s.inbox.visit.slot == active_slot(s)
+    let replies = if here { s.inbox.visit.only_replies } else { 0u64 }
     let last = inbox_moment(room.seen)
-    if s.inbox.visit.room == room.id && s.inbox.visit.slot == active_slot(s) { last = std.num.max(last, s.inbox.visit.loaded) }
-    for post in posts { last = std.num.max(last, inbox_at(post)) }
-    last = inbox_millisecond(last)
-    last >= inbox_moment(room.active) && last >= google_last(book, room.id)
+    if here { last = std.num.max(last, s.inbox.visit.loaded) }
+    if s.history.get_view(room.id) is .Some(posts) { for post in posts { last = std.num.max(last, inbox_at(post)) } }
+    else if replies == 0 { return false }
+    // A page of replies explains recent activity. It cannot read an unseen top-level message.
+    inbox_millisecond(last) >= google_last(book, room.id) && inbox_millisecond(std.num.max(last, replies)) >= inbox_moment(room.active)
 }
 
 /// The same with the account's own book.
@@ -117,11 +119,20 @@ priv fn google_opens(s: State, book: InboxBook, i: u64) -> bool {
     s.host != "google" || !s.live || (inbox_thread_shown(s) && google_reached(s, book, i))
 }
 
+/// Whether the open conversation has only replies to show, and nothing arrived in it since.
+priv fn google_ended(s: State) -> bool {
+    let seen = s.inbox.visit.only_replies
+    seen > 0 && s.history_error == HISTORY_REPLIES && s.inbox.visit.room == current(s) &&
+        s.inbox.visit.slot == active_slot(s) && inbox_millisecond(seen) >= google_known(s, s.active)
+}
+
 /// The open conversation's own page arrived. `active` includes replies which are counted
-/// but do not appear as messages in the page.
-priv fn google_loaded(mut s: State, active: str, known: u64) {
+/// but do not appear as messages in the page. With `only`, there was nothing else in it.
+priv fn google_loaded(mut s: State, active: str, known: u64, only: bool) {
     if s.host != "google" || s.inbox.visit.room != current(s) || s.inbox.visit.slot != active_slot(s) { return }
-    s.inbox.visit.loaded = std.num.max(inbox_moment(active), known)
+    let last = std.num.max(inbox_moment(active), known)
+    s.inbox.visit.only_replies = if only { last } else { 0 }
+    if !only { s.inbox.visit.loaded = last }
     // An unread thread alone leaves nothing to read here.
     if s.rooms[s.active].unread != google_waiting(s, s.inbox.visit.room) { s.inbox.visit.due = true }
 }

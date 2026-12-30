@@ -7,7 +7,7 @@ Once macOS allows notifications, click **Test notification**. It uses your direc
 - **What you hear about:** direct and group messages, mentions, and replies in threads you follow or took part in. Turn each one on or off and give it its own sound.
 - **Mute:** right-click a conversation and choose **Mute notifications**. A muted conversation stays quiet even when someone mentions you.
 - **Reply:** choose **Reply** on the notification, type and press **Send**. macOS asks you to unlock the Mac first. If the account or conversation is gone, Splack sends nothing and tells you.
-- **Click:** opens the conversation or thread for that message. If you open the conversation yourself, Splack takes the notification back when the message loads in the active window. A reply can keep its notification until you open its thread.
+- **Click:** opens the conversation or thread for that message. Splack takes the notification back when the message loads in the active window or the provider can no longer show it. A failed load leaves the notification in place. A reply can keep its notification until you open its thread.
 
 An inline reply leaves your composer draft alone. Replying to a thread notification keeps the reply in that thread, including in a DM. A reply to a top-level DM or group message goes to the conversation. A reply to a channel mention starts or continues the thread under that message. A name you type in a banner doesn’t select anyone to mention.
 

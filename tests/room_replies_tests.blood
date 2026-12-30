@@ -1,0 +1,106 @@
+namespace splack
+
+// Google can answer that the latest messages of a conversation are all replies. Asking again
+// gives the same answer, so that is as far as the conversation itself can be shown.
+
+priv const RR_THREAD: str = "spaces/P/threads/09:00:00"
+
+priv fn rr_reply(clock: str) -> Post {
+    Post { ts: "$RD/messages/$clock.r", thread: RR_THREAD, reply: true, ..rd_post(clock) }
+}
+
+priv fn rr_only(active: str) -> Reply {
+    Reply { active: "2026-12-30T$active.000", error: HISTORY_REPLIES, hasMore: true }
+}
+
+test "a Google conversation with only replies to show is read by opening it" {
+    for cached in [false, true] {
+        let s = rd_state(false, false)
+        if cached { s.history.insert(RD.clone(), [rd_post("09:00:00")]) }
+        queue_do(mut s, .Open(1))
+        assert rd_unread(s, false)
+        queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+        inbox_watch(mut s)
+        assert !rd_unread(s, false) && s.error == HISTORY_REPLIES
+        s.pending = ""
+        queue_do(mut s, .Open(0))
+        assert !rd_unread(s, false)
+        s.pending = ""
+        s.roster = .Some(Reply { account: s.account.clone(), rooms: s.rooms.clone() })
+        assert roster_apply(mut s) && !rd_unread(s, false)
+    }
+}
+
+test "reading the only unread thread of such a conversation clears its dot" {
+    let s = rd_state(false, false)
+    let post = rr_reply("12:00:00")
+    inbox_arrived(mut s, "google", s.account.clone(), s.rooms[1].clone(), RR_THREAD, post)
+    let i = thread_add(mut s, Thread { id: RR_THREAD.clone(), room: RD, root: rd_post("09:00:00"), count: 1, fresh: true, following: true })
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+    inbox_watch(mut s)
+    // The conversation was seen, but not its thread.
+    assert s.rooms[1].unread
+    queue_do(mut s, .Thread(.Jump(i)))
+    s.pending = ""
+    s.work = []
+    s.threads.target = RR_THREAD.clone()
+    s.threads.target_room = RD.clone()
+    s.pending = "replies"
+    thread_reply(mut s, Reply { messages: [rd_post("09:00:00"), post.clone()] })
+    inbox_watch(mut s)
+    assert !s.threads.items[i].fresh && !s.rooms[1].unread
+}
+
+test "a message such a page can't show, or one after it, stays unread" {
+    // Known unread, and nowhere on screen.
+    let s = rd_state()
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rr_only("12:10:00"))
+    inbox_watch(mut s)
+    assert rd_unread(s)
+    // Newer than the answer.
+    let t = rd_state(false, false)
+    rd_sync(mut t)
+    queue_do(mut t, .Open(1))
+    t.work[0].started = true
+    late_sync(mut t, [rd_post("12:30:00")], RD)
+    queue_answer(mut t, "history", RD, rr_only("12:00:00"))
+    inbox_watch(mut t)
+    assert rd_unread(t, false)
+}
+
+test "under a cover such a conversation waits, and a mark by hand is read by opening again" {
+    let s = rd_state(false, false)
+    queue_do(mut s, .Open(1))
+    let _ = inbox_attend(mut s, true)
+    queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+    inbox_watch(mut s)
+    assert rd_unread(s, false)
+    let _ = inbox_attend(mut s, false)
+    assert !rd_unread(s, false)
+    inbox_update(mut s, .Room { room: RD, unread: true })
+    inbox_watch(mut s)
+    assert rd_unread(s, false)
+    s.pending = ""
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rr_only("12:00:00"))
+    inbox_watch(mut s)
+    assert !rd_unread(s, false)
+}
+
+test "a notification for a message such a page can't show goes away, but not one that came later" {
+    for late in [false, true] {
+        let s = rd_state(true, false)
+        rd_sync(mut s)
+        if !late { late_sync(mut s, [rd_post("12:30:00")], RD) }
+        queue_do(mut s, .Open(1))
+        s.work[0].started = true
+        if late { late_sync(mut s, [rd_post("12:30:00")], RD) }
+        assert s.notify.targets.len() == 1
+        queue_answer(mut s, "history", RD, rr_only(if late { "12:20:00" } else { "12:40:00" }))
+        inbox_watch(mut s)
+        notification_retire(mut s)
+        assert rd_unread(s) && s.notify.targets.len() == (if late { 1 } else { 0 })
+    }
+}
