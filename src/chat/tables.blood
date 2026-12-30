@@ -271,7 +271,7 @@ priv fn table_scan(text: str) -> (Vec<Table>, bool) {
         }
         let next = md_fence(line, fence)
         if line.contains("```") && (next == fence || line.contains("````")) { safe = false }
-        if fence.count == 0 && next.count == 0 && table_read(text, at, text.len()) is .Some(t) {
+        if fence.count == 0 && next.count == 0 && line.contains("|") && table_read(text, at, text.len()) is .Some(t) {
             at = t.end + 1
             if !t.rows.is_empty() { out.push(move t) }
             continue
@@ -461,7 +461,7 @@ priv fn table_size(text: str) -> u64 {
 
 /// A cell as it is read: without the backslash before a pipe, and with its line breaks.
 priv fn table_shown(cell: str) -> str {
-    let text = cell.replace("\\|", "|")
+    let text = if cell.contains("\\|") { cell.replace("\\|", "|") } else { cell.clone() }
     if !text.contains("<") { return text }
     let code = rich_code(text)
     let span: u64 = 0
@@ -489,17 +489,20 @@ priv fn table_shown(cell: str) -> str {
 }
 
 /// The width of a cell on one line, and that of its longest word.
-priv fn table_measure(mut v: ui.View<Msg>, mut names: RichNames, text: str) -> (f32, f32) {
+priv fn table_measure(mut v: ui.View<Msg>, mut names: RichNames, font: ui.Font, text: str) -> (f32, f32) {
+    rich_font(mut names, font)
     let line: f32 = 0.0
     let word: f32 = 0.0
     let natural: f32 = 0.0
     let least: f32 = 0.0
     let at: u64 = 0
+    let b: [u8] = text
     while at < text.len() && at < TABLE_MEASURE {
-        let end = rich_next(text, at)
-        let c = text.byte(at)
+        let end = if b[at] < 128 { at + 1 } else { rich_next(text, at) }
+        let c = b[at]
         if c == '\n' { line = 0.0; word = 0.0; at = end; continue }
-        let w = rich_advance(mut v, mut names, text, at, end)
+        let w = if b[at] < 128 { rich_advance_char(mut v, mut names, text, at, b[at].to_u64()) }
+            else { rich_advance(mut v, mut names, text, at, end) }
         // Chinese and Japanese can be broken anywhere.
         word = if c == ' ' { 0.0 } else if c >= 0xe3 { w } else { word + w }
         line += w
@@ -563,15 +566,20 @@ priv fn table_row(mut lines: Vec<Vec<RichRun>>, cells: Vec<Vec<Vec<RichRun>>>, k
 priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lines: Vec<Vec<RichRun>>, t: Table, size: f32, width: f32, most: u64) {
     let n = t.aligns.len()
     let regular = message_font(s, size, false)
-    if names.font != regular { names.font = regular; names.ascii = [-1.0f32; 128] }
-    let bold = RichNames { font: message_font(s, size, true) }
+    let strong = message_font(s, size, true)
+    let bold = RichNames { foreign: names.foreign }
     let natural: Vec<f32> = Vec.filled(n, 0.0f32)
     let least: Vec<f32> = Vec.filled(n, 0.0f32)
     let titles: Vec<f32> = []
-    for i in 0..std.num.min(t.rows.len(), TABLE_SAMPLE) {
+    let sample = std.num.min(t.rows.len(), TABLE_SAMPLE)
+    // Clean each sampled cell once; drawing reuses the same strings.
+    let shown: Vec<str> = Vec.with_capacity(sample * n)
+    for i in 0..sample {
+        for c in 0..n { shown.push(table_shown(t.rows[i][c])) }
+    }
+    for i in 0..sample {
         for c in 0..n {
-            let text = table_shown(t.rows[i][c])
-            let (all, word) = if i == 0 { table_measure(mut v, mut bold, text) } else { table_measure(mut v, mut names, text) }
+            let (all, word) = if i == 0 { table_measure(mut v, mut bold, strong, shown[c]) } else { table_measure(mut v, mut names, regular, shown[i * n + c]) }
             if i == 0 { titles.push(all) }
             natural[c] = std.num.max(natural[c], all)
             least[c] = std.num.max(least[c], word)
@@ -595,7 +603,8 @@ priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lin
             for c in 0..n {
                 // The words are measured in the regular weight, and the header is a little wider.
                 let full = if i == 0 && widths[c] < titles[c] { widths[c] * 0.92 } else { widths[c] }
-                cells.push(rich_prose(s, mut v, mut names, table_shown(t.rows[i][c]), size, full, 0.0, left))
+                if i < sample { cells.push(rich_prose(s, mut v, mut names, shown[i * n + c], size, full, 0.0, left)) }
+                else { cells.push(rich_prose(s, mut v, mut names, table_shown(t.rows[i][c]), size, full, 0.0, left)) }
             }
             table_row(mut lines, cells, Vec.filled(n, if i == 0 { RichKind.TableHeader } else { RichKind.Table }), widths, t.aligns, true, most)
         }
@@ -605,7 +614,8 @@ priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lin
     let word: f32 = 0.0
     for c in 0..n {
         title = std.num.max(title, titles[c])
-        word = std.num.max(word, table_measure(mut v, mut bold, table_shown(t.rows[0][c])).1)
+        let label = if 0 < sample { shown[c].clone() } else { table_shown(t.rows[0][c]) }
+        word = std.num.max(word, table_measure(mut v, mut bold, strong, label).1)
     }
     // Do not break a word of the header if a little more room is enough.
     let inner = width - TABLE_PAD * 4.0
@@ -617,8 +627,8 @@ priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lin
         for c in 0..n {
             if lines.len() > most { return }
             let left = if most == std.u64.MAX { most } else { most - lines.len() }
-            let label = table_shown(t.rows[0][c])
-            let value = if i == 0 { "" } else { table_shown(t.rows[i][c]) }
+            let label = if 0 < sample { shown[c].clone() } else { table_shown(t.rows[0][c]) }
+            let value = if i == 0 { "" } else if i < sample { shown[i * n + c].clone() } else { table_shown(t.rows[i][c]) }
             let cells: Vec<Vec<Vec<RichRun>>> = [
                 rich_prose(s, mut v, mut names, label, size, if title < titles[c] { title * 0.92 } else { title }, 0.0, left)
                 rich_prose(s, mut v, mut names, value, size, widths[1], 0.0, left)

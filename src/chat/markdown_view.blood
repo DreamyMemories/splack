@@ -12,25 +12,45 @@ priv fn md_font(s: State, size: f32, kind: RichKind, style: MdStyle) -> ui.Font 
 }
 
 /// Measure a bounded prefix, keeping combining marks and joined emoji intact.
-/// Measuring the entire suffix for every wrap is quadratic on large pastes.
-priv fn md_fit(mut v: ui.View<Msg>, text: str, from: u64, font: ui.Font, room: f32) -> u64 {
+/// Wrapping from the last end avoids rescanning and remeasuring the prefix.
+priv fn md_fit(mut v: ui.View<Msg>, mut names: RichNames, text: str, from: u64, font: ui.Font, room: f32) -> u64 {
     let limit = std.num.min(text.len(), from + 768)
     let stop = text.floor_char_boundary(limit)
     if stop == text.len() && v.measure_text(text[from..stop], font) <= room { return stop }
-    let lo = from
-    let hi = stop
-    while lo + 1 < hi {
-        let mid = text.floor_char_boundary((lo + hi) / 2)
-        if mid <= lo { break }
-        if v.measure_text(text[from..mid], font) > room { hi = mid } else { lo = mid }
+    rich_font(mut names, font)
+    let b: [u8] = text
+    let w: f32 = 0.0
+    let at = from
+    while at < stop {
+        let next = if b[at] < 128 { at + 1 } else { rich_next(text, at) }
+        if next > stop { return if at == from { next } else { at } }
+        let one = if b[at] < 128 { rich_advance_char(mut v, mut names, text, at, b[at].to_u64()) }
+            else { rich_advance(mut v, mut names, text, at, next) }
+        if w + one > room { return if at == from { next } else { at } }
+        w += one
+        at = next
     }
-    let end = from
-    while end < lo {
-        let next = text.next_grapheme(end)
-        if next > lo { break }
-        end = next
+    stop
+}
+
+priv fn md_width_range(mut v: ui.View<Msg>, mut names: RichNames, text: str, from: u64, to: u64, font: ui.Font, table: bool) -> f32 {
+    if from >= to { return 0.0 }
+    if !table { return v.measure_text(text[from..to], font) }
+    rich_font(mut names, font)
+    let b: [u8] = text
+    let w: f32 = 0.0
+    for i in from..to {
+        let c = b[i]
+        if c >= 128 { return v.measure_text(text[from..to], font) }
+        let at = c.to_u64()
+        if names.ascii[at] < 0.0 { names.ascii[at] = v.measure_text(text[i..i + 1], font) }
+        w += names.ascii[at]
     }
-    if end == from { text.next_grapheme(from) } else { end }
+    w
+}
+
+priv fn md_table_font(kind: RichKind, style: MdStyle) -> bool {
+    kind != .Code && kind != .Mention && style.heading == 0 && !style.bold && !style.italic
 }
 
 priv struct MdFlow {
@@ -42,6 +62,9 @@ priv struct MdFlow {
     x: f32 = 0.0
     indent: f32 = 0.0
     gap: f32 = 0.0
+    /// Spaces in `gap` when it is only plain spaces that can join text runs.
+    spaces: u64 = 0
+    lit: bool = true
 }
 
 priv fn md_width(flow: MdFlow) -> f32 {
@@ -52,22 +75,63 @@ priv fn md_wrap(mut flow: MdFlow) {
     flow.lines.push([])
     flow.x = 0.0
     flow.gap = flow.indent
+    flow.spaces = 0
+    flow.lit = flow.gap == 0.0
 }
 
 priv fn md_put(mut flow: MdFlow, move run: RichRun, width: f32) {
     let last = flow.lines.len() - 1
-    run.space = flow.gap
-    flow.x += flow.gap + width
+    let n = flow.lines[last].len()
+    let same = false
+    if n > 0 && flow.lit && run.kind == .Plain && run.target.is_empty() {
+        let prev = flow.lines[last][n - 1]
+        if prev.kind == .Plain && prev.target.is_empty() && prev.style == run.style { same = true }
+    }
+    let gap = flow.gap
+    flow.x += gap + width
+    if same {
+        let spaces = flow.spaces
+        if spaces > 0 { for _ in 0..spaces { flow.lines[last][n - 1].text.push(" ") } }
+        flow.lines[last][n - 1].text.push(run.text)
+    } else {
+        run.space = gap
+        flow.lines[last].push(move run)
+    }
     flow.gap = 0.0
-    flow.lines[last].push(move run)
+    flow.spaces = 0
+    flow.lit = true
 }
 
-priv fn md_piece(s: State, mut v: ui.View<Msg>, mut flow: MdFlow, move run: RichRun) {
+/// Add a borrowed word, cloning it only when it starts a new run.
+priv fn md_commit(mut flow: MdFlow, text: str, kind: RichKind, target: str, style: MdStyle, width: f32) {
+    let last = flow.lines.len() - 1
+    let n = flow.lines[last].len()
+    let same = false
+    if n > 0 && flow.lit && kind == .Plain && target.is_empty() {
+        let prev = flow.lines[last][n - 1]
+        if prev.kind == .Plain && prev.target.is_empty() && prev.style == style { same = true }
+    }
+    let gap = flow.gap
+    flow.x += gap + width
+    if same {
+        let spaces = flow.spaces
+        if spaces > 0 { for _ in 0..spaces { flow.lines[last][n - 1].text.push(" ") } }
+        flow.lines[last][n - 1].text.push(text)
+    } else {
+        flow.lines[last].push(RichRun { text: text.clone(), kind, target: target.clone(), style, space: gap })
+    }
+    flow.gap = 0.0
+    flow.spaces = 0
+    flow.lit = true
+}
+
+priv fn md_piece_run(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, move run: RichRun) {
     if flow.lines.len() > flow.most { return }
     let font = md_font(s, flow.size, run.kind, run.style)
+    let table = md_table_font(run.kind, run.style)
     let pad: f32 = if run.kind == .Code || run.kind == .Mention { 6.0 } else { 0.0 }
     let w = if run.kind == .Image { rich_image_width(s, run.target, flow.size + 4.0) }
-        else if run.text.len() > 768 { flow.width + 1.0 } else { v.measure_text(run.text, font) + pad }
+        else if run.text.len() > 768 { flow.width + 1.0 } else { md_width_range(mut v, mut names, run.text, 0, run.text.len(), font, table) + pad }
     if flow.x > 0.0 && flow.x + flow.gap + w > md_width(flow) { md_wrap(mut flow) }
     if flow.gap + w <= md_width(flow) || run.kind == .Image {
         md_put(mut flow, move run, w)
@@ -75,49 +139,161 @@ priv fn md_piece(s: State, mut v: ui.View<Msg>, mut flow: MdFlow, move run: Rich
     }
     let i: u64 = 0
     while i < run.text.len() && flow.lines.len() <= flow.most {
-        let end = md_fit(mut v, run.text, i, font, md_width(flow) - flow.gap - pad)
+        let end = md_fit(mut v, mut names, run.text, i, font, md_width(flow) - flow.gap - pad)
         let piece = run.text[i..end].clone()
-        let span = v.measure_text(piece, font) + pad
+        let span = md_width_range(mut v, mut names, piece, 0, piece.len(), font, table) + pad
         md_put(mut flow, RichRun { text: move piece, target: run.target.clone(), kind: run.kind, style: run.style }, span)
         if end < run.text.len() { md_wrap(mut flow) }
         i = end
     }
 }
 
-priv fn md_words(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, run: RichRun) {
-    let font = md_font(s, flow.size, run.kind, run.style)
-    let blank = v.measure_text(" ", font)
+priv fn md_piece_slice(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, text: str, kind: RichKind, target: str, style: MdStyle) {
+    if flow.lines.len() > flow.most { return }
+    let font = md_font(s, flow.size, kind, style)
+    let table = md_table_font(kind, style)
+    let pad: f32 = if kind == .Code || kind == .Mention { 6.0 } else { 0.0 }
+    let w = if kind == .Image { rich_image_width(s, target, flow.size + 4.0) }
+        else if text.len() > 768 { flow.width + 1.0 } else { md_width_range(mut v, mut names, text, 0, text.len(), font, table) + pad }
+    if flow.x > 0.0 && flow.x + flow.gap + w > md_width(flow) { md_wrap(mut flow) }
+    if flow.gap + w <= md_width(flow) || kind == .Image {
+        md_commit(mut flow, text, kind, target, style, w)
+        return
+    }
     let i: u64 = 0
-    while i < run.text.len() && flow.lines.len() <= flow.most {
+    while i < text.len() && flow.lines.len() <= flow.most {
+        let end = md_fit(mut v, mut names, text, i, font, md_width(flow) - flow.gap - pad)
+        let piece = text[i..end].clone()
+        let span = md_width_range(mut v, mut names, piece, 0, piece.len(), font, table) + pad
+        md_put(mut flow, RichRun { text: move piece, target: target.clone(), kind, style }, span)
+        if end < text.len() { md_wrap(mut flow) }
+        i = end
+    }
+}
+
+@derive(Copy)
+priv struct MdPending {
+    active: bool = false
+    from: u64 = 0
+    to: u64 = 0
+    space: f32 = 0.0
+    spaces: u64 = 0
+    merge: bool = false
+}
+
+priv fn md_flush(mut flow: MdFlow, mut p: MdPending, text: str, style: MdStyle) {
+    if !p.active { return }
+    p.active = false
+    let last = flow.lines.len() - 1
+    let n = flow.lines[last].len()
+    if p.merge && n > 0 {
+        if p.spaces > 0 { for _ in 0..p.spaces { flow.lines[last][n - 1].text.push(" ") } }
+        flow.lines[last][n - 1].text.push(text[p.from..p.to])
+    } else {
+        flow.lines[last].push(RichRun { text: text[p.from..p.to].clone(), kind: .Plain, style, space: p.space })
+    }
+}
+
+priv fn md_words(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, text: str, kind: RichKind, target: str, style: MdStyle) {
+    let font = md_font(s, flow.size, kind, style)
+    let table = md_table_font(kind, style)
+    let blank = if table {
+        rich_font(mut names, font)
+        rich_advance(mut v, mut names, " ", 0, 1)
+    } else { v.measure_text(" ", font) }
+    let pad: f32 = if kind == .Code || kind == .Mention { 6.0 } else { 0.0 }
+    let p = MdPending {}
+    let i: u64 = 0
+    while i < text.len() && flow.lines.len() <= flow.most {
         let start = i
-        while i < run.text.len() && run.text.byte(i) == ' ' { i += 1 }
-        if i > start { flow.gap = std.num.min(flow.gap + std.num.min(16u64, i - start).to_f32() * blank, md_width(flow) * 0.65) }
-        if i == run.text.len() { break }
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        if i > start {
+            let count = i - start
+            let add = std.num.min(16u64, count)
+            let raw = flow.gap + add.to_f32() * blank
+            let limit = md_width(flow) * 0.65
+            if flow.lit && count <= 16 && raw <= limit { flow.spaces += add } else { flow.lit = false }
+            flow.gap = std.num.min(raw, limit)
+        }
+        if i == text.len() { break }
         let from = i
-        while i < run.text.len() && run.text.byte(i) != ' ' { i += 1 }
-        let word = run.text[from..i].clone()
-        if run.kind == .Plain && (word.starts_with("@") || word.contains(":")) {
+        while i < text.len() && text.byte(i) != ' ' { i += 1 }
+        if kind == .Plain && (text[from..i].starts_with("@") || text[from..i].contains(":")) {
+            md_flush(mut flow, mut p, text, style)
+            let word = text[from..i].clone()
             let pieces: Vec<RichRun> = []
             rich_word(s, mut names, mut pieces, word)
             for piece in move pieces {
-                piece.style = run.style
-                md_piece(s, mut v, mut flow, move piece)
+                piece.style = style
+                md_piece_run(s, mut v, mut names, mut flow, move piece)
             }
-        } else {
-            md_piece(s, mut v, mut flow, RichRun { text: move word, kind: run.kind, target: run.target.clone(), style: run.style })
+            continue
         }
+        if kind == .Plain && target.is_empty() {
+            let w = md_width_range(mut v, mut names, text, from, i, font, table) + pad
+            if flow.x > 0.0 && flow.x + flow.gap + w > md_width(flow) {
+                md_flush(mut flow, mut p, text, style)
+                md_wrap(mut flow)
+            }
+            if flow.gap + w <= md_width(flow) {
+                if p.active && flow.lit && flow.spaces == from - p.to {
+                    p.to = i
+                    flow.x += flow.gap + w
+                    flow.gap = 0.0
+                    flow.spaces = 0
+                    flow.lit = true
+                    continue
+                }
+                md_flush(mut flow, mut p, text, style)
+                let last = flow.lines.len() - 1
+                let n = flow.lines[last].len()
+                let merge = false
+                if n > 0 && flow.lit {
+                    let prev = flow.lines[last][n - 1]
+                    if prev.kind == .Plain && prev.target.is_empty() && prev.style == style { merge = true }
+                }
+                p.active = true
+                p.from = from
+                p.to = i
+                p.space = flow.gap
+                p.spaces = if flow.lit { flow.spaces } else { 0 }
+                p.merge = merge
+                flow.x += flow.gap + w
+                flow.gap = 0.0
+                flow.spaces = 0
+                flow.lit = true
+                continue
+            }
+            md_flush(mut flow, mut p, text, style)
+        } else {
+            md_flush(mut flow, mut p, text, style)
+        }
+        let word = text[from..i].clone()
+        md_piece_slice(s, mut v, mut names, mut flow, word, kind, target, style)
     }
+    md_flush(mut flow, mut p, text, style)
+}
+
+priv fn md_plain_line(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '`' || c == '*' || c == '_' || c == '~' || c == '[' || c == '<' || c == '\\' { return false }
+    }
+    true
 }
 
 /// Each code row keeps its literal spaces and receives a solid background.
 /// A soft wrap is only a view break. Copy still returns the original message.
-priv fn md_code_line(mut v: ui.View<Msg>, mut flow: MdFlow, text: str) {
+priv fn md_code_line(mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, text: str) {
     let font = ui.Font.sized(std.num.max(11.0f32, flow.size - 1.0), ui.FACE_MONO)
     let start: u64 = 0
     loop {
         let room = std.num.max(1.0f32, md_width(flow) - 18.0)
-        let end = if text.is_empty() { 0 } else { md_fit(mut v, text, start, font, room) }
+        let end = if text.is_empty() { 0 } else { md_fit(mut v, mut names, text, start, font, room) }
         flow.gap = 9.0
+        flow.spaces = 0
+        flow.lit = false
         md_put(mut flow, RichRun { text: text[start..end].clone(), kind: .Code, style: MdStyle { block: true } }, room)
         if end == text.len() || flow.lines.len() > flow.most { return }
         start = end
@@ -128,26 +304,38 @@ priv fn md_code_line(mut v: ui.View<Msg>, mut flow: MdFlow, text: str) {
 priv fn md_line(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut flow: MdFlow, line: str) {
     let prefix = md_prefix(line)
     let style = MdStyle { heading: if prefix.kind == .Heading { prefix.number } else { 0 }, quote: prefix.kind == .Quote }
-    let indent = std.num.min(12u64, prefix.indent).to_f32() * v.measure_text(" ", message_font(s, flow.size, false))
+    let plain_font = message_font(s, flow.size, false)
+    rich_font(mut names, plain_font)
+    let indent = std.num.min(12u64, prefix.indent).to_f32() * rich_advance(mut v, mut names, " ", 0, 1)
     flow.gap = std.num.min(indent, md_width(flow) * 0.35)
+    flow.spaces = 0
+    flow.lit = flow.gap == 0.0
     if line == "---" || line == "***" || line == "___" {
         md_put(mut flow, RichRun { text: "", style: MdStyle { rule: true } }, 0.0)
         return
     }
     if prefix.kind == .Bullet || prefix.kind == .Number {
         let marker = if prefix.kind == .Bullet { "•" } else { line[prefix.indent..prefix.end - 1].clone() }
-        md_piece(s, mut v, mut flow, RichRun { text: marker.clone(), style: MdStyle { bold: true } })
+        md_piece_slice(s, mut v, mut names, mut flow, marker, .Plain, "", MdStyle { bold: true })
         flow.gap = 7.0
+        flow.spaces = 0
+        flow.lit = false
         flow.indent = std.num.min(flow.x + flow.gap, flow.width * 0.45)
     } else if style.quote {
         flow.gap += 10.0
+        flow.spaces = 0
+        flow.lit = false
         flow.indent = flow.gap
     }
     let content = line[prefix.end..line.len()].clone()
-    for run in md_runs(content, style) {
+    if md_plain_line(content) {
+        md_words(s, mut v, mut names, mut flow, content, .Plain, "", style)
+        return
+    }
+    for run in move md_runs(content, style) {
         if flow.lines.len() > flow.most { break }
-        if run.kind == .Code { md_piece(s, mut v, mut flow, run.clone()) }
-        else { md_words(s, mut v, mut names, mut flow, run) }
+        if run.kind == .Code { md_piece_run(s, mut v, mut names, mut flow, move run) }
+        else { md_words(s, mut v, mut names, mut flow, run.text, run.kind, run.target, run.style) }
     }
 }
 
@@ -163,19 +351,19 @@ priv fn md_layout(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: str
         let next = md_fence(line, open)
         if open != next {
             if next.count > 0 { empty = true; opener = start }
-            else if empty { flow.indent = 0.0; md_wrap(mut flow); md_code_line(mut v, mut flow, "") }
+            else if empty { flow.indent = 0.0; md_wrap(mut flow); md_code_line(mut v, mut names, mut flow, "") }
             open = next
         } else {
             flow.indent = 0.0
             md_wrap(mut flow)
             if open.count > 0 {
                 empty = false
-                md_code_line(mut v, mut flow, line)
+                md_code_line(mut v, mut names, mut flow, line)
             } else { md_line(s, mut v, mut names, mut flow, line) }
         }
         start = end + 1
     }
-    if open.count > 0 && empty { md_wrap(mut flow); md_code_line(mut v, mut flow, text[opener..text.len()]) }
+    if open.count > 0 && empty { md_wrap(mut flow); md_code_line(mut v, mut names, mut flow, text[opener..text.len()]) }
     move flow.lines
 }
 
