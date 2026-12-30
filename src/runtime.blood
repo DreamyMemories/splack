@@ -40,7 +40,7 @@ priv struct Worker {
     job: std.sys.Thread<WorkerResult>
 }
 
-priv struct WorkerResult { reply: Reply, picture: Option<image.Image> = .None, restored: Option<Restored> = .None, shots: Vec<Option<image.Image>> = [] }
+priv struct WorkerResult { reply: Reply, picture: Option<image.Image> = .None, restored: Option<Restored> = .None, shots: Vec<Option<image.Image>> = [], hidden: Option<Vec<str>> = .None }
 
 priv struct WindowTask { task: Task, host: u64, done: std.sync.Sink<bool> }
 
@@ -127,7 +127,7 @@ priv fn fetch(req: Request, cancelled: std.sync.Channel<bool>) -> Reply needs { 
 }
 
 priv fn waiting(s: State, verb: str, id: str) -> bool {
-    for r in s.work { if r.verb == verb && (id.is_empty() || id == r.id) { return true } }
+    for r in s.work { if r.verb == verb && (id.is_empty() || id == r.id) && !prefetch_foreign(s.account, r) { return true } }
     false
 }
 
@@ -192,7 +192,7 @@ priv fn capture_request(mut s: State) {
         if r.verb == "search" { s.search.submitted = ""; s.search.error = "Reconnect in Settings → Accounts." }
         return
     }
-    if r.verb == "history" && s.work.find_index(|job| job.prefetch && job.id == r.id) is .Some(i) {
+    if r.verb == "history" && s.work.find_index(|job| job.prefetch && job.id == r.id && job.account == r.account && job.slot == r.slot) is .Some(i) {
         // A click caught the speculative read in flight. Promote the same
         // worker, including its serial, rather than starting a second one.
         s.work[i].prefetch = false
@@ -201,6 +201,8 @@ priv fn capture_request(mut s: State) {
         return
     }
     for active in s.work {
+        // A guess left here is for the same room in another account.
+        if active.prefetch { continue }
         if active.verb == r.verb && active.id == r.id && active.argument == r.argument && active.extra == r.extra && active.body == r.body && active.wire == r.wire && active.draft == r.draft { return }
     }
     if r.verb == "history" {
@@ -261,12 +263,14 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return false }
     let .Some(r) = s.work.try_remove(index) else { return false }
     defer { if s.locked || s.expired { private_controls_clear(mut s) } }
-    let WorkerResult { reply, picture, restored, shots } = move result
+    let WorkerResult { reply, picture, restored, shots, hidden } = move result
     if r.verb == "shots" { shot_receive(mut s, r, move reply, move shots); return true }
-    if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, now); return true }
+    if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, move hidden, now); return true }
     if inline_write(r.verb) { inline_received(mut s, move r, move reply); return true }
     if sync_work(r) { return sync_receive(mut s, r, move reply, now) }
-    if r.slot != request_slot(s) && r.slot != active_slot(s) { return false }
+    if r.slot != request_slot(s) && r.slot != active_slot(s) {
+        return if r.prefetch { prefetch_away_receive(mut s, r, move reply, now) } else { false }
+    }
     let news = sync_note(mut s, r, reply, now)
     let quiet = news.is_empty() && quiet_read(s, r, reply)
     let account = r.account.clone()
@@ -396,7 +400,7 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
                 if t.room == r.id && thread_has(t, r.argument) { thread = t.id.clone(); break }
             }
         }
-        s.work.retain { old => old.id != r.id || (old.verb != "history" && old.verb != "earlier" && old.verb != "around" &&
+        s.work.retain { old => old.id != r.id || prefetch_foreign(s.account, old) || (old.verb != "history" && old.verb != "earlier" && old.verb != "around" &&
             (old.verb != "replies" || old.thread != thread)) }
         if !thread.is_empty() { tail_drop(mut s, r.id, thread) }
         if !thread.is_empty() && thread_find(s, r.id, thread) is .Some(i) {
@@ -459,7 +463,7 @@ priv fn loaded_share(s: State, r: Request) -> bool {
     s.host == "slack" && s.pending == "replies" && s.threads.target == r.thread
 }
 
-priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Process, WindowInbox } {
+priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Process, std.sys.Fs, WindowInbox } {
     let WindowTask { task, host, done } = move work
     let Task { req, cancelled } = move task
     defer std.sync.Channel.release(move cancelled)
@@ -467,12 +471,14 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
     let sharp = req.argument == "display"
     let reply = fetch(req, cancelled)
     let restored: Option<Restored> = .None
+    let hidden: Option<Vec<str>> = .None
     if req.restore && !reply.accountChanged && !reply.needsApproval && !cancelled.is_closed() {
         let key = if (req.verb == "list" || req.verb == "resume-slot") && !reply.rooms.is_empty() { reply.account.clone() }
             else if req.verb == "history" { req.account.clone() } else { "" }
         if local_account(key) {
             let load = Request { helper: req.helper.clone(), slot: req.slot.clone(), verb: "state-load", account: key.clone(), id: "", body: "" }
             restored = .Some(local_decode(key, fetch(load, cancelled)))
+            hidden = resume_hidden(req, reply)
         }
     }
     let picture: Option<image.Image> = if !reply.error.is_empty() || cancelled.is_closed() { .None }
@@ -485,10 +491,10 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
     // before this thread finishes returning.
     std.sync.Sink.release(move done)
     let _ = WindowInbox.post_event(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
-    WorkerResult { reply: move reply, picture: move picture, restored: move restored, shots: move shots }
+    WorkerResult { reply: move reply, picture: move picture, restored: move restored, shots: move shots, hidden: move hidden }
 }
 
-priv fn start_worker(mut r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+priv fn start_worker(mut r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, std.sys.Fs, WindowInbox } {
     let cancelled = std.sync.Channel.new<bool>(1)
     let stop = cancelled.sink()
     // A pasted picture can be large, and only the worker needs it.
@@ -542,7 +548,7 @@ priv fn next_work(s: State, count: u64) -> Option<u64> {
 
 priv fn sync_work(r: Request) -> bool { r.verb == "sync" || r.verb == "sync-list" }
 
-priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, std.sys.Fs, WindowInbox } {
     let dirty = false
     for _ in 0..jobs.len() {
         if jobs.try_recv() is .Ok(item) {
@@ -575,8 +581,22 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, no
 /// Keep only opaque room identifiers and section choices. Unconfirmed identities,
 /// including a helper whose identity check failed, never share a preference file.
 priv fn sidebar_file(s: State) -> str {
-    if s.prefs.is_empty() || !s.live || (s.host != "slack" && s.host != "google") || !local_account(s.account) { return "" }
-    "${s.prefs}.${s.host}.${s.account}.rooms"
+    if s.live { sidebar_path(s.prefs, s.host, s.account) } else { "" }
+}
+
+priv fn sidebar_path(prefs: str, host: str, account: str) -> str {
+    if prefs.is_empty() || (host != "slack" && host != "google") || !local_account(account) { return "" }
+    "$prefs.$host.$account.rooms"
+}
+
+/// Without a file nothing was arranged or hidden yet. Any other problem means that nobody knows.
+priv fn sidebar_read(file: str) -> Option<RoomPrefs> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, 524288) catch { std.sys.IoError { kind, .. } =>
+        return if kind == .NotFound { .Some(RoomPrefs {}) } else { .None }
+    }
+    let .Ok(json) = (try data.to_str()) else { return .None }
+    let .Ok(prefs) = (try std.json.decode<RoomPrefs>(json)) else { return .None }
+    .Some(prefs)
 }
 
 priv fn sidebar_sync(mut s: State) needs { std.sys.Fs } {
@@ -585,10 +605,9 @@ priv fn sidebar_sync(mut s: State) needs { std.sys.Fs } {
         let file = sidebar_file(s)
         if file.is_empty() { return }
         s.nav_file = move file
-        if (try std.sys.Fs.read_regular_bounded_nofollow(s.nav_file, 524288)) is .Ok(data) &&
-           (try data.to_str()) is .Ok(json) && (try std.json.decode<RoomPrefs>(json)) is .Ok(prefs) {
-            room_nav_load(mut s, move prefs)
-        }
+        let prefs = sidebar_read(s.nav_file)
+        s.nav_known = prefs.is_some()
+        if move prefs is .Some(saved) { room_nav_load(mut s, move saved) }
         s.nav_saved = s.nav.revision
     }
     if s.nav.revision != s.nav_saved {
