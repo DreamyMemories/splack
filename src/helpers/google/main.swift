@@ -10,6 +10,9 @@ import UniformTypeIdentifiers
 enum Limit {
     static let messages = 40
     static let threadMessages = 200
+    static let recentReplies = 4  // of one thread, with `history`
+    static let recentRepliesTotal = 24
+    static let recentRepliesBytes = 64 * 1024  // as JSON
     static let messagePageSize = 100
     static let messagePages = 6
     static let rooms = 1_000
@@ -100,6 +103,7 @@ struct Output: Encodable, Sendable {
     var accountChanged: Bool?
     var active: String?  // only from `history`: when the newest message was posted, as in Room
     var hasMore: Bool?
+    var googleReplies: [Message]?  // only from the latest `history`: the newest replies of its threads, oldest first
     var pages: [SyncPage]?  // only from `sync`
     var clock: String?  // only from the first `sync`: messages after this time are new
     var googleUnread: [GoogleUnread]?  // only from `sync` with hints: what Google itself lists as unread, newest first
@@ -1147,6 +1151,8 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
     // bounded prefix and locate the exact root, even when timestamps tie.
     var boundary = before
     var seen = Set<String>()
+    var recent: [RawMessage] = []
+    var kept: [String: Int] = [:]
     var token = ""
     var needsMore: Bool { !token.isEmpty && newestFirst.count < Limit.messages }
     func addPage() async throws {
@@ -1154,7 +1160,13 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
         for message in page.messages ?? [] {
             guard let id = message.name, seen.insert(id).inserted else { continue }
             if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
-            guard message.threadReply != true else { continue }
+            guard message.threadReply != true else {
+                if before == nil, let thread = message.thread?.name, kept[thread, default: 0] < Limit.recentReplies {
+                    kept[thread, default: 0] += 1
+                    recent.append(message)
+                }
+                continue
+            }
             if let cursor = boundary {
                 if let time = message.createTime, cursor == "\(time),\(id)" { boundary = nil }
                 continue
@@ -1186,7 +1198,29 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
         await findMyReactions(shown, me: me, limit: Limit.reactionLookups - early.count, client: client, cache: &cache)
     }
     output.messages = render(shown.reversed(), threads: threads, me: me, cache: &cache)
+    output.googleReplies = recentReplies(recent, to: shown, me: me, cache: &cache)
     return output
+}
+
+/// The newest replies that came along with `shown`, oldest first. They cost no requests, not even for
+/// reactions. A reply is never cut short to fit: it is left out with the older ones of its thread, so
+/// what remains of a thread is always its end, without gaps.
+func recentReplies(_ newestFirst: [RawMessage], to shown: [RawMessage], me: String, cache: inout Cache) -> [Message]? {
+    let parents = Set(shown.compactMap { $0.thread?.name })
+    let chosen = newestFirst.lazy.filter { $0.thread?.name.map(parents.contains) == true }.prefix(Limit.recentRepliesTotal)
+    var bytes = 0
+    var full = Set<String>()
+    var kept: [Message] = []
+    for reply in render(Array(chosen), threads: [:], me: me, cache: &cache) where !full.contains(reply.thread) {
+        let size = (try? JSONEncoder().encode(reply).count) ?? .max
+        guard size <= Limit.recentRepliesBytes - bytes else {
+            full.insert(reply.thread)
+            continue
+        }
+        bytes += size
+        kept.append(reply)
+    }
+    return kept.isEmpty ? nil : kept.reversed()
 }
 
 /// The first message of the thread, then its replies, oldest first.

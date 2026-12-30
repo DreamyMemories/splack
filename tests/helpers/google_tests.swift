@@ -294,7 +294,7 @@ check(first.text == "text 1\n[file: a.pdf]", "attachment text")
 check(Stub.calls[0].query("orderBy") == "createTime DESC" && Stub.calls[0].query("filter") == nil, "history query")
 check(cache.users["users/2"] == "User 2", "sender names are cached")
 let keys = try JSONSerialization.jsonObject(with: encode(result)) as! [String: Any]
-check(Set(keys.keys) == ["error", "rooms", "messages", "active"] && result.active == "2026-01-02T09:05:06.123", "envelope")
+check(Set(keys.keys) == ["error", "rooms", "messages", "active", "googleReplies"] && result.active == "2026-01-02T09:05:06.123", "envelope")
 check(Set((keys["messages"] as! [[String: Any]])[0].keys)
     == ["ts", "created", "createTime", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files"], "message keys")
 
@@ -336,6 +336,73 @@ do {
     Stub.answer { _ in (200, #"{"nextPageToken":"more"}"#) }
     let bounded = await history(room: "spaces/A", before: "\(stamp),\(id)", me: me, client: api, cache: &local)
     check(Stub.calls.count == Limit.messagePages && !bounded.error.isEmpty && bounded.messages.isEmpty, "bounded scan")
+}
+
+// The newest replies come along with the threads they belong to, without any further request.
+do {
+    func at(_ minute: Int, _ thread: String, reply: Bool = true, text: String = "", extra: String = "") -> String {
+        let row = message("\(minute)", thread, reply: reply, extra: extra)
+            .replacingOccurrences(of: "09:05:", with: String(format: "%02d:%02d:", 10 + minute / 60, minute % 60))
+        return text.isEmpty ? row : row.replacingOccurrences(of: "text \(minute)", with: text)
+    }
+    func serve(_ first: [String], _ second: [String]? = nil) {
+        Stub.answer { call in
+            guard call.url.path == "/v1/spaces/A/messages" else { return (500, "{}") }
+            let rows = call.query("pageToken") == nil ? first : second ?? []
+            return (200, #"{"messages":["# + rows.joined(separator: ",") + (call.query("pageToken") == nil && second != nil ? #"],"nextPageToken":"n"}"# : "]}"))
+        }
+    }
+    func ids(_ output: Output) -> [String] { (output.googleReplies ?? []).map { String($0.ts.dropFirst("spaces/A/messages/".count)) } }
+    var local = Cache(account: me)
+
+    // Nobody here takes part. T has six replies over two pages; GONE's first message is out of reach.
+    let file = #","lastUpdateTime":"2026-01-02T12:00:00Z","attachment":[{"name":"spaces/A/messages/59/attachments/F","contentName":"a.png","contentType":"image/png","source":"UPLOADED_CONTENT","attachmentDataRef":{"resourceName":"r"}},{"name":"spaces/A/messages/58/attachments/F","contentName":"b.png","source":"UPLOADED_CONTENT","attachmentDataRef":{"resourceName":"r"}}],"emojiReactionSummaries":[{"emoji":{"unicode":"👍"},"reactionCount":1}]"#
+    serve([at(59, "T", extra: file), at(58, "U"), at(57, "GONE"), at(56, "T"), at(55, "T")],
+          [at(55, "T"), at(54, "T"), at(53, "T"), at(52, "T"), at(3, "V", reply: false), at(2, "U", reply: false), at(1, "T", reply: false)])
+    var output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(Stub.calls.count == 2 && output.error.isEmpty, "no requests for replies or their reactions")
+    check(ids(output) == ["54", "55", "56", "58", "59"], "the last four of a thread, oldest first, only under returned messages")
+    check(output.messages.map(\.replies) == [6, 1, 0] && output.messages.allSatisfy { !$0.participating }, "counts and participation are unchanged")
+    let last = output.googleReplies!.last!
+    check(last.reply == true && last.edited == true && last.author == "User 2" && last.thread == "spaces/A/threads/T"
+        && last.replies == 0 && !last.participating && last.created == "2026-01-02T10:59:06.123", "whole identity and state")
+    check(last.files.map(\.id) == ["spaces/A/messages/59/attachments/F"], "only the reply's own files")
+    check(output.active == "2026-01-02T10:59:06.123", "activity still includes replies")
+    let direct = await { () -> [Message] in
+        Stub.answer { _ in (200, #"{"messages":["# + at(56, "T") + "]}") }
+        return await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, client: api, cache: &local).messages
+    }()
+    check(try encode(Output(messages: direct)) == encode(Output(messages: output.googleReplies!.filter { $0.ts.hasSuffix("/56") })),
+          "the same reply that `replies` returns")
+
+    // At most 24, the newest ones.
+    let roots = (1...8).reversed().map { at($0, "T\($0)", reply: false) }
+    serve((10..<50).reversed().map { at($0, "T\($0 % 8 + 1)") } + roots)
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(ids(output) == (26..<50).map(String.init), "at most 24 replies")
+
+    // Long replies are left out whole, and nothing older of that thread stands in for them.
+    let long = String(repeating: "x", count: 7_900)
+    serve((25..<32).reversed().map { at($0, $0 > 27 ? "T1" : "T2", text: long) }
+        + [at(24, "T3", text: long), at(23, "T3"), at(22, "T4")] + roots)
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    let size = (output.googleReplies ?? []).reduce(0) { $0 + (try! JSONEncoder().encode($1).count) }
+    check(size <= Limit.recentRepliesBytes && ids(output) == (["22"] + (25..<32).map(String.init))
+        && output.googleReplies!.dropFirst().allSatisfy { $0.text == long }, "whole replies within the byte limit")
+
+    // Not with older pages, without replies, or from another space.
+    serve([at(9, "T1")] + roots)
+    output = await history(room: "spaces/A", before: "2026-01-02T10:08:06.123456Z,spaces/A/messages/8", me: me, client: api, cache: &local)
+    check(output.error.isEmpty && output.messages.count == 7 && output.googleReplies == nil, "older pages carry none")
+    serve(roots)
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(output.googleReplies == nil, "no replies, no key")
+    for foreign in [at(9, "T1").replacingOccurrences(of: "spaces/A/messages", with: "spaces/B/messages"),
+                    at(9, "T1").replacingOccurrences(of: "spaces/A/threads", with: "spaces/B/threads")] {
+        serve([foreign] + roots)
+        output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+        check(!output.error.isEmpty && output.googleReplies == nil, "a foreign reply rejects the page")
+    }
 }
 
 // Reactions on the first page are looked up while later pages load. The requests and the result stay the same.

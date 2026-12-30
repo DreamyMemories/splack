@@ -60,6 +60,9 @@ priv struct Threads {
     reveal: Option<ThreadReveal> = .None
     filter: ThreadFilter = .All
     drafts: Map<str, str> = Map.new()
+    /// By room, and by draft key. See thread_tails.blood.
+    tails: Map<str, Vec<Post>> = Map.new()
+    peeks: Map<str, ThreadPeek> = Map.new()
     /// Server ID and room of the thread the request in flight is for, and the text it sends.
     /// The selection can change meanwhile. Empty for requests made outside a thread.
     target: str = ""
@@ -288,6 +291,10 @@ priv fn thread_add(mut s: State, move t: Thread) -> u64 {
 priv fn thread_rest(mut s: State) {
     s.broadcast = ""
     let .Some(i) = s.threads.selected else { return }
+    if !pane_shows(s, s.threads.items[i].room, s.threads.items[i].id) && thread_unpeek(s.threads, s.threads.items[i]) is .Some(left) {
+        let _ = s.threads.peeks.shift_remove(thread_draft_key(s.threads.items[i]))
+        s.threads.items[i].replies = move left
+    }
     let n = s.threads.items[i].replies.len()
     if !s.live || n <= REPLIES_RESTING || pane_shows(s, s.threads.items[i].room, s.threads.items[i].id) { return }
     s.threads.items[i].replies = s.threads.items[i].replies.slice(n - REPLIES_RESTING, n)
@@ -494,6 +501,7 @@ priv fn thread_sync(mut s: State, refresh: bool = false) {
 }
 
 priv fn thread_load(mut s: State) {
+    if s.threads.selected is .Some(i) && s.threads.items[i].replies.is_empty() { thread_peek(mut s, i) }
     if !s.live || !s.pending.is_empty() { return }
     if s.threads.selected is .Some(i) {
         if !s.threads.items[i].loaded && !s.threads.items[i].asked { thread_request(mut s, i, "replies") }
@@ -504,6 +512,7 @@ priv fn thread_select(mut s: State, i: u64) {
     s.storage.history.changed = true
     s.storage.thread_scroll = .None
     if emoji_open(s) { emoji_close(mut s) }
+    let open = s.threads.selected == .Some(i) || pane_shows(s, s.threads.items[i].room, s.threads.items[i].id)
     if s.threads.selected != .Some(i) { thread_rest(mut s) }
     s.threads.inbox = false
     s.threads.from_inbox = false
@@ -514,6 +523,8 @@ priv fn thread_select(mut s: State, i: u64) {
     s.threads.items[i].fresh = false
     if s.live { s.threads.items[i].loaded = false; s.threads.items[i].asked = false }
     inbox_scan_thread(mut s, i)
+    // After the scan, and never under someone who is already reading.
+    if !open { thread_peek(mut s, i) }
     thread_sync(mut s)
 }
 
@@ -894,6 +905,8 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     let n = replies.len()
     s.threads.items[i].replies = if n > keep { replies.slice(n - keep, n) } else { move replies }
     s.threads.items[i].loaded = true
+    let _ = s.threads.peeks.shift_remove(key)
+    tail_drop(mut s, room, id)
     if aimed && std.mem.replace(mut s.threads.reveal, .None) is .Some(goal) {
         goal.wait = false
         s.threads.reveal = .Some(move goal)
