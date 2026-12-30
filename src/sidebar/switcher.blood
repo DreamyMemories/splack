@@ -5,7 +5,15 @@ namespace splack
 priv struct SwitchResults {
     rooms: Vec<u64> = []
     messages: Map<u64, SearchHit> = Map.new()
+    // The roster cannot change while the switcher is open. Reuse the names
+    // and their room indices until the user changes the @ or # restriction.
+    scope: SwitchScope = .All
+    ids: Vec<u64> = []
+    names: Vec<str> = []
 }
+
+@derive(Copy, Eq)
+priv enum SwitchScope { All, People, Channels }
 
 /// Whether a part of `name`, which is lowercase, is one typo away from the word.
 priv fn switch_near(name: str, word: str) -> bool {
@@ -86,32 +94,39 @@ priv fn switch_messages(s: State, mut out: SwitchResults, words: Vec<str>) {
     for i in extras { out.rooms.push(i) }
 }
 
-priv fn switch_results(s: State) -> SwitchResults {
+priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     let typed = s.filter.trim()
-    let people = typed.starts_with("@")
-    let channels = typed.starts_with("#")
-    let query = if people || channels { typed[1..typed.len()].trim() } else { typed.clone() }
-    let out = SwitchResults {}
-    let ids: Vec<u64> = []
-    let names: Vec<str> = []
-    for i in 0..s.rooms.len() {
-        let room = s.rooms[i]
-        let dm = room.dm || room.group
-        if (people && !dm) || (channels && dm) { continue }
-        if query.is_empty() { out.rooms.push(i) }
-        else { ids.push(i); names.push(room.name.clone()) }
+    let scope = if typed.starts_with("@") { SwitchScope.People } else if typed.starts_with("#") { SwitchScope.Channels } else { SwitchScope.All }
+    let query = if scope == .All { typed.clone() } else { typed[1..typed.len()].trim() }
+    out.rooms.clear()
+    out.messages.clear()
+    if query.is_empty() || out.scope != scope || out.names.is_empty() {
+        if query.is_empty() {
+            out.rooms.reserve(s.rooms.len())
+        } else {
+            out.scope = scope
+            out.ids = Vec.with_capacity(s.rooms.len())
+            out.names = Vec.with_capacity(s.rooms.len())
+        }
+        for i in 0..s.rooms.len() {
+            let room = s.rooms[i]
+            let dm = room.dm || room.group
+            if (scope == .People && !dm) || (scope == .Channels && dm) { continue }
+            if query.is_empty() { out.rooms.push(i) }
+            else { out.ids.push(i); out.names.push(room.name.clone()) }
+        }
     }
     if query.is_empty() { return move out }
     let matcher = fuzzy.Matcher.new(.Insensitive)
-    for hit in matcher.rank_lines(query, names, 0, .Fuzzy) { out.rooms.push(ids[hit.index]) }
+    for hit in matcher.rank_lines(query, out.names, 0, .Fuzzy) { out.rooms.push(out.ids[hit.index]) }
     let words = search_words(std.text.lower(query), false)
     if out.rooms.len() < 6 && query.len() >= 4 && query.len() <= 200 {
         let ranked = out.rooms.clone()
-        for i in ids {
+        for i in out.ids {
             if !ranked.contains(i) && switch_typo(s.rooms[i].name, words) { out.rooms.push(i) }
         }
     }
-    if !people && !channels && query.len() >= 2 && !words.is_empty() {
+    if scope == .All && query.len() >= 2 && !words.is_empty() {
         switch_messages(s, mut out, words)
     }
     move out
@@ -121,7 +136,10 @@ priv fn switch_filter(mut s: State, move text: str) {
     s.filter = move text
     s.cursor = 0
     s.switch_scroll = 0.0
-    if s.switching { s.quick = switch_results(s) }
+    if s.switching {
+        let previous = std.mem.replace(mut s.quick, SwitchResults {})
+        s.quick = switch_results(s, move previous)
+    }
 }
 
 priv fn switch_choose(mut s: State, i: u64) {
