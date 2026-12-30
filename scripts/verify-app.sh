@@ -3,6 +3,7 @@
 set -eu
 app=${1:?Usage: verify-app.sh path/to/Splack.app}
 codesign --verify --deep --strict "$app"
+test -s "$app/Contents/Resources/BloodDrop.wav"
 for executable in Splack slack google; do
     binary="$app/Contents/MacOS/$executable"
     test -x "$binary"
