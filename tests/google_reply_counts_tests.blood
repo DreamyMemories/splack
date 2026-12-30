@@ -88,17 +88,21 @@ test "a mention in a counted reply makes a thread with the page's count" {
     assert counts_thread(s) == 7 && counts_room(s) == 7 && s.threads.items[0].ping && s.threads.items[0].named
 }
 
-test "a page read behind another conversation counts for its closed thread" {
-    let s = counts_live()
-    queue_do(mut s, .Thread(.Open(0)))
-    queue_do(mut s, .Thread(.Close))
+priv fn counts_behind(mut s: State, move page: Reply) {
     queue_do(mut s, .Open(1))
     s.pending = ""
     s.work = []
     s.serial += 1
     let serial = s.serial
     s.work.push(Request { helper: "", verb: "history", id: TAILS_ROOM, body: "", account: s.account.clone(), slot: "google", serial, background: true, started: true })
-    receive(mut s, serial, counts_page([10, 11, 21, 22, 31, 32, 33]), T0)
+    receive(mut s, serial, move page, T0)
+}
+
+test "a page read behind another conversation counts for its closed thread" {
+    let s = counts_live()
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_do(mut s, .Thread(.Close))
+    counts_behind(mut s, counts_page([10, 11, 21, 22, 31, 32, 33]))
     assert counts_thread(s) == 6 && counts_room(s) == 7
     late_sync(mut s, [tails_post(33, "T1"), tails_post(34, "T1")])
     assert counts_thread(s) == 8 && counts_room(s) == 8
@@ -254,4 +258,57 @@ test "replies kept from a page say nothing once its first message is gone" {
         late_sync(mut s, [tails_post(n, "T1")])
         assert counts_thread(s) == 2
     }
+}
+
+/// T1 read and closed. Its six replies are still in memory.
+priv fn counts_closed() -> State {
+    let s = counts_live("32")
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [10, 11, 21, 22, 31, 32]))
+    queue_do(mut s, .Thread(.Close))
+    s.threads.items[0].following = true
+    assert counts_thread(s) == 6 && !s.threads.items[0].fresh
+    move s
+}
+
+test "your own Google replies from another device do not mark a closed thread unread" {
+    for other in [false, true] {
+        let s = counts_closed()
+        queue_do(mut s, .Refresh)
+        let page = counts_page([10, 11, 21, 22, 31, 32, 33, 34])
+        page.messages[0].participating = true
+        page.googleReplies[2].mine = !other
+        page.googleReplies[3].mine = true
+        let arrived = page.googleReplies.slice(2, 4)
+        queue_answer(mut s, "history", TAILS_ROOM, move page)
+        assert counts_thread(s) == 8 && s.threads.items[0].fresh == other
+        late_sync(mut s, move arrived)
+        assert counts_thread(s) == 8 && s.threads.items[0].fresh == other
+    }
+}
+
+test "a Google room count that drops and returns does not mark a reply unread again" {
+    let s = counts_closed()
+    queue_do(mut s, .Thread(.Open(0)))
+    late_sync(mut s, [tails_post(33, "T1")])
+    queue_do(mut s, .Thread(.Close))
+    assert counts_thread(s) == 7 && !s.threads.items[0].fresh
+    for end in [32u64, 33, 34] {
+        queue_do(mut s, .Refresh)
+        let ids: Vec<u64> = [10, 11, 21, 22, 31, 32]
+        if end >= 33 { ids.push(33) }
+        if end == 34 { ids.push(34) }
+        queue_answer(mut s, "history", TAILS_ROOM, counts_page(ids))
+        assert s.threads.items[0].fresh == (end == 34)
+    }
+}
+
+test "a new Google reply respects the room count even when the page has no room for previews" {
+    let s = counts_closed()
+    let page = counts_page([10, 11, 21, 22, 31, 32, 33, 34])
+    page.googleReplies = []
+    counts_behind(mut s, move page)
+    assert counts_room(s) == 8 && counts_thread(s) == 6
+    late_sync(mut s, [tails_post(44, "T1")])
+    assert counts_room(s) == 9 && counts_thread(s) == 9
 }
