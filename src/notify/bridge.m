@@ -93,7 +93,11 @@ static NSString *notify_name(uint64_t ident) {
 static uint64_t notify_ident(NSString *name) {
     NSString *prefix = [g_session stringByAppendingString:@"."];
     if (prefix == nil || ![name hasPrefix:prefix]) return 0;
-    return strtoull([name substringFromIndex:prefix.length].UTF8String, NULL, 10);
+    // strtoull also accepts signs, whitespace and a numeric prefix of a longer string.
+    // A callback may only address the exact identifier that was posted.
+    NSString *number = [name substringFromIndex:prefix.length];
+    uint64_t ident = strtoull(number.UTF8String ?: "", NULL, 10);
+    return ident != 0 && [name isEqualToString:notify_name(ident)] ? ident : 0;
 }
 
 // ---- Clicks and replies ----

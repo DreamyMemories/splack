@@ -91,10 +91,14 @@ static NSString *write_audio(NSString *path, double seconds, unsigned channels) 
     @autoreleasepool {
         AVAudioFormat *format = channels <= 2 ? [[AVAudioFormat alloc] initStandardFormatWithSampleRate:8000 channels:channels]
             : [[AVAudioFormat alloc] initStandardFormatWithSampleRate:8000 channelLayout:[AVAudioChannelLayout layoutWithLayoutTag:kAudioChannelLayoutTag_Quadraphonic]];
+        // A tagged layout has no trailing channel descriptions.
+        const AudioChannelLayout *layout = format.channelLayout.layout;
+        size_t bytes = layout == NULL ? 0 : offsetof(AudioChannelLayout, mChannelDescriptions)
+            + layout->mNumberChannelDescriptions * sizeof(AudioChannelDescription);
         AVAudioFile *file = [[AVAudioFile alloc] initForWriting:[NSURL fileURLWithPath:path]
             settings:@{ AVFormatIDKey : @(kAudioFormatLinearPCM), AVSampleRateKey : @8000, AVNumberOfChannelsKey : @(channels),
                 AVLinearPCMBitDepthKey : @16, AVLinearPCMIsFloatKey : @NO,
-                AVChannelLayoutKey : [NSData dataWithBytes:format.channelLayout.layout length:format.channelLayout == nil ? 0 : sizeof(AudioChannelLayout)] }
+                AVChannelLayoutKey : [NSData dataWithBytes:layout length:bytes] }
             error:nil];
         AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:(AVAudioFrameCount)(8000 * seconds)];
         buffer.frameLength = buffer.frameCapacity;
@@ -193,6 +197,14 @@ int main(int argc, char **argv) {
         CHECK([next_event() isEqualToString:@""] && kind == EVENT_STALE_REPLY && ident == 0);
         respond(center, @"00000000-0000-0000-0000-000000000000.5", UNNotificationDefaultActionIdentifier, nil);
         CHECK(next_event() == nil);
+        // A malformed or partial identifier must never resolve to this run's notification 5.
+        for (NSString *suffix in @[ @"5.extra", @"05", @" 5", @"+5", @"-1", @"18446744073709551616" ]) {
+            NSString *invalid = [NSString stringWithFormat:@"%@.%@", g_session, suffix];
+            respond(center, invalid, kReply, @"unmatched");
+            CHECK([next_event() isEqualToString:@""] && kind == EVENT_STALE_REPLY && ident == 0);
+            respond(center, invalid, UNNotificationDefaultActionIdentifier, nil);
+            CHECK(next_event() == nil);
+        }
         // Status changes never push out what the user did.
         for (int i = 0; i < 300; i++) { respond(center, name, UNNotificationDefaultActionIdentifier, nil); splack_notify_status(); }
         int clicks = 0;
