@@ -159,6 +159,18 @@ check(bowl?[1, 1] == clear && bowl?[1, 2] == red && bowl?[0, 3] != red, "packed 
 let shaded = Picture(svg(##"<radialGradient id="a" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(2 2) scale(2)"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient><rect width="4" height="4" fill="url(#a)"/>"##))
 check(shaded?[0, 0] == blue && shaded?[1, 1] != blue, "radial gradient")
 
+// Clips, gradients and currentColor take what they inherit from the right place.
+let clipHole = ##"<defs><clipPath id="c"><path d="M0 0H4V4H0ZM1 1H3V3H1Z"/></clipPath></defs><rect clip-path="url(#c)" width="4" height="4" fill="red"/>"##
+let clipped = Picture(svg(clipHole, #"style="clip-rule:evenodd""#))
+check(clipped?[0, 0] == red && clipped?[1, 1] == clear, "a clip inherits its rule from the groups around it")
+for (name, body) in [
+    ("current color of the painted element", #"<g fill="currentColor"><rect color="red" width="4" height="4"/></g>"#),
+    ("current color of a stop", ##"<g color="red"><linearGradient id="a"><stop stop-color="currentColor"/></linearGradient></g><rect width="4" height="4" fill="url(#a)"/>"##),
+    ("href before xlink:href", ##"<linearGradient id="r"><stop stop-color="red"/></linearGradient><linearGradient id="b"><stop stop-color="blue"/></linearGradient><linearGradient id="a" href="#r" xlink:href="#b"/><rect width="4" height="4" fill="url(#a)"/>"##),
+] {
+    check(Picture(svg(body))?[1, 1] == red, name)
+}
+
 // The shapes that drawing programs really export
 let illustrator = ##"""
     <?xml version="1.0" encoding="UTF-8"?>

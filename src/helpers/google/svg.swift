@@ -38,9 +38,15 @@ struct StaticSVG {
         var declarations: [(String, String)]
     }
 
+    /// An element with the groups around it, because clips and gradients inherit from where they are written.
+    fileprivate struct Named {
+        var element: Element
+        var ancestors: [Element]
+    }
+
     private let root: Element
     private let rules: [Rule]
-    private let ids: [String: Element]
+    private let ids: [String: Named]
     private let view: CGRect
 
     /// Draws the artwork as large as fits in `box`, because it stays sharp at any size. Reading and drawing share one
@@ -69,12 +75,12 @@ struct StaticSVG {
         self.root = root
         rules = try CSS.rules(reader.css)
         view = try Self.view(of: root)
-        var ids: [String: Element] = [:]
-        func collect(_ element: Element) {
-            if let id = element.attributes["id"], ids[id] == nil { ids[id] = element }
-            element.children.forEach(collect)
+        var ids: [String: Named] = [:]
+        func collect(_ element: Element, _ ancestors: [Element]) {
+            if let id = element.attributes["id"], ids[id] == nil { ids[id] = Named(element: element, ancestors: ancestors) }
+            for child in element.children { collect(child, ancestors + [element]) }
         }
-        collect(root)
+        collect(root, [])
         self.ids = ids
     }
 
@@ -470,6 +476,7 @@ private struct SVGPainter {
     enum Paint {
         case none
         case color(SVGColor)
+        case current  // the `color` of the element that is painted, not of the one that said so
         case gradient(String)
     }
 
@@ -498,13 +505,13 @@ private struct SVGPainter {
     let context: CGContext
     let space: CGColorSpace
     let rules: [StaticSVG.Rule]
-    let ids: [String: Element]
+    let ids: [String: StaticSVG.Named]
     let view: CGRect
     private let deadline = Date(timeIntervalSinceNow: Limit.seconds)
     private var segments = 0
     private var layers = 0
 
-    init(context: CGContext, space: CGColorSpace, rules: [StaticSVG.Rule], ids: [String: Element], view: CGRect) {
+    init(context: CGContext, space: CGColorSpace, rules: [StaticSVG.Rule], ids: [String: StaticSVG.Named], view: CGRect) {
         self.context = context
         self.space = space
         self.rules = rules
@@ -610,8 +617,8 @@ private struct SVGPainter {
     private func style(_ properties: [String: String], _ inherited: Style) throws -> Style {
         var style = inherited
         if let value = properties["color"], value.lowercased() != "currentcolor" { style.color = try SVGColor(value) }
-        if let value = properties["fill"] { style.fill = try paint(value, style.color) }
-        if let value = properties["stroke"] { style.stroke = try paint(value, style.color) }
+        if let value = properties["fill"] { style.fill = try Self.paint(value) }
+        if let value = properties["stroke"] { style.stroke = try Self.paint(value) }
         if let value = properties["fill-opacity"] { style.fillOpacity = try Self.fraction(value) }
         if let value = properties["stroke-opacity"] { style.strokeOpacity = try Self.fraction(value) }
         if let value = properties["fill-rule"] { style.fillRule = try Self.choose(value, ["nonzero": .winding, "evenodd": .evenOdd]) }
@@ -631,11 +638,15 @@ private struct SVGPainter {
         return style
     }
 
-    private func paint(_ value: String, _ current: SVGColor) throws -> Paint {
+    private func inherited(from ancestors: [Element]) throws -> Style {
+        try ancestors.reduce(Style()) { try style(properties(of: $1), $0) }
+    }
+
+    private static func paint(_ value: String) throws -> Paint {
         switch value.lowercased() {
         case "none": return .none
-        case "currentcolor": return .color(current)
-        case let text where text.hasPrefix("url"): return .gradient(try Self.reference(value))
+        case "currentcolor": return .current
+        case let text where text.hasPrefix("url"): return .gradient(try reference(value))
         default: return .color(try SVGColor(value))
         }
     }
@@ -837,10 +848,10 @@ private struct SVGPainter {
 
     /// Returns false when nothing is left to draw. A clip cannot have a clip of its own, so there are no loops.
     private mutating func applyClip(_ id: String, to path: CGPath?) throws -> Bool {
-        guard let clip = ids[id], clip.name == "clipPath", clip.children.count <= Limit.clipShapes else { throw Refused() }
+        guard let named = ids[id], case let clip = named.element, clip.name == "clipPath", clip.children.count <= Limit.clipShapes else { throw Refused() }
         let own = try properties(of: clip)
         guard own["clip-path"].map({ $0.lowercased() == "none" }) ?? true else { throw Refused() }
-        let inherited = try style(own, Style())
+        let inherited = try style(own, inherited(from: named.ancestors))
         var base = try Self.transform(clip.attributes["transform"] ?? "")
         if try Self.isBoxed(clip.attributes["clipPathUnits"], otherwise: false) {
             guard let box = path?.boundingBoxOfPath, !box.isNull, box.width > 0, box.height > 0 else { throw Refused() }
@@ -900,6 +911,7 @@ private struct SVGPainter {
         switch paint {
         case .none: return
         case .color(let color): flat(color)
+        case .current: flat(style.color)
         case .gradient(let id):
             let gradient = try gradient(id)
             guard let last = gradient.stops.last else { return }
@@ -956,7 +968,7 @@ private struct SVGPainter {
         var steps = 0
         while let id = next {
             steps += 1
-            guard steps <= Limit.links, let element = ids[id], ["linearGradient", "radialGradient"].contains(element.name),
+            guard steps <= Limit.links, let named = ids[id], case let element = named.element, ["linearGradient", "radialGradient"].contains(element.name),
                   element.children.count <= Limit.stops,
                   element.attributes["spreadMethod"].map({ $0 == "pad" }) ?? true,
                   element.attributes["fr"].map({ Double($0) == 0 }) ?? true else { throw Refused() }
@@ -966,19 +978,20 @@ private struct SVGPainter {
             if radial == result.radial { names += radial ? ["cx", "cy", "r", "fx", "fy"] : ["x1", "y1", "x2", "y2"] }
             for name in names where result.values[name] == nil { result.values[name] = element.attributes[name] }
             if result.stops.isEmpty {
-                let own = try properties(of: element)
-                let inherited = try own["color"].map { try SVGColor($0) } ?? SVGColor()
+                let inherited = try style(properties(of: element), inherited(from: named.ancestors))
                 for stop in element.children {
                     let properties = try properties(of: stop)
                     let text = properties["stop-color"] ?? "black"
                     var color = try text.lowercased() == "currentcolor"
-                        ? (properties["color"].map { try SVGColor($0) } ?? inherited) : SVGColor(text)
+                        ? style(properties, inherited).color : SVGColor(text)
                     color.alpha *= try Self.fraction(properties["stop-opacity"] ?? "1")
                     let offset = try Self.fraction(stop.attributes["offset"] ?? "0")
                     result.stops.append((max(offset, result.stops.last?.offset ?? 0), color))
                 }
             }
-            next = element.attributes.first { $0.key == "href" || $0.key.hasSuffix(":href") }.map { String($0.value.dropFirst()) }
+            // SVG 2 prefers the plain name when a file has both for older programs.
+            let link = element.attributes["href"] ?? element.attributes.first { $0.key.hasSuffix(":href") }?.value
+            next = link.map { String($0.dropFirst()) }
         }
         return result
     }
