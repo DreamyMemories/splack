@@ -1,14 +1,18 @@
 # Measuring Splack on macOS
 
-These samples came from one Apple M4 Mac with 16 GB of memory running macOS 26.6.2 on 29 December 2026. Workspaces, window size, cached images and background activity all affect the numbers.
+These samples came from one Apple M4 Mac with 16 GB of memory running macOS 26.6.2 on 30 December 2026. They cover the [00fb30c release candidate](https://github.com/DreamyMemories/splack/commit/00fb30c00965c071ce247d439f27fe599861dd4f). Workspaces, window size, cached images and background activity all affect the numbers.
 
 ## Memory and disk
 
 ![Idle memory and disk use with a Slack workspace connected](media/macos.svg)
 
-The memory bars show a snapshot from an earlier development build with the same Slack workspace connected in both apps. Splack used **83,903,400 bytes** and Slack for Mac used **626,173,408 bytes** across seven processes. The chart rounds to the nearest MiB (1,048,576 bytes). A separate disk check of the [80ea74c build](https://github.com/DreamyMemories/splack/commit/80ea74c393ea853f78e6072bd38241621bde5ba4) and Slack 4.53.304 gave 6,960 KiB and 279,540 KiB respectively. Disk usage includes the installed app and its helpers; it excludes caches and user data.
+Splack used **78,300,024 bytes** in one process and Slack for Mac 4.53.304 used **615,081,464 bytes** across seven processes. Both were connected to the same Slack workspace. Splack had a direct message to self open at 1100 × 760 points. Google Chat was saved for later. The chart rounds to the nearest MiB (1,048,576 bytes).
 
-With **Google Chat** connected, the 80ea74c preview listed 43 conversations and opened one at 1100 × 760 points. After it settled, Splack used **89.6 MiB** (93,946,792 bytes). Over the next 60.08 seconds, the main process used 0.08 CPU seconds, or **0.13% of one core**. The CPU sample covers processes present at both ends of the interval. Short-lived API helpers can add work during refreshes. The memory numbers are snapshots between requests; peak use during launch, scrolling or downloads can be higher.
+The Mac was locked during the idle sample. Splack used the candidate’s native executable with isolated sign-ins and helpers restricted to reads. Its main process used **0.03 CPU seconds over 60.09 seconds**, or **0.05% of one core**. Three history refreshes ran during the interval. The CPU sample covers only processes present at both ends, so it excludes short-lived helper work. Memory is a snapshot between requests; peak use can be higher.
+
+The disk measurements use the complete installed apps, including the shipping helpers: **7,468 KiB** for Splack extracted from its local ZIP and **279,540 KiB** for Slack. They exclude caches and user data.
+
+In a separate, earlier development build with **both Slack and Google Chat loaded**, Splack used **96.7 MiB** (101,352,384 bytes) and **0.13% of one core** over 60.05 seconds.
 
 ### Repeat the measurements
 
@@ -22,22 +26,25 @@ python3 bench/measure.py --splack ./Splack.app --slack /Applications/Slack.app -
 
 ## Starting the demo
 
-The median of ten warm launches was **73.7 ms** (67.3–79.1 ms) on the 80ea74c preview. `--renders 10` runs the executable once to warm caches, then times ten separate processes. Each builds the fictional conversation, renders one frame offscreen with Metal, writes a PNG and exits. This includes PNG encoding. It excludes showing a window, restoring an account and waiting for a network response.
+The median of ten warm launches from the extracted app was **75.0 ms** (72.7–77.9 ms). `--renders 10` runs the executable once to warm caches, then times ten separate processes. Each builds the fictional conversation, renders one frame offscreen with Metal, writes a PNG and exits. This includes PNG encoding. It excludes showing a window, restoring an account and waiting for a network response.
 
 ## Navigating 1,000 conversations
 
-| Action | Samples | Median | 95th percentile |
-| --- | ---: | ---: | ---: |
-| Switch between cached conversations | 300 | 188 µs | 198 µs |
-| Open ⌘K | 300 | 188 µs | 194 µs |
-| Type one character in ⌘K | 2,400 | 210 µs | 216 µs |
-| Open a cached thread | 300 | 330 µs | 336 µs |
+| Action | Samples | Median | 95th percentile | Allocated per action |
+| --- | ---: | ---: | ---: | ---: |
+| Switch between cached conversations | 350 | 184 µs | 202 µs | 22 KiB |
+| Open ⌘K | 350 | 203 µs | 225 µs | 29 KiB |
+| Type one character in ⌘K | 2,800 | 214 µs | 237 µs | 50 KiB |
+| Open a cached thread | 350 | 326 µs | 354 µs | 99 KiB |
+| Type or delete one character in a 200-reply thread | 350 | 303 µs | 332 µs | 47 KiB |
 
-These are elapsed times for handling input and building a frame in a synthetic workspace on 80ea74c. The benchmark uses 12 cached conversations with 40 messages each, six cached threads, a window of 1100 × 760 points and 40 warm-up rounds. It checks which messages and controls are visible after each action. Text uses fixed character widths. Font shaping, GPU submission, display latency, preferences and network requests are outside the measurement.
+These are elapsed times for handling input and building a frame in a synthetic workspace. The first four tasks use 12 cached conversations with 40 messages each and six cached threads. The last task uses 100 remembered threads, with 200 replies open, and includes scrolling and editor selection after layout. Each task uses an 1100 × 760 window and 40 warm-up rounds. The benchmark checks the visible messages and controls after each action. Text uses fixed character widths. Font shaping, GPU submission, display latency, preferences and network requests are outside the measurement.
+
+On the [earlier build](https://github.com/DreamyMemories/splack/commit/2b4e6c5a81b6c02fbfd9c924accd6717ee1afe61), running the same benchmark source, a keystroke in the long thread took **1,997 µs** at the median and allocated **1,866 KiB**. Splack now measures the whole thread once, then keeps the heights of distant replies until they come back into view. Switching rooms also reuses the sidebar order, reducing allocations from **214 KiB** to **22 KiB** per switch. These allocation counts measure temporary work, separate from the idle memory chart.
 
 ```sh
 blood build splack.bench.main -o .build/splack-bench
-.build/splack-bench --iters 300
+.build/splack-bench --iters 350
 ```
 
 [The benchmark](../bench/navigation.blood) also runs with 100 and 300 conversations and reports allocations per action. It requires no sign-in.
