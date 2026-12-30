@@ -28,6 +28,10 @@ priv struct EmojiPicker {
     view: f32 = EMOJI_VIEW
     recent: Vec<str> = []
     custom: Vec<Emoji> = []
+    /// Where each workspace emoji's first name is in `custom`.
+    custom_index: Map<str, u64> = Map.new()
+    /// Lowercase workspace names, in `custom` order, for searching.
+    custom_lower: Vec<str> = []
     /// The workspace emoji were requested once for typed names.
     asked: bool = false
     hits: Vec<EmojiRef> = []
@@ -80,55 +84,76 @@ priv fn emoji_close(mut s: State) {
 priv fn emoji_set(mut s: State, move items: Vec<Emoji>) {
     // Slack returns its entire catalogue, including thousands of names already
     // present in the native picker. Keep workspace entries and new aliases only.
-    let kept: Vec<Emoji> = []
-    for item in items {
+    // Index the response once so resolving an alias is a lookup, not a scan.
+    let index: Map<str, u64> = Map.with_capacity(items.len())
+    for i in 0..items.len() {
+        let name = items[i].name
+        if !index.contains_str(name) { index.insert_str_view(name, i) }
+    }
+    let kept: Vec<Emoji> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let item = items[i]
         if item.name.is_empty() || item.name.contains(":") || item.name.contains(" ") || item.name.contains("\n") { continue }
         if item.url.is_empty() && rich_locate(item.name).is_some() { continue }
-        kept.push(Emoji { name: item.name.clone(), glyph: emoji_resolve(items, item), url: item.url.clone() })
+        let glyph = if !item.glyph.is_empty() { item.glyph.clone() } else if item.url.starts_with("alias:") { emoji_resolve_in(items, index, item) } else { "" }
+        kept.push(Emoji { name: item.name.clone(), glyph, url: item.url.clone() })
+    }
+    let custom_index: Map<str, u64> = Map.with_capacity(kept.len())
+    let custom_lower: Vec<str> = Vec.with_capacity(kept.len())
+    for i in 0..kept.len() {
+        let name = kept[i].name
+        if !custom_index.contains_str(name) { custom_index.insert_str_view(name, i) }
+        custom_lower.push(std.text.ascii_lower_str(name))
     }
     s.picker.custom = move kept
+    s.picker.custom_index = move custom_index
+    s.picker.custom_lower = move custom_lower
     thread_reflow(mut s)
     if s.picker.shown { emoji_refresh(mut s.picker) }
     emoji_resuggest(mut s)
 }
 
-/// The glyph for `item`, following aliases. Empty for images and for aliases that loop.
-priv fn emoji_resolve(items: Vec<Emoji>, item: Emoji) -> str {
+/// The glyph for `item`, following aliases through a prebuilt name index.
+priv fn emoji_resolve_in(items: Vec<Emoji>, index: Map<str, u64>, item: Emoji) -> str {
     let glyph = item.glyph.clone()
     let url = item.url.clone()
     for _ in 0..8u64 {
         if !glyph.is_empty() { return move glyph }
         if !url.starts_with("alias:") { return "" }
-        let name = url[6..url.len()].clone()
+        let name = url[6..url.len()]
         if emoji_standard(name, 0) is .Some(found) { return move found }
-        let next = ""
-        for other in items {
-            if other.name == name {
-                glyph = other.glyph.clone()
-                next = other.url.clone()
-                break
-            }
-        }
-        url = move next
+        let .Some(at) = index.lookup_str(name) else { return "" }
+        let next = items[at]
+        glyph = next.glyph.clone()
+        url = next.url.clone()
     }
     ""
+}
+
+/// The glyph for `item`, following aliases. Empty for images and for aliases that loop.
+priv fn emoji_resolve(items: Vec<Emoji>, item: Emoji) -> str {
+    let index: Map<str, u64> = Map.with_capacity(items.len())
+    for i in 0..items.len() {
+        let name = items[i].name
+        if !index.contains_str(name) { index.insert_str_view(name, i) }
+    }
+    emoji_resolve_in(items, index, item)
 }
 
 /// The glyph for a shortcode such as `wave` or `wave::skin-tone-3`, without the outer colons.
 /// `.None` for unknown names and for workspace emoji that are only an image.
 priv fn emoji_find(s: State, code: str) -> Option<str> {
-    let name = code.clone()
+    let name = code
     let tone: u64 = 0
-    for i in 1..6u64 {
-        let suffix = "::skin-tone-${i + 1}"
-        if code.ends_with(suffix) {
-            name = code[0..code.len() - suffix.len()].clone()
-            tone = i
-        }
+    let at = code.rfind("::skin-tone-") ?? code.len()
+    if at + 13 == code.len() {
+        let digit = code.byte(at + 12)
+        if digit >= '2' && digit <= '6' { tone = digit.to_u64() - 49; name = code[0..at] }
     }
     if s.art.aliases.get_cloned(name) is .Some(glyph) { return .Some(move glyph) }
-    for item in s.picker.custom {
-        if item.name == name { return if item.glyph.is_empty() { .None } else { .Some(item.glyph.clone()) } }
+    if s.picker.custom_index.lookup_str(name) is .Some(i) {
+        let item = s.picker.custom[i]
+        return if item.glyph.is_empty() { .None } else { .Some(item.glyph.clone()) }
     }
     emoji_standard(name, tone)
 }
@@ -214,15 +239,13 @@ priv fn emoji_browse(mut e: EmojiPicker) {
 }
 
 priv fn emoji_customs(e: EmojiPicker) -> Vec<EmojiRef> {
-    let items: Vec<EmojiRef> = []
+    let items: Vec<EmojiRef> = Vec.with_capacity(e.custom.len())
     for i in 0..e.custom.len() { items.push(.Custom(i)) }
     move items
 }
 
 priv fn emoji_ref(e: EmojiPicker, name: str) -> Option<EmojiRef> {
-    for i in 0..e.custom.len() {
-        if e.custom[i].name == name { return .Some(.Custom(i)) }
-    }
+    if e.custom_index.lookup_str(name) is .Some(i) { return .Some(.Custom(i)) }
     let .Some(at) = rich_locate(name) else { return .None }
     .Some(.Standard(at))
 }
@@ -249,7 +272,7 @@ priv fn emoji_search(mut e: EmojiPicker, query: str) {
     let words: Vec<str> = if query.starts_with("-") { [query.clone()] } else { query.replace("_", " ").replace("-", " ").split(" ") }
     let joined = query.replace(" ", "_")
     for i in 0..e.custom.len() {
-        let rank = emoji_rank(std.text.ascii_lower_str(e.custom[i].name), words, joined)
+        let rank = emoji_rank(e.custom_lower[i], words, joined)
         if rank < 4 { ranked[rank].push(.Custom(i)) }
     }
     let at: u64 = 0
@@ -268,15 +291,45 @@ priv fn emoji_search(mut e: EmojiPicker, query: str) {
     emoji_section(mut e, "", found)
 }
 
+priv fn emoji_fold_dash(b: u8) -> u8 { if b == '-' { '_' } else { b } }
+
+priv fn emoji_plain_eq(name: str, joined: str) -> bool {
+    if name.len() != joined.len() { return false }
+    for i in 0..name.len() { if emoji_fold_dash(name.byte(i)) != joined.byte(i) { return false } }
+    true
+}
+
+priv fn emoji_plain_prefix(name: str, joined: str) -> bool {
+    if name.len() < joined.len() { return false }
+    for i in 0..joined.len() { if emoji_fold_dash(name.byte(i)) != joined.byte(i) { return false } }
+    true
+}
+
+/// Whether the plain name contains `_` followed by `joined`, treating `-` as `_`.
+priv fn emoji_plain_under(name: str, joined: str) -> bool {
+    if name.len() <= joined.len() { return false }
+    let limit = name.len() - joined.len()
+    for i in 0..limit {
+        if emoji_fold_dash(name.byte(i)) != '_' { continue }
+        let same = for j in 0..joined.len() { if emoji_fold_dash(name.byte(i + 1 + j)) != joined.byte(j) { break false } } else { true }
+        if same { return true }
+    }
+    false
+}
+
 /// 0 is best; 4 is no match.
 priv fn emoji_rank(names: str, words: Vec<str>, joined: str) -> u64 {
     for word in words { if !names.contains(word) { return 4 } }
     let best: u64 = 3
-    for name in names.split(" ") {
-        let plain = name.replace("-", "_")
-        if name == joined || plain == joined { return 0 }
-        if name.starts_with(joined) || plain.starts_with(joined) { best = 1 }
-        else if best == 3 && plain.contains("_$joined") { best = 2 }
+    let start: u64 = 0
+    while start <= names.len() {
+        let end = names.find_from(" ", start) ?? names.len()
+        let name = names[start..end]
+        if name == joined || emoji_plain_eq(name, joined) { return 0 }
+        if name.starts_with(joined) || emoji_plain_prefix(name, joined) { best = 1 }
+        else if best == 3 && emoji_plain_under(name, joined) { best = 2 }
+        if end == names.len() { break }
+        start = end + 1
     }
     best
 }

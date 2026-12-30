@@ -39,6 +39,8 @@ priv struct RoomNav {
     tops: Vec<f32> = [0.0]
     /// Room indexes in display order, by section. Empty when `prefs` moved a room since.
     sections: Vec<Vec<u64>> = []
+    /// The section of each room, built with the rows.
+    sides: Vec<RoomSection> = []
     /// The row of each room, or `NAV_NONE` inside a closed section.
     spots: Vec<u64> = []
     offset: f32 = 0.0
@@ -115,6 +117,10 @@ priv fn nav_section(prefs: RoomPrefs, room: Room) -> RoomSection {
     else { match room_group(room) { 0 => .Channels, 1 => .Groups, _ => .Direct } }
 }
 
+priv fn nav_section_at(s: State, nav: RoomNav, room: u64) -> RoomSection {
+    if room < nav.sides.len() { nav.sides[room] } else { nav_section(nav.prefs, s.rooms[room]) }
+}
+
 /// The lines `thread_nested` draws, counted without ranking the threads.
 priv fn nav_lines(s: State) -> u64 {
     if s.settings || s.rooms.is_empty() { return 0 }
@@ -128,9 +134,14 @@ priv fn nav_lines(s: State) -> u64 {
     n
 }
 
+/// Whether `id` is the open conversation.
+priv fn nav_shows(s: State, id: str) -> bool {
+    if s.rooms.is_empty() { id.is_empty() } else { s.rooms[s.active].id == id }
+}
+
 priv fn nav_stamp(s: State, nav: RoomNav) -> NavBuilt {
     // The open room is dragged without its threads.
-    let held = if nav.drag is .Some(drag) { drag.live && drag.room == current(s) } else { false }
+    let held = if nav.drag is .Some(drag) { drag.live && nav_shows(s, drag.room) } else { false }
     NavBuilt { generation: s.generation, rooms: s.rooms.len(), active: s.active, lines: if held { 0 } else { nav_lines(s) } }
 }
 
@@ -157,31 +168,53 @@ priv fn nav_at(nav: RoomNav, y: f32) -> u64 {
     lo
 }
 
-/// Sort the rooms into their sections. Opening a room or closing a section does not change this.
-priv fn nav_arrange(s: State, prefs: RoomPrefs) -> Vec<Vec<u64>> {
-    let ranks: Map<str, u64> = Map.new()
-    for id in prefs.order { if !ranks.contains(id) { ranks.insert(id.clone(), ranks.len()) } }
-    let pins: Map<str, u64> = Map.new()
-    for id in prefs.pins { if !pins.contains(id) { pins.insert(id.clone(), pins.len()) } }
-    let hidden: Map<str, bool> = Map.new()
-    for id in prefs.hidden { hidden.insert(id.clone(), true) }
-
+/// Sort the rooms into their sections, and their section for each room. Opening a room or
+/// closing a section does not change this.
+priv fn nav_arrange(s: State, prefs: RoomPrefs) -> (Vec<Vec<u64>>, Vec<RoomSection>) {
     let sections: Vec<Vec<u64>> = [[], [], [], [], []]
+    let sides: Vec<RoomSection> = Vec.with_capacity(s.rooms.len())
+    if prefs.order.is_empty() && prefs.pins.is_empty() && prefs.hidden.is_empty() {
+        for i in 0..s.rooms.len() {
+            let group = room_group(s.rooms[i])
+            sections[group + 1].push(i)
+            sides.push(match group { 0 => .Channels, 1 => .Groups, _ => .Direct })
+        }
+        return (move sections, move sides)
+    }
+    let ranks: Map<str, u64> = Map.with_capacity(prefs.order.len())
+    for id in prefs.order { if !ranks.contains_str(id) { ranks.insert_str_view(id, ranks.len()) } }
+    let pins: Map<str, u64> = Map.with_capacity(prefs.pins.len())
+    for id in prefs.pins { if !pins.contains_str(id) { pins.insert_str_view(id, pins.len()) } }
+    let hidden: Map<str, bool> = Map.with_capacity(prefs.hidden.len())
+    for id in prefs.hidden { hidden.insert_str_view(id, true) }
+
     let places: Vec<u64> = Vec.with_capacity(s.rooms.len())
+    let pinned: u64 = 0
+    let reordered: [bool; 4] = [false, false, false, false]
     for i in 0..s.rooms.len() {
-        let id = s.rooms[i].id.clone()
-        let pin = pins.get_cloned(id)
+        let id = s.rooms[i].id
         let place = NAV_NONE + i
-        if hidden.contains(id) { sections[4].push(i) }
-        else if pin is .Some(at) { place = at; sections[0].push(i) }
-        else {
-            if ranks.get_cloned(id) is .Some(at) { place = at }
-            sections[room_group(s.rooms[i]) + 1].push(i)
+        if hidden.contains_str(id) {
+            sections[4].push(i)
+            sides.push(.Hidden)
+        } else if pins.lookup_str(id) is .Some(at) {
+            place = at
+            pinned += 1
+            sections[0].push(i)
+            sides.push(.Pinned)
+        } else {
+            let group = room_group(s.rooms[i])
+            if ranks.lookup_str(id) is .Some(at) { place = at; reordered[group + 1] = true }
+            sections[group + 1].push(i)
+            sides.push(match group { 0 => .Channels, 1 => .Groups, _ => .Direct })
         }
         places.push(place)
     }
-    for k in 0..4u64 { sections[k].sort_by({ a, b => places[a].cmp(places[b]) }) }
-    move sections
+    if pinned > 1 { sections[0].sort_by({ a, b => places[a].cmp(places[b]) }) }
+    for k in 1..4u64 {
+        if reordered[k] { sections[k].sort_by({ a, b => places[a].cmp(places[b]) }) }
+    }
+    (move sections, move sides)
 }
 
 /// Rebuild the rows. What is on screen stays where it is, unless it is the room `moved`.
@@ -202,7 +235,11 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
         nav.menu = .None
         nav.sections = []
     }
-    if nav.sections.is_empty() { nav.sections = nav_arrange(s, nav.prefs) }
+    if nav.sections.is_empty() {
+        let (sections, sides) = nav_arrange(s, nav.prefs)
+        nav.sections = move sections
+        nav.sides = move sides
+    }
 
     // The old rows are done with, so their memory is used again.
     let rows = std.mem.take(mut nav.rows)
@@ -268,14 +305,14 @@ priv fn nav_rest(s: State, nav: RoomNav, view: f32) -> f32 {
 }
 
 priv fn nav_settled(s: State, view: f32) -> bool {
-    s.nav.built == .Some(nav_stamp(s, s.nav)) && s.nav.shown == current(s) && s.nav.offset <= nav_most(s.nav, view)
+    s.nav.built == .Some(nav_stamp(s, s.nav)) && nav_shows(s, s.nav.shown) && s.nav.offset <= nav_most(s.nav, view)
 }
 
 /// Bring the rows up to date, show the active room if it changed, and stay within the content.
 priv fn nav_settle(s: State, mut nav: RoomNav, view: f32) {
     if nav.built != .Some(nav_stamp(s, nav)) { nav_build(s, mut nav, "") }
     nav.offset = nav_rest(s, nav, view)
-    nav.shown = current(s)
+    if !nav_shows(s, nav.shown) { nav.shown = current(s) }
     nav.view = view
 }
 
@@ -299,7 +336,7 @@ priv fn nav_reveal(mut s: State, height: f32 = 0.0) {
     let offset = nav_rest(s, s.nav, view)
     s.nav.offset = offset
     s.nav.view = view
-    s.nav.shown = current(s)
+    if !nav_shows(s, s.nav.shown) { s.nav.shown = current(s) }
 }
 
 /// Use saved preferences for the account now shown. This does not count as a change.
@@ -329,7 +366,7 @@ priv fn nav_lift(drag: NavDrag, view: f32) -> f32 {
 priv fn nav_slot(s: State, nav: RoomNav, drag: NavDrag, room: u64, view: f32, offset: f32) -> u64 {
     let top = nav_lift(drag, view) + offset
     let slot: u64 = 0
-    for i in nav.sections[nav_index(nav_section(nav.prefs, s.rooms[room]))] {
+    for i in nav.sections[nav_index(nav_section_at(s, nav, room))] {
         if i == room { continue }
         let closed_up: f32 = if nav.spots[i] > nav.spots[room] { NAV_ROW } else { 0.0 }
         if nav.tops[nav.spots[i]] - closed_up + NAV_ROW / 2.0 <= top { slot += 1 } else { break }
@@ -341,7 +378,7 @@ priv fn nav_slot(s: State, nav: RoomNav, drag: NavDrag, room: u64, view: f32, of
 priv fn nav_gap(s: State, nav: RoomNav, room: u64, slot: u64) -> u64 {
     let n: u64 = 0
     let gap = nav.spots[room]
-    for i in nav.sections[nav_index(nav_section(nav.prefs, s.rooms[room]))] {
+    for i in nav.sections[nav_index(nav_section_at(s, nav, room))] {
         if i == room { continue }
         let r = nav.spots[i]
         let after = r + (if r + 1 < nav.rows.len() && nav.rows[r + 1] is .Threads { 2u64 } else { 1u64 })
@@ -354,7 +391,7 @@ priv fn nav_gap(s: State, nav: RoomNav, room: u64, slot: u64) -> u64 {
 
 /// Put `room` at `slot` of its section. Returns false when it is there already.
 priv fn nav_place(s: State, mut nav: RoomNav, room: u64, slot: u64) -> bool {
-    let section = nav_section(nav.prefs, s.rooms[room])
+    let section = nav_section_at(s, nav, room)
     let k = nav_index(section)
     if section == .Hidden || nav.sections[k].find_index({ i => i == room }) == .Some(slot) { return false }
     let ids: Vec<str> = []
@@ -395,7 +432,7 @@ priv fn nav_pull(nav: RoomNav, view: f32, offset: f32) -> f32 {
 priv enum NavAction { Pin, Unpin, Up, Down, Mute, Unmute, Hide, Show, Read, Unread, Tab, Right, Below }
 
 priv fn nav_actions(s: State, nav: RoomNav, room: u64) -> Vec<NavAction> {
-    let section = nav_section(nav.prefs, s.rooms[room])
+    let section = nav_section_at(s, nav, room)
     let mark = if s.rooms[room].unread { NavAction.Read } else { NavAction.Unread }
     if section == .Hidden { return [.Show, mark] }
     let list: Vec<NavAction> = [if section == .Pinned { .Unpin } else { .Pin }]
@@ -551,7 +588,7 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
             nav_settle(s, mut nav, view)
             nav.menu = .None
             let .Some(i) = nav_find(s, room) else { return .None }
-            let k = nav_index(nav_section(nav.prefs, s.rooms[i]))
+            let k = nav_index(nav_section_at(s, nav, i))
             let .Some(at) = nav.sections[k].find_index({ x => x == i }) else { return .None }
             if (!down && at == 0) || (down && at + 1 >= nav.sections[k].len()) { return .None }
             if !nav_place(s, mut nav, i, if down { at + 1 } else { at - 1 }) { return .None }
@@ -772,7 +809,7 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
     let selected = !s.settings && !s.inbox.open && s.active == i
     let draft = room_drafted(s, room.id)
     let muted = notify_muted(s, s.account, room.id)
-    let section = nav_section(nav.prefs, room)
+    let section = nav_section_at(s, nav, i)
     let list = nav_index(section)
     let movable = section != .Hidden && nav.sections[list].len() > 1 && !nav.prefs.collapsed.contains(nav_key(section))
     let hover = ink(if selected { p.selected } else { p.panel })
