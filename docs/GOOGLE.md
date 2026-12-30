@@ -189,6 +189,7 @@ Messages:
 
 - **Replies outside named spaces:** Google documents threaded replies only for named spaces. If it puts a reply elsewhere, the message has been sent and `error` says so.
 - **Google Drive files** cannot be downloaded here, because that needs a separate Drive permission. They appear in `text` with a link instead of in `files`.
+- **Inline pictures:** Google provides no small copy Splack can use. For visible Chat uploads, Splack reads up to 6 MiB for PNG, JPEG, GIF and WebP (16 megapixels) or 256 KiB for simple static SVGs. Larger images, HEIC, TIFF and BMP wait for a click. The viewer accepts up to 16 MiB of raster data or 1 MiB of SVG. [Download](ATTACHMENTS.md#open-a-picture) always requests the original.
 - **File transfers** time out after an hour and are not resumed. They need free disk space for a temporary copy of the file. Files go only to and from `chat.googleapis.com`, and redirects are refused. Google blocks some file types, and an administrator can turn off file sharing.
 - **Cancelling** a file dialog reports `upload cancelled` or `download cancelled` in `error`.
 - **Message size:** Google's documentation gives both 32,000 bytes and 4 KB as the limit for text. The helper allows 32,000, so Google may reject a long message.

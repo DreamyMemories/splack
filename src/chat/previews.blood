@@ -17,6 +17,8 @@ priv struct Previews {
     full: Option<image.Image> = .None
     /// `inline:ID`, `tiny:ID` or `display:ID`, longest waiting first.
     retry: Map<str, PreviewRetry> = Map.new()
+    /// Google uploads that require a click. Retrying them in the background would fetch the same file.
+    manual: Map<str, bool> = Map.new()
     /// Uploads the window refused. The next scan knows the time and backs off.
     failed: Vec<str> = []
     drop: u64 = 0
@@ -184,7 +186,8 @@ priv fn preview_google_leave(mut s: State) {
 /// Access ended: private pictures leave memory. Rate limits stay.
 priv fn preview_google_end(mut s: State) {
     viewer_close(mut s)
-    if s.art.previews.images.len() > 0 || !s.art.previews.queue.is_empty() { preview_clear(mut s.art) }
+    let c = s.art.previews
+    if !c.images.is_empty() || !c.queue.is_empty() || !c.manual.is_empty() || !c.retry.is_empty() { preview_clear(mut s.art) }
 }
 
 /// Display images are decoded on a background worker, before waking the UI.
@@ -232,6 +235,7 @@ priv fn preview_scan(mut s: State, files: Vec<PreviewNeed>, now: u64) {
     let ranked: Vec<u64> = []
     for visible in [true, false] {
         for i in 0..files.len() {
+            if files[i].direct && c.manual.contains(files[i].file) { continue }
             if files[i].visible == visible && ranked.len() < PREVIEW_TINY_MAX { ranked.push(i) }
         }
     }
@@ -278,6 +282,13 @@ priv fn preview_receive(mut c: Previews, r: Request, error: str, move decoded: O
     if move decoded is .Some(image) {
         // Forget earlier failures only once the picture is on screen.
         c.queue.push(PreviewUpload { file: r.id.clone(), sharp: r.argument == "display", image: move image })
+        return
+    }
+    // `clickToPreview` in the Google helper. A file too large for the inline limit can still open.
+    if error == "Open this image to preview it." && r.argument == "display" && google_file(r.id) {
+        let _ = c.retry.shift_remove(key)
+        if c.manual.len() >= 128 { let _ = c.manual.shift_remove(c.manual.keys_view()[0].clone()) }
+        c.manual.insert(r.id.clone(), true)
         return
     }
     if error.starts_with("rate limited") {
@@ -367,7 +378,9 @@ priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j:
                 } else if area.w >= 32.0 && area.h >= 32.0 {
                     v.icon("waiting", "photo", ui.Size { w: 24.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
                     // The box keeps its size, so nothing moves. Opening the image tries again.
-                    if shown && google_picture(file) && s.art.previews.retry.contains("display:${file.id}") {
+                    if shown && google_picture(file) && s.art.previews.manual.contains(file.id) {
+                        v.text("open", fit_line(mut v, "Open image", 12.0, false, area.w - 16.0), type_style(mut v, 12.0, p.text, false))
+                    } else if shown && google_picture(file) && s.art.previews.retry.contains("display:${file.id}") {
                         v.text("failed", fit_line(mut v, "Preview unavailable", 12.0, false, area.w - 16.0), type_style(mut v, 12.0, p.muted, false))
                     }
                 }
