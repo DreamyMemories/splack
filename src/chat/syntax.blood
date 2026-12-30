@@ -101,8 +101,8 @@ priv fn code_lang(info: str) -> CodeLang {
     }
 }
 
-/// Slack doesn't keep the language of a block. Only a first line that can hardly be
-/// anything else gives one to `text[start..]`.
+/// Slack and Google don't keep the language of a block. Only a first line that can hardly
+/// be anything else gives one to `text[start..]`.
 priv fn code_guess(text: str, start: u64) -> CodeLang {
     let from = std.num.min(start, text.len())
     if code_has(text, from, "diff --git ") || code_has(text, from, "@@ -") { return .Diff }
@@ -113,10 +113,61 @@ priv fn code_guess(text: str, start: u64) -> CodeLang {
     }
     let at = from
     while at < text.len() && at - from < 64 && (text.byte(at) == '{' || text.byte(at) == '[' || std.text.is_ascii_space(text.byte(at))) { at += 1 }
-    if at == from || text.byte(from) == ' ' || at >= text.len() || text.byte(at) != '"' || !text[from..at].contains("{") { return .Plain }
+    if at == from { return code_guess_line(text, from) }
+    if text.byte(from) == ' ' || at >= text.len() || text.byte(at) != '"' || !text[from..at].contains("{") { return .Plain }
     let end = at + 1
     while end < text.len() && end - at < CODE_AHEAD && text.byte(end) != '"' && text.byte(end) != '\n' { end += 1 }
     if code_after(text, end + 1) == ':' { .Json } else { .Plain }
+}
+
+/// The language of code whose first line, after comments, is typical of only one. `let x = 1;`
+/// can be two, so it is none.
+priv fn code_guess_line(text: str, from: u64) -> CodeLang {
+    let at = from
+    let line = ""
+    for _ in 0..8u64 {
+        if at >= text.len() { return .Plain }
+        let end = text.find_from("\n", at) ?? text.len()
+        if end - at > CODE_AHEAD { return .Plain }
+        line = text[at..end].trim_end()
+        if !line.is_empty() && !line.starts_with("//") && !line.starts_with("# ") { break }
+        line = ""
+        at = end + 1
+    }
+    let opens = line.ends_with("{")
+    let call = line.contains("(")
+    if line.starts_with("#include <") || line.starts_with("#include \"") { return .C }
+    if line.starts_with("<!DOCTYPE html") || line.starts_with("<!doctype html") || line.starts_with("<html") { return .Html }
+    if line.starts_with("$$ ") && std.text.is_ascii_lower(code_byte(line, 2)) { return .Console }
+    if line.starts_with("CREATE TABLE ") || line.starts_with("INSERT INTO ") || (line.starts_with("SELECT ") && line.contains(" FROM ")) { return .Sql }
+    if (line.starts_with("def ") || line.starts_with("async def ")) && call && line.ends_with(":") { return .Python }
+    if line.starts_with("from ") {
+        let end = code_solid_end(line, 5)
+        return if code_has(line, end, " import ") { .Python } else { .Plain }
+    }
+    if line.starts_with("import ") {
+        if line.contains(" from \"") || line.contains(" from '") { return .Script }
+        return match line[7..line.len()] { "SwiftUI" | "Foundation" | "UIKit" | "AppKit" | "Combine" | "XCTest" => .Swift, _ => if line.starts_with("import java") && line.ends_with(";") { .Java } else { .Plain } }
+    }
+    if line.starts_with("const ") {
+        // Go has no semicolon there, and C and Rust have a type.
+        let c = code_byte(line, 6)
+        if (c == '{' || c == '[') && line.contains(" = ") { return .Script }
+        let end = code_word_end(line, 6, '$')
+        let ends = line.ends_with(";") || line.contains(" => ") || line.contains(" = await ") || line.contains(" = require(")
+        return if end > 6 && code_has(line, end, " = ") && ends { .Script } else { .Plain }
+    }
+    for word in ["const ", "function ", "async ", "default ", "class ", "interface ", "type "] { if line.starts_with("export ") && code_has(line, 7, word) { return .Script } }
+    if line.starts_with("async function ") && call { return .Script }
+    if line.starts_with("function ") && opens && call && !line.contains("()") && !line.contains("$$") { return .Script }
+    if line == "package main" || (line.starts_with("func (") && opens) || line == "func main() {" { return .Go }
+    if line.starts_with("func ") && opens && call && (line.contains(" -> ") || line.contains(": ")) { return .Swift }
+    if line.starts_with("priv fn ") && call { return .Blood }
+    if line == "fn main() {" || line.starts_with("let mut ") || line.starts_with("#[derive(") { return .Rust }
+    if (line.starts_with("use std::") || line.starts_with("use crate::")) && line.ends_with(";") { return .Rust }
+    if (line.starts_with("fn ") || line.starts_with("pub fn ")) && opens && (line.contains("&self") || line.contains("&mut ") || line.contains("&str")) { return .Rust }
+    if line.starts_with("public class ") || line.starts_with("public final class ") || line.starts_with("public static ") { return .Java }
+    .Plain
 }
 
 // ---- bytes
