@@ -1,0 +1,116 @@
+namespace splack
+
+priv const PREVIEW_T1: str = "spaces/GROUP/threads/T1"
+
+/// `tails_live` with T1 known up to `known`, and open with its preview while its read is on the way.
+priv fn peek_open(known: Vec<u64> = []) -> State {
+    let s = tails_live()
+    let t = Thread { id: PREVIEW_T1.clone(), room: TAILS_ROOM.clone(), root: s.history.lookup(TAILS_ROOM).unwrap_or([])[0].clone(), count: 6, following: true }
+    for n in known { t.replies.push(tails_post(n, "T1")) }
+    s.threads.items.push(move t)
+    queue_do(mut s, .Thread(.Open(0)))
+    assert waiting(s, "replies", TAILS_ROOM) && thread_peeked(s.threads, s.threads.items[0])
+    move s
+}
+
+/// What a sync pass does with new replies to T1.
+priv fn peek_sync(mut s: State, ns: Vec<u64>) {
+    let view = SyncView { host: s.host.clone(), here: current(s), frozen: false, thread: "$TAILS_ROOM/$PREVIEW_T1", panes: [], now: T0 }
+    let posts = [tails_post(n, "T1") for n in ns]
+    sync_thread(mut s.threads, mut s.history, view, TAILS_ROOM, PREVIEW_T1, posts, false)
+}
+
+priv fn peek_t1(s: State) -> str { tails_list(s.threads.items[0].replies) }
+
+test "a reply that sync confirms outlives its preview when the read fails" {
+    let s = peek_open()
+    peek_sync(mut s, [32, 33])
+    assert tails_ids(s) == "21,22,31,32,33" && s.threads.items[0].count == 7
+    // Saved history has what sync delivered, and nothing that was only a preview.
+    let saved = history_book(s.account, TAILS_ROOM, "", s.history, s.more, s.threads, s.storage)
+    assert tails_list(saved.threads[0].replies) == "32,33"
+    queue_answer(mut s, "replies", TAILS_ROOM, Reply { error: "offline" })
+    queue_do(mut s, .Thread(.Close))
+    assert peek_t1(s) == "32,33" && s.threads.items[0].count == 7 && s.threads.peeks.is_empty()
+    assert !s.threads.items[0].joined && !s.threads.items[0].named
+}
+
+test "a sync that starts before the preview keeps the replies in order" {
+    let s = peek_open()
+    peek_sync(mut s, [20, 21, 22, 31, 32])
+    assert tails_ids(s) == "20,21,22,31,32"
+    queue_do(mut s, .Thread(.Close))
+    assert peek_t1(s) == "20,21,22,31,32"
+}
+
+test "known replies behind a preview are neither counted again nor doubled" {
+    let s = peek_open([10, 11])
+    assert tails_ids(s) == "21,22,31,32"
+    peek_sync(mut s, [11, 33])
+    assert tails_ids(s) == "21,22,31,32,33" && s.threads.items[0].count == 7
+    queue_do(mut s, .Thread(.Close))
+    assert peek_t1(s) == "10,11,33"
+}
+
+test "a room page that was asked for before a thread answered can't bring back its deleted reply" {
+    for background in [false, true] {
+        let s = peek_open()
+        if background { queue_do(mut s, .Sync(s.generation)) } else { queue_do(mut s, .Refresh) }
+        assert waiting(s, "history", TAILS_ROOM)
+        // 21 and 32, the ends of the preview, were deleted.
+        queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [22, 31]))
+        queue_answer(mut s, "history", TAILS_ROOM, tails_page())
+        s.work = []
+        queue_do(mut s, .Thread(.Close))
+        queue_do(mut s, .Thread(.Open(0)))
+        assert tails_ids(s) == "22,31"
+        // The other threads of that page still open with theirs.
+        queue_do(mut s, .Thread(.Open(1)))
+        assert tails_ids(s) == "20"
+        // A page asked for later is newer than the thread.
+        s.work = []
+        queue_do(mut s, .Refresh)
+        let next = tails_page()
+        next.googleReplies.push(tails_post(40, "T1"))
+        next.googleReplies.retain { post => post.ts != "$TAILS_ROOM/messages/21" }
+        queue_answer(mut s, "history", TAILS_ROOM, move next)
+        queue_do(mut s, .Thread(.Open(0)))
+        assert tails_ids(s) == "22,31,32,40"
+    }
+}
+
+test "closing the pane of a thread takes its preview with it" {
+    let s = peek_open([10, 11])
+    s.panes.window = ui.Size { w: 1800.0, h: 1000.0 }
+    queue_do(mut s, .Pane(.ThreadTab))
+    let tab = s.panes.active
+    assert tabbed(s) && tails_ids(s) == "21,22,31,32"
+    queue_do(mut s, .Pane(.Tab(0)))
+    assert tails_ids(s) == "21,22,31,32"
+    queue_do(mut s, .Thread(.Close))
+    // The other tab still shows it.
+    assert peek_t1(s) == "21,22,31,32"
+    queue_do(mut s, .Pane(.Close(.Some(tab))))
+    assert peek_t1(s) == "10,11" && s.threads.peeks.is_empty()
+}
+
+test "a thread left in a pane for another account reads again on the way back" {
+    let s = peek_open()
+    queue_do(mut s, .Thread(.Edit("my draft")))
+    s.panes.window = ui.Size { w: 1800.0, h: 1000.0 }
+    pane_begin(mut s)
+    // What pane_focus does before it changes account.
+    pane_park(mut s)
+    s.pending = ""
+    switch_provider(mut s, "google:2")
+    s.pending = ""
+    switch_provider(mut s, "google")
+    s.pending = ""
+    s.work = []
+    pane_unpark(mut s, 1)
+    capture_request(mut s)
+    assert tails_ids(s) == "21,22,31,32" && waiting(s, "replies", TAILS_ROOM)
+    assert s.threads.drafts.lookup(compose_key(s, true)) == .Some("my draft")
+    queue_answer(mut s, "replies", TAILS_ROOM, tails_full("T1", [21, 31]))
+    assert tails_ids(s) == "21,31" && s.threads.peeks.is_empty()
+}
