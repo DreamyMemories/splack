@@ -1,6 +1,6 @@
-# What Splack 0.2.0 supports
+# What Splack supports
 
-For the previous version, see [0.1.0](https://github.com/DreamyMemories/splack/blob/v0.1.0/docs/PARITY.md).
+This page describes the development branch. For the latest release, see [Splack 0.2.0](https://github.com/DreamyMemories/splack/blob/v0.2.0/docs/PARITY.md).
 
 Splack connects up to eight accounts: any mix of Slack workspaces and Google Chat accounts. Switch from the workspace rail or **⌘K**, or view several side by side. Manage sign-ins under **Settings → Accounts**.
 
@@ -8,12 +8,12 @@ Splack connects up to eight accounts: any mix of Slack workspaces and Google Cha
 | --- | --- | --- |
 | Conversations | Joined public and private channels, DMs and group DMs | Spaces, DMs and group chats |
 | History | 40 top-level posts per page, up to 200 in the open room | Same display limits. Each read scans up to six API pages including replies. |
-| Threads | Read and reply. Optionally show a text reply in the channel or DM too. Replies with files stay in the thread. Very long threads can be cut short. | Read and reply. Google documents threaded posting for named spaces. |
+| Threads | Read and reply. Optionally show a text reply in the channel or DM too. Replies with files stay in the thread. Very long threads can be cut short. | Read replies in spaces and group chats, even when the first message is unavailable. Google documents threaded posting for named spaces. |
 | Search | Loaded messages and replies, plus optional workspace search with **⌘F** | Loaded messages and replies |
 | Mentions | Pick a person from known workspace members | Pick a participant. Membership is checked before sending. |
 | Emoji and reactions | Standard emoji, skin tones, workspace images and aliases | Standard emoji and skin tones. Custom reactions require an existing reaction on that message. |
 | Edits and deletion | Your own messages. Complex blocks can prevent a safe edit. | Your own messages. Google refuses deletion when it would remove replies. |
-| Files | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread. Click an image or its name to preview it, then choose Download to save. | Same attachment tools. Click an image filename to preview it. Open Drive links separately. |
+| Files | [Paste, drop, edit and attach](ATTACHMENTS.md) in a conversation or thread. Click an image or its name to preview it, then use the download icon to save the original. | Same attachment tools and viewer. Chat uploads can appear inline, including simple SVGs. Open Drive links separately. |
 | People | Avatars, profiles and active or away indicators when available | Names where available. Click a person for their name and your existing direct message. The Chat API does not expose other people’s availability. |
 | Link previews | GitHub pull requests and issues, and Linear issues, [when you ask for them](LINKS.md) | Same |
 | Unread activity | Local unread markers for conversations, mentions, DMs and threads. Slack’s API can’t give Splack complete unread counts for the workspace. | With permission, Splack also checks [what Google marks unread](GOOGLE.md#limits). Unread replies appear in Inbox and My threads. Opening the conversation leaves those replies unread until you open their thread. |
@@ -68,7 +68,7 @@ Type a person’s name to find their direct messages across accounts. Strong nam
 - Two panes on the same room or thread keep separate drafts and attachments. Closing a pane keeps a single unsent draft. If closing would combine drafts, Splack asks you to send or clear one first. Switching accounts waits for pending writes. Pictures and custom emoji load for the active account only.
 - Use the sort icon next to **Channels** or **Spaces**, **Direct messages** and **Group chats**. Each section remembers its own choice per account: **Most recent**, **Unread first**, **Name** or **Custom**. Dragging a conversation or moving it with the keyboard switches that section to Custom. Pins keep their own order.
 - Direct messages start in **Most recent** order. New messages and replies count, including your own. Opening a conversation or typing a draft doesn’t move it. [Slack](SLACK.md#limits) can leave dates out, so conversations without a known date come last. Other sections start in name order. Splack keeps any order you already set by hand.
-- Cached conversations open immediately and refresh in place. Three dots appear in the middle of an empty conversation while it loads. They stay still with Reduce Motion on or when another window is active.
+- Cached conversations open immediately on both services. Google Chat can also show the latest replies while the rest of a thread loads. Three dots move in a wave in the middle of an empty conversation or thread while it loads. They stay still with Reduce Motion on or when another window is active.
 - The bookmark in a thread adds it to **My threads → Following** on this Mac.
 - While Splack runs, it also checks other conversations and followed threads of every connected account in the background: about every 20 seconds for the open account, every minute for the others, and less often when the window is in the background. It stops for an account that needs you to reconnect, and never asks by itself.
 - Open **Inbox** with **⇧⌘A**. Keys **1–5** select All, Unread, Mentions, Direct messages or Thread replies. Press **j** or **k** to move, **u** to mark an item read or unread and **Return** to open it. **⌘J** jumps to the first unread message in a conversation. Your read markers stay local.

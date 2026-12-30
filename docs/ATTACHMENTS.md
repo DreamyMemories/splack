@@ -2,11 +2,15 @@
 
 ## Open a picture
 
-Click the picture or its filename in a conversation or thread. Splack opens a larger preview in the window. In Google Chat, click the image filename. Choose **Download** in the preview to save the original. Other files still open the save dialog directly.
+Click a picture or its filename in a conversation or thread. Splack opens a larger preview in the window. Click the **Download** icon (the down arrow above a line) to save the original, even if the preview failed. Other files open the save dialog directly.
 
 Click the image to zoom in, then drag or scroll to move around. Click again to fit it to the window. The zoom buttons and your zoom shortcuts (by default **⌘+**, **⌘−** and **⌘0**) affect only the picture while it’s open. Press **Esc**, click outside the picture or use **×** to return to your draft.
 
-Previews stay in memory. They show the first frame of an image, up to 2,560 pixels on the longest side and 3.24 megapixels overall. If the original exceeds 16 MiB, Splack can still show a smaller copy from Slack when available. Google Drive files open separately.
+Previews stay in memory. They show the first frame of an image, up to 2,560 pixels on the longest side and 3.24 megapixels overall. If the original exceeds 16 MiB, Splack can still show a smaller copy from Slack when available.
+
+In Google Chat, Splack loads pictures from visible messages in the active account. Google gives no dimensions, so each picture fits inside a fixed space and the messages below it stay put. Some large images and less common formats need a click to open. Google Drive files open separately.
+
+Splack can draw simple, static SVGs uploaded to Chat. It skips files that need scripts, external resources or unsupported features such as text, filters and masks. Use **Download** for the original.
 
 ## Attach a file
 
