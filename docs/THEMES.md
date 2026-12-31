@@ -9,6 +9,10 @@ including [Catppuccin](https://catppuccin.com), [Dracula](https://draculatheme.c
 [Nord](https://www.nordtheme.com) and [Solarized](https://ethanschoonover.com/solarized/).
 See [third-party notices](../notices/README.md).
 
+Under **Settings → Appearance**, choose a message font, app zoom, text cursor and theme.
+The cursor uses the theme’s accent color. **Bar**, **Block** and **Underline** work in both
+the message and reply boxes. Splack remembers your choice across accounts and themes.
+
 The import covers all 34 entries in OpenCode's list, except the `system` theme, which OpenCode
 builds from the terminal's colors at run time. That makes 63 palettes: 29 themes with dark
 and light modes, and five with one mode (Aura, Ayu, Catppuccin Frappe, Catppuccin

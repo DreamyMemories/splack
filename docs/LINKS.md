@@ -8,7 +8,7 @@ Splack can show a small card under links to GitHub pull requests and issues, and
 | GitHub issue | Title, repository, number, author and status |
 | Linear issue | Title, identifier, status, priority and assignee |
 
-Narrow panes shorten or leave out the last details. Click a card to open the link.
+Cards appear in the active pane. Before loading, a card takes one line. A loaded card shows its title and one line of details. Narrow panes shorten or leave out the last details. Click a card to open the link. Hover over a loaded card or Tab to its refresh button to check it again. A failed refresh keeps the last preview and offers a retry.
 
 ## Settings
 
