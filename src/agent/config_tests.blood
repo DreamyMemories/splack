@@ -66,6 +66,16 @@ test "helper errors become fixed words" {
     assert retry_after("rate limited by Slack (users.info); retry after 30s") == 30
     assert retry_after("nothing") == 0
     assert classify("not signed in; run `slack login`") == "signed_out"
+    assert classify("Sign in again.", "signed_out") == "signed_out"
+    assert classify("Sign in again.", "permission_missing") == "permission"
+    // The code decides, whatever the words suggest.
+    assert classify("rate limited; retry after 30s", "signed_out") == "signed_out"
+    assert classify("not signed in", "permission_missing") == "permission"
+    assert classify("Slack error (users.info): missing_scope; needs scope users:read") == "permission"
+    for reason in ["account_inactive", "not_authed", "invalid_refresh_token", "token_revoked", "token_expired", "invalid_auth", "UNAUTHENTICATED", "invalid_grant", "invalid_token"] {
+        assert classify("Slack error (conversations.history): $reason") == "signed_out"
+    }
+    assert classify("private explanation", "unknown_code") == "provider_error"
     assert classify("Slack error: channel_not_found") == "not_found"
     assert classify("something about Maya Chen") == "provider_error"
 }
@@ -170,4 +180,73 @@ test "a bound read refuses another account or conversation" {
     assert mismatch(thread, Reply { error: "", account: KEY, readRoom: "C123", messages: [post_in("1.000001", "1.000001"), post_in("2.000001", "2.000001")] }) == "bad_response"
     assert mismatch(thread, Reply { error: "", account: KEY, readRoom: "C123" }) == "bad_response"
     assert mismatch(thread, Reply { error: "offline" }) == ""
+}
+
+/// What a job gets from `reply`, as if a helper had printed it.
+priv fn admitted(job: Job, move reply: Reply) -> (str, u64, Reply) {
+    let failure = classify(reply.error, reply.errorCode)
+    let retry = retry_after(reply.error)
+    admit(job, failure, retry, move reply)
+}
+
+priv fn bound_jobs() -> Vec<Job> {
+    let out: Vec<Job> = []
+    for verb in ["status", "history", "replies"] {
+        out.push(Job { verb: verb.clone(), provider: "slack", room: "C123", thread: if verb == "replies" { "1.000001" } else { "" }, bound: Bound { account: KEY } })
+    }
+    out
+}
+
+/// A reply that matches the job in every way, with data in it.
+priv fn matching(job: Job, error: str, code: str) -> Reply {
+    let reply = Reply { error: error.clone(), errorCode: code.clone(), account: KEY }
+    if job.verb == "status" { reply.rooms = [RoomInfo { id: "C123", name: "support" }] }
+    else {
+        reply.readRoom = "C123"
+        reply.messages = [post_in("1.000001", "1.000001")]
+    }
+    reply
+}
+
+test "an ended sign-in gives a bound read no data and the right reason" {
+    for job in bound_jobs() {
+        for error in ["not signed in; run `slack login`", "Slack error (users.info): token_revoked", "Slack error (auth.test): account_inactive"] {
+            let (failure, _, reply) = admitted(job, matching(job, error, ""))
+            assert failure == "signed_out"
+            assert reply.error.is_empty() && reply.messages.is_empty() && reply.rooms.is_empty()
+        }
+        let (typed, wait, reply) = admitted(job, matching(job, "Maya; retry after 30s", "signed_out"))
+        assert typed == "signed_out" && wait == 0
+        assert reply.error.is_empty() && reply.messages.is_empty() && reply.rooms.is_empty()
+        // It may no longer be able to say whose data it holds, or from where.
+        let vague = matching(job, "Sign in again.", "signed_out")
+        vague.account = ""
+        vague.readRoom = ""
+        let (reason, _, rest) = admitted(job, move vague)
+        assert reason == "signed_out" && rest.messages.is_empty() && rest.rooms.is_empty()
+        let locked = matching(job, "Slack needs Keychain access.", "")
+        locked.account = ""
+        let (blocked, _, nothing) = admitted(job, move locked)
+        assert blocked == "keychain" && nothing.messages.is_empty() && nothing.rooms.is_empty()
+        // Another account is still the more important news.
+        let other = matching(job, "Sign in again.", "signed_out")
+        other.account = "f"
+        assert admitted(job, move other).0 == "account_changed"
+        let changed = matching(job, "Sign in again.", "signed_out")
+        changed.accountChanged = true
+        assert admitted(job, move changed).0 == "account_changed"
+    }
+}
+
+test "a bound read keeps messages when only part of it failed" {
+    for job in bound_jobs() {
+        // A list with any error can't confirm its room.
+        let kept: u64 = if job.verb == "status" { 0 } else { 1 }
+        let (limited, wait, some) = admitted(job, matching(job, "rate limited by Slack (users.info); retry after 30s", ""))
+        assert limited == "rate_limited" && wait == 30
+        assert some.messages.len() == kept && some.rooms.is_empty()
+        let (lacking, _, unnamed) = admitted(job, matching(job, "Slack error (users.info): missing_scope", "permission_missing"))
+        assert lacking == "permission"
+        assert unnamed.messages.len() == kept && unnamed.rooms.is_empty()
+    }
 }
