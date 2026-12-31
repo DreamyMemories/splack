@@ -36,6 +36,20 @@ test "Slack IDs, Google times and local times share one clock" {
     assert inbox_at(Post { author: "", text: "", time: "Now", ts: "spaces/A/messages/x" }) == 0 && inbox_moment("20é6-13-99T") == 0
 }
 
+test "an ID with a number too large for a time is treated like one without a time" {
+    assert inbox_at(Post { author: "", text: "", time: "", ts: "253402300799.999999" }) == inbox_moment("9999-12-31T23:59:59.999999")
+    // The first ones still fit when multiplied, the others don't.
+    for ts in ["253402300800.000000", "18446744073709.551615", "18446744073709.551616", "18446744073710.0", "99999999999999.0", "9999999999999999.000001", "99999999999999999999.0"] {
+        assert inbox_at(Post { author: "", text: "", time: "Now", ts: ts.clone() }) == 0
+        assert inbox_at(inbox_post_at(ts, "local")) == inbox_moment("2026-12-30T09:00:00")
+    }
+    let s = inbox_pair()
+    let odd = inbox_post_at("99999999999999.0", "odd")
+    odd.time = "Now"
+    for _ in 0..2u64 { history_page(mut s, "D1", [odd.clone(), inbox_post_at("100.000001", "a")], false) }
+    assert inbox_texts(s) == "a;odd;"
+}
+
 test "arrivals of both workspaces are ordered by time, counted once and filtered" {
     let s = inbox_pair()
     let slack = s.rooms[3].clone()
@@ -292,7 +306,7 @@ priv fn inbox_both(mut s: State) -> (str, str) {
 
 priv fn inbox_dump(s: State) -> str {
     let out = "${s.inbox.cursor}:${s.inbox.shown.len()} "
-    for r in s.inbox.rows { out.push("${r.slot} ${r.key} ${r.place} ${r.excerpt} ${r.unread}\n") }
+    for r in s.inbox.rows { out.push("${r.slot} ${r.key} ${r.place} ${r.tag} ${r.excerpt} ${r.unread}\n") }
     move out
 }
 
@@ -356,6 +370,90 @@ test "rows kept from before are the ones that would be made again" {
     update(mut s, .Open(3))
     assert inbox_badge(s) == 0 && inbox_texts(s).is_empty()
     inbox_sound(mut s)
+}
+
+test "a message with only pictures says so, and one with a document names it" {
+    let s = inbox_pair()
+    let picture = FileInfo { id: "F1", name: "IMG_2041.HEIC" }
+    let bare = FileInfo { id: "F2", name: "upload", image: true }
+    let paper = FileInfo { id: "F3", name: "budget.pdf" }
+    let one = inbox_post_at("400.000001", "")
+    one.files = [bare.clone()]
+    let several = inbox_post_at("300.000001", " ")
+    several.files = [picture.clone(), bare.clone()]
+    let mixed = inbox_post_at("200.000001", "")
+    mixed.files = [picture.clone(), paper]
+    let captioned = inbox_post_at("100.000001", "IMG_2041.HEIC")
+    captioned.files = [picture]
+    let page: Vec<Post> = [captioned, mixed, several, one]
+    history_page(mut s, "D1", page.clone(), false)
+    assert inbox_texts(s) == "Photo;2 photos;budget.pdf;IMG_2041.HEIC;"
+    // What is remembered of the files matches the page, so loading it again makes nothing anew.
+    history_page(mut s, "D1", page, false)
+    assert if s.inbox.books.get_view("slack") is .Some(book) { !book.changed } else { false }
+    inbox_sound(mut s)
+}
+
+test "rows name a workspace only when it is not the open one, and VoiceOver hears all of it" {
+    let s = inbox_pair()
+    let google = Room { id: "spaces/A", name: "Bo", dm: true }
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, google, "", inbox_google("direct", "x", "2026-12-30T00:00:05"))
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[3].clone(), "", inbox_post_at("300.000001", "direct"))
+    let reply = inbox_post_at("200.000001", "reply")
+    reply.participating = true
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[3].clone(), "100.000001", reply)
+    let mention = inbox_post_at("100.000001", "mention")
+    mention.mentioned = true
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[1].clone(), "", mention)
+    let channel = "#${s.rooms[1].name}"
+    assert s.inbox.rows[0].tag == "Google Chat" && s.inbox.rows[0].place == "Google Chat · Direct message"
+    assert s.inbox.rows[1].tag.is_empty() && s.inbox.rows[1].place == "Slack · Direct message"
+    assert s.inbox.rows[2].tag == "Thread" && s.inbox.rows[2].place == "Slack · Thread · Direct message"
+    assert s.inbox.rows[3].tag == channel && s.inbox.rows[3].place == "Slack · $channel"
+    // The same title for both says nothing without the provider.
+    s.book.items = [SavedAccount { slot: "slack", title: "Acme", account: INBOX_SLACK }, SavedAccount { slot: "google", title: "Acme", account: INBOX_GOOGLE }]
+    inbox_index(mut s)
+    assert s.inbox.rows[0].tag == "Google Chat · Acme" && s.inbox.rows[1].tag.is_empty() && s.inbox.rows[1].place == "Slack · Acme · Direct message"
+    // Switching the account moves the name to the other rows.
+    s.pending = ""
+    inbox_update(mut s, .Open { slot: "google", key: s.inbox.rows[0].key.clone() })
+    assert s.host == "google" && s.inbox.rows[0].tag.is_empty() && s.inbox.rows[1].tag == "Slack · Acme"
+    inbox_sound(mut s)
+}
+
+test "a highlighted message that goes away hands over to its neighbour while others arrive" {
+    let s = inbox_pair()
+    let page: Vec<Post> = [inbox_post_at("100.000001", "a"), inbox_post_at("200.000001", "b"), inbox_post_at("300.000001", "c")]
+    history_page(mut s, "D1", page.clone(), false)
+    inbox_from(mut s, "D1", "", page[0])
+    inbox_update(mut s, .Show(.Unread))
+    inbox_update(mut s, .Step { down: true, view: 400.0 })
+    assert s.inbox.rows[s.inbox.shown[s.inbox.cursor]].excerpt == "b"
+    // It is deleted in the same page that brings two newer ones.
+    history_page(mut s, "D1", [page[0].clone(), page[2].clone(), inbox_post_at("400.000001", "d"), inbox_post_at("500.000001", "e")], false)
+    assert inbox_texts(s) == "e*;d*;c*;a*;" && s.inbox.cursor == 3
+    // The last one is read: the nearest is now above it.
+    inbox_update(mut s, .Flip)
+    assert inbox_texts(s) == "e*;d*;c*;" && s.inbox.cursor == 2
+}
+
+test "an error leaves the row it is about highlighted and in view" {
+    let b = nav_bench(demo(), 1100.0, 420.0)
+    // As in the app, each frame settles, which is how the list learns the height of the window.
+    editor_input(mut b, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert pane_window(b.s).h == 420.0
+    let n = b.s.inbox.shown.len()
+    for _ in 0..n { editor_input(mut b, .Key { key: .Down }) }
+    let row = b.s.inbox.rows[b.s.inbox.shown[n - 1]].clone()
+    let list = ui.key("window").child("root").child("main").child("inbox").child("list")
+    // The list may be a little taller than it counts on, never shorter.
+    assert inbox_view(420.0) <= nav_rect(b, list).h
+    b.s.pending = "send"
+    editor_input(mut b, .Key { key: .Enter })
+    assert b.s.inbox.open && !b.s.error.is_empty() && inbox_chosen(b.s) == .Some((row.slot.clone(), row.key.clone(), row.unread))
+    let view = nav_rect(b, list)
+    let item = nav_rect(b, list.child("rows").index(n - 1).child("item"))
+    assert inbox_view(420.0, inbox_footer(b.s)) <= view.h && item.h == INBOX_ROW && item.y + item.h <= view.y + view.h + 0.5
 }
 
 test "kept rows follow the conversation list and never outlive access" {

@@ -19,8 +19,11 @@ priv enum InboxMsg {
 
 priv const INBOX_ROW: f32 = 60.0
 priv const INBOX_DAY: f32 = 32.0
-/// Everything around the list: frame, header, filters, footer and gaps.
-priv const INBOX_CHROME: f32 = 154.0
+/// Everything around the list: frame, header, filters and gaps.
+priv const INBOX_CHROME: f32 = 128.0
+/// Two lines of an error below the list, and the gap above them.
+priv const INBOX_ERROR: f32 = 36.0
+priv const INBOX_GAP: f32 = 8.0
 
 priv fn inbox_name(filter: InboxFilter) -> str {
     match filter { .All => "All", .Unread => "Unread", .Mentions => "Mentions", .Direct => "DMs", .Threads => "Threads" }
@@ -28,7 +31,12 @@ priv fn inbox_name(filter: InboxFilter) -> str {
 
 priv fn inbox_filters() -> Vec<InboxFilter> { [.All, .Unread, .Mentions, .Direct, .Threads] }
 
-priv fn inbox_view(window: f32) -> f32 { std.num.max(INBOX_ROW, window - INBOX_CHROME) }
+priv fn inbox_failed(s: State) -> bool { !s.error.is_empty() && !thread_reported(s) }
+
+/// What an error takes from the list. The keys are only explained while there is no list.
+priv fn inbox_footer(s: State) -> f32 { if inbox_failed(s) { INBOX_ERROR + INBOX_GAP } else { 0.0 } }
+
+priv fn inbox_view(window: f32, footer: f32 = 0.0) -> f32 { std.num.max(INBOX_ROW, window - INBOX_CHROME - footer) }
 
 priv fn inbox_scroll(mut s: State, y: f32, view: f32) {
     s.inbox.scroll = std.num.clamp(y, 0.0f32, std.num.max(0.0f32, s.inbox.tops[s.inbox.shown.len()] - view))
@@ -46,7 +54,11 @@ priv fn inbox_reveal(mut s: State, view: f32) {
 /// makes it so. A wheel can leave the row behind.
 priv fn inbox_seen(s: State, view: f32) -> bool {
     let i = s.inbox.cursor
-    i < s.inbox.shown.len() && s.inbox.tops[i + 1] - INBOX_ROW >= s.inbox.scroll - 0.5 && s.inbox.tops[i + 1] <= s.inbox.scroll + view + 0.5
+    let n = s.inbox.shown.len()
+    if i >= n { return false }
+    // As drawn: the list may have become shorter, or its view taller, since the last scroll.
+    let y = std.num.clamp(s.inbox.scroll, 0.0f32, std.num.max(0.0f32, s.inbox.tops[n] - view))
+    s.inbox.tops[i + 1] - INBOX_ROW >= y - 0.5 && s.inbox.tops[i + 1] <= y + view + 0.5
 }
 
 /// Scroll by most of a view and take the highlight along, so Return never opens a row out of sight.
@@ -69,10 +81,17 @@ priv fn inbox_page(mut s: State, down: bool, view: f32) {
 
 /// Before a key acts on the highlighted row, make sure it can be seen. Returns whether it could.
 priv fn inbox_ready(mut s: State) -> bool {
-    let view = inbox_view(pane_window(s).h)
+    let view = inbox_view(pane_window(s).h, inbox_footer(s))
     if inbox_seen(s, view) { return true }
     inbox_reveal(mut s, view)
     false
+}
+
+/// Open a message. When that fails, its row stays highlighted and clear of the error below the list.
+priv fn inbox_try(mut s: State, slot: str, key: str) {
+    if s.inbox.shown.find_index(|i| s.inbox.rows[i].key == key && s.inbox.rows[i].slot == slot) is .Some(at) { s.inbox.cursor = at }
+    inbox_go(mut s, slot, key)
+    if s.inbox.open && inbox_failed(s) { let view = inbox_view(pane_window(s).h, inbox_footer(s)); inbox_reveal(mut s, view) }
 }
 
 /// Keys that work on the list take the keyboard back from a filter or button used before them.
@@ -92,8 +111,9 @@ priv fn inbox_resize(mut s: State, before: f32, after: f32) {
     let i = s.inbox.cursor
     if i >= s.inbox.shown.len() { return }
     let y = s.inbox.scroll
-    if s.inbox.tops[i] >= y && s.inbox.tops[i + 1] <= y + inbox_view(before) { inbox_reveal(mut s, inbox_view(after)) }
-    else { inbox_scroll(mut s, y, inbox_view(after)) }
+    let footer = inbox_footer(s)
+    if s.inbox.tops[i] >= y && s.inbox.tops[i + 1] <= y + inbox_view(before, footer) { inbox_reveal(mut s, inbox_view(after, footer)) }
+    else { inbox_scroll(mut s, y, inbox_view(after, footer)) }
 }
 
 /// The row at `y`.
@@ -213,9 +233,9 @@ priv fn inbox_update(mut s: State, move action: InboxMsg) {
         }
         .Scroll { dy, view } => if std.f32.is_finite(dy) { let y = s.inbox.scroll + dy; inbox_scroll(mut s, y, view) }
         .Page { down, view } => inbox_page(mut s, down, view)
-        .Open { slot, key } => inbox_go(mut s, slot, key)
+        .Open { slot, key } => inbox_try(mut s, slot, key)
         .Mark { slot, key, unread } => { inbox_set(mut s, slot, key, unread); inbox_index(mut s) }
-        .Choose => if inbox_ready(mut s) && inbox_chosen(s) is .Some((slot, key, _)) { inbox_go(mut s, slot, key) }
+        .Choose => if inbox_ready(mut s) && inbox_chosen(s) is .Some((slot, key, _)) { inbox_try(mut s, slot, key) }
         .Flip => if inbox_ready(mut s) && inbox_chosen(s) is .Some((slot, key, unread)) { inbox_set(mut s, slot, key, !unread); inbox_index(mut s) }
         .Clear { all } => {
             let list: Vec<(str, str)> = []
@@ -235,7 +255,7 @@ priv fn inbox_keys(s: State, mut v: ui.View<Msg>) {
     key_bind(s, mut v, .Inbox, .Inbox(.Toggle))
     key_bind(s, mut v, .Unread, .Inbox(.First))
     if !s.inbox.open { return }
-    let view = inbox_view(v.height())
+    let view = inbox_view(v.height(), inbox_footer(s))
     key_bind(s, mut v, .InboxNext, .Inbox(.Step { down: true, view }))
     key_bind(s, mut v, .InboxPrevious, .Inbox(.Step { down: false, view }))
     v.key(.Down, ui.Mods {}, .Inbox(.Step { down: true, view }))
@@ -278,11 +298,10 @@ priv fn inbox_entry(s: State, mut v: ui.View<Msg>, p: Palette) {
 
 /// The inbox in place of the conversation.
 priv fn inbox_pane(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let small = type_style(mut v, 11.0, p.muted, false)
     let width = panel_sizes(s, v.width()).main - 32.0
     let compact = width < 460.0
     let icons = width < 320.0
-    v.col("inbox", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+    v.col("inbox", ui.Box { h: .Fill, gap: INBOX_GAP }) { mut v =>
         v.row("filters", ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
             for filter in inbox_filters() {
                 let on = s.inbox.filter == filter
@@ -314,35 +333,46 @@ priv fn inbox_pane(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
         }
         if s.inbox.shown.is_empty() { inbox_empty(s, mut v, p) } else { inbox_list(s, mut v, p) }
-        v.row("help", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
-            if !s.error.is_empty() && !thread_reported(s) { v.text("error", advice(s, s.error), type_style(mut v, 12.0, p.accent, false)); v.describe_live_polite() }
-            else {
-                let key = key_label(s, .InboxMark)
-                let mark = if key.is_empty() { "" } else { "    $key Read or unread" }
-                v.text("keys", if icons { "↑↓ Move    ↩ Open$mark" } else { "↑↓ Move    ↩ Open$mark    ←→ Filter    Esc Close" }, small)
+        if inbox_failed(s) {
+            v.row("failure", ui.Box { h: .Fixed(INBOX_ERROR), gap: 10.0, align: .Center }) { mut v =>
+                let signs = advice_signs_in(s, s.error)
+                let text = advice(s, s.error, signs)
+                // A little less than two lines, because words don't fill the first one.
+                let room = std.num.max(60.0f32, width - (if signs { 130.0 } else { 0.0 })) * 1.7
+                v.text_box("error", fit_line(mut v, text, 12.0, false, room), .Fill, .Hug, type_style(mut v, 12.0, p.accent, false))
+                v.describe_label(text)
+                v.describe_live_polite()
+                advice_button(s, mut v, p, s.error)
+            }
+        } else if s.inbox.shown.is_empty() {
+            v.row("help", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
+                v.text("keys", "←→ Filter    Esc Close", type_style(mut v, 11.0, p.muted, false))
             }
         }
     }
 }
 
 priv fn inbox_empty(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let (title, note) = match s.inbox.filter {
+    // Nothing can arrive while every account is stopped, so don't say that all is read.
+    let paused = s.inbox.sources.is_empty() && (s.locked || s.expired)
+    let (title, note) = if paused { ("Inbox paused", if s.locked { "Keychain access is needed." } else { "Your sign-in expired. Reconnect in Settings → Accounts." }) } else { match s.inbox.filter {
         .All => ("Nothing here yet", "Direct messages, mentions and thread replies appear here as conversations load.")
         .Unread => ("You’re all caught up", "New direct messages, mentions and thread replies appear here.")
         .Mentions => ("No mentions", "Messages that mention you appear here.")
         .Direct => ("No direct messages", "Messages from people and group chats appear here.")
         .Threads => ("No thread replies", "Replies in threads you follow or take part in appear here.")
-    }
+    } }
     v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
         v.text_box("title", title, .Hug, .Hug, type_style(mut v, 15.0, p.text, true))
         v.text_box("note", note, .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
+        if paused { control(mut v, p, "Settings", false, .Setup(.Show)) }
     }
 }
 
 /// Only the rows in view are declared.
 priv fn inbox_list(s: State, mut v: ui.View<Msg>, p: Palette) {
     let n = s.inbox.shown.len()
-    let view = inbox_view(v.height())
+    let view = inbox_view(v.height(), inbox_footer(s))
     let width = panel_sizes(s, v.width()).main - 32.0
     let scroll = std.num.clamp(s.inbox.scroll, 0.0f32, std.num.max(0.0f32, s.inbox.tops[n] - view))
     let first = inbox_row_at(s, scroll)
@@ -389,7 +419,7 @@ priv fn inbox_row(s: State, mut v: ui.View<Msg>, p: Palette, row: InboxRow, chos
             v.col("state", ui.Box { w: .Fixed(7.0) }) { mut v =>
                 if row.unread { v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(ink(p.emphasis ?? p.accent)), radius: 3.5 }) }) }
             }
-            art_avatar(s, mut v, "avatar", row.user, row.author, 32.0, if chosen { p.selected } else { p.bg })
+            art_avatar(s, mut v, "avatar", row.user, row.author, 32.0)
             v.col("text", ui.Box { gap: 3.0 }) { mut v =>
                 let room = width - 81.0
                 let time = v.measure_text(row.when, ui.Font.sized(12.0, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
@@ -397,19 +427,19 @@ priv fn inbox_row(s: State, mut v: ui.View<Msg>, p: Palette, row: InboxRow, chos
                     let name = fit_line(mut v, row.author, 13.0, bold, room * 0.4)
                     let used = v.measure_text(name, ui.Font.sized(13.0, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })) + time + (if row.mention { 20.0 } else { 0.0 }) + 32.0
                     v.text_box("author", name, .Hug, .Hug, type_style(mut v, 13.0, p.text, bold))
-                    if row.mention { v.text_box("mention", "@", .Hug, .Hug, type_style(mut v, 12.0, p.emphasis ?? p.accent, bold)) }
-                    v.text_box("place", fit_line(mut v, row.place, 12.0, bold, std.num.max(24.0f32, room - used)), .Hug, .Hug, type_style(mut v, 12.0, tone, bold))
+                    if row.mention { v.text_box("mention", "@", .Hug, .Hug, type_style(mut v, 12.0, if row.unread { p.emphasis ?? p.accent } else { quiet }, bold)) }
+                    if !row.tag.is_empty() { v.text_box("place", fit_line(mut v, row.tag, 12.0, bold, std.num.max(24.0f32, room - used)), .Hug, .Hug, type_style(mut v, 12.0, tone, bold)) }
                     v.space()
                     v.text_box("when", row.when, .Hug, .Hug, type_style(mut v, 12.0, tone, bold))
                 }
-                // The button at the end needs its own space.
+                // The button at the end needs its own space, shown or not.
                 v.text_box("excerpt", fit_line(mut v, row.excerpt, 13.0, bold, room - 32.0), .Hug, .Hug, type_style(mut v, 13.0, tone, bold))
             }
         }
         v.row("tools", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 8.0, bottom: 6.0 } }) { mut v =>
             icon_action(mut v, p, IconAction {
                 key: "mark", label: if row.unread { "Mark as read" } else { "Mark as unread" }, symbol: if row.unread { "checkmark" } else { "circle" }
-                size: 24.0, icon: 11.0, tint: quiet, pressed: p.border, opacity: if chosen { 0.8 } else { 0.35 }
+                size: 24.0, icon: 11.0, tint: quiet, pressed: p.border, opacity: 0.8, reveal: !chosen
             }, .Inbox(.Mark { slot: row.slot.clone(), key: row.key.clone(), unread: !row.unread }))
         }
     }

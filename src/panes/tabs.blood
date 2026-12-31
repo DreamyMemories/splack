@@ -160,19 +160,63 @@ priv fn tab_excerpt(s: State, source: u64, t: Thread) -> Post {
     Post { author: "", text: title, time: t.root.time.clone(), date: t.root.date.clone() }
 }
 
-/// Thread results lead to the parent, or show a reply while the parent is unknown. Surface the open
-/// thread first, then unread and recent discussions from this and the other connected accounts.
+/// One thread of the picker. `post` is a place in its room's history, for a discussion that isn't in
+/// `Threads.items`.
+@derive(Copy)
+priv struct TabThread { source: u64, item: u64, room: u64 = 0, post: Option<u64> = .None, tier: u64, at: u64, order: u64 }
+
+/// The open thread, unread mentions, then what you wrote in or follow with unread ones first, then
+/// other threads the same way.
+priv fn tab_tier(t: Thread, open: bool) -> u64 {
+    if open { return 0 }
+    if t.ping { return 1 }
+    let yours = t.following || t.joined || t.root.mine || t.root.participating
+    (if yours { 2u64 } else { 4u64 }) + (if t.fresh { 0u64 } else { 1u64 })
+}
+
+/// When something was last said. An impossible time counts as unknown.
+priv fn tab_time(post: Post, limit: u64) -> u64 {
+    let at = inbox_at(post)
+    if at > limit { 0 } else { at }
+}
+
+priv fn tab_thread_hit(s: State, mut out: SwitchResults, pick: TabThread, words: Vec<str>) {
+    let source = pick.source
+    if pick.post is .Some(j) {
+        let history = search_history(s, source)
+        let room: str = history.keys_view()[pick.room].clone()
+        let .Some(posts) = history.get_view(room) else { return }
+        let post = posts[j]
+        let id = thread_id(post)
+        tab_hit(s, mut out, source, post, room, id, words)
+        return
+    }
+    let t = search_threads(s, source)[pick.item]
+    if !thread_unknown(t) { tab_hit(s, mut out, source, t.root, t.room, t.id, words) }
+    else if tab_reply(t) is .Some(at) { tab_hit(s, mut out, source, t.replies[at], t.room, t.id, words) }
+    else { tab_hit(s, mut out, source, tab_excerpt(s, source, t), t.room, t.id, words) }
+}
+
+/// Thread results lead to the parent, or show a reply while the parent is unknown. All accounts are in
+/// one list, by `tab_tier` and then the newest message. Before anything is typed, hidden conversations
+/// are left out, apart from the open thread, and so is an account whose hidden ones aren't known.
 priv fn tab_threads(s: State, mut out: SwitchResults, query: str) {
     let words = search_words(std.text.lower(query), false)
+    let limit = habit_limit(s)
+    let picks: Vec<TabThread> = []
     for source in search_sources(s, true) {
+        if words.is_empty() && habit_hidden(s, source).is_none() { continue }
         let threads = search_threads(s, source)
         let rooms = search_roster(s, source)
         let places = search_places(s, source)
+        let slot = search_slot(s, source)
         let hits: Vec<u64> = []
         for i in 0..threads.len() {
             let t = threads[i]
             let .Some(room) = places.lookup(t.room) else { continue }
             if room >= rooms.len() { continue }
+            let open = source == 0 && s.threads.selected == .Some(i)
+            if words.is_empty() && !open && habit_mark(out.habits, slot, t.room).hidden { continue }
             let unknown = thread_unknown(t)
             let shown: Option<Post> = if unknown && !words.is_empty() && tab_reply(t).is_none() { .Some(tab_excerpt(s, source, t)) } else { .None }
             let missed = for word in words {
@@ -182,16 +226,11 @@ priv fn tab_threads(s: State, mut out: SwitchResults, query: str) {
             } else { false }
             if !missed { hits.push(i) }
         }
-        hits.sort_by { a, b =>
-            if source == 0 && a != b && s.threads.selected == .Some(a) { .Less }
-            else if source == 0 && a != b && s.threads.selected == .Some(b) { .Greater }
-            else { thread_order(threads[a], threads[b]) }
-        }
+        // Settles threads whose times are equal or unknown.
+        hits.sort_by { a, b => thread_order(threads[a], threads[b]) }
         for i in hits {
-            let t = threads[i]
-            if !thread_unknown(t) { tab_hit(s, mut out, source, t.root, t.room, t.id, words) }
-            else if tab_reply(t) is .Some(at) { tab_hit(s, mut out, source, t.replies[at], t.room, t.id, words) }
-            else { tab_hit(s, mut out, source, tab_excerpt(s, source, t), t.room, t.id, words) }
+            let open = source == 0 && s.threads.selected == .Some(i)
+            picks.push(TabThread { source, item: i, tier: tab_tier(threads[i], open), at: tab_time(thread_last(threads[i]), limit), order: picks.len() })
         }
         // A conversation also contains discussions you haven't joined or
         // followed. Those parents don't enter My threads until you open them.
@@ -200,22 +239,28 @@ priv fn tab_threads(s: State, mut out: SwitchResults, query: str) {
         let remaining = THREADS_KEPT - std.num.min(THREADS_KEPT, hits.len())
         for k in 0..keys.len() {
             if remaining == 0 { break }
-            let room = keys[keys.len() - k - 1]
+            let place = keys.len() - k - 1
+            let room = keys[place]
             let .Some(at) = places.lookup(room) else { continue }
-            if at >= rooms.len() { continue }
+            if at >= rooms.len() || (words.is_empty() && habit_mark(out.habits, slot, room).hidden) { continue }
             let .Some(posts) = history.get_view(room) else { continue }
             for j in 0..posts.len() {
-                let post = posts[posts.len() - j - 1]
+                let spot = posts.len() - j - 1
+                let post = posts[spot]
                 if post.replies == 0 || post.broadcast || post.reply || post.notice { continue }
                 let id = thread_id(post)
                 if threads.find_index(|t| t.room == room && t.id == id).is_some() { continue }
                 if words.find_index(|word| !search_has(post, word) && search_at(rooms[at].name, word).is_none()).is_some() { continue }
-                tab_hit(s, mut out, source, post, room, id, words)
+                picks.push(TabThread { source, item: 0, room: place, post: .Some(spot), tier: 6, at: tab_time(post, limit), order: picks.len() })
                 remaining -= 1
                 if remaining == 0 { break }
             }
         }
     }
+    picks.sort_by { a, b =>
+        if a.tier != b.tier { a.tier.cmp(b.tier) } else if a.at != b.at { b.at.cmp(a.at) } else { a.order.cmp(b.order) }
+    }
+    for pick in picks { tab_thread_hit(s, mut out, pick, words) }
     if query.is_empty() {
         out.commands = [switch_command("My threads", "bubble.left.and.bubble.right", .Pane(.ThreadList))]
         switch_push(mut out, .Command(0))

@@ -177,7 +177,7 @@ test "inactive workspaces share a bounded image cache and retain visible texture
             art_need(a.art, mut needs, true, "U0", LOOK)
             art_touch(mut a.art, needs, true)
             for n in 0..PREVIEW_TINY_MAX {
-                a.art.previews.images.insert("F$n", Preview { id: ui.ImageId.none(), w: 4.0, h: 4.0, sharp: n >= PREVIEW_TINY_MAX - PREVIEW_MAX })
+                a.art.previews.images.insert("F$n", Preview { id: ui.ImageId.none(), w: 720.0, h: 540.0, sharp: n >= PREVIEW_TINY_MAX - PREVIEW_MAX })
             }
         }
     }
@@ -191,4 +191,295 @@ test "inactive workspaces share a bounded image cache and retain visible texture
         for picture in a.art.previews.images.values_view() { if picture.sharp { n += 1 } }
         assert n == PREVIEW_MAX / 2
     }
+}
+
+/// Slack is open in pane 2. Pane 1 shows another account that was put aside: a second Slack
+/// workspace, or Google Chat.
+priv fn beside_live(google: bool, move posts: Vec<Post>) -> State {
+    let other = if google { gi_live(move posts) } else {
+        let slack = queue_live()
+        slack.slot = 2
+        slack.history.insert("C1", move posts)
+        move slack
+    }
+    other.account = ACCOUNT_B.clone()
+    let slot = active_slot(other)
+    let room = current(other)
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("1", "hello")])
+    s.accounts.insert(slot.clone(), park_account(mut other))
+    pane_open(mut s, false, "C1")
+    s.panes.items[0].slot = move slot
+    s.panes.items[0].account = ACCOUNT_B.clone()
+    s.panes.items[0].room = move room
+    move s
+}
+
+priv fn beside_slot(google: bool) -> str { if google { "google:3" } else { "slack:2" } }
+priv fn beside_post(google: bool) -> Post { if google { gi_post("a", [gi_file("a")]) } else { pane_picture_post() } }
+
+/// How many pictures wait to be shown for an account that was put aside.
+priv fn beside_queued(s: State, slot: str) -> u64 {
+    if s.accounts.get_view(slot) is .Some(a) { a.art.previews.queue.len() } else { 0 }
+}
+
+/// Stand in for the window: show what was asked for, and finish the requests.
+priv fn beside_show(mut s: State, slot: str) {
+    let ids: Vec<str> = [r.id.clone() for r in s.work if r.verb == "thumbnail" && r.slot == slot]
+    s.work.retain { r => r.verb != "thumbnail" || r.slot != slot }
+    let _ = s.accounts.modify(slot, { mut a =>
+        a.art.previews.queue = []
+        for id in ids { a.art.previews.images.insert(id.clone(), Preview { id: ui.ImageId.none(), w: 160.0, h: 80.0, sharp: true }) }
+    })
+}
+
+test "a visible pane of an account in the background loads its own picture once, without becoming active" {
+    for google in [false, true] {
+        let slot = beside_slot(google)
+        let b = nav_bench(beside_live(google, [beside_post(google)]), 1440.0, 900.0)
+        gi_scan(mut b, LOOK)
+        assert gi_asked(b.s) == [if google { "/helpers/google --slot=google:3 --account=$ACCOUNT_B thumbnail ${gi_id("a")} display" }
+            else { "/helpers/slack --slot=slack:2 --account=$ACCOUNT_B thumbnail F1 tiny" }]
+        receive(mut b.s, b.s.serial, Reply {}, LOOK, .Some(look_picture()))
+        assert beside_queued(b.s, slot) == 1 && previews_queued(b.s) && b.s.art.previews.queue.is_empty()
+        let _ = b.s.accounts.modify(slot, { mut a => a.art.previews.queue = [] })
+        gi_scan(mut b, LOOK + SYNC_SECOND)
+        beside_show(mut b.s, slot)
+        nav_frame(mut b)
+        let tile = pane_picture_row(1).child("content").child("file0").child("preview")
+        assert nav_rect(b, tile.child("picture")).w > 0.0
+        for now in [LOOK_LATER, LOOK_LATER * 2] { gi_scan(mut b, now); assert b.s.work.is_empty() }
+        assert b.s.panes.active == 2 && b.s.account == ACCOUNT_A && b.s.art.previews.images.is_empty()
+    }
+}
+
+test "every picture of a gallery loads in the conversation and thread of a background pane, each once" {
+    for threaded in [false, true] {
+        let post = queue_post("7", "Maps")
+        if !threaded { post.files = gallery_files("pp") }
+        let s = beside_live(false, [post.clone()])
+        if threaded {
+            let reply = queue_post("8", "Here")
+            reply.thread = "7"
+            reply.reply = true
+            reply.files = gallery_files("pp")
+            post.replies = 1
+            let _ = s.accounts.modify("slack:2", { mut a =>
+                a.threads.items.push(Thread { id: "7", room: "C1", root: post.clone(), count: 1, loaded: true, replies: [reply.clone()] })
+            })
+            s.panes.items[0].thread = "7"
+        }
+        let b = nav_bench(move s, 1440.0, 900.0)
+        let seen: Vec<str> = []
+        for step in 0..6u64 {
+            gi_scan(mut b, LOOK + step * SYNC_SECOND)
+            for r in b.s.work {
+                assert r.verb == "thumbnail" && r.slot == "slack:2" && !seen.contains(r.id)
+                seen.push(r.id.clone())
+            }
+            beside_show(mut b.s, "slack:2")
+        }
+        assert seen.len() == 2 && seen.contains("F0") && seen.contains("F1")
+    }
+}
+
+test "a background picture is dropped when its pane is hidden or closed or its account changes" {
+    for google in [false, true] {
+        for reason in ["closed", "hidden", "locked", "expired", "gone", "replaced"] {
+            for scanned in [false, true] {
+                let slot = beside_slot(google)
+                let b = nav_bench(beside_live(google, [beside_post(google)]), 1440.0, 900.0)
+                gi_scan(mut b, LOOK)
+                assert b.s.work.len() == 1
+                b.s.work[0].started = true
+                let late = b.s.serial
+                if reason == "closed" { pane_close(mut b.s, 1) }
+                else if reason == "hidden" {
+                    b.s.panes.nodes = [.Leaf(2)]
+                    b.s.panes.tabs = [PaneTab { nodes: [.Leaf(1)], active: 1 }, PaneTab {}]
+                    b.s.panes.tab = 1
+                } else if reason == "gone" { let _ = b.s.accounts.modify(slot, { mut a => a.rooms[0].gone = true }) }
+                else if reason == "replaced" { let _ = b.s.accounts.modify(slot, { mut a => a.account = ACCOUNT_C.clone() }) }
+                else { sync_stop(mut b.s, slot, reason == "locked") }
+                if scanned {
+                    // This does not wait for the next scan.
+                    art_scan(mut b.s, b.scene, LOOK + 1, true)
+                    assert !waiting(b.s, "thumbnail", "")
+                }
+                receive(mut b.s, late, Reply {}, LOOK + 1, .Some(look_picture()))
+                assert !previews_queued(b.s)
+                gi_scan(mut b, LOOK_LATER)
+                assert !waiting(b.s, "thumbnail", "") && !b.s.locked && !b.s.expired
+            }
+        }
+    }
+}
+
+test "an answer that ends access stops only the background account" {
+    for locked in [true, false] {
+        let b = nav_bench(beside_live(false, [pane_picture_post()]), 1440.0, 900.0)
+        gi_scan(mut b, LOOK)
+        queue_answer(mut b.s, "thumbnail", "F1", if locked { Reply { needsApproval: true } } else { Reply { accountChanged: true } })
+        assert b.s.accounts.get_view("slack:2") is .Some(a) && a.locked == locked && a.expired != locked
+        assert !b.s.locked && !b.s.expired && b.s.pending.is_empty()
+        gi_scan(mut b, LOOK_LATER)
+        assert !waiting(b.s, "thumbnail", "")
+    }
+}
+
+test "a background account waits for its own rate limit and a failed picture backs off" {
+    let b = nav_bench(beside_live(false, [pane_picture_post()]), 1440.0, 900.0)
+    gi_scan(mut b, LOOK)
+    look_answer(mut b.s, "F1", "rate limited by Slack (files.info); retry after 30s", LOOK)
+    assert b.s.art.previews.limited.contains(ACCOUNT_B) && !b.s.art.previews.limited.contains(ACCOUNT_A)
+    gi_scan(mut b, LOOK + 30 * SYNC_SECOND)
+    assert b.s.work.is_empty() && b.s.art.wake == LOOK + 2 * SYNC_INTERVAL
+    gi_scan(mut b, LOOK + 2 * SYNC_INTERVAL)
+    assert look_asked(b.s) == "tiny:F1;"
+    let now = LOOK_LATER
+    b.s.work = []
+    let _ = b.s.accounts.modify("slack:2", { mut a => a.art.previews.images.insert("F1", Preview { id: ui.ImageId.none(), w: 4.0, h: 4.0, sharp: false }) })
+    gi_scan(mut b, now)
+    look_answer(mut b.s, "F1", "the preview of this file cannot be shown", now)
+    gi_scan(mut b, now + PREVIEW_RETRY - 1)
+    assert b.s.work.is_empty()
+    // Refused message reads hold Google pictures back too.
+    let g = nav_bench(beside_live(true, [beside_post(true)]), 1440.0, 900.0)
+    let until = LOOK + 3600 * SYNC_SECOND
+    g.s.sync.slots.insert("google:3", SyncSlot { account: ACCOUNT_B.clone(), limited: until })
+    gi_scan(mut g, LOOK)
+    assert g.s.work.is_empty() && g.s.art.wake == until
+    art_scan(mut g.s, g.scene, until, true)
+    assert waiting(g.s, "thumbnail", gi_id("a"))
+}
+
+test "the same file ID in the open and the background workspace loads separately" {
+    let s = beside_live(false, [pane_picture_post()])
+    s.history.insert("C1", [pane_picture_post()])
+    let b = nav_bench(move s, 1440.0, 900.0)
+    gi_scan(mut b, LOOK)
+    assert look_asked(b.s) == "tiny:F1;tiny:F1;"
+    let .Some(at) = b.s.work.find_index(|r| r.verb == "thumbnail" && r.slot == "slack:2") else { assert false; return }
+    let serial = b.s.work[at].serial
+    receive(mut b.s, serial, Reply {}, LOOK, .Some(look_picture()))
+    assert beside_queued(b.s, "slack:2") == 1 && b.s.art.previews.queue.is_empty() && look_asked(b.s) == "tiny:F1;"
+}
+
+test "pictures that arrive for background accounts replace what is off screen and stay bounded" {
+    provide { ui.WindowHost } {
+        let window = ui.Window.open(64.0, 64.0, "previews", .Dark, .Headless {})
+        defer window.close()
+        let probe = window.upload_image([0, 0, 0, 255], 1, 1)
+        if probe.is_none() { return }
+        window.release_image(probe)
+        let s = queue_live()
+        for (slot, number, account) in [("slack:2", 2u64, ACCOUNT_B), ("slack:3", 3u64, ACCOUNT_C)] {
+            let other = queue_live()
+            other.slot = number
+            other.account = account.clone()
+            let parked = park_account(mut other)
+            for n in 0..8u64 { parked.art.previews.images.insert("F$n", look_large()) }
+            // The last five are on screen.
+            parked.art.previews.keep = PREVIEW_TINY_MAX / 2
+            parked.art.previews.keep_full = PREVIEW_ROOM / 2
+            s.accounts.insert(slot.clone(), move parked)
+        }
+        let _ = s.accounts.modify("slack:2", { mut a => a.art.previews.queue.push(PreviewUpload { file: "new", sharp: true, image: look_picture() }) })
+        pane_previews_sync(mut s, window.host_handle())
+        assert !previews_queued(s) && s.art.stale.len() == 7
+        for a in s.accounts.values_view() {
+            assert a.art.previews.images.len() == PREVIEW_MAX / 2 && a.art.previews.images.contains("F7") && !a.art.previews.images.contains("F0")
+        }
+        assert s.accounts.get_view("slack:2") is .Some(a) && a.art.previews.images.contains("new")
+    }
+}
+
+test "budgets of background accounts never add up to more than one cache and leave nobody out" {
+    for (wants, limit) in [([4u64, 0u64, 0u64], 40u64), ([60u64, 4u64, 0u64], 40u64), ([15u64, 15u64, 15u64], 40u64), ([24u64, 1u64, 0u64], 24u64), ([0u64, 0u64, 0u64], 24u64)] {
+        let list: Vec<u64> = []
+        for want in wants { list.push(want) }
+        let budgets = pane_art_budgets(list, limit)
+        let sum: u64 = 0
+        for i in 0..list.len() {
+            sum += budgets[i]
+            assert budgets[i] >= std.num.min(list[i], limit / list.len())
+        }
+        assert sum <= limit
+    }
+    assert pane_art_budgets([], 24).is_empty()
+}
+
+test "a visible picture survives its account's read limit when another account's pictures arrive" {
+    let s = beside_live(true, [beside_post(true)])
+    let other = queue_live()
+    other.slot = 2
+    other.account = ACCOUNT_C.clone()
+    let parked = park_account(mut other)
+    for n in 0..8u64 { parked.art.previews.images.insert("F$n", look_large()) }
+    s.accounts.insert("slack:2", move parked)
+    // The one on screen was loaded first.
+    let _ = s.accounts.modify("google:3", { mut a =>
+        a.art.previews.images.insert(gi_id("a"), look_large())
+        for n in 0..8u64 { a.art.previews.images.insert("old$n", look_large()) }
+    })
+    s.sync.slots.insert("google:3", SyncSlot { account: ACCOUNT_B.clone(), limited: LOOK_LATER })
+    let b = nav_bench(move s, 1440.0, 900.0)
+    gi_scan(mut b, LOOK)
+    assert b.s.work.is_empty()
+    pane_trim_art(mut b.s)
+    let used: u64 = 0
+    for a in b.s.accounts.values_view() { used += preview_used(a.art.previews) }
+    assert used <= PREVIEW_ROOM && b.s.accounts.get_view("google:3") is .Some(a) && a.art.previews.images.contains(gi_id("a"))
+    let freed = b.s.art.stale.len()
+    pane_trim_art(mut b.s)
+    assert b.s.art.stale.len() == freed
+}
+
+test "background accounts take turns with one slot and always leave the other to the open account" {
+    let post = queue_post("7", "Maps")
+    post.files = gallery_files("pp")
+    let s = beside_live(false, [post.clone()])
+    let other = queue_live()
+    other.slot = 3
+    other.account = ACCOUNT_C.clone()
+    other.history.insert("C1", [move post])
+    s.accounts.insert("slack:3", park_account(mut other))
+    s.panes.window = ui.Size { w: 2400.0, h: 900.0 }
+    pane_open(mut s, false, "C1")
+    assert s.panes.items.len() == 3
+    s.panes.items[1].slot = "slack:3"
+    s.panes.items[1].account = ACCOUNT_C.clone()
+    s.panes.items[1].room = "C1"
+    let b = nav_bench(move s, 2400.0, 900.0)
+    let turns: Vec<str> = []
+    for step in 0..4u64 {
+        gi_scan(mut b, LOOK + step * SYNC_SECOND)
+        assert b.s.work.len() == 1
+        let slot = b.s.work[0].slot.clone()
+        if step == 0 {
+            // Both of the open account's pictures are visible, and one can start at once.
+            let serial = b.s.work[0].serial
+            preview_scan(mut b.s, [look_need("Z1", true), look_need("Z2", true)], LOOK)
+            assert b.s.work.len() == 2 && b.s.work[0].serial == serial && b.s.work[1].id == "Z1" && b.s.work[1].slot.is_empty()
+            let _ = b.s.work.try_remove(1)
+        }
+        beside_show(mut b.s, slot)
+        turns.push(move slot)
+    }
+    assert turns[0] != turns[1] && turns[0] == turns[2] && turns[1] == turns[3]
+}
+
+test "a background picture that scrolled away gives its slot to another account" {
+    let s = beside_live(false, [pane_picture_post()])
+    let other = queue_live()
+    other.slot = 3
+    other.account = ACCOUNT_C.clone()
+    s.accounts.insert("slack:3", park_account(mut other))
+    let b = nav_bench(move s, 1440.0, 900.0)
+    nav_frame(mut b)
+    b.s.serial += 1
+    b.s.work.push(Request { helper: "", verb: "thumbnail", id: "OLD", body: "", slot: "slack:3", account: ACCOUNT_C.clone(), started: true, background: true, serial: b.s.serial })
+    pane_previews(mut b.s, b.scene, LOOK)
+    pane_previews(mut b.s, b.scene, LOOK)
+    assert look_asked(b.s) == "tiny:F1;"
 }

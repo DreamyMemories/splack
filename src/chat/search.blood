@@ -37,7 +37,7 @@ priv fn search_width(window: f32) -> f32 { std.num.min(SEARCH_WIDTH, window - 28
 
 /// Keep whole rows under the search field even at the largest window zoom.
 priv fn search_view(s: State) -> f32 {
-    let room = pane_window(s).h - (if s.search.error.is_empty() { 168.0f32 } else { 204.0 })
+    let room = pane_window(s).h - (if s.search.error.is_empty() { 129.0f32 } else { 165.0 })
     std.num.clamp((room / SEARCH_ROW).floor() * SEARCH_ROW, SEARCH_ROW * 2.0, SEARCH_VIEW)
 }
 
@@ -84,11 +84,14 @@ priv fn search_place(s: State, id: str) -> str {
 /// Where a result was said. A direct message is named after the other person, often its author.
 priv fn search_where(s: State, post: Post) -> str {
     let .Some(room) = search_room_any(s, post.room) else { return "Unknown conversation" }
-    let name = if room.dm || room.group || s.host == "google" { room.name.clone() } else { "#${room.name}" }
+    search_origin(room, post, s.host)
+}
+
+priv fn search_origin(room: Room, post: Post, host: str) -> str {
     if room.dm && !room.group {
-        return if post.author == room.name { "Direct message" } else { "To $name" }
+        return if post.author == room.name { "Direct message" } else { "To ${room.name}" }
     }
-    move name
+    if room.group || host == "google" { room.name.clone() } else { "#${room.name}" }
 }
 
 priv fn search_split_words(query: str, modifiers: bool) -> Vec<str> {
@@ -145,17 +148,19 @@ priv fn search_hit(move post: Post, reply: bool, words: Vec<str>) -> SearchHit {
     } else { false }
     let with_file = ""
     let file_name: view str = ""
-    if !shown {
-        // Name the file that matched, or any file when there is no text at all.
+    if !shown && !post.files.is_empty() {
+        // A query can match a later attachment. Show that name when it explains
+        // the match; an author or filter alone gets the ordinary file summary.
         for file in post.files {
-            let named = text.is_empty() || (for word in words {
+            let named = for word in words {
                 if search_at(file.name, word).is_some() { break true }
-            } else { false })
+            } else { false }
             if named {
                 if text.is_empty() { file_name = file.name } else { with_file = "$text · ${file.name}" }
                 break
             }
         }
+        if text.is_empty() && file_name.is_empty() { with_file = thread_files(post.files) }
     }
     let source: view str = if !with_file.is_empty() { with_file } else if !file_name.is_empty() { file_name } else { text }
     let first: Option<(u64, u64)> = .None
@@ -614,7 +619,6 @@ priv fn search_count(s: State) -> str {
 }
 
 priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let muted = type_style(mut v, 12.0, p.muted, false)
     let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(0x090912).with_alpha(0.52)) })
     let panel = v.style(ui.Style {
         overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), radius: 16.0
@@ -644,8 +648,16 @@ priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
                 }
                 v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
                 if search_rows(s) == 0 {
-                    v.col("none", ui.Box { h: .Fixed(search_view(s)), align: .Center, justify: .Center }) { mut v =>
-                        v.text_box("text", if s.locked || s.expired { "Reconnect in Settings → Accounts to search messages" } else if s.search.query.trim().is_empty() { "Find messages by word, person or file name" } else { "No matching messages" }, .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
+                    let paused = s.locked || s.expired
+                    let asked = !s.search.query.trim().is_empty()
+                    v.col("none", ui.Box { h: .Fixed(search_view(s)), align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+                        v.text_box("text", if paused { "Reconnect in Settings → Accounts to search messages" } else if !asked { "Find messages by word, person or file name" } else { "No matching messages" }, .Hug, .Hug, type_style(mut v, 13.0, p.muted, false))
+                        v.describe_live_polite()
+                        // One sentence on each line, so that none is cut off in a narrow window.
+                        if asked && !paused {
+                            let lines = search_coverage(s).split(". ")
+                            for i in 0..lines.len() { v.text_box("coverage$i", lines[i], .Hug, .Hug, type_style(mut v, 12.0, p.muted, false)) }
+                        }
                     }
                 } else { search_results(s, mut v, p) }
                 if !s.search.error.is_empty() {
@@ -654,13 +666,6 @@ priv fn search_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
                         v.describe_live_polite()
                         advice_button(s, mut v, p, s.search.error)
                     }
-                }
-                v.rect("bottom", ui.Box { style: line, h: .Fixed(1.0) })
-                v.row("footer", ui.Box { align: .Center, h: .Fixed(22.0), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                    v.text_box("coverage", search_coverage(s), .Hug, .Hug, muted)
-                    v.space()
-                    v.text_box("count", search_count(s), .Hug, .Hug, muted)
-                    v.describe_live_polite()
                 }
             }
         }
@@ -678,6 +683,10 @@ priv fn search_results(s: State, mut v: ui.View<Msg>, p: Palette) {
     let plain = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
     let chosen = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), bg: .Some(ink(p.selected)) })
     v.col("results", ui.Box { h: .Fixed(view) }) { mut v =>
+        if !s.search.hits.is_empty() {
+            v.describe_label(search_count(s))
+            v.describe_live_polite()
+        }
         v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
             for i in first..end {
                 v.col_ix(i, ui.Box { style: if i == s.search.cursor { chosen } else { plain }, h: .Fixed(SEARCH_ROW), justify: .Center, gap: 3.0 }) { mut v =>

@@ -1,0 +1,84 @@
+namespace splack
+
+priv fn back_offered(s: State) -> bool {
+    switch_commands(s).find_index(|c| c.entry.name == "Back to previous conversation").is_some()
+}
+
+test "Back returns to the same conversation across accounts, and to the one it came from" {
+    let s = pane_live()
+    // Both accounts have a room A, and Slack has two rooms with one name.
+    s.rooms[1].name = "general"
+    s.drafts.insert("C", "half a thought")
+    queue_do(mut s, .Back)
+    assert current(s) == "A" && s.error.is_empty() && !back_offered(s)
+    queue_do(mut s, .Open(1))
+    assert back_offered(s)
+    for id in ["A", "C", "A", "C"] {
+        queue_do(mut s, .Back)
+        assert s.host == "slack" && current(s) == id
+    }
+    queue_do(mut s, .Provider("google"))
+    assert s.host == "google" && current(s) == "A"
+    for _ in 0..2u64 {
+        queue_do(mut s, .Back)
+        assert s.host == "slack" && s.account == "slack-key" && current(s) == "C" && drafted(s, false) == "half a thought"
+        queue_do(mut s, .Back)
+        assert s.host == "google" && s.account == "google-key" && current(s) == "A" && drafted(s, false) == "to ops"
+    }
+    assert pane_writes(s).is_empty() && !pane_split(s)
+}
+
+test "Back stays put and says why when the account or conversation can't be opened" {
+    for reason in 0..5u64 {
+        let s = pane_live()
+        queue_do(mut s, .Open(1))
+        queue_do(mut s, .Provider("google"))
+        match reason {
+            0 => { let _ = s.accounts.modify("slack", { mut a => a.expired = true }) }
+            1 => { let _ = s.accounts.modify("slack", { mut a => a.locked = true }) }
+            2 => { let _ = s.accounts.modify("slack", { mut a => a.rooms.retain { r => r.id != "C" } }) }
+            3 => { let _ = s.accounts.modify("slack", { mut a => a.account = "someone-else" }) }
+            _ => s.work.push(Request { helper: "", verb: "send", id: "A", body: "on its way", account: "google-key" })
+        }
+        queue_do(mut s, .Back)
+        assert s.host == "google" && current(s) == "A" && !s.error.is_empty() && !setup_visible(s)
+        assert back_offered(s) == (reason != 2 && reason != 3)
+    }
+}
+
+test "a conversation that is taken away does not become the previous one" {
+    let s = queue_live()
+    queue_do(mut s, .Open(1))
+    queue_do(mut s, .Open(2))
+    // The list no longer has C3, and the window falls back to the first room.
+    s.rooms = s.rooms.slice(0, 2)
+    s.active = 0
+    queue_do(mut s, .Back)
+    assert current(s) == "C2" && s.error.is_empty()
+    queue_do(mut s, .Back)
+    assert current(s) == "C1"
+}
+
+test "each pane goes back on its own by keyboard and keeps its draft when the split closes" {
+    let b = pane_bench()
+    editor_action(mut b, .Pane(.Split { down: false }))
+    editor_action(mut b, .Close)
+    editor_action(mut b, .Open(nav_find(b.s, "D") ?? 0))
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    let draft = drafted(b.s, false)
+    editor_input(mut b, .Commit { text: " later" })
+    let written = drafted(b.s, false)
+    assert written != draft
+    map_key(mut b, '[', M_CMD | M_OPT)
+    assert current(b.s) == "G" && b.s.panes.active == 2 && b.s.panes.items.len() == 2
+    // The other pane never left its conversation.
+    editor_action(mut b, .Pane(.Focus { id: 1, editor: .Default }))
+    map_key(mut b, '[', M_CMD | M_OPT)
+    assert current(b.s) == "G" && b.s.panes.active == 1
+    editor_action(mut b, .Pane(.Focus { id: 2, editor: .Default }))
+    map_key(mut b, '[', M_CMD | M_OPT)
+    assert current(b.s) == "D" && b.s.panes.active == 2 && drafted(b.s, false) == written
+    editor_action(mut b, .Pane(.Close(.Some(1))))
+    map_key(mut b, '[', M_CMD | M_OPT)
+    assert !pane_split(b.s) && current(b.s) == "G" && b.s.panes.trail.len() == 1
+}

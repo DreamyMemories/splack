@@ -36,8 +36,13 @@ priv struct SwitchResults {
     completions: Vec<Completion> = []
     /// Whether Tab may take the first completion. Before anything is typed, Tab changes section.
     offered: bool = false
-    /// One-to-one chats from another account are listed, so the ones here name their account too.
-    mixed: bool = false
+    /// Whom you write to, as it was when the palette opened. `here` follows `rooms` and `there`
+    /// follows `known.places`.
+    habits: HabitView = HabitView {}
+    here: Vec<HabitMark> = []
+    there: Vec<HabitMark> = []
+    /// Actions chosen lately in this account, also from when the palette opened.
+    picks: Vec<str> = []
 }
 
 @derive(Copy, Eq)
@@ -64,6 +69,8 @@ priv const SWITCH_MESSAGE: f32 = 54.0
 priv const SWITCH_HEADING: f32 = 36.0
 /// Nine single-line results or six message excerpts at rest.
 priv const SWITCH_VIEW: f32 = 324.0
+/// The search field, tabs, status line, gaps, padding and window margin around the results.
+priv const SWITCH_CHROME: f32 = 174.0
 
 priv fn switch_title(tab: SwitchTab) -> str {
     match tab { .All => "All", .Conversations => "Conversations", .Threads => "Threads", .Messages => "Messages", .Actions => "Actions" }
@@ -88,6 +95,15 @@ priv fn switch_push(mut out: SwitchResults, item: SwitchItem) {
     let row = SwitchRow { item, top: out.height, heading }
     out.rows.push(row)
     out.height += switch_height(row)
+}
+
+/// One kind of result needs no heading. Call it once all rows are there.
+priv fn switch_plain(mut out: SwitchResults) {
+    if out.rows.is_empty() || !out.rows[0].heading { return }
+    for i in 1..out.rows.len() { if out.rows[i].heading { return } }
+    out.rows[0].heading = false
+    for i in 1..out.rows.len() { out.rows[i].top -= SWITCH_HEADING }
+    out.height -= SWITCH_HEADING
 }
 
 priv fn switch_command_words(commands: Vec<SwitchCommand>) -> Vec<SwitchWords> {
@@ -158,7 +174,7 @@ priv fn switch_command_matches(commands: Vec<SwitchCommand>, words: Vec<SwitchWo
     move indices
 }
 
-priv fn switch_view(s: State) -> f32 { std.num.clamp(pane_window(s).h - 188.0, 108.0f32, SWITCH_VIEW) }
+priv fn switch_view(s: State) -> f32 { std.num.clamp(pane_window(s).h - SWITCH_CHROME, 108.0f32, SWITCH_VIEW) }
 
 priv fn switch_most(out: SwitchResults, view: f32 = SWITCH_VIEW) -> f32 { std.num.max(0.0f32, out.height - view) }
 
@@ -341,47 +357,123 @@ priv fn switch_tier(name: str, group: bool, query: str, words: Vec<str>) -> u64 
     (if missing { 5u64 } else { 3u64 }) + (if group { 1u64 } else { 0u64 })
 }
 
-/// The conversations found in every account, in one order. Equal matches keep the matcher's order,
-/// with this account first. When `crowded`, each side keeps three, or up to six for people.
+/// One conversation while results are put in order.
+@derive(Copy)
+priv struct SwitchPlace { item: SwitchItem, tier: u64, wrote: u64, person: bool = false, group: bool = false, at: u64 }
+
+/// What is known about each listed conversation, looked up once and kept until the palette closes.
+priv fn switch_habits(s: State, mut out: SwitchResults) {
+    if !out.habits.ready { out.habits = habit_view(s) }
+    if out.here.len() != s.rooms.len() { out.here = [habit_mark(out.habits, "", room.id) for room in s.rooms] }
+    if out.there.len() != out.known.places.len() { out.there = [habit_mark(out.habits, place.slot, place.room) for place in out.known.places] }
+}
+
+priv fn switch_habit(out: SwitchResults, item: SwitchItem) -> HabitMark {
+    match item {
+        .Room(i) => if i < out.here.len() { out.here[i] } else { HabitMark {} }
+        .Away(i) => if i < out.there.len() { out.there[i] } else { HabitMark {} }
+        _ => HabitMark {}
+    }
+}
+
+/// The conversations found in every account, in one order. How well a name matches always decides
+/// first. Among equal ones, whom you write to more comes first, except for loose matches, which keep
+/// the matcher's order. What is still equal stays in that order too, with this account first. When
+/// `crowded`, each side keeps three, or up to six for people.
 priv fn switch_people_first(s: State, out: SwitchResults, away: Vec<u64>, query: str, crowded: bool) -> Vec<SwitchItem> {
     let words = switch_words(query.replace(",", " "))
-    let ranked: Vec<(u64, bool, SwitchItem)> = Vec.with_capacity(out.rooms.len() + away.len())
+    let ranked: Vec<SwitchPlace> = Vec.with_capacity(out.rooms.len() + away.len())
     for i in out.rooms {
         let kind = room_group(s.rooms[i])
-        ranked.push((switch_tier(s.rooms[i].name, kind == 1, query, words), kind == 2, .Room(i)))
+        let item = SwitchItem.Room(i)
+        ranked.push(SwitchPlace { item, tier: switch_tier(s.rooms[i].name, kind == 1, query, words), wrote: switch_habit(out, item).wrote, person: kind == 2, at: ranked.len() })
     }
     for i in away {
         let kind = out.known.places[i].group
-        ranked.push((switch_tier(out.known.names[i], kind == 1, query, words), kind == 2, .Away(i)))
+        let item = SwitchItem.Away(i)
+        ranked.push(SwitchPlace { item, tier: switch_tier(out.known.names[i], kind == 1, query, words), wrote: switch_habit(out, item).wrote, person: kind == 2, at: ranked.len() })
     }
-    ranked.sort_by_key(|hit| hit.0)
+    ranked.sort_by { a, b =>
+        if a.tier != b.tier { a.tier.cmp(b.tier) }
+        else if a.tier < 5 && a.wrote != b.wrote { b.wrote.cmp(a.wrote) }
+        else { a.at.cmp(b.at) }
+    }
     let items: Vec<SwitchItem> = []
     let here: u64 = 0
     let there: u64 = 0
-    for (tier, person, item) in ranked {
-        let kept = if item is .Room(_) { here } else { there }
-        if crowded && kept >= (if person && tier < 5 && !words.is_empty() { 6u64 } else { 3u64 }) { continue }
-        if item is .Room(_) { here += 1 } else { there += 1 }
-        items.push(item)
+    for hit in ranked {
+        let mine = hit.item is .Room(_)
+        let kept = if mine { here } else { there }
+        if crowded && kept >= (if hit.person && hit.tier < 5 && !words.is_empty() { 6u64 } else { 3u64 }) { continue }
+        if mine { here += 1 } else { there += 1 }
+        items.push(hit.item)
     }
     move items
+}
+
+/// The most conversations All offers before anything is typed.
+priv const SWITCH_OFFERED: u64 = 5
+
+/// The order before a name is typed: whom you write to most, then pins, recent visits and where you
+/// were named, then the usual order. Hidden conversations go last. `brief` is for All, which only has
+/// a few, never a hidden one, and doesn't sort the rest by kind. `at_rest` is false after @ or #.
+priv fn switch_likely(s: State, out: SwitchResults, away: Vec<u64>, brief: bool, at_rest: bool) -> Vec<SwitchItem> {
+    // `tier` is the place in the list here, and `wrote` the whole score.
+    let ranked: Vec<SwitchPlace> = Vec.with_capacity(out.rooms.len() + away.len())
+    // A new tab or split often continues in the current conversation.
+    let stays = at_rest && (out.new_tab || out.split)
+    for i in out.rooms {
+        let item = SwitchItem.Room(i)
+        let mark = switch_habit(out, item)
+        if brief && mark.hidden { continue }
+        let open = at_rest && i == s.active
+        let tier: u64 = if open && stays { 0 } else if mark.hidden { 3 } else if open { 2 } else { 1 }
+        ranked.push(SwitchPlace { item, tier, wrote: mark.score, group: room_group(s.rooms[i]) == 1, at: ranked.len() })
+    }
+    for i in away {
+        let item = SwitchItem.Away(i)
+        let mark = switch_habit(out, item)
+        if brief && mark.hidden { continue }
+        if out.new_tab && s.live && !s.prefs.is_empty() &&
+           s.accounts.get_view(out.known.places[i].slot) is .Some(a) && a.hidden.is_none() { continue }
+        ranked.push(SwitchPlace { item, tier: if mark.hidden { 3 } else { 1 }, wrote: mark.score, group: out.known.places[i].group == 1, at: ranked.len() })
+    }
+    ranked.sort_by { a, b =>
+        if a.tier != b.tier { a.tier.cmp(b.tier) }
+        else if a.wrote != b.wrote { b.wrote.cmp(a.wrote) }
+        else if !brief && a.group != b.group { if a.group { .Greater } else { .Less } }
+        else { a.at.cmp(b.at) }
+    }
+    let n = if brief { std.num.min(ranked.len(), SWITCH_OFFERED) } else { ranked.len() }
+    [ranked[i].item for i in 0..n]
+}
+
+/// Conversations in other accounts worth offering before a name is typed.
+priv fn switch_often(out: SwitchResults, scope: SwitchScope) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in out.known.away..out.known.places.len() {
+        let direct = out.known.places[i].group != 0
+        if (scope == .People && !direct) || (scope == .Channels && direct) { continue }
+        let mark = switch_habit(out, .Away(i))
+        if mark.score > 0 && !mark.hidden { found.push(i) }
+    }
+    move found
 }
 
 priv fn switch_place_name(s: State, out: SwitchResults, item: SwitchItem) -> str {
     match item { .Room(i) => s.rooms[i].name.clone(), .Away(i) => out.known.names[i].clone(), _ => "" }
 }
 
-priv fn switch_push_places(mut out: SwitchResults, items: Vec<SwitchItem>, searched: bool) {
-    for item in items {
-        if searched && item is .Away(i) && out.known.places[i].group == 2 { out.mixed = true }
-        switch_push(mut out, item)
-    }
+priv fn switch_push_places(mut out: SwitchResults, items: Vec<SwitchItem>) {
+    for item in items { switch_push(mut out, item) }
 }
 
 /// Replace the names. The filtered away names hold places in the old ones, so they go too.
 priv fn switch_know(mut out: SwitchResults, move known: QueryNames) {
     out.known = move known
     out.away_ready = false
+    out.here.clear()
+    out.there.clear()
 }
 
 /// Matching conversations in the other accounts.
@@ -458,22 +550,6 @@ priv fn switch_rooms(s: State, mut out: SwitchResults, scope: SwitchScope, query
     for i in switch_find(mut out.matcher, query, out.names) { if !s.rooms[out.ids[i]].gone { out.rooms.push(out.ids[i]) } }
 }
 
-/// Prefer recently viewed rooms when opening the palette. Hidden rooms are still
-/// searchable by name and remain available in the Conversations tab.
-priv fn switch_recent(s: State, mut out: SwitchResults) {
-    if s.active < s.rooms.len() && !s.rooms[s.active].gone && !s.nav.prefs.hidden.contains(s.rooms[s.active].id) { out.rooms.push(s.active) }
-    let history = s.history.keys_view()
-    for j in 0..history.len() {
-        let id = history[history.len() - 1 - j]
-        if !s.nav.prefs.hidden.contains(id) && nav_find(s, id) is .Some(i) && i != s.active && !s.rooms[i].gone { out.rooms.push(i) }
-        if out.rooms.len() == 3 { return }
-    }
-    for i in 0..s.rooms.len() {
-        if !s.rooms[i].gone && !out.rooms.contains(i) && !s.nav.prefs.hidden.contains(s.rooms[i].id) { out.rooms.push(i) }
-        if out.rooms.len() == 3 { return }
-    }
-}
-
 /// Filter completions for the word at the caret. Actions and the @ and # shortcuts have their own.
 priv fn switch_complete(s: State, mut out: SwitchResults, tokens: Vec<QueryToken>) {
     if out.tab == .Actions { return }
@@ -497,8 +573,9 @@ priv fn switch_complete(s: State, mut out: SwitchResults, tokens: Vec<QueryToken
 
 priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     if out.revision == 0 || out.generation != s.generation {
-        out = SwitchResults { tab: out.tab, new_tab: out.new_tab, generation: s.generation, commands: if out.new_tab { [] } else { switch_commands(s) } }
+        out = SwitchResults { tab: out.tab, new_tab: out.new_tab, split: out.split, generation: s.generation, commands: if out.new_tab { [] } else { switch_commands(s) } }
         out.command_words = switch_command_words(out.commands)
+        if !s.locked { out.picks = s.storage.habits.picks.clone() }
     }
     out.revision += 1
     out.rooms.clear()
@@ -507,7 +584,6 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     out.completions.clear()
     out.problem = ""
     out.offered = false
-    out.mixed = false
     out.height = 0.0
     // An account or a conversation can have been closed or added since the names were read.
     if out.known.ready && !query_current(s, out.known) { switch_know(mut out, QueryNames {}) }
@@ -517,21 +593,24 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     let scope = if typed.starts_with("@") { SwitchScope.People } else if typed.starts_with("#") { SwitchScope.Channels } else { SwitchScope.All }
     let query: view str = if commands || (scope != .All && out.tab != .Messages) { std.text.trim_view(typed[1..typed.len()]) } else { typed }
     if out.new_tab {
+        switch_habits(s, mut out)
         if out.tab == .Threads { tab_threads(s, mut out, query); return move out }
         if open { switch_rooms(s, mut out, scope, query) }
         if !s.accounts.is_empty() && !out.known.ready { switch_know(mut out, query_names(s, true, false)) }
+        switch_habits(s, mut out)
         let away = switch_away(mut out, scope, query)
-        let places = switch_people_first(s, out, away, query, false)
-        switch_push_places(mut out, places, !typed.is_empty())
+        let places = if query.is_empty() { switch_likely(s, out, away, false, typed.is_empty()) } else { switch_people_first(s, out, away, query, false) }
+        switch_push_places(mut out, places)
         return move out
     }
     let plain = commands || out.tab == .Actions || (scope != .All && out.tab != .Messages)
     let tokens = if plain { [] } else { query_tokens(s.filter) }
     let operators = tokens.find_index(|token| token.op.is_some()).is_some()
     let senders = operators && tokens.find_index(|token| token.op == .Some(.From)).is_some()
-    if (!out.known.ready || (senders && !out.known.senders)) && !typed.is_empty() && !commands && out.tab != .Actions && (operators || s.accounts.len() > 0) {
+    if (!out.known.ready || (senders && !out.known.senders)) && (!typed.is_empty() || out.tab == .All || out.tab == .Conversations) && !commands && out.tab != .Actions && (operators || s.accounts.len() > 0) {
         switch_know(mut out, query_names(s, true, senders))
     }
+    switch_habits(s, mut out)
     let q = query_parse(tokens, out.known, s.today)
     if !plain { switch_complete(s, mut out, tokens) }
     let all = out.tab == .All && scope == .All && !commands
@@ -554,10 +633,9 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
             out.messages = move hits
         }
     } else {
-        if all && query.is_empty() { if open { switch_recent(s, mut out) } }
-        else if !commands && (out.tab == .All || out.tab == .Conversations) {
+        if !commands && (out.tab == .All || out.tab == .Conversations) {
             if open { switch_rooms(s, mut out, scope, query) }
-            if !query.is_empty() { away = switch_away(mut out, scope, query) }
+            away = if query.is_empty() { switch_often(out, scope) } else { switch_away(mut out, scope, query) }
         }
         if out.tab == .Messages && !query.is_empty() {
             let (hits, _) = search_loaded(s, q, true)
@@ -565,13 +643,15 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
         } else if all && query.len() >= 2 {
             out.messages = switch_messages(s, q.words)
         }
-        if all || commands || out.tab == .Actions { actions = switch_command_matches(out.commands, out.command_words, query, commands || out.tab == .Actions) }
+        if all || commands || out.tab == .Actions {
+            actions = if query.is_empty() { habit_actions(out.commands, out.picks) }
+                else { switch_command_matches(out.commands, out.command_words, query, commands || out.tab == .Actions) }
+        }
     }
     let crowded = !actions.is_empty() || !out.messages.is_empty()
-    // Before anything is typed, recent conversations keep their own order.
     let joined = if operators { std.text.join(q.words, " ") } else { "" }
     let wanted: view str = if operators { joined } else { query }
-    let places = if all && typed.is_empty() { [SwitchItem.Room(i) for i in out.rooms] }
+    let places = if !operators && query.is_empty() { switch_likely(s, out, away, all, typed.is_empty()) }
         else { switch_people_first(s, out, away, wanted, crowded) }
     // A full conversation name always wins. Explicit commands outrank loose fuzzy hits.
     let first = !actions.is_empty() && !query.is_empty() && !places.is_empty() &&
@@ -581,10 +661,11 @@ priv fn switch_results(s: State, move out: SwitchResults) -> SwitchResults {
     let saved: Vec<u64> = if (all || (out.tab == .Messages && !typed.is_empty())) && !commands { saved_matches(s, typed, if typed.is_empty() { 5 } else { 2 }) } else { [] }
     if !typed.is_empty() { for i in saved { switch_push(mut out, .Saved(i)) } }
     if first { for i in 0..count { switch_push(mut out, .Command(actions[i])) } }
-    switch_push_places(mut out, places, !typed.is_empty())
+    switch_push_places(mut out, places)
     if typed.is_empty() { for i in saved { switch_push(mut out, .Saved(i)) } }
     if !first { for i in 0..count { switch_push(mut out, .Command(actions[i])) } }
     for i in 0..out.messages.len() { switch_push(mut out, .Message(i)) }
+    switch_plain(mut out)
     move out
 }
 
@@ -748,6 +829,7 @@ priv fn switch_filter(mut s: State, move text: str) {
     s.cursor = 0
     s.switch_scroll = 0.0
     if s.switching {
+        if s.quick.revision == 0 { habits_learn(mut s) }
         let previous = std.mem.replace(mut s.quick, SwitchResults {})
         s.quick = switch_results(s, move previous)
         s.cursor = switch_start(s)
@@ -804,6 +886,8 @@ priv fn switch_choose(mut s: State, i: u64) {
         }
         .Command(index) => {
             let action = s.quick.commands[index].action.clone()
+            let name = s.quick.commands[index].entry.name.clone()
+            habit_pick(mut s, name, action)
             s.switching = false
             s.filter = ""
             if action is .Vim(.Toggle) { s.editor = .Default }

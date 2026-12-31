@@ -128,10 +128,10 @@ test "channel, action and filter searches keep their meaning" {
     assert people_find(mut s, .All, "open settings").is_empty() && s.quick.rows[0].item is .Command(_)
     assert people_find(mut s, .Conversations, "is:dm maya").starts_with("D1 google=spaces/M P1 ")
     assert people_find(mut s, .Conversations, "in:\"maya, bea\"") == "P1"
-    // Recent conversations are not sorted by kind.
+    // What All offers first is not sorted by kind, and leaves the open conversation for last.
     update(mut s, .Switch)
     s.active = 3
-    assert people_find(mut s, .All, "").starts_with("P1 ")
+    assert people_find(mut s, .All, "") == "C1 C2 C3 P2 P3"
 }
 
 test "new tab and split list people first and open the one chosen" {
@@ -149,26 +149,82 @@ test "new tab and split list people first and open the one chosen" {
     }
 }
 
-test "a person here names their account only beside people in another one" {
-    let row = popover_id("switcher").child("results").child("rows")
-    for width in [1100.0f32, 420.0] {
-        let b = nav_bench(people_state(), 1100.0, 760.0)
-        command_open(mut b, "maya")
-        editor_input(mut b, .Resize { width, height: 520.0 })
-        let item = row.index(0).child("item")
-        assert nav_text(b, item.child("kind")) == "Slack · Direct message"
-        assert nav_text(b, row.index(1).child("item").child("detail")) == "Google Chat · Direct message"
-        assert nav_text(b, row.index(2).child("item").child("kind")) == "Group chat"
-        let name = nav_rect(b, item.child("name"))
-        let kind = nav_rect(b, item.child("kind"))
-        let whole = nav_rect(b, item)
-        assert name.x + name.w <= kind.x && kind.x + kind.w <= whole.x + whole.w
-    }
+priv fn people_row(i: u64) -> ui.Id { popover_id("switcher").child("results").child("rows").index(i).child("item") }
+
+/// The account shown at the end of a row.
+priv fn people_place(b: NavBench, i: u64) -> str { nav_text(b, people_row(i).child("place").child("account")) }
+
+test "every conversation in the picker names its provider and workspace once there are several" {
     let s = people_state()
-    s.accounts = Map.new()
+    s.accounts.insert("slack:2", people_account("slack-two", [Room { id: "D1", name: "Maya", dm: true }]))
+    // The same title on both providers, and on two workspaces of one.
+    s.book.items = [SavedAccount { slot: "slack", title: "Work" }, SavedAccount { slot: "google", title: "Work" }, SavedAccount { slot: "slack:2", title: "Work" }]
     let b = nav_bench(move s, 1100.0, 760.0)
-    command_open(mut b, "maya")
-    assert nav_text(b, row.index(0).child("item").child("kind")) == "Direct message"
+    // Before anything is typed, too.
+    command_open(mut b, "")
+    for i in 0..3u64 {
+        let item = b.s.quick.rows[i].item
+        if item is .Room(_) || item is .Away(_) { assert people_place(b, i).contains(" · Work") }
+    }
+    editor_input(mut b, .Commit { text: "maya" })
+    assert people_rows(b.s).starts_with("D1 slack:2=D1 google=spaces/M ")
+    assert people_place(b, 0) == "Slack · Work (1)" && people_place(b, 1) == "Slack · Work (2)" && people_place(b, 2) == "Google Chat · Work"
+    assert hint_label(b.scene, people_row(0)) == "Maya, Direct message, Slack · Work (1)"
+    assert hint_label(b.scene, people_row(2)) == "Maya Chen, Direct message, Google Chat · Work"
+    // Long names give way to the workspace.
+    let wide = people_state()
+    for i in 0..wide.rooms.len() { if wide.rooms[i].dm { wide.rooms[i].name = "Maya and everyone else who works on the harbor project this spring" } }
+    let d = nav_bench(move wide, 1100.0, 760.0)
+    command_open(mut d, "maya")
+    for width in [1100.0f32, 420.0] {
+        editor_input(mut d, .Resize { width, height: 520.0 })
+        for i in 0..3u64 {
+            let item = people_row(i)
+            let name = nav_rect(d, item.child("name"))
+            let account = nav_rect(d, item.child("place"))
+            let whole = nav_rect(d, item)
+            assert name.w > 0.0 && name.x + name.w <= account.x && account.x + account.w <= whole.x + whole.w
+        }
+    }
+    let one = people_state()
+    one.accounts = Map.new()
+    let c = nav_bench(move one, 1100.0, 760.0)
+    command_open(mut c, "maya")
+    assert c.scene.rect_of(people_row(0).child("place")).is_none()
+    assert hint_label(c.scene, people_row(0)) == "Maya, Direct message"
+}
+
+test "the picker marks what was typed, whatever its case or prefix, and leaves filters out" {
+    let s = people_state()
+    for (query, name, found) in [("CHE", "Maya Chen", "Che"), ("@may", "Maya Chen", "May"), ("chen maya", "Maya Chen", "Chen"), ("bea, maya", "maya, bea", "bea"), ("is:dm bo", "Bo Lind", "Bo"), ("#émi", "Émilie", "Émi")] {
+        s.filter = query.clone()
+        let .Some((from, to)) = switch_mark(name, switch_marks(s)) else { assert false; return }
+        assert name[from..to] == found
+    }
+    for query in ["", "  ", "> pin", "is:unread", "@", "mxy"] {
+        s.filter = query.clone()
+        assert switch_mark("Maya Chen", switch_marks(s)).is_none()
+    }
+}
+
+test "only a conversation or thread open somewhere else counts as already open" {
+    let s = people_state()
+    let mine = s.account.clone()
+    update(mut s, .Switch)
+    assert !switch_open(s, "slack", mine, "C1")
+    s.panes.active = 1
+    s.panes.items = [
+        Pane { id: 1, slot: "slack", account: mine.clone(), room: "C2" }
+        Pane { id: 2, slot: "google", account: "google-one", room: "spaces/M" }
+        Pane { id: 3, slot: "slack", account: mine.clone(), room: "D1", thread: "1.1", solo: true }
+    ]
+    // The active pane has moved on from C2 without its entry following.
+    assert !switch_open(s, "slack", mine, "C2")
+    assert switch_open(s, "google", "google-one", "spaces/M") && !switch_open(s, "google", "google-two", "spaces/M")
+    assert !switch_open(s, "slack", mine, "D1") && switch_open(s, "slack", mine, "D1", .Some("1.1")) && !switch_open(s, "slack", mine, "D1", .Some("2.1"))
+    // A new tab would show this conversation a second time.
+    s.quick.new_tab = true
+    assert switch_open(s, "slack", mine, "C1") && !switch_open(s, "slack", mine, "C1", .Some("1.1"))
 }
 
 test "the sidebar draws group chats below people, and the arrow keys follow" {

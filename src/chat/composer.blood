@@ -48,9 +48,58 @@ priv fn draft_root(s: State, reply: bool) -> ui.Id {
 priv fn draft_tools(s: State, reply: bool) -> ui.Id {
     let root = draft_root(s, reply)
     let key = compose_key(s, reply)
-    let multi = if reply { s.threads.drafts.get_view(key) is .Some(text) && text.contains("\n") }
-        else { s.drafts.get_view(key) is .Some(text) && text.contains("\n") }
-    if multi { root.child("tools") } else { root }
+    let window = pane_window(s).w
+    // The width comes first. It answers for a large text without reading all of it.
+    let below = if reply { s.threads.drafts.get_view(key) is .Some(text) && (draft_long(s, key, text, reply, window) || text.contains("\n")) }
+        else { s.drafts.get_view(key) is .Some(text) && (draft_long(s, key, text, reply, window) || text.contains("\n")) }
+    if below { root.child("tools") } else { root }
+}
+
+/// A narrower column has no formatting button. See `draft_tight`.
+priv const DRAFT_NARROW: f32 = 380.0
+
+/// Whether one line needs more than `room` points. An estimate, so that code without a view to
+/// measure in finds the controls where they were drawn. It stops at the limit in a long text, and
+/// leans towards too wide: moving the controls a little early is better than hiding text.
+priv fn draft_spills(s: State, text: str, room: f32) -> bool {
+    let mono = s.fonts.current.family == "SF Mono"
+    let most = room / message_size(s)
+    let used: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let item = std.text.decode_char(text, at)
+        at += item.len
+        let c = item.c
+        used += if c >= 0x1F000 { 1.3f32 } else if c >= 0x1100 { 1.0f32 } else if mono { 0.62f32 }
+            else if c == ' ' || c == 'i' || c == 'j' || c == 'l' || c == 't' || c == 'f' || c == 'I' || c == '.' || c == ',' || c == ':' || c == '!' { 0.3f32 }
+            else if c == 'W' || c == '@' { 1.0f32 } else if c == 'm' || c == 'w' || c == 'M' { 0.88f32 }
+            else if c >= '0' && c <= '9' { 0.64f32 }
+            else if c >= 'A' && c <= 'Z' { 0.68f32 } else { 0.56f32 }
+        if used > most { return true }
+    }
+    false
+}
+
+/// Whether a draft of one line gets the full width, with its controls below as for several lines.
+/// It depends on committed text only, so an input method can't move the field while composing.
+priv fn draft_long(s: State, key: str, text: str, reply: bool, window: f32) -> bool {
+    if text.is_empty() { return false }
+    let sizes = panel_sizes(s, window)
+    let column = if reply { sizes.thread } else { sizes.main }
+    if column <= 0.0 { return false }
+    draft_spills(s, text, draft_room(column, draft_tight(s, window, reply), s.locked || s.expired, s.mentions.marks.contains(key)))
+}
+
+/// What the controls leave for one line in a column this wide. An inactive pane asks the same, so
+/// that its draft is as high as the editor that takes its place. The formatting button counts even
+/// before it appears with the first character.
+priv fn draft_room(column: f32, tight: bool, stopped: bool, marked: bool) -> f32 {
+    // The edges of the column, the composer and the field, then the emoji button.
+    let taken: f32 = 32.0 + 26.0 + 34.0
+    if !stopped { taken += 74.0 }
+    if !tight { taken += 34.0 }
+    if marked { taken += 50.0 }
+    column - taken
 }
 
 /// The last line keeps its ID when an inactive draft regains focus.
@@ -64,21 +113,28 @@ priv fn draft_focus(s: State, key: str, reply: bool) -> ui.Id {
         let f = s.composer.field
         return lines.child(draft_name(key, draft_line(f.starts, f.selection.caret), f.starts.len()))
     }
+    if compose_place(s, key, reply) is .Some(place) { return lines.child(draft_name(key, place.line, place.last)) }
     lines.child("input$key")
 }
 
 priv fn draft_leading(s: State) -> f32 { std.num.max(22.0f32, message_size(s) + 8.0) }
 
+/// A tall pane shows more of a long draft. It gives the draft one line of every three it gains.
+priv fn draft_most(s: State, height: f32) -> u64 {
+    let more = std.num.max(0.0f32, height - 760.0) / (draft_leading(s) * 3.0)
+    std.num.min(DRAFT_MOST.to_f32(), DRAFT_LINES.to_f32() + more).to_u64()
+}
+
 /// Leave the header, a little of the conversation and at least one row of
 /// attachments in a short split. More lines are reached by scrolling.
 priv fn draft_limit(s: State, height: f32, attached: bool) -> u64 {
     let space = height - 166.0 - (if attached { 66.0 } else { 0.0 })
-    std.num.clamp(space / draft_leading(s), 1.0f32, DRAFT_LINES.to_f32()).to_u64()
+    std.num.clamp(space / draft_leading(s), 1.0f32, draft_most(s, height).to_f32()).to_u64()
 }
 
 priv fn draft_capacity(s: State, key: str, w: f32, h: f32) -> u64 {
     let height = pane_height(s, w, h) - FRAME * 2.0 - (if thread_broadcastable(s) && key == compose_key(s, true) { BROADCAST_HEIGHT } else { 0.0 })
-    if height >= 400.0 { return DRAFT_LINES }
+    if height >= 400.0 { return draft_most(s, height) }
     let scope = shot_scope(s, key)
     draft_limit(s, height, s.shots.trays.contains(scope) || shot_adding(s, scope) > 0 || shot_promised(s, scope))
 }
@@ -93,8 +149,14 @@ priv fn draft_fit(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     true
 }
 
+/// The height of the active composer, which has the field `f`.
 priv fn draft_height(s: State, f: DraftField) -> f32 {
-    if f.starts.is_empty() { 50.0 } else { 52.0 + draft_leading(s) * std.num.min(f.starts.len() + 1, f.visible).to_f32() }
+    if f.starts.is_empty() && !draft_long(s, s.composer.key, f.value, s.composer.reply, pane_window(s).w) { 50.0 } else { draft_stack(s, f) }
+}
+
+/// The same with the controls below the text.
+priv fn draft_stack(s: State, f: DraftField) -> f32 {
+    52.0 + draft_leading(s) * std.num.min(f.starts.len() + 1, f.visible).to_f32()
 }
 
 priv fn draft_change(f: DraftField, i: u64, key: str, reply: bool, move edit: ui.FieldChange) -> Msg {
@@ -164,40 +226,43 @@ priv fn draft_keys(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, reply
     }
 }
 
-priv fn draft_row(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, label: str, reply: bool, style: ui.StyleId, i: u64) {
-    let value = f.value[draft_begin(f, i)..draft_end(f, i)].clone()
+priv fn draft_row(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, label: str, reply: bool, style: ui.StyleId, height: f32, i: u64) {
     let selected = draft_line(f.starts, f.selection.caret) == i
-    let line = ui.TextField { value, selection: draft_local(f, i), rev: f.rev }
-    let height = if f.starts.is_empty() { 36.0 } else { draft_leading(s) }
+    let local = draft_local(f, i)
+    let name = draft_name(key, i, f.starts.len())
+    let prompt: view str = if f.starts.is_empty() { label } else { " " }
     let spec = ui.FieldSpec { h: .Fixed(height), style }
-    v.text_field(draft_name(key, i, f.starts.len()), if f.starts.is_empty() { label } else { " " }, line, spec,
-        |move edit| draft_change(f, i, key, reply, move edit))
+    if selected && f.measured is .Some(m) && caret_matches(s, m, i, f.rev, local) {
+        v.text_field(name, prompt, m.field, spec, |move edit| draft_change(f, i, key, reply, move edit))
+    } else {
+        let line = ui.TextField { value: f.value[draft_begin(f, i)..draft_end(f, i)].clone(), selection: local, rev: f.rev }
+        v.text_field(name, prompt, line, spec, |move edit| draft_change(f, i, key, reply, move edit))
+    }
     if !f.starts.is_empty() { v.describe_label("$label, line ${i + 1} of ${f.starts.len() + 1}") }
     draft_keys(s, mut v, f, key, reply, selected)
 }
 
 /// Keep just the visible fields and, while scrolling, the focused one. The
 /// keyboard must still edit the original line when the pointer scrolls away.
-priv fn draft_lines(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, label: str, reply: bool, p: Palette) {
-    let multi = !f.starts.is_empty()
+priv fn draft_lines(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, label: str, reply: bool, below: bool, p: Palette) {
     let style = v.style(ui.Style {
         bg: .Some(ink(p.panel)), color: .Some(ink(if f.value.is_empty() { p.soft } else { p.text })), caret_ink: .Some(ink(p.accent))
-        pad: ui.Insets.xy(if reply { 4.0 } else { 6.0 }, if multi { 1.0 } else { 4.0 })
+        pad: ui.Insets.xy(if reply { 4.0 } else { 6.0 }, if below { 1.0 } else { 4.0 })
         font: message_font(s, message_size(s), false)
     })
     let n = f.starts.len() + 1
     let first = f.top
     let end = std.num.min(n, first + f.visible)
     let focus = draft_line(f.starts, f.selection.caret)
-    let lead = if multi { draft_leading(s) } else { 36.0 }
+    let lead = if below { draft_leading(s) } else { 36.0 }
     let rows = ui.ListAt {
         first: if focus < first { first - 1 } else { first }, end: if focus >= end { end + 1 } else { end }
         anchor: first, top: if focus < first { 0.0 - lead } else { 0.0 }, sticky: .None, count: n
     }
     v.list("lines", ui.Box { h: .Fixed(lead * (end - first).to_f32()) }, rows) { mut v =>
-        if focus < first { draft_row(s, mut v, f, key, label, reply, style, focus) }
-        for i in first..end { draft_row(s, mut v, f, key, label, reply, style, i) }
-        if focus >= end { draft_row(s, mut v, f, key, label, reply, style, focus) }
+        if focus < first { draft_row(s, mut v, f, key, label, reply, style, lead, focus) }
+        for i in first..end { draft_row(s, mut v, f, key, label, reply, style, lead, i) }
+        if focus >= end { draft_row(s, mut v, f, key, label, reply, style, lead, focus) }
     }
     if n > f.visible {
         v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
@@ -212,53 +277,79 @@ priv fn draft_lines(s: State, mut v: ui.View<Msg>, f: DraftField, key: str, labe
 priv fn draft_tight(s: State, window: f32, reply: bool) -> bool {
     if !pane_split(s) && window >= 685.0 { return false }
     let sizes = panel_sizes(s, window)
-    (if reply { sizes.thread } else { sizes.main }) < 380.0
+    (if reply { sizes.thread } else { sizes.main }) < DRAFT_NARROW
 }
 
 priv fn draft_attach(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bool) {
     if (s.live || s.host == "demo") && !s.locked && !s.expired {
         let label = if reply { "Attach file to thread" } else { "Attach file" }
-        icon_action(mut v, p, IconAction { key: label.clone(), label, symbol: "plus", icon: 17.0, tint: p.muted, pressed: p.border },
+        let over = s.shots.hover == .Some(reply)
+        icon_action(mut v, p, IconAction { key: label.clone(), label, symbol: if over { "arrow.down" } else { "plus" }, icon: 17.0, tint: if over { p.accent } else { p.muted }, pressed: p.border },
             .Shot(.Choose { key: key.clone(), reply }))
     }
 }
 
-priv fn draft_buttons(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bool, multi: bool) {
-    mention_badge(s, mut v, key)
-    // A narrow pane keeps the room for the text. The palette and shortcuts still format it.
-    if !draft_tight(s, v.width(), reply) { icon_action(mut v, p, IconAction { key: "format", label: "Formatting", symbol: "textformat", icon: 17.0, tint: p.muted, pressed: p.border }, draft_msg(key, reply, .Menu)) }
-    if multi { icon_action(mut v, p, IconAction { key: "preview", label: "Preview message", symbol: "eye", icon: 16.0, tint: p.muted, pressed: p.border }, draft_msg(key, reply, .Preview)) }
-    if reply { icon_action(mut v, p, IconAction { key: "emoji", label: "Insert emoji", symbol: "face.smiling", tint: p.muted, pressed: p.border }, .Thread(.Picker(.Compose))) }
-    else { icon_button(mut v, p, "face.smiling", "Insert emoji", .Emoji) }
-    if !s.locked && !s.expired { draft_send(mut v, p, reply) }
+/// What a drop would do to this draft. Shown while acceptable files are over its column.
+priv fn draft_drop(s: State, key: str) -> str {
+    let scope = shot_scope(s, key)
+    let held = shot_adding(s, scope)
+    if s.shots.trays.get_view(scope) is .Some(tray) { held += tray.items.len() }
+    if held >= SHOTS_EACH { "No room for more attachments" } else { DROP_HERE.clone() }
 }
 
-priv fn draft_send(mut v: ui.View<Msg>, p: Palette, reply: bool) {
+priv const DROP_HERE: str = "Drop to attach"
+
+/// Send and its button agree on blank lines and drafts with only a file.
+priv fn draft_has_content(s: State, key: str, text: str) -> bool {
+    if !text.trim_view().is_empty() { return true }
+    !s.shots.trays.is_empty() && s.shots.trays.get_view(shot_scope(s, key)) is .Some(tray) && !tray.items.is_empty()
+}
+
+priv fn draft_buttons(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bool, f: DraftField) {
+    mention_badge(s, mut v, key)
+    // An empty draft has nothing to format yet, and a narrow pane keeps the room for the text.
+    // The palette and shortcuts work in both.
+    if !f.value.is_empty() && !draft_tight(s, v.width(), reply) { icon_action(mut v, p, IconAction { key: "format", label: "Formatting", symbol: "textformat", icon: 15.0, tint: p.muted, pressed: p.border }, draft_msg(key, reply, .Menu)) }
+    if !f.starts.is_empty() { icon_action(mut v, p, IconAction { key: "preview", label: "Preview message", symbol: "eye", icon: 15.0, tint: p.muted, pressed: p.border }, draft_msg(key, reply, .Preview)) }
+    if reply { icon_action(mut v, p, IconAction { key: "emoji", label: "Insert emoji", symbol: "face.smiling", tint: p.muted, pressed: p.border }, .Thread(.Picker(.Compose))) }
+    else { icon_button(mut v, p, "face.smiling", "Insert emoji", .Emoji) }
+    if !s.locked && !s.expired {
+        let ready = draft_has_content(s, key, f.value) && !draft_sending(s, key)
+        draft_send(mut v, p, reply, ready)
+    }
+}
+
+/// Without anything to send it stays in place and in the Tab order, but in quiet colors.
+priv fn draft_send(mut v: ui.View<Msg>, p: Palette, reply: bool, ready: bool) {
     let side = if reply { 32.0f32 } else { 34.0f32 }
     let size = if reply { 15.0f32 } else { 17.0f32 }
-    let send = v.style(ui.Style { bg: .Some(ink(p.accent)), hover_bg: .Some(ink(p.accent_hover)), radius: 10.0 })
+    let send = v.style(ui.Style { bg: .Some(ink(if ready { p.accent } else { p.panel })), hover_bg: .Some(ink(if ready { p.accent_hover } else { p.selected })), radius: 10.0 })
     v.col("send", ui.Box { style: send, w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }) { mut v =>
         v.on_click(if reply { .Thread(.Send) } else { .Send })
         v.describe_label(if reply { "Send reply" } else { "Send message" })
-        v.icon(HINT_MARK, "paperplane", ui.Size { w: size, h: size }, ui.IconSpec { tint: .Color(ink(p.on_accent)) })
+        v.icon(HINT_MARK, "paperplane", ui.Size { w: size, h: size }, ui.IconSpec { tint: .Color(ink(if ready { p.on_accent } else { p.muted })) })
     }
 }
 
 priv fn draft_box(s: State, mut v: ui.View<Msg>, p: Palette, key: str, label: str, reply: bool, f: DraftField) {
-    let style = v.style(ui.Style { bg: .Some(ink(p.panel)), border_w: 1.0, border: .Some(ink(if s.shots.hover == .Some(reply) { p.accent } else { p.border })), radius: 12.0, pad: ui.Insets.all(7.0) })
-    if f.starts.is_empty() {
+    let over = s.shots.hover == .Some(reply)
+    let style = v.style(ui.Style { bg: .Some(ink(p.panel)), border_w: 1.0, border: .Some(ink(if over { p.accent } else { p.border })), radius: 12.0, pad: ui.Insets.all(7.0) })
+    let below = !f.starts.is_empty() || draft_long(s, key, f.value, reply, v.width())
+    if !below {
+        let prompt = if over && f.value.is_empty() { draft_drop(s, key) } else { label.clone() }
         v.row("compose", ui.Box { style, h: .Fixed(50.0), gap: 6.0, align: .Center }) { mut v =>
             draft_attach(s, mut v, p, key, reply)
-            draft_lines(s, mut v, f, key, label, reply, p)
-            draft_buttons(s, mut v, p, key, reply, false)
+            draft_lines(s, mut v, f, key, prompt, reply, false, p)
+            draft_buttons(s, mut v, p, key, reply, f)
         }
     } else {
-        v.col("compose", ui.Box { style, gap: 4.0, h: .Fixed(draft_height(s, f)) }) { mut v =>
-            draft_lines(s, mut v, f, key, label, reply, p)
+        v.col("compose", ui.Box { style, gap: 4.0, h: .Fixed(draft_stack(s, f)) }) { mut v =>
+            draft_lines(s, mut v, f, key, label, reply, true, p)
             v.row("tools", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
                 draft_attach(s, mut v, p, key, reply)
+                if over { v.text("drop", draft_drop(s, key), type_style(mut v, 12.0, p.soft, false)) }
                 v.space()
-                draft_buttons(s, mut v, p, key, reply, true)
+                draft_buttons(s, mut v, p, key, reply, f)
             }
         }
     }
@@ -268,8 +359,7 @@ priv fn compose_field(s: State, mut v: ui.View<Msg>, p: Palette, key: str, label
     if s.composer.key == key && s.composer.reply == reply {
         draft_box(s, mut v, p, key, label, reply, s.composer.field)
     } else {
-        let fallback = DraftField {}
-        draft_set(mut fallback, if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" })
+        let fallback = compose_resting(s, key, reply)
         if !fallback.starts.is_empty() {
             fallback.visible = draft_capacity(s, key, v.width(), v.height())
             draft_show(mut fallback)

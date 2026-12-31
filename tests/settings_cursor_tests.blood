@@ -1,0 +1,105 @@
+namespace splack
+
+test "the text cursor starts as Bar, saves with the layout and survives an account change" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let s = queue_live()
+        assert cursor_style(s) == .Bar
+        s.prefs = "/prefs/theme"
+        // Saved by a version without this setting.
+        std.sys.Fs.write_atomic("${s.prefs}.layout", r#"{"rooms":287,"thread":305,"vim":true,"expanded":true,"zoom":120}"#)?
+        s.layout = layout_load(s.prefs)
+        let old = s.layout
+        assert cursor_style(s) == .Bar && old == Layout { rooms: 287, thread: 305, vim: true, expanded: true, zoom: 120 }
+        for style in [CursorStyle.Block, .Underline, .Bar] {
+            let before = s.layout
+            update(mut s, .Cursor { style, step: false })
+            save_prefs(mut s, s.theme, before, false, "")
+            let reopened = State { layout: layout_load(s.prefs) }
+            assert cursor_style(reopened) == style
+            assert Layout { caret: old.caret, ..reopened.layout } == old
+        }
+        update(mut s, .Cursor { style: .Underline, step: false })
+        switch_provider(mut s, "google")
+        assert cursor_style(s) == .Underline
+    }
+}
+
+test "an unknown text cursor falls back to Bar without losing the other layout choices" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let old = Layout { rooms: 287, thread: 305, vim: true, arrow_edit: true, expanded: true, zoom: 120 }
+        for unknown in [3u64, 99, std.u64.MAX] {
+            std.sys.Fs.write_atomic("/prefs/theme.layout", std.json.encode(Layout { caret: unknown, ..old }))?
+            let s = State { layout: layout_load("/prefs/theme") }
+            assert cursor_style(s) == .Bar && Layout { caret: 0, ..s.layout } == old
+            update(mut s, .Cursor { style: .Block, step: false })
+            assert cursor_style(s) == .Block && Layout { caret: 0, ..s.layout } == old
+        }
+    }
+}
+
+/// Exactly one choice is reported as checked, and it is the one in use.
+priv fn cursor_announced(b: NavBench, style: CursorStyle) {
+    assert cursor_style(b.s) == style
+    for other in cursor_styles() {
+        let id = cursor_item_id(other)
+        let .Some(node) = b.scene.a11y.node(id) else { assert false; return }
+        assert node.role == ui.engine.Role.RadioButton && ((node.flags & ui.CHECKED) != 0) == (other == style)
+        assert hint_label(b.scene, id) == "Text cursor: ${cursor_name(other)}"
+    }
+}
+
+test "the text cursor can be chosen with the keyboard or mouse at every window size" {
+    for (width, height) in [(1100.0f32, 760.0f32), (820.0, 520.0), (546.6875, 346.6875)] {
+        let b = nav_bench(demo(), width, height)
+        editor_action(mut b, .Edit("pick up here"))
+        editor_action(mut b, .Shortcuts(false))
+        cursor_announced(b, .Bar)
+        tab_to(mut b, cursor_item_id(.Bar))
+        for (key, style) in [(ui.KeyIn.Right, CursorStyle.Block), (.Down, .Underline), (.Right, .Bar), (.Left, .Underline), (.Up, .Block)] {
+            editor_input(mut b, .Key { key })
+            cursor_announced(b, style)
+            assert b.scene.focused() == cursor_item_id(style) && b.scene.focus_visible()
+        }
+        // Tab moves on without choosing. Return and Space choose.
+        editor_input(mut b, .Key { key: .Tab })
+        assert b.scene.focused() == cursor_item_id(.Underline)
+        cursor_announced(b, .Block)
+        map_key(mut b, ui.engine.HOST_KEY_ENTER)
+        cursor_announced(b, .Underline)
+        assert b.scene.focused() == cursor_item_id(.Underline)
+        editor_input(mut b, .Focus { id: cursor_item_id(.Bar) })
+        cursor_announced(b, .Underline)
+        map_key(mut b, ui.engine.HOST_KEY_SPACE)
+        cursor_announced(b, .Bar)
+        assert b.scene.focused() == cursor_item_id(.Bar)
+        nav_click(mut b, cursor_item_id(.Block))
+        cursor_announced(b, .Block)
+        assert b.s.settings && b.s.work.is_empty()
+        editor_action(mut b, .Close)
+        assert drafted(b.s, false) == "pick up here" && cursor_style(b.s) == .Block
+    }
+}
+
+test "the text cursor choices leave the themes usable in the smallest window" {
+    for (width, height) in [(820.0f32, 520.0f32), (546.6875, 346.6875)] {
+        let b = nav_bench(demo(), width, height)
+        editor_action(mut b, .Shortcuts(false))
+        let page = nav_rect(b, shortcut_page())
+        let right = page.x
+        for style in cursor_styles() {
+            let item = nav_rect(b, cursor_item_id(style))
+            assert item.w > 0.0 && item.h > 0.0 && item.x >= right && item.x + item.w <= page.x + page.w
+            right = item.x + item.w
+        }
+        let row = nav_rect(b, shortcut_page().child("cursor"))
+        let filter = nav_rect(b, shortcut_page().child("filter"))
+        let themes = nav_rect(b, shortcut_page().child("themes"))
+        assert row.y + row.h <= filter.y && filter.y + filter.h <= themes.y
+        // At least one whole theme shows, and it can be picked.
+        assert themes.h >= 48.0 && themes.y + themes.h <= height
+        nav_click(mut b, shortcut_page().child("themes").index(1))
+        assert b.s.theme == 1 && cursor_style(b.s) == .Bar
+    }
+}

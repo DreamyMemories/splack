@@ -1,0 +1,540 @@
+namespace splack
+
+/// 2026-12-30 10:00 UTC, the day of `people_state`, in seconds.
+priv const HABIT_NOW: u64 = 1_798_624_800
+
+priv fn habit_ts(days: u64, second: u64 = 0) -> str { "${HABIT_NOW - days * 86_400 + second}.000000" }
+
+priv fn habit_post(ts: str, mine: bool = true) -> Post {
+    Post { author: if mine { "You" } else { "Bea" }, text: "hello", time: "10:00", ts: ts.clone(), thread: ts.clone(), mine }
+}
+
+priv fn habit_weight(s: State, room: str) -> u64 { (s.storage.habits.rooms.get_cloned(room) ?? HabitCount {}).weight }
+
+/// Harsh in both accounts. `slack` and `google` are the days on which you wrote to each.
+priv fn habit_state(slack: u64, google: u64) -> State {
+    let s = people_state()
+    s.nav_known = true
+    s.rooms.push(Room { id: "D9", name: "Harsh", dm: true, user: "U9" })
+    s.history.insert("D9", [habit_post(habit_ts(slack - i)) for i in 0..slack])
+    s.accounts.with_value_mut(0) { mut a =>
+        a.hidden = .Some([])
+        a.rooms.push(Room { id: "spaces/H", name: "Harsh", dm: true, user: "users/9" })
+        a.history.insert("spaces/H", [Post {
+            author: "You", text: "hello", time: "10:00", mine: true, ts: "spaces/H/messages/$i", thread: "spaces/H/threads/$i"
+            created: "2026-12-${29 - google + i}T09:00:00.000"
+        } for i in 0..google])
+    }
+    move s
+}
+
+test "of two people with one name, the one you write to more comes first, whichever account is open" {
+    for (slack, google) in [(6u64, 1u64), (1u64, 6u64)] {
+        for open in ["slack", "google"] {
+            let s = habit_state(slack, google)
+            if open == "google" { switch_provider(mut s, "google"); s.pending = "" }
+            let mine = if open == "slack" { "D9" } else { "slack=D9" }
+            let theirs = if open == "google" { "spaces/H" } else { "google=spaces/H" }
+            let wanted = if slack > google { "$mine $theirs" } else { "$theirs $mine" }
+            for tab in [SwitchTab.All, .Conversations] {
+                for query in ["harsh", "@har", "@", ""] { assert people_find(mut s, tab, query).starts_with(wanted) }
+            }
+            update(mut s, .Switch)
+            update(mut s, .Pane(.NewTab))
+            update(mut s, .Filter("har"))
+            assert people_rows(s).starts_with(wanted)
+        }
+    }
+}
+
+test "a better match always comes before someone you write to more" {
+    let s = habit_state(6, 1)
+    s.rooms.push(Room { id: "D8", name: "Har", dm: true })
+    s.rooms.push(Room { id: "C8", name: "the-harsh-truth" })
+    assert people_find(mut s, .Conversations, "har").starts_with("D8 D9 google=spaces/H C8")
+}
+
+test "a busy channel you only read is never offered for its activity" {
+    let s = people_state()
+    s.history.insert("C2", [habit_post(habit_ts(0, i), false) for i in 0..40u64])
+    s.rooms[1].unread = true
+    s.rooms[1].recent = HABIT_NOW * 1_000_000
+    s.history.insert("D2", [habit_post(habit_ts(20))])
+    assert people_find(mut s, .All, "").starts_with("D2 ")
+    assert habit_weight(s, "C2") == 0 && habit_weight(s, "D2") == HABIT_UNIT
+}
+
+test "before anything is typed the open conversation comes last, except in a new tab or a split" {
+    for way in 0..3u64 {
+        let s = people_state()
+        s.history.insert("D1", [habit_post(habit_ts(1))])
+        s.nav.prefs.pins = ["P3"]
+        s.nav.prefs.hidden = ["D2"]
+        if way == 0 {
+            assert people_find(mut s, .All, "") == "D1 P3 C2 C3 P1"
+            assert people_find(mut s, .Conversations, "") == "D1 P3 C2 C3 P1 P2 P4 P5 C1 D2"
+            // It is an ordinary match once its name is typed, and so is a hidden one.
+            assert people_find(mut s, .Conversations, "general") == "C1" && people_find(mut s, .Conversations, "dan reed").starts_with("D2")
+        } else {
+            s.panes.window = ui.Size { w: 1800.0, h: 1000.0 }
+            update(mut s, if way == 1 { .Pane(.NewTab) } else { .Pane(.Split { down: false }) })
+            assert people_rows(s).starts_with("C1 D1 P3 ") && people_rows(s).ends_with("D2")
+            if way == 2 {
+                // Both panes still show C1, but a fresh palette is a request to go elsewhere.
+                update(mut s, .Switch)
+                assert people_find(mut s, .All, "").starts_with("D1 P3 ")
+            }
+        }
+    }
+}
+
+test "pins, visits and mentions of you together count less than one fresh message" {
+    let s = people_state()
+    s.history.insert("D2", [habit_post(habit_ts(0))])
+    let named = habit_post(habit_ts(0), false)
+    named.personal = true
+    s.history.insert("C3", [named])
+    s.nav.prefs.pins = ["C3"]
+    s.storage.habits.visits = ["C2", "C3"]
+    assert people_find(mut s, .All, "").starts_with("D2 C3 C2 ")
+    // They only order the resting list. A typed name still needs writing to break a tie.
+    assert people_find(mut s, .Conversations, "#des").starts_with("C2 C3")
+}
+
+test "only an accepted message counts, and once, however often it is loaded" {
+    let s = people_state()
+    s.work = []
+    queue_do(mut s, .Edit("only a draft"))
+    habits_learn(mut s)
+    assert habit_weight(s, "C1") == 0
+    queue_do(mut s, .Send)
+    queue_answer(mut s, "send", "C1", Reply { error: "offline" })
+    habits_learn(mut s)
+    assert habit_weight(s, "C1") == 0
+    let ts = habit_ts(0)
+    queue_do(mut s, .Send)
+    queue_answer(mut s, "send", "C1", Reply { sent: .Some(Receipt { room: "C1", ts: ts.clone(), thread: ts.clone(), user: "U0", date: "", time: "" }) })
+    assert habit_weight(s, "C1") == HABIT_UNIT && s.storage.history.changed
+    // The page has it too, and a thread it started, and a second copy within the same millisecond.
+    s.history.insert("C1", [habit_post(ts), habit_post(ts.replace(".000000", ".000400"))])
+    s.threads.items.push(Thread { id: ts.clone(), room: "C1", root: habit_post(ts) })
+    for _ in 0..3u64 { habits_learn(mut s) }
+    assert habit_weight(s, "C1") == HABIT_UNIT
+    // Written elsewhere, such as on a phone, a minute later.
+    s.history.insert("C1", [habit_post(ts), habit_post(habit_ts(0, 60))])
+    habits_learn(mut s)
+    assert habit_weight(s, "C1") > HABIT_UNIT && habit_weight(s, "C1") <= HABIT_UNIT + HABIT_MORE
+}
+
+test "a message sent for an account in the background counts there" {
+    let s = people_state()
+    let r = Request { helper: "", verb: "inline-send", id: "spaces/M", body: "hi", slot: "google", argument: "--mentions=users/12,U1,bad" }
+    habit_sent(mut s, "google", r, HABIT_NOW * 1_000_000)
+    assert habit_weight(s, "spaces/M") == 0
+    let .Some(a) = s.accounts.get_view("google") else { assert false; return }
+    assert a.storage.habits.rooms.contains("spaces/M") && a.storage.history.changed
+    assert a.storage.habits.people.len() == 1 && a.storage.habits.people.contains("users/12")
+}
+
+test "counts fade by half in two weeks and never grow by waiting" {
+    let count = HabitCount { weight: 8 * HABIT_UNIT, at: HABIT_NOW * 1_000_000 }
+    let last = count.weight
+    for day in 0..60u64 {
+        let left = habit_faded(count, count.at + day * HABIT_DAY)
+        assert left <= last
+        last = left
+    }
+    assert habit_faded(count, count.at + 14 * HABIT_DAY) == 4 * HABIT_UNIT && habit_faded(count, count.at + 28 * HABIT_DAY) == 2 * HABIT_UNIT
+    assert habit_faded(count, 0) == count.weight && habit_faded(count, HABIT_LAST) == 0
+    assert habit_faded(HabitCount { weight: std.u64.MAX, at: 0 }, HABIT_HALF * 500_000) <= HABIT_HEAVY
+}
+
+test "an impossible time or an endless ID can't lead the list or block later messages" {
+    let s = people_state()
+    s.history.insert("D1", [habit_post(habit_ts(1))])
+    s.history.insert("D2", [habit_post("4000000000.000000"), habit_post("12.5"), habit_post("nonsense"), habit_post("99999999999999.0")])
+    s.storage.habits.rooms.insert("C3", HabitCount { weight: std.u64.MAX, at: HABIT_LAST - 1 })
+    assert people_find(mut s, .All, "").starts_with("D1 ")
+    assert habit_weight(s, "D2") == 0
+    s.history.insert("C3", [habit_post(habit_ts(2))])
+    habits_learn(mut s)
+    assert habit_weight(s, "C3") == HABIT_UNIT
+    let long = ""
+    for _ in 0..HABIT_KEY + 1 { long.push("a") }
+    assert !habit_add(mut s.storage.habits.rooms, long, HABIT_NOW * 1_000_000, HABIT_LAST, HABIT_ROOMS)
+}
+
+test "habits stay bounded and drop what has faded most" {
+    let habits = Habits {}
+    for i in 0..HABIT_ROOMS + 50 { assert habit_add(mut habits.rooms, "C$i", (HABIT_NOW + i * 86_400) * 1_000_000, HABIT_LAST, HABIT_ROOMS) }
+    assert habits.rooms.len() == HABIT_ROOMS && !habits.rooms.contains("C0") && habits.rooms.contains("C50") && habits.rooms.contains("C249")
+    let s = nav_many(40)
+    for i in 0..40u64 { s.active = i; habit_visit(mut s); habit_visit(mut s) }
+    assert s.storage.habits.visits.len() == HABIT_VISITS && s.storage.habits.visits[HABIT_VISITS - 1] == "C39"
+}
+
+test "habits come back from the encrypted history of the same account, checked" {
+    let first = storage_live()
+    first.history.insert("C2", [habit_post(habit_ts(3)), habit_post(habit_ts(1))])
+    habits_learn(mut first)
+    first.storage.habits.people.insert("U7", HabitCount { weight: HABIT_UNIT, at: HABIT_NOW * 1_000_000 })
+    let weight = habit_weight(first, "C2")
+    let files = storage_read(mut first)
+    assert weight > HABIT_UNIT && !files.savedDrafts.contains("habits")
+    let other = storage_live()
+    other.account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert storage_reopen(other, files.clone()).storage.habits.rooms.is_empty()
+    let s = storage_reopen(first, move files)
+    // The restored page has the same messages, which must not count again.
+    habits_learn(mut s)
+    assert habit_weight(s, "C2") == weight && s.storage.habits.people.contains("U7") && s.storage.habits.visits.contains("C1")
+    // Neither does a second read of the file.
+    let saved = habits_save(s.storage.habits)
+    habits_restore(mut s.storage.habits, saved)
+    assert habit_weight(s, "C2") == weight
+    habits_restore(mut s.storage.habits, SavedHabits { rooms: [SavedHabit { key: "", weight: 5, at: HABIT_NOW * 1_000_000 }, SavedHabit { key: "X", weight: 5, at: 7 }, SavedHabit { key: "Y", weight: 0, at: HABIT_NOW * 1_000_000 }] })
+    assert s.storage.habits.rooms.len() == 1
+    switch_provider(mut first, "google")
+    assert first.storage.habits.rooms.is_empty()
+}
+
+test "a message that arrives while the palette is open moves no row" {
+    let s = people_state()
+    s.history.insert("D1", [habit_post(habit_ts(1))])
+    let before = people_find(mut s, .Conversations, "")
+    let r = Request { helper: "", verb: "send", id: "D2", body: "hi" }
+    for i in 0..5u64 { habit_sent(mut s, "slack", r, (HABIT_NOW + i * 7200) * 1_000_000) }
+    assert people_find(mut s, .Conversations, "") == before
+    update(mut s, .Switch)
+    assert people_find(mut s, .Conversations, "").starts_with("D2 D1 ")
+}
+
+priv fn habit_offered(s: State) -> str { std.text.join([p.id.clone() for p in mention_matches(s, "", false)], " ") }
+
+test "mentions offer whom you write to first, after people in the conversation" {
+    let s = mention_fixture()
+    let before = habit_offered(s)
+    assert before.contains("W3 U45 U66")
+    s.storage.habits.people.insert("U66", HabitCount { weight: HABIT_UNIT, at: HABIT_NOW * 1_000_000 })
+    assert habit_offered(s) == before.replace("W3 U45 U66", "U66 W3 U45")
+    // A direct message counts for the same person.
+    s.rooms.push(Room { id: "D77", name: "Zoë", dm: true, user: "U45" })
+    s.storage.habits.rooms.insert("D77", HabitCount { weight: 3 * HABIT_UNIT, at: HABIT_NOW * 1_000_000 })
+    assert habit_offered(s) == before.replace("W3 U45 U66", "U45 U66 W3")
+    assert mention_matches(s, "sam", false)[0].id == "U12"
+}
+
+priv fn habit_thread(room: str, id: str, days: u64) -> Thread {
+    Thread { id: id.clone(), room: room.clone(), count: 1, root: Post { author: "Bea", text: id.clone(), time: "", ts: habit_ts(days), thread: id.clone() } }
+}
+
+test "the thread picker lists mentions, then your threads from every account, then the rest" {
+    let s = people_state()
+    s.history = Map.new()
+    s.accounts = Map.new()
+    s.nav.prefs.hidden = ["C3"]
+    let ping = habit_thread("C2", "ping", 9)
+    ping.ping = true
+    let joined = habit_thread("C2", "joined", 5)
+    joined.joined = true
+    let fresh = habit_thread("C2", "fresh", 7)
+    fresh.following = true
+    fresh.fresh = true
+    let noise = habit_thread("C1", "noise", 0)
+    noise.fresh = true
+    let hidden = habit_thread("C3", "hidden", 0)
+    hidden.ping = true
+    s.threads.items = [noise, joined, hidden, fresh, ping]
+    let other = people_account("slack-two", [Room { id: "C7", name: "ops" }])
+    let there = habit_thread("C7", "there", 3)
+    there.joined = true
+    other.threads.items = [there]
+    other.hidden = .Some([])
+    s.accounts.insert("slack:2", move other)
+    update(mut s, .Pane(.NewTab))
+    update(mut s, .SwitchTab(.Threads))
+    assert std.text.join([hit.post.thread.clone() for hit in s.quick.messages], " ") == "ping fresh there joined noise"
+    update(mut s, .Filter("hidden"))
+    assert s.quick.messages.len() == 1 && s.quick.messages[0].post.thread == "hidden"
+}
+
+test "All has no heading over a single kind of result, and rows and scrolling agree" {
+    let s = people_state()
+    let _ = people_find(mut s, .All, "> pin")
+    assert !s.quick.rows.is_empty() && !s.quick.rows[0].heading
+    let _ = people_find(mut s, .All, "maya")
+    assert s.quick.rows[0].heading
+    for query in ["> ", "maya", "cy, maya", ""] {
+        let _ = people_find(mut s, .All, query)
+        let top: f32 = 0.0
+        for row in s.quick.rows { assert row.top == top; top += switch_height(row) }
+        assert s.quick.height == top
+    }
+}
+
+test "a locked account is never offered, however much you wrote there" {
+    let s = habit_state(1, 6)
+    s.accounts.with_value_mut(0) { mut a => a.locked = true }
+    for query in ["", "harsh", "@"] { assert !people_find(mut s, .Conversations, query).contains("google=") }
+    assert !people_find(mut s, .All, "").contains("google=")
+    let .Some(a) = s.accounts.get_view("google") else { assert false; return }
+    assert a.storage.habits.rooms.is_empty()
+}
+
+test "two workspaces of 1,200 conversations list each one once, with those you write to first" {
+    let s = nav_many(1200)
+    s.today = "2026-12-30"
+    s.accounts = Map.new()
+    let second = nav_many(1200)
+    let other = people_account("slack-two", move second.rooms)
+    other.hidden = .Some([])
+    other.history.insert("C1100", [habit_post(habit_ts(2)), habit_post(habit_ts(1))])
+    s.accounts.insert("slack:2", move other)
+    s.history.insert("C900", [habit_post(habit_ts(1))])
+    update(mut s, .Switch)
+    update(mut s, .Pane(.NewTab))
+    let rows = people_rows(s)
+    assert rows.starts_with("${current(s)} slack:2=C1100 C900 ")
+    let seen: Set<str> = Set.new()
+    for row in rows.split(" ") { assert seen.insert(row.clone()) }
+    assert seen.len() == s.quick.rows.len()
+}
+
+/// The actions listed for a query, in order.
+priv fn habit_listed(mut s: State, tab: SwitchTab, query: str) -> Vec<str> {
+    let _ = people_find(mut s, tab, query)
+    let out: Vec<str> = []
+    for row in s.quick.rows { if row.item is .Command(i) { out.push(s.quick.commands[i].entry.name.clone()) } }
+    move out
+}
+
+/// The usual order with `names` moved to the front.
+priv fn habit_ahead(usual: Vec<str>, names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    for name in usual { if !names.contains(name) { out.push(name.clone()) } }
+    move out
+}
+
+test "before anything is typed the actions chosen most come first, then the latest, then the usual order" {
+    let s = people_state()
+    let usual = habit_listed(mut s, .Actions, "")
+    let typed = habit_listed(mut s, .Actions, "open")
+    assert usual == [c.entry.name.clone() for c in switch_commands(s)]
+    update(mut s, .Switch)
+    s.storage.searches = ["is:unread"]
+    s.storage.habits.picks = ["Version", "Appearance", "Version", "Notifications", "Close threads", "No such action"]
+    // An action that isn't available now, or no longer exists, is left out.
+    let wanted = habit_ahead(usual, ["Version", "Notifications", "Appearance"])
+    assert !usual.contains("Close threads")
+    assert habit_listed(mut s, .Actions, "") == wanted && habit_listed(mut s, .Actions, ">") == wanted
+    assert habit_listed(mut s, .All, "") == wanted
+    let saved = s.quick.rows.find_index(|row| row.item is .Saved(_)) ?? 99
+    let action = s.quick.rows.find_index(|row| row.item is .Command(_)) ?? 0
+    assert saved < action && s.cursor == 0
+    // What is typed is matched as before.
+    assert habit_listed(mut s, .Actions, "open") == typed
+    // Only a few can move.
+    update(mut s, .Switch)
+    s.storage.habits.picks = usual.slice(0, 8)
+    assert habit_listed(mut s, .Actions, "") == habit_ahead(usual, [usual[7].clone(), usual[6].clone(), usual[5].clone(), usual[4].clone(), usual[3].clone()])
+}
+
+test "only an action chosen in the palette is kept, never an account's name, and only the last 24" {
+    let s = people_state()
+    s.storage.history.changed = false
+    update(mut s, .Vim(.Toggle))
+    assert s.storage.habits.picks.is_empty()
+    for query in ["> pin", "unpin"] {
+        update(mut s, .Switch)
+        update(mut s, .Filter(query.clone()))
+        assert s.quick.rows[0].item is .Command(_)
+        update(mut s, .Choose)
+        assert !s.switching
+    }
+    assert s.storage.habits.picks == ["Pin conversation", "Unpin conversation"] && s.storage.history.changed
+    habit_pick(mut s, "Switch to Secret Client", .Provider("google"))
+    assert s.storage.habits.picks.len() == 2
+    for i in 0..30u64 { habit_pick(mut s, "Action $i", .Focus) }
+    assert s.storage.habits.picks.len() == HABIT_PICKS && s.storage.habits.picks[0] == "Action 6"
+    s.locked = true
+    habit_pick(mut s, "Version", .Focus)
+    assert !s.storage.habits.picks.contains("Version")
+}
+
+test "chosen actions come back with their account, once, and never order another account's" {
+    let first = storage_live()
+    first.storage.habits.picks = ["Version", "Version", "Appearance"]
+    let files = storage_read(mut first)
+    assert !files.savedDrafts.contains("Appearance")
+    let other = storage_live()
+    other.account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert storage_reopen(other, files.clone()).storage.habits.picks.is_empty()
+    assert storage_reopen(first, move files).storage.habits.picks == ["Version", "Version", "Appearance"]
+    assert habit_repick(["a", "b", "b"], ["b", "b", "c"]) == ["a", "b", "b", "c"]
+    assert habit_repick(["a", "", "b"], ["a", "b"]) == ["a", "b"] && habit_repick(["a"], []) == ["a"]
+    let s = people_state()
+    s.storage.habits.picks = ["Version"]
+    assert habit_listed(mut s, .Actions, "")[0] == "Version"
+    update(mut s, .Switch)
+    switch_provider(mut s, "google")
+    s.pending = ""
+    assert habit_listed(mut s, .Actions, "")[0] == "Open Inbox"
+    update(mut s, .Switch)
+    switch_provider(mut s, "slack")
+    s.pending = ""
+    assert habit_listed(mut s, .Actions, "")[0] == "Version"
+}
+
+test "another account in the same slot starts without the habits of the last one" {
+    let s = habit_state(6, 1)
+    habits_learn(mut s)
+    s.storage.habits.picks = ["Version"]
+    s.storage.habits.people.insert("U9", HabitCount { weight: HABIT_UNIT, at: HABIT_NOW * 1_000_000 })
+    // As after a list that came back empty, which leaves the storage in place.
+    s.account = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    s.history = Map.new()
+    assert habit_faces(s).is_empty()
+    assert habit_listed(mut s, .Actions, "")[0] == "Open Inbox"
+    assert s.storage.habits.rooms.is_empty() && s.storage.habits.people.is_empty() && s.storage.habits.picks.is_empty()
+    assert people_find(mut s, .Conversations, "harsh").starts_with("google=spaces/H D9")
+}
+
+test "a new sign-in after an empty list cannot inherit another person's searches or ranking" {
+    let s = queue_live()
+    s.storage.searches = ["private words"]
+    s.storage.habits.picks = ["Version"]
+    s.pending = "list"
+    apply_reply(mut s, Reply { account: s.account.clone() })
+    assert !s.live && !s.storage.searches.is_empty()
+    s.pending = "list"
+    apply_reply(mut s, Reply { account: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", rooms: [Room { id: "C1", name: "Other workspace" }] })
+    assert s.live && s.storage.searches.is_empty() && s.storage.habits.picks.is_empty()
+}
+
+test "a first visit keeps the usual order, and a few days away change nothing" {
+    let s = people_state()
+    assert people_find(mut s, .All, "") == "C2 C3 P1 P2 P3"
+    update(mut s, .Switch)
+    s.history.insert("D1", [habit_post(habit_ts(3)), habit_post(habit_ts(2))])
+    s.history.insert("D2", [habit_post(habit_ts(1))])
+    s.storage.habits.picks = ["Version"]
+    let rooms = people_find(mut s, .All, "")
+    let actions = habit_listed(mut s, .Actions, "")
+    assert rooms.starts_with("D1 D2 ") && actions[0] == "Version"
+    update(mut s, .Switch)
+    s.today = "2027-01-04"
+    assert people_find(mut s, .All, "") == rooms && habit_listed(mut s, .Actions, "") == actions
+}
+
+test "a locked open account offers nothing of its own, and unknown hidden rooms don't change a typed order" {
+    let s = habit_state(6, 1)
+    s.storage.habits.picks = ["Version"]
+    s.locked = true
+    for query in ["", "harsh"] { assert people_find(mut s, .Conversations, query) == "google=spaces/H" }
+    assert habit_listed(mut s, .Actions, "")[0] == "Open Inbox"
+    assert s.storage.habits.rooms.is_empty()
+    let d = habit_state(1, 6)
+    d.accounts.with_value_mut(0) { mut a => a.hidden = .None }
+    assert people_find(mut d, .Conversations, "harsh").starts_with("google=spaces/H D9")
+    // Before a name is typed, a room that may be hidden isn't offered.
+    assert !people_find(mut d, .Conversations, "").contains("google=")
+}
+
+test "a send also counts what you wrote in that conversation since the last count, each message once" {
+    let s = people_state()
+    s.history.insert("C2", [habit_post(habit_ts(5))])
+    habits_learn(mut s)
+    assert habit_weight(s, "C2") == HABIT_UNIT
+    // Two written on a phone, one in a thread, and one in another conversation.
+    s.history.insert("C2", [habit_post(habit_ts(5)), habit_post(habit_ts(3)), habit_post(habit_ts(2)), habit_post(habit_ts(1), false)])
+    let reply = habit_post(habit_ts(1))
+    reply.thread = habit_ts(3)
+    s.threads.items.push(Thread { id: habit_ts(3), room: "C2", root: habit_post(habit_ts(3)), replies: [reply] })
+    s.history.insert("C3", [habit_post(habit_ts(1))])
+    let r = Request { helper: "", verb: "send", id: "C2", body: "hi" }
+    let now = HABIT_NOW * 1_000_000
+    habit_sent(mut s, "slack", r, now)
+    let wanted: Map<str, HabitCount> = Map.new()
+    for days in [5u64, 3, 2, 1, 0] { assert habit_add(mut wanted, "C2", now - days * HABIT_DAY, HABIT_LAST, HABIT_ROOMS) }
+    let weight = (wanted.get_cloned("C2") ?? HabitCount {}).weight
+    assert weight > 4 * HABIT_UNIT && habit_weight(s, "C2") == weight
+    // The other conversation isn't read for a send.
+    assert !s.storage.habits.rooms.contains("C3")
+    // The page has the sent message now, and the receipt can come again.
+    s.history.insert("C2", [habit_post(habit_ts(3)), habit_post(habit_ts(2)), habit_post(habit_ts(0))])
+    habit_sent(mut s, "slack", r, now)
+    habits_learn(mut s)
+    assert habit_weight(s, "C2") == weight && habit_weight(s, "C3") == HABIT_UNIT
+}
+
+test "a send counts even when a newer message of yours is already loaded" {
+    let s = people_state()
+    s.history.insert("C2", [habit_post(habit_ts(0))])
+    let r = Request { helper: "", verb: "send", id: "C2", body: "hi" }
+    habit_sent(mut s, "slack", r, (HABIT_NOW - 86_400) * 1_000_000)
+    assert habit_weight(s, "C2") > HABIT_UNIT
+}
+
+test "a workspace reopened in the background is offered before a visit, unless its hidden rooms are unknown" {
+    for slot in ["slack:2", "google"] {
+        // No preference file, one that hides a room, and a damaged one.
+        for way in 0..3u64 {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/prefs")?
+                let s = storage_live()
+                s.today = "2026-12-30"
+                s.recent.insert(slot.clone(), "D7")
+                s.book.items = [SavedAccount { slot: slot.clone() }]
+                resume_workspaces(mut s, 10)
+                let .Some(i) = s.work.find_index(|r| r.verb == "resume-slot") else { assert false; return }
+                // The worker looks the hidden rooms up with its own copy.
+                let r = worker_request(mut s.work[i])
+                assert r.slot == slot && r.nav == "/prefs/theme" && !std.text.join(helper_args(r), " ").contains("/prefs")
+                let file = sidebar_path(r.nav, slot_host(slot), ARRIVAL_ACCOUNT)
+                if way == 1 { std.sys.write_text(file, std.json.encode(RoomPrefs { hidden: ["D8"] }))? }
+                if way == 2 { std.sys.write_text(file, "{broken")? }
+                let reply = Reply { account: ARRIVAL_ACCOUNT, rooms: [Room { id: "D7", name: "Harsh", dm: true }, Room { id: "D8", name: "Harsha", dm: true }] }
+                let hidden = resume_hidden(r, reply)
+                assert hidden.is_some() == (way < 2)
+                let at = HABIT_NOW * 1_000_000
+                let book = SavedHistory { version: 1, account: ARRIVAL_ACCOUNT, room: "D7", habits: SavedHabits { rooms: [
+                    SavedHabit { key: "D7", weight: 2 * HABIT_UNIT, at }, SavedHabit { key: "D8", weight: HABIT_UNIT, at }
+                ] } }
+                let restored = Restored { drafts_revision: "empty", history_revision: "empty", history: .Some(move book) }
+                let _ = receive_work(mut s, r.serial, WorkerResult { reply: move reply, restored: .Some(move restored), hidden: move hidden }, 20)
+                assert s.accounts.contains(slot)
+                let _ = s.accounts.modify(slot, { mut a => a.threads.items = [habit_thread("D7", "seven", 1), habit_thread("D8", "eight", 2)] })
+                let offered = people_find(mut s, .Conversations, "")
+                assert offered.contains("$slot=D7") == (way < 2) && offered.contains("$slot=D8") == (way == 0)
+                let typed = people_find(mut s, .Conversations, "harsh")
+                assert typed.contains("$slot=D7") && typed.contains("$slot=D8")
+                update(mut s, .Switch)
+                update(mut s, .Pane(.NewTab))
+                assert people_rows(s).contains("$slot=D7") == (way < 2)
+                update(mut s, .SwitchTab(.Threads))
+                let blank = std.text.join([hit.post.thread.clone() for hit in s.quick.messages], " ")
+                assert blank == (match way { 0 => "seven eight", 1 => "seven", _ => "" })
+                update(mut s, .Filter("harsh"))
+                assert s.quick.messages.len() == 2
+            }
+        }
+    }
+}
+
+test "a blank palette offers a space you wrote in elsewhere, not a chat that only wrote to you" {
+    for known in [true, false] {
+        let s = queue_live()
+        s.today = "2026-12-30"
+        s.rooms = [Room { id: "C1", name: "harbor-desk" }, Room { id: "C2", name: "maps" }, Room { id: "D1", name: "Harsh", dm: true, user: "U1" }]
+        // You wrote in the open conversation last, and it still stays behind the others.
+        s.history.insert("C1", [habit_post(habit_ts(0))])
+        s.history.insert("D1", [habit_post(habit_ts(3)), habit_post(habit_ts(2)), habit_post(habit_ts(1))])
+        let other = people_account("google-one", [Room { id: "spaces/R", name: "Regatta planning" }, Room { id: "spaces/H", name: "Harsh", dm: true, user: "users/1", unread: true }])
+        other.history.insert("spaces/R", [habit_post(habit_ts(1))])
+        other.history.insert("spaces/H", [habit_post(habit_ts(0, i), false) for i in 0..20u64])
+        // An account that hides nothing, and one whose hidden rooms couldn't be read.
+        other.hidden = if known { .Some([]) } else { .None }
+        s.accounts.insert("google", move other)
+        assert people_find(mut s, .All, "") == (if known { "D1 google=spaces/R C2 C1" } else { "D1 C2 C1" })
+    }
+}

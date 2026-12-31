@@ -77,8 +77,10 @@ priv const CARD_WORKERS: u64 = 2
 priv const CARD_SECOND: u64 = 1_000_000_000
 priv const CARD_FRESH: u64 = 600 * CARD_SECOND
 priv const CARD_DWELL: u64 = 400_000_000
-/// Every state has the same height, so an answer never moves the conversation.
-priv const CARD_HEIGHT: f32 = 68.0
+/// A link that is not loaded takes one line: also while it loads, and when it could not.
+priv const CARD_STUB: f32 = 28.0
+/// A loaded card has its title above one line of details.
+priv const CARD_HEIGHT: f32 = 44.0
 priv const CARD_WIDTH: f32 = 500.0
 
 // ---- links
@@ -184,7 +186,29 @@ priv fn card_links(s: State, post: Post) -> Vec<CardLink> {
     move out
 }
 
-priv fn cards_height(count: u64) -> f32 { count.to_f32() * (CARD_HEIGHT + TIMELINE_GAP) }
+/// Whether `link` has something to show in `room`. Only this changes the height of a card.
+priv fn card_loaded(s: State, room: str, link: CardLink) -> bool {
+    if s.cards.entries.is_empty() || s.cards.owner != cards_owner(s) { return false }
+    if s.cards.entries.get_view(card_key(room, link.url)) is .Some(entry) { entry.info.is_some() } else { false }
+}
+
+/// The height of a message's cards in the open room, with the space above each. Other panes show none.
+priv fn cards_height(s: State, links: Vec<CardLink>) -> f32 {
+    if links.is_empty() { return 0.0 }
+    let room = current(s)
+    let height: f32 = 0.0
+    for link in links { height += TIMELINE_GAP + (if card_loaded(s, room, link) { CARD_HEIGHT } else { CARD_STUB }) }
+    height
+}
+
+/// How many cards are loaded. Fewer after a change means that rows became lower.
+priv fn cards_count(c: Cards) -> u64 {
+    let count: u64 = 0
+    for key in c.entries.keys_view() {
+        if c.entries.get_view(key) is .Some(entry) && entry.info.is_some() { count += 1 }
+    }
+    count
+}
 
 // ---- state
 
@@ -212,6 +236,7 @@ priv fn cards_sync(mut s: State) {
     let owner = cards_owner(s)
     if s.cards.owner == owner { return }
     s.cards.owner = move owner
+    if cards_count(s.cards) > 0 { thread_reflow(mut s) }
     s.cards.entries = Map.new()
     s.cards.seen = []
     s.cards.jobs.retain { job => job.verb != "card" }
@@ -239,6 +264,7 @@ priv fn card_want(mut s: State, room: str, link: CardLink, auto: bool) {
     cards_sync(mut s)
     let key = card_key(room, link.url)
     let entry = s.cards.entries.shift_remove(key) ?? CardEntry {}
+    let before = entry.info.is_some()
     if !entry.busy {
         if !s.live {
             entry.info = card_demo(link)
@@ -251,14 +277,16 @@ priv fn card_want(mut s: State, room: str, link: CardLink, auto: bool) {
             entry.busy = true
         }
     }
+    let resized = entry.info.is_some() != before
     if s.cards.entries.len() >= CARD_MAX {
         let gone: Option<str> = .None
         for old in s.cards.entries.keys_view() {
             if s.cards.entries.get_view(old) is .Some(item) && !item.busy { gone = .Some(old.clone()); break }
         }
-        if gone is .Some(old) { let _ = s.cards.entries.shift_remove(old) }
+        if gone is .Some(old) && s.cards.entries.shift_remove(old) is .Some(dropped) && dropped.info.is_some() { resized = true }
     }
     s.cards.entries.insert(move key, move entry)
+    if resized { thread_reflow(mut s) }
 }
 
 priv fn cards_update(mut s: State, move msg: CardMsg) {
@@ -266,8 +294,8 @@ priv fn cards_update(mut s: State, move msg: CardMsg) {
     match move msg {
         .Load { room, url } => if card_parse(url) is .Some(link) { card_want(mut s, room, link, false) }
         .Mode(prefs) => {
-            // Rows change height.
-            if prefs.off != s.cards.prefs.off { s.viewport = ThreadWindow {} }
+            // Rows change height. Keep the reply that is being read.
+            if prefs.off != s.cards.prefs.off { thread_reflow(mut s) }
             s.cards.prefs.off = prefs.off
             s.cards.prefs.auto = prefs.auto && !prefs.off
             s.cards.seen = []
@@ -320,7 +348,9 @@ priv fn cards_receive(mut s: State, serial: u64, move reply: CardReply, now: u64
     if job.verb != "card" {
         let name = card_service(service)
         if reply.error.is_empty() {
+            let before = cards_count(s.cards)
             cards_forget(mut s.cards, service)
+            if cards_count(s.cards) != before { thread_reflow(mut s) }
             cards_signed(mut s.cards, service, reply.signed)
             if !reply.name.is_empty() { s.cards.names.insert(service.clone(), thread_cut(reply.name, 60)) }
             s.cards.note = match job.verb {
@@ -348,6 +378,7 @@ priv fn cards_receive(mut s: State, serial: u64, move reply: CardReply, now: u64
     if job.owner != s.cards.owner { return }
     let .Some(entry) = s.cards.entries.shift_remove(job.key) else { return }
     entry.busy = false
+    let before = entry.info.is_some()
     if reply.error.is_empty() && reply.card is .None { reply.error = "service" }
     if reply.error.is_empty() {
         entry.info = move reply.card
@@ -362,7 +393,9 @@ priv fn cards_receive(mut s: State, serial: u64, move reply: CardReply, now: u64
         entry.until = if passing { now + ((30 * CARD_SECOND) << std.num.min(entry.failures, 5u64)) } else { std.u64.MAX }
         entry.failures += 1
     }
+    let resized = entry.info.is_some() != before
     s.cards.entries.insert(job.key.clone(), move entry)
+    if resized { thread_reflow(mut s) }
 }
 
 // ---- automatic lookups
@@ -567,30 +600,30 @@ priv fn cards_save(mut s: State) needs { std.sys.Fs } {
 
 // ---- view
 
-/// One word or phrase under a card's title. The color never says more than the words.
+/// One word or phrase in a card's line. The color never says more than the words.
 priv struct CardPart { text: str, color: u32 }
 
 priv fn card_tone(p: Palette, tone: str) -> u32 {
     match tone { "open" => p.ok, "active" => p.link, "done" => p.link, "closed" => popover_danger(p), _ => p.soft }
 }
 
-/// The state of the work, then where the work is. What matters most comes first in each line.
-priv fn card_parts(info: CardInfo, p: Palette) -> (Vec<CardPart>, Vec<CardPart>) {
-    let state: Vec<CardPart> = [CardPart { text: info.status.clone(), color: card_tone(p, info.tone) }]
+/// The state of the work, then where the work is. What matters most comes first: the end is cut.
+priv fn card_parts(info: CardInfo, p: Palette) -> Vec<CardPart> {
+    let parts: Vec<CardPart> = [CardPart { text: info.status.clone(), color: card_tone(p, info.tone) }]
     match info.checks {
-        "passing" => state.push(CardPart { text: "✓ Checks passed", color: p.ok })
-        "failing" => state.push(CardPart { text: "✕ Checks failed", color: popover_danger(p) })
-        "pending" => state.push(CardPart { text: "Checks running", color: p.soft })
+        "passing" => parts.push(CardPart { text: "✓ Checks passed", color: p.ok })
+        "failing" => parts.push(CardPart { text: "✕ Checks failed", color: popover_danger(p) })
+        "pending" => parts.push(CardPart { text: "Checks running", color: p.soft })
         _ => {}
     }
-    if !info.priority.is_empty() { state.push(CardPart { text: "${info.priority}${if info.priority.contains("riority") { "" } else { " priority" }}", color: p.soft }) }
+    parts.push(CardPart { text: info.key.clone(), color: p.soft })
+    if !info.priority.is_empty() { parts.push(CardPart { text: "${info.priority}${if info.priority.contains("riority") { "" } else { " priority" }}", color: p.soft }) }
     let github = info.key.starts_with("#")
-    if github { state.push(CardPart { text: info.place.clone(), color: p.soft }) }
-    let about: Vec<CardPart> = [CardPart { text: info.key.clone(), color: p.soft }]
-    if !info.person.is_empty() { about.push(CardPart { text: info.person.clone(), color: p.soft }) }
-    else if !github { about.push(CardPart { text: "Unassigned", color: p.soft }) }
-    if !info.branch.is_empty() { about.push(CardPart { text: info.branch.clone(), color: p.soft }) }
-    (move state, move about)
+    if !info.person.is_empty() { parts.push(CardPart { text: info.person.clone(), color: p.soft }) }
+    else if !github { parts.push(CardPart { text: "Unassigned", color: p.soft }) }
+    if github { parts.push(CardPart { text: info.place.clone(), color: p.soft }) }
+    if !info.branch.is_empty() { parts.push(CardPart { text: info.branch.clone(), color: p.soft }) }
+    move parts
 }
 
 /// As many parts as fit. The last one is shortened if enough of it is left to read.
@@ -650,65 +683,79 @@ priv fn card_view(s: State, mut v: ui.View<Msg>, p: Palette, room: str, link: Ca
         entry = s.cards.entries.get_view(card_key(room, link.url))
     }
     let github = link.service == "github"
-    let title = "${card_place(link)}${if github { " #" } else { " " }}${card_name(link)}"
-    let detail: Vec<CardPart> = []
-    let about: Vec<CardPart> = []
+    let name = card_show_name(link)
+    let title = "${card_place(link)} $name"
+    let parts: Vec<CardPart> = []
     let action: Option<(str, bool)> = .None
     let symbol = if link.pull { "arrow.triangle.pull" } else { "smallcircle.filled.circle" }
     let tint = p.soft
     let loaded = false
+    let busy = false
+    let failed = false
+    // What a stub says after its name, and whether that matters more than the full name.
+    let note = if github { if link.pull { "GitHub pull request" } else { "GitHub issue" } } else { "Linear issue" }
+    let urgent = false
     if entry is .Some(e) {
+        busy = e.busy
+        failed = !e.busy && !e.error.is_empty()
         if e.info is .Some(card) {
             loaded = true
             title = card.title.clone()
-            let (state, more) = card_parts(card, p)
-            detail = move state
-            about = move more
+            parts = card_parts(card, p)
             tint = card_tone(p, card.tone)
             if card.kind == "pull" { symbol = if card.status == "Merged" { "arrow.triangle.merge" } else { "arrow.triangle.pull" } }
             else if card.tone == "done" { symbol = "checkmark.circle" }
             else if card.tone == "closed" { symbol = "xmark.circle" }
-        } else if e.busy { detail.push(CardPart { text: "Loading from ${card_service(link.service)}…", color: p.soft }) }
-        else if !e.error.is_empty() {
+        } else if busy { note = "Loading…"; urgent = true }
+        else if failed {
             let (line, help) = card_problem(s, link, e.error)
-            detail.push(CardPart { text: line, color: p.soft })
+            note = line
+            urgent = true
             action = help
             symbol = "exclamationmark.circle"
-        } else {
-            detail.push(CardPart { text: if github { if link.pull { "GitHub pull request" } else { "GitHub issue" } } else { "Linear issue" }, color: p.soft })
-            action = .Some(("Load preview", false))
-        }
-    } else {
-        detail.push(CardPart { text: if github { if link.pull { "GitHub pull request" } else { "GitHub issue" } } else { "Linear issue" }, color: p.soft })
-        action = .Some(("Load preview", false))
+        } else { action = .Some(("Load preview", false)) }
+    } else { action = .Some(("Load preview", false)) }
+
+    let spoken = title.clone()
+    if loaded { for part in parts { spoken.push(", ${part.text}") } } else { spoken.push(", $note") }
+
+    // The text gets what the padding, the icon, the button and the gaps between them leave.
+    let bold = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let word = if action is .Some(help) { help.0.clone() } else { "" }
+    if word == "Load preview" && width < 300.0 { word = "Load" }
+    let side: f32 = if !word.is_empty() { v.measure_text(word, bold) + 16.0 } else if loaded || busy { 22.0 } else { 0.0 }
+    let left = width - 18.0 - (if side > 0.0 { side + 8.0 } else { 0.0 })
+    let marked = left >= 72.0
+    if marked { left -= 24.0 }
+    if !loaded {
+        let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+        // A problem is worth more than the repository, which the message shows as well.
+        if v.measure_text(title, small) > left || (urgent && v.measure_text("$title  ·  $note", small) > left) { title = name.clone() }
+        parts = [CardPart { text: title.clone(), color: p.label }, CardPart { text: note.clone(), color: p.soft }]
     }
-    let side: f32 = if action is .Some(help) { v.measure_text(help.0, ui.Font.sized(12.0, ui.FACE_SEMIBOLD)) + 20.0 } else if loaded { 24.0 } else { 0.0 }
-    // The border, the padding, the icon and the gaps between the three columns.
-    let room_left = std.num.max(40.0f32, width - 22.0 - 28.0 - (if side > 0.0 { side + 10.0 } else { 0.0 }))
-    let face = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border: .Some(ink(p.border)), border_w: 1.0, hover_bg: .Some(ink(p.panel)), radius: 9.0, pad: ui.Insets.xy(11.0, 0.0), clip_children: true })
-    v.row("face", ui.Box { style: face, w: .Fixed(width), h: .Fixed(CARD_HEIGHT), gap: 10.0, align: .Center }) { mut v =>
+    let face = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border: .Some(ink(p.border)), border_w: 1.0, hover_bg: .Some(ink(p.panel)), radius: 8.0, pad: ui.Insets.xy(9.0, 0.0), clip_children: true })
+    v.row("face", ui.Box { style: face, w: .Fixed(width), h: .Fixed(if loaded { CARD_HEIGHT } else { CARD_STUB }), gap: 8.0, align: .Center }) { mut v =>
         v.on_click(.Link(link.url.clone()))
-        let spoken = "$title"
-        for part in detail { spoken.push(", ${part.text}") }
-        for part in about { spoken.push(", ${part.text}") }
         v.describe_label("$spoken. Open in browser")
-        v.icon("icon", symbol, ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(tint)) })
-        v.col("about", ui.Box { w: .Fixed(room_left), gap: 3.0 }) { mut v =>
-            v.text_box("title", fit_line(mut v, title, 13.0, true, room_left), .Hug, .Hug, type_style(mut v, 13.0, p.label, true))
-            card_line(mut v, p, "detail", detail, room_left)
-            if !about.is_empty() { card_line(mut v, p, "more", about, room_left) }
+        if marked { v.icon("icon", symbol, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(tint)) }) }
+        v.col("about", ui.Box { w: .Fixed(std.num.max(0.0f32, left)), gap: 2.0 }) { mut v =>
+            if left < 12.0 { return }
+            if loaded { v.text_box("title", fit_line(mut v, title, 13.0, true, left), .Hug, .Hug, type_style(mut v, 13.0, p.label, true)) }
+            card_line(mut v, p, "detail", parts, left)
         }
+        // One key in every state, so keyboard focus stays on the button while the card loads.
         let load = CardMsg.Load { room: room.clone(), url: link.url.clone() }
         if action is .Some(help) {
-            let pill = v.style(ui.Style { bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), pressed_opacity: .Some(0.77), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
-            v.row("action", ui.Box { style: pill, w: .Fixed(side), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+            let pill = v.style(ui.Style { bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), pressed_opacity: .Some(0.77), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("action", ui.Box { style: pill, w: .Fixed(side), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
                 v.on_click(.Card(if help.1 { .Page } else { move load }))
-                v.describe_label("${help.0}: ${if github { "#" } else { "" }}${card_name(link)}")
-                v.text_box("label", help.0, .Hug, .Hug, type_style(mut v, 12.0, p.label, true))
+                v.describe_label("${help.0}: $name")
+                v.text_box("label", word, .Hug, .Hug, type_style(mut v, 12.0, p.label, true))
             }
-        } else if loaded {
-            let busy = entry is .Some(e) && e.busy
-            icon_action(mut v, p, IconAction { key: "refresh", label: if busy { "Refreshing preview" } else { "Refresh preview" }, symbol: "arrow.clockwise", size: 24.0, icon: 13.0, tint: p.soft, pressed: p.border, opacity: if busy { 0.4 } else { 0.8 } }, .Card(move load))
+        } else if loaded || busy {
+            // After a failed refresh the old card stays, and so does the way to try again.
+            let label = if busy { if loaded { "Refreshing preview" } else { "Loading preview" } } else if failed { "Couldn’t refresh. Try again" } else { "Refresh preview" }
+            icon_action(mut v, p, IconAction { key: "action", label: "$label: $name", symbol: if failed { "exclamationmark.arrow.circlepath" } else { "arrow.clockwise" }, size: 22.0, icon: 13.0, tint: p.soft, pressed: p.border, opacity: if busy { 0.4 } else { 1.0 }, reveal: !busy && !failed }, .Card(move load))
         }
     }
 }

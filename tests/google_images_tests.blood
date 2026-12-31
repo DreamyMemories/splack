@@ -80,19 +80,43 @@ test "the picture box fits narrow lists and does not move anything when the pict
         let .Some(size) = preview_size(gi_file("a"), width) else { assert false; return }
         assert size.w <= width && size.w <= 300.0 && size.h <= 175.0 && feed_near(size.w * 7.0, size.h * 12.0)
     }
-    for (w, h) in [(720.0f32, 90.0f32), (60.0f32, 540.0f32), (24.0f32, 24.0f32)] {
+    for (w, h) in [(720.0f32, 90.0f32), (60.0f32, 540.0f32), (24.0f32, 24.0f32), (16.0f32, 16.0f32)] {
         let b = nav_bench(gi_live([gi_post("a", [gi_file("a")]), gi_post("b", [])]), 820.0, 520.0)
         let tile = feed_content(0).child("file0").child("preview")
         let box = nav_rect(b, tile)
+        let row = nav_rect(b, feed_row(0))
         let next = nav_rect(b, feed_row(1))
+        let name = "Preview image ${gi_file("a").name}"
+        assert b.scene.a11y.speak(tile).contains(name)
+        nav_input(mut b, .Focus { id: tile })
+        assert b.scene.focused() == tile
         b.s.art.previews.images.insert(gi_id("a"), Preview { id: ui.ImageId.none(), w, h, sharp: true })
         nav_frame(mut b)
         let picture = nav_rect(b, tile.child("picture"))
-        assert box.w > 0.0 && nav_rect(b, tile) == box && nav_rect(b, feed_row(1)) == next
-        // Whole, undistorted, centered and never enlarged.
+        let hit = nav_rect(b, tile)
+        for (before, after) in [(row, nav_rect(b, feed_row(0))), (next, nav_rect(b, feed_row(1)))] {
+            assert before.h > 0.0 && feed_near(before.y, after.y) && feed_near(before.h, after.h)
+        }
+        assert feed_faults(b.s, b.scene, 2) == ""
+        // Whole, undistorted, never enlarged, and in line with the text above.
         assert picture.w <= std.num.min(box.w, w) + 0.6 && picture.h <= std.num.min(box.h, h) + 0.6
         assert std.f32.abs(picture.w / picture.h - w / h) < 0.05 * w / h
-        assert feed_near(picture.x + picture.w / 2.0, box.x + box.w / 2.0) && feed_near(picture.y + picture.h / 2.0, box.y + box.h / 2.0)
+        assert feed_near(picture.x, box.x) && feed_near(picture.y, box.y)
+        // Only the picture can be clicked, or a little more around a tiny one.
+        assert feed_near(hit.x, box.x) && feed_near(hit.y, box.y)
+        assert feed_near(hit.w, std.num.max(PREVIEW_HIT, picture.w)) && feed_near(hit.h, std.num.max(PREVIEW_HIT, picture.h))
+        assert b.scene.focused() == tile && b.scene.a11y.speak(tile).contains(name)
+        // The space below still counts as on screen.
+        let needs: Vec<PreviewNeed> = []
+        preview_find(mut needs, b.scene, gi_post("a", [gi_file("a")]), feed_content(0), ui.Rect { x: box.x, y: box.y + box.h - 20.0, w: box.w, h: 200.0 })
+        assert needs.len() == 1 && needs[0].visible
+        let (x, y) = (box.x + box.w - 5.0, box.y + box.h - 5.0)
+        nav_input(mut b, .Move { x, y })
+        nav_input(mut b, .Down { x, y })
+        nav_input(mut b, .Up { x, y })
+        assert !viewer_open(b.s)
+        nav_click(mut b, tile)
+        assert b.s.art.previews.viewer is .Some(view) && view.target.id == gi_id("a")
     }
 }
 
@@ -147,7 +171,7 @@ test "only uploads of the message itself load, even beside a well-formed ID from
     files.push(gi_file("a"))
     let b = nav_bench(gi_live([gi_post("a", move files)]), 1100.0, 1400.0)
     gi_scan(mut b, LOOK)
-    for j in 0..4u64 { assert nav_rect(b, feed_content(0).child("file$j").child("preview")).y > 0.0 }
+    for j in 0..4u64 { assert nav_rect(b, attachment_id(feed_content(0), true, j).child("preview")).y > 0.0 }
     assert look_asked(b.s) == "display:${gi_id("a")};"
 }
 
@@ -174,6 +198,7 @@ test "a thread loads its pictures and opens them from the thread" {
     assert gi_asked(b.s) == ["/helpers/google --slot=google:3 --account=${b.s.account} thumbnail ${gi_id("b")} display"]
     b.s.work = []
     look_put(mut b.s, gi_id("b"), true)
+    nav_frame(mut b)
     let .Some(i) = b.s.threads.selected else { assert false; return }
     let list = pane_scope(b.s).child("thread").child("feed${thread_draft_key(b.s.threads.items[i])}")
     let tile = list.index(1).child("content").child("file0").child("preview")
@@ -181,8 +206,58 @@ test "a thread loads its pictures and opens them from the thread" {
     nav_click(mut b, tile)
     // The inline picture shows at once while the larger one loads.
     assert b.s.art.previews.viewer is .Some(view) && view.target.reply && viewer_picture(b.s.art.previews, view).is_some()
-    assert nav_rect(b, ui.key("window").child("viewer").child("canvas").child("picture")).w > 0.0
+    assert nav_rect(b, ui.key("window").child("viewer").child("stage").child("canvas").child("picture")).w > 0.0
     assert gi_asked(b.s) == ["/helpers/google --slot=google:3 --account=${b.s.account} preview ${gi_id("b")}"]
+}
+
+test "a Google picture in a grouped reply is as high as elsewhere and leaves the actions clear" {
+    // Upright, square, wide, and very wide.
+    for (w, h) in [(405.0f32, 540.0f32), (540.0f32, 540.0f32), (720.0f32, 405.0f32), (720.0f32, 90.0f32)] {
+        for width in [820.0f32, 1100.0f32] {
+            let root = gi_post("a", [])
+            let replies: Vec<Post> = []
+            // The first reply has an author line, and its picture has the whole width.
+            for n in ["b", "c", "d"] {
+                let reply = gi_post(n, [])
+                reply.thread = root.thread.clone()
+                if n != "d" { reply.files = [gi_file(n)] }
+                if n == "c" { reply.text = ""; reply.reactions = [Reaction { name: "eyes", count: 2, glyph: "👀" }] }
+                replies.push(move reply)
+            }
+            let s = gi_live([root.clone()])
+            queue_do(mut s, .Thread(.Open(0)))
+            queue_answer(mut s, "replies", GI_ROOM, Reply { messages: [move root, replies[0].clone(), replies[1].clone(), replies[2].clone()] })
+            s.work = []
+            let b = nav_bench(move s, 1100.0, 1400.0)
+            editor_input(mut b, .Resize { width, height: 1400.0 })
+            let list = vim_list(b.s, .Replies)
+            let content = list.index(2).child("content")
+            assert b.scene.rect_of(list.index(1).child("avatar")).is_some() && b.scene.rect_of(list.index(2).child("avatar")).is_none()
+            let tile = content.child("file0").child("preview")
+            let chip = content.child("reactions").index(0).index(0)
+            let react = nav_rect(b, content.child("meta").child("react"))
+            let box = nav_rect(b, tile)
+            assert feed_near(box.h, nav_rect(b, list.index(1).child("content").child("file0").child("preview")).h)
+            assert box.w > 0.0 && box.x + box.w <= react.x && box.y + box.h <= nav_rect(b, chip).y
+            let before = [nav_rect(b, list.index(2)), nav_rect(b, chip), nav_rect(b, list.index(3))]
+            b.s.art.previews.images.insert(gi_id("c"), Preview { id: ui.ImageId.none(), w, h, sharp: true })
+            nav_frame(mut b)
+            let after = [nav_rect(b, list.index(2)), nav_rect(b, chip), nav_rect(b, list.index(3))]
+            for i in 0..3u64 { assert feed_near(before[i].y, after[i].y) && feed_near(before[i].h, after[i].h) }
+            // Whole, at the left, and as large as the box allows.
+            let picture = nav_rect(b, tile.child("picture"))
+            let scale = std.num.min(box.w / w, box.h / h)
+            assert feed_near(picture.x, box.x) && feed_near(picture.y, box.y)
+            assert feed_near(picture.w, w * scale) && feed_near(picture.h, h * scale)
+            nav_click(mut b, chip)
+            assert !viewer_open(b.s)
+            editor_input(mut b, .Activate { id: content.child("meta").child("more") })
+            assert b.s.actions.target is .Some(t) && t.post.ts == replies[1].ts && !viewer_open(b.s)
+            editor_input(mut b, .Key { key: .Escape })
+            nav_click(mut b, tile)
+            assert b.s.art.previews.viewer is .Some(view) && view.target.id == gi_id("c") && view.target.reply
+        }
+    }
 }
 
 test "a picture that cannot load keeps its box, says so, backs off and still opens" {
@@ -319,7 +394,9 @@ test "an inactive pane shows its own account's pictures but never another accoun
         let row = pane_body(pane).child("main").child("timeline").child("feed").child("rows").index(0)
         let tile = row.child("post").child("message").child("content").child("file0").child("preview")
         assert nav_rect(b, tile).w > 0.0
-        assert waiting(b.s, "thumbnail", gi_id("a")) == !foreign
+        // Each account asks for its own, and no answer or cached picture crosses over.
+        assert b.s.work.len() == 1 && b.s.work[0].verb == "thumbnail" && b.s.work[0].id == gi_id("a")
+        assert b.s.work[0].account == "google-key" && (b.s.work[0].slot == "google") == foreign
         look_put(mut b.s, gi_id("a"), true)
         nav_frame(mut b)
         assert (nav_rect(b, tile.child("picture")).w > 0.0) == !foreign
@@ -332,9 +409,10 @@ test "a cached picture disappears with access, before its texture is released, a
         let texture = ui.ImageId { raw: 77 }
         b.s.art.previews.images.insert(gi_id("a"), Preview { id: texture, w: 40.0, h: 40.0, sharp: true })
         b.s.art.previews.limited.insert(b.s.account.clone(), LOOK_LATER * 3)
+        nav_frame(mut b)
         let tile = feed_content(0).child("file0").child("preview")
         nav_click(mut b, tile)
-        let canvas = ui.key("window").child("viewer").child("canvas")
+        let canvas = ui.key("window").child("viewer").child("stage").child("canvas")
         assert nav_rect(b, canvas.child("picture")).w > 0.0
         // The answer that ends access also closes the viewer.
         queue_answer(mut b.s, "preview", gi_id("a"), if locked { Reply { needsApproval: true } } else { Reply { accountChanged: true } })

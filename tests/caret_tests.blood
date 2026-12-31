@@ -84,3 +84,79 @@ test "composing text never blinks its marks, then resumes blinking after the com
     let _ = caret_sync(mut c, b.s, mut b.scene, now + BLINK)
     assert caret_shown(b) && caret_wait(c, now + BLINK, 5000) == 530
 }
+
+/// Run one frame of the native draft layout with deterministic, hostless glyph widths.
+priv fn caret_sample(mut b: NavBench, mut c: Caret) -> ui.PaintRect needs { ui.WindowHost } {
+    if caret_measure(mut b.s, 0) { nav_frame(mut b) }
+    let _ = caret_sync(mut c, b.s, mut b.scene, b.now)
+    let i = caret_mark(b.scene, b.scene.focused()) ?? std.u64.MAX
+    b.scene.slab.shown.field_paints[i].mark
+}
+
+test "wide cursors follow a whole character and blink without changing the insertion point in either draft" {
+    provide { ui.WindowHost } {
+        for reply in [false, true] {
+            let b = nav_bench(demo(), 1100.0, 760.0)
+            let c = Caret { window: .Active }
+            if reply { editor_action(mut b, .Thread(.Open(0))) }
+            else { editor_input(mut b, .Focus { id: main_focus(b.s) }) }
+            editor_input(mut b, .Commit { text: "Hi🌍" })
+            editor_input(mut b, .Key { key: .Left })
+            for style in [CursorStyle.Block, .Underline, .Bar] {
+                cursor_choose(mut b.s, style, false)
+                let mark = caret_sample(mut b, mut c)
+                let ime = b.scene.slab.shown.ime_cursor
+                assert ime.sel_start == 2 && ime.sel_end == 2 && c.selection.caret == 2
+                assert (mark.at.w > message_size(b.s)) == (style != .Bar)
+                assert (mark.at.h < mark.at.w) == (style == .Underline)
+                assert !caret_measure(mut b.s, 0) && !caret_sync(mut c, b.s, mut b.scene, b.now + 1)
+                assert caret_sync(mut c, b.s, mut b.scene, b.now + BLINK) && !caret_shown(b)
+                b.now += 2 * BLINK
+                let again = caret_sample(mut b, mut c)
+                assert mark.at == again.at && mark.fill == again.fill
+                assert ime.x == b.scene.slab.shown.ime_cursor.x && ime.y == b.scene.slab.shown.ime_cursor.y
+            }
+            cursor_choose(mut b.s, .Block, false)
+            let _ = caret_sample(mut b, mut c)
+            editor_input(mut b, .Commit { text: " " })
+            assert drafted(b.s, reply) == "Hi 🌍"
+            let _ = caret_sample(mut b, mut c)
+            editor_input(mut b, .Key { key: .Right, mods: ui.Mods { shift: true } })
+            let selected = caret_sample(mut b, mut c)
+            assert !c.running && !c.selection.is_empty() && selected.at.w == b.scene.slab.shown.ime_cursor.w
+            editor_input(mut b, .Commit { text: "there" })
+            assert drafted(b.s, reply) == "Hi there"
+        }
+    }
+}
+
+test "a measured draft follows line changes and keeps the input method's own clause underline" {
+    provide { ui.WindowHost } {
+        let b = nav_bench(demo(), 820.0, 520.0)
+        let c = Caret { window: .Active }
+        cursor_choose(mut b.s, .Underline, false)
+        editor_input(mut b, .Focus { id: main_focus(b.s) })
+        editor_input(mut b, .Commit { text: "船" })
+        editor_input(mut b, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+        editor_input(mut b, .Commit { text: "b" })
+        let _ = caret_sample(mut b, mut c)
+        assert b.s.composer.field.measured is .Some(m) && m.row == 1 && m.field.value == "b"
+        zoom_change(mut b.s, .In)
+        assert caret_measure(mut b.s, 0) && !caret_measure(mut b.s, 0)
+        assert b.s.composer.field.measured is .Some(next) && next.row == 1 && next.field.selection.caret == 1
+        editor_input(mut b, .Key { key: .Up })
+        editor_input(mut b, .Key { key: .Left })
+        let first = caret_sample(mut b, mut c)
+        assert c.selection.caret == 0 && first.at.w > message_size(b.s) && first.at.h < first.at.w
+        editor_input(mut b, .Preedit { text: "にほ", cursor_start: 0, cursor_end: 6 })
+        assert caret_mark(b.scene, b.scene.focused()).is_none()
+        let marks = b.scene.slab.shown.field_paints.len()
+        assert marks > 0 && !caret_sync(mut c, b.s, mut b.scene, b.now + BLINK) && !c.running
+        for item in b.scene.slab.shown.field_paints { assert item.mark.fill.a > 0.0 }
+        editor_input(mut b, .Commit { text: "日本", composed: true })
+        let _ = caret_sample(mut b, mut c)
+        assert drafted(b.s, false) == "日本船\nb" && c.running && c.selection.caret == "日本".len()
+        caret_event(mut c, ui.engine.EV_BLUR)
+        assert caret_sync(mut c, b.s, mut b.scene, b.now) && !caret_shown(b) && !c.running
+    }
+}

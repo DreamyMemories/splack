@@ -59,7 +59,9 @@ priv enum InboxFilter { All, Unread, Mentions, Direct, Threads }
 
 /// A row, prepared once per change. It names its item, so a click can never reach another one.
 priv struct InboxRow {
-    slot: str, key: str, place: str, excerpt: str, day: str = ""
+    slot: str, key: str, excerpt: str, day: str = ""
+    /// Where it is, as VoiceOver says it, and only the part of that a row has to show.
+    place: str, tag: str
     author: str, user: str, when: str, at: u64
     unread: bool, mention: bool, personal: bool, dm: bool, reply: bool
     /// Where its item is: a position in `Inbox.sources`, and in the items of that book.
@@ -69,6 +71,8 @@ priv struct InboxRow {
 /// What the rows of one workspace were made from. While it still holds, only read state can differ.
 priv struct InboxSource {
     slot: str, account: str, label: str
+    /// Whether this was the open account, whose name the rows leave out.
+    front: bool
     /// The conversations that have items, as they were listed.
     places: Vec<InboxPlace> = []
     /// Some items have no row, because their conversation isn't listed.
@@ -126,6 +130,10 @@ priv const INBOX_KEPT: u64 = 200
 priv const INBOX_MARKS: u64 = 2000
 priv const INBOX_FLAGS: u64 = 400
 priv const INBOX_TEXT: u64 = 400
+/// The last second of the year 9999, where dates end too. A larger number in an ID is not a time.
+priv const INBOX_SECONDS: u64 = 253_402_300_799
+/// Files remembered of a message without text.
+priv const INBOX_FILES: u64 = 10
 
 // ---- time and identity
 
@@ -188,7 +196,7 @@ priv fn inbox_at(post: Post) -> u64 {
         if at > 0 { return at }
     }
     let dot = post.ts.find(".") ?? post.ts.len()
-    if inbox_digits(post.ts, 0, dot) is .Some(seconds) {
+    if inbox_digits(post.ts, 0, dot) is .Some(seconds) && seconds <= INBOX_SECONDS {
         return seconds * 1_000_000 + inbox_fraction(post.ts, dot + 1)
     }
     let .Some(minutes) = timeline_minutes(post.time) else { return 0 }
@@ -202,7 +210,7 @@ priv fn inbox_room_key(room: str) -> str { "$room/" }
 
 priv fn inbox_excerpt(post: Post) -> str {
     let text = post.text.trim()
-    if text.is_empty() && !post.files.is_empty() { return post.files[0].name.clone() }
+    if text.is_empty() && !post.files.is_empty() { return thread_cut(thread_files(post.files), 240) }
     if text.contains("\n") || text.contains("\r") || text.contains("\t") { return thread_cut(text.replace("\r", " ").replace("\n", " ").replace("\t", " "), 240) }
     thread_cut(text, 240)
 }
@@ -210,7 +218,12 @@ priv fn inbox_excerpt(post: Post) -> str {
 /// Keep what a row and a jump need. Demo messages are found by their text, so it stays whole.
 priv fn inbox_post(post: Post, room: str) -> Post {
     let files: Vec<FileInfo> = []
-    if post.text.trim().is_empty() && !post.files.is_empty() { files.push(FileInfo { id: post.files[0].id.clone(), name: post.files[0].name.clone() }) }
+    if post.text.trim().is_empty() {
+        for file in post.files {
+            if files.len() == INBOX_FILES { break }
+            files.push(FileInfo { id: file.id.clone(), name: file.name.clone(), image: file_picture(file) })
+        }
+    }
     Post {
         author: post.author.clone(), user: post.user.clone(), time: post.time.clone(), date: post.date.clone()
         text: if post.ts.is_empty() { post.text.clone() } else { thread_cut(post.text, INBOX_TEXT) }
@@ -416,7 +429,13 @@ priv fn inbox_same(item: InboxItem, room: Room, found: InboxFound, post: Post, s
     if post.ts.is_empty() || post.text.len() <= INBOX_TEXT { if old.text != post.text { return false } }
     else if old.text != thread_cut(post.text, INBOX_TEXT) { return false }
     if post.files.is_empty() || !post.text.trim().is_empty() { return old.files.is_empty() }
-    old.files.len() == 1 && old.files[0].id == post.files[0].id && old.files[0].name == post.files[0].name
+    if old.files.len() != std.num.min(post.files.len(), INBOX_FILES) { return false }
+    for j in 0..old.files.len() {
+        let kept = old.files[j]
+        let file = post.files[j]
+        if kept.id != file.id || kept.name != file.name || kept.image != file_picture(file) { return false }
+    }
+    true
 }
 
 /// Replace the items between `first` and `last` with what a page has there, oldest first. A page
@@ -1003,6 +1022,29 @@ priv fn inbox_place(room: Room, host: str, reply: bool) -> str {
     if reply { "Thread · $name" } else { name }
 }
 
+/// The part of the place a row shows. The author already says whose direct message it is.
+priv fn inbox_tag(room: Room, host: str, reply: bool) -> str {
+    if room.dm && !room.group { return if reply { "Thread" } else { "" } }
+    inbox_place(room, host, reply)
+}
+
+/// What tells a workspace apart from the others in the list, or nothing when the open one is alone.
+/// Two of them can have the same title, also across providers.
+priv fn inbox_label(s: State, slot: str, slots: Vec<str>) -> str {
+    if slots.len() <= 1 && active_slot_is(s, slot) { return "" }
+    let label = slot_label(s, slot)
+    let host = slot_host(slot)
+    let twin = false
+    let mixed = false
+    for other in slots {
+        if other == slot || slot_label(s, other) != label { continue }
+        if slot_host(other) == host { twin = true } else { mixed = true }
+    }
+    let provider = provider_name(host)
+    let name = if mixed && label != provider { "$provider · $label" } else { label }
+    if twin { "$name (${slot_number(slot)})" } else { name }
+}
+
 /// The conversations of a slot from `inbox_slots`, which is open or among the accounts. Lending
 /// them matters: choosing between the two in an expression copies the whole list.
 priv fn inbox_rooms(s: State, slot: str) -> view Vec<Room> from { s } {
@@ -1017,7 +1059,7 @@ priv fn inbox_current(s: State, slots: Vec<str>) -> bool {
     for source in s.inbox.sources {
         let .Some(book) = s.inbox.books.get_view(source.slot) else { return false }
         if book.changed || source.hidden || book.account != source.account || !slots.contains(source.slot) { return false }
-        if slots.len() > 1 && slot_label(s, source.slot) != source.label { return false }
+        if active_slot_is(s, source.slot) != source.front || inbox_label(s, source.slot, slots) != source.label { return false }
         let rooms = inbox_rooms(s, source.slot)
         for p in source.places {
             if p.at >= rooms.len() { return false }
@@ -1055,11 +1097,11 @@ priv fn inbox_recount(mut s: State) {
     if changed && s.inbox.filter == .Unread { let chosen = inbox_highlight(s); inbox_filter(mut s, chosen) }
 }
 
-/// The message under the highlight.
-priv fn inbox_highlight(s: State) -> Option<(str, str)> {
+/// The message under the highlight, and its time in case it goes away.
+priv fn inbox_highlight(s: State) -> Option<(str, str, u64)> {
     if s.inbox.cursor >= s.inbox.shown.len() { return .None }
     let row = s.inbox.rows[s.inbox.shown[s.inbox.cursor]]
-    .Some((row.slot.clone(), row.key.clone()))
+    .Some((row.slot.clone(), row.key.clone(), row.at))
 }
 
 priv fn inbox_rebuild(mut s: State, slots: Vec<str>) {
@@ -1071,7 +1113,7 @@ priv fn inbox_rebuild(mut s: State, slots: Vec<str>) {
     for slot in slots {
         let .Some(book) = s.inbox.books.get_view(slot) else { continue }
         let host = slot_host(slot)
-        let source = InboxSource { slot: slot.clone(), account: book.account.clone(), label: if slots.len() > 1 { slot_label(s, slot) } else { "" } }
+        let source = InboxSource { slot: slot.clone(), account: book.account.clone(), label: inbox_label(s, slot, slots), front: active_slot_is(s, slot) }
         let rooms = inbox_rooms(s, slot)
         // Only the conversations that have items matter, out of possibly a thousand.
         let places: Map<str, u64> = Map.new()
@@ -1094,9 +1136,14 @@ priv fn inbox_rebuild(mut s: State, slots: Vec<str>) {
             if unread { count += 1; if item.post.personal { personal += 1 } }
             let reply = !item.root.is_empty()
             let place = inbox_place(rooms[at], host, reply)
+            let tag = inbox_tag(rooms[at], host, reply)
+            if !source.label.is_empty() {
+                place = "${source.label} · $place"
+                if !source.front { tag = if tag.is_empty() { source.label.clone() } else { "${source.label} · $tag" } }
+            }
             rows.push(InboxRow {
                 slot: slot.clone(), key: move key, excerpt: inbox_excerpt(item.post), day: item.post.date.clone()
-                place: if slots.len() > 1 { "${source.label} · $place" } else { place }
+                place: move place, tag: move tag
                 author: item.post.author.clone(), user: item.post.user.clone(), when: item.post.time.clone(), at: item.at
                 unread, mention: item.post.mentioned, personal: item.post.personal, dm: item.dm, reply, source: sources.len(), item: n
             })
@@ -1112,27 +1159,30 @@ priv fn inbox_rebuild(mut s: State, slots: Vec<str>) {
     inbox_filter(mut s, chosen)
 }
 
-/// Choose the rows to show. The highlight stays on its message, or moves to the next one when
-/// that is gone.
-priv fn inbox_filter(mut s: State, chosen: Option<(str, str)>) {
+/// Choose the rows to show. The highlight stays on its message. When that is gone it moves to the
+/// next older one, or else to the last, wherever new messages went meanwhile.
+priv fn inbox_filter(mut s: State, chosen: Option<(str, str, u64)>) {
     let shown: Vec<u64> = []
     let tops: Vec<f32> = []
     let y: f32 = 0.0
     let day = ""
     let cursor = s.inbox.cursor
-    let view = inbox_view(pane_window(s).h)
+    let view = inbox_view(pane_window(s).h, inbox_footer(s))
+    let near: Option<u64> = .None
     let seen = s.inbox.open && chosen.is_some() && inbox_seen(s, view)
     let before = if seen { s.inbox.tops[cursor + 1] } else { 0.0 }
     for i in 0..s.inbox.rows.len() {
         let row = s.inbox.rows[i]
+        // Rows are newest first. A message that a filter now hides still marks its place.
+        if chosen is .Some((slot, key, at)) && ((near.is_none() && row.at < at) || (row.at == at && row.slot == slot && row.key == key)) { near = .Some(shown.len()) }
         if !inbox_matches(row, s.inbox.filter) { continue }
-        if chosen is .Some((slot, key)) && row.slot == slot && row.key == key { cursor = shown.len() }
         tops.push(y)
         y += INBOX_ROW
         if row.day != day { y += INBOX_DAY; day = row.day.clone() }
         shown.push(i)
     }
     tops.push(y)
+    if chosen.is_some() { cursor = near ?? shown.len() }
     s.inbox.cursor = std.num.min(cursor, shown.len() - std.num.min(1u64, shown.len()))
     s.inbox.shown = move shown
     s.inbox.tops = move tops

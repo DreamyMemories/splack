@@ -123,6 +123,92 @@ test "only a running read of the same Google thread and account notes a reply" {
     }
 }
 
+test "an older Slack room and thread read cannot erase a newly delivered reply" {
+    for thread_first in [false, true] {
+        let s = sync_ready()
+        let root = queue_post("90.000000", "parent")
+        s.history.insert("C1", [root.clone()])
+        queue_do(mut s, .Thread(.Open(0)))
+        s.pending = "history"
+        capture_request(mut s)
+        assert s.work.len() == 2
+        for i in 0..s.work.len() { s.work[i].started = true }
+        let newer = Post { replies: 1, ..root.clone() }
+        let page = SyncPage { room: "C1", thread: root.ts.clone(), messages: [
+            move newer, sync_post("101.000000", "just here", root.ts)
+        ] }
+        let pass = Request { helper: "", verb: "sync", id: "", body: "", slot: "slack", account: SYNC_ME }
+        assert sync_receive(mut s, pass, Reply { account: SYNC_ME, pages: [move page] }, T0 + 20 * SYNC_SECOND)
+        let order = if thread_first { ["replies", "history"] } else { ["history", "replies"] }
+        for verb in order {
+            queue_answer(mut s, verb, "C1", Reply { messages: [root.clone()] })
+            let t = s.threads.items[0]
+            assert t.count == 1 && t.replies.len() == 1 && t.replies[0].text == "just here"
+            assert (s.history.lookup("C1") ?? [])[0].replies == 1
+        }
+        // The next complete room read can still confirm the deletion.
+        s.pending = "history"
+        capture_request(mut s)
+        queue_answer(mut s, "history", "C1", Reply { messages: [root.clone()] })
+        assert s.threads.items[0].replies.is_empty() && s.threads.items[0].count == 0
+    }
+}
+
+test "a Slack reply arriving during a partial read never jumps the continuation over a gap" {
+    let s = sync_ready()
+    let root = Post { replies: 1001, ..queue_post("90.000000", "parent") }
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    s.work[0].started = true
+    let page = SyncPage { room: "C1", thread: root.ts.clone(), messages: [
+        root.clone(), sync_post("1200.000000", "newest", root.ts)
+    ] }
+    let pass = Request { helper: "", verb: "sync", id: "", body: "", slot: "slack", account: SYNC_ME }
+    assert sync_receive(mut s, pass, Reply { account: SYNC_ME, pages: [move page] }, T0 + 20 * SYNC_SECOND)
+    let earlier = sync_post("300.000000", "earlier", root.ts)
+    queue_answer(mut s, "replies", "C1", Reply { hasMore: true, error: "Catching up on newer replies.", messages: [move root, move earlier] })
+    let t = s.threads.items[0]
+    assert t.slack_from == "300.000000" && t.replies.len() == 1 && t.replies[0].text == "newest"
+}
+
+test "a broadcast arriving before a Slack thread finishes cannot advance the thread's own cursor" {
+    for partial in [false, true] {
+        let s = sync_ready()
+        let root = Post { replies: 2, ..queue_post("90.000000", "parent") }
+        s.history.insert("C1", [root.clone()])
+        queue_do(mut s, .Thread(.Open(0)))
+        s.work[0].started = true
+        let shared = Post { broadcast: true, ..sync_post("1200.000000", "also in channel", root.ts) }
+        let pass = Request { helper: "", verb: "sync", id: "", body: "", slot: "slack", account: SYNC_ME }
+        let page = SyncPage { room: "C1", messages: [move shared] }
+        assert sync_receive(mut s, pass, Reply { account: SYNC_ME, pages: [move page] }, T0 + 20 * SYNC_SECOND)
+        let earlier = sync_post("300.000000", "earlier", root.ts)
+        queue_answer(mut s, "replies", "C1", Reply { messages: [move root, move earlier], hasMore: partial,
+            error: if partial { "Catching up on newer replies." } else { "" } })
+        let t = s.threads.items[0]
+        assert t.replies[t.replies.len() - 1].text == "also in channel"
+        assert sync_floor(sync_rec(s), "C1/90.000000") == "300.000000"
+        if partial { assert t.slack_from == "300.000000" }
+    }
+}
+
+test "a late Slack history page cannot attach new messages across a gap" {
+    let s = sync_ready()
+    let _ = sync_refresh(mut s, Reply { messages: [sync_post("101.0", "read")] })
+    s.history.insert("C1", [sync_post("101.0", "read")])
+    queue_do(mut s, .Refresh)
+    s.work[0].started = true
+    let pass = Request { helper: "", verb: "sync", id: "", body: "", slot: "slack", account: SYNC_ME }
+    let page = SyncPage { room: "C1", more: true, messages: [sync_post("500.0", "newer")] }
+    assert sync_receive(mut s, pass, Reply { account: SYNC_ME, pages: [move page] }, T0 + 20 * SYNC_SECOND)
+    queue_answer(mut s, "history", "C1", Reply { messages: [sync_post("101.0", "read")] })
+    assert !sync_marked(s, "C1").joined
+    let _ = sync_apply(mut s, [SyncPage { room: "C1", messages: [sync_post("501.0", "latest")] }])
+    assert queue_text(s, "C1") == "read;"
+    let _ = sync_refresh(mut s, Reply { messages: [sync_post("501.0", "latest")] })
+    assert sync_marked(s, "C1").joined
+}
+
 test "a full thread keeps its limit, and the reply stays in the inbox and is announced once" {
     let s = late_open()
     late_sync(mut s, [tails_post(33, "T1")])

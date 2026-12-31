@@ -1,0 +1,78 @@
+namespace splack
+
+/// A conversation somebody was in. The account is part of it: names repeat, room IDs can too, and
+/// another person may sign in to the same slot.
+@derive(Eq)
+priv struct RoomVisit { slot: str, account: str, room: str }
+
+/// Where a pane is and where it was before, so Back goes there and back again without leaving the
+/// pane. `pane` is zero in a window without panes. Never saved.
+priv struct PaneTrail { pane: u64, here: RoomVisit, back: Option<RoomVisit> = .None }
+
+/// Whether the same person’s account is open and still lists the conversation.
+priv fn back_listed(s: State, place: RoomVisit) -> bool {
+    if active_slot_is(s, place.slot) { if s.account != place.account { return false } }
+    else if s.accounts.get_view(place.slot) is .Some(a) { if a.account != place.account { return false } }
+    else { return false }
+    let rooms = inbox_rooms(s, place.slot)
+    rooms.find_index(|room| room.id == place.room) is .Some(i) && !rooms[i].gone
+}
+
+/// Where Back would go from the active pane.
+priv fn back_place(s: State) -> Option<RoomVisit> {
+    let .Some(i) = s.panes.trail.find_index(|t| t.pane == s.panes.active) else { return .None }
+    s.panes.trail[i].back.clone()
+}
+
+/// Notice that the active pane shows another conversation, however it got there. Runs around every
+/// change, because a notification or a new list can move it between two of them.
+priv fn back_settle(mut s: State) {
+    // Looking at another account's sign-in form is not a visit.
+    if s.active >= s.rooms.len() || setup_visiting(s) { return }
+    let id = s.panes.active
+    if pane_index(s, id) is .Some(k) && s.panes.items[k].waiting { return }
+    let at = s.panes.trail.find_index(|t| t.pane == id)
+    if at is .Some(i) {
+        let known = s.panes.trail[i].here
+        if known.room == s.rooms[s.active].id && known.account == s.account && active_slot_is(s, known.slot) { return }
+    }
+    let here = RoomVisit { slot: active_slot(s), account: s.account.clone(), room: current(s) }
+    let .Some(i) = at else {
+        // One entry for each open pane at most.
+        let open = [p.id for p in s.panes.items]
+        s.panes.trail.retain { t => open.contains(t.pane) }
+        s.panes.trail.push(PaneTrail { pane: id, here: move here })
+        return
+    }
+    let old = s.panes.trail[i].here.clone()
+    // A conversation that was taken away, or was somebody else’s, is not one to go back to.
+    if back_listed(s, old) { s.panes.trail[i].back = .Some(move old) }
+    if s.panes.trail[i].back == .Some(here.clone()) { s.panes.trail[i].back = .None }
+    s.panes.trail[i].here = move here
+}
+
+/// What is left when a window goes back to one pane.
+priv fn back_kept(p: Panes) -> Vec<PaneTrail> {
+    let .Some(i) = p.trail.find_index(|t| t.pane == p.active) else { return [] }
+    [PaneTrail { pane: 0, here: p.trail[i].here.clone(), back: p.trail[i].back.clone() }]
+}
+
+/// Open the previous conversation in the active pane, changing account if needed. `back_settle` then
+/// remembers the one that was left, so the next Back returns to it.
+priv fn back_go(mut s: State) {
+    if setup_visible(s) || pane_dragging(s) { return }
+    let .Some(place) = back_place(s) else { return }
+    s.error = switch_stale(s, place.slot, place.account, place.room)
+    if s.error.is_empty() && active_slot_is(s, place.slot) && s.account != place.account { s.error = ROOM_GONE.clone() }
+    if !s.error.is_empty() { pane_refused(mut s); return }
+    if !active_slot_is(s, place.slot) {
+        if writes_pending(s) || changing_account(s) {
+            s.error = "Wait for your changes to finish before switching accounts."
+            pane_refused(mut s)
+            return
+        }
+        switch_provider(mut s, place.slot, place.room)
+        if !active_slot_is(s, place.slot) { pane_refused(mut s); return }
+    }
+    if nav_find(s, place.room) is .Some(i) { open_room(mut s, i) }
+}

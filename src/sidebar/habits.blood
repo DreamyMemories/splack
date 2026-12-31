@@ -1,0 +1,441 @@
+namespace splack
+
+/// Who and where you write to, so pickers can offer that first. Only your own messages count: one the
+/// server accepted, or one a loaded page says is yours. What others write never adds to a count.
+/// Everything belongs to one account, and is saved in its encrypted history.
+priv struct Habits {
+    /// Whose these are. A slot can get another account without closing the first one.
+    owner: str = ""
+    /// By conversation, and by the ID of someone you mentioned.
+    rooms: Map<str, HabitCount> = Map.new()
+    people: Map<str, HabitCount> = Map.new()
+    /// Conversations you had open, the last one at the end. No times, so a wrong clock can't reorder them.
+    visits: Vec<str> = []
+    /// Known here so that a workspace in the background still has its pins.
+    pins: Vec<str> = []
+    /// Names of the actions last chosen in the palette, the latest at the end. All are the app's own words.
+    picks: Vec<str> = []
+}
+
+/// `weight` was right at `at`, in microseconds since 1970. It halves every two weeks after that.
+/// `at` is also the newest message counted, so nothing is counted twice.
+@derive(Copy)
+priv struct HabitCount { weight: u64 = 0, at: u64 = 0 }
+
+@derive(std.Json)
+priv struct SavedHabit { key: str, weight: u64, at: u64 }
+
+@derive(std.Default, std.Json)
+priv struct SavedHabits { rooms: Vec<SavedHabit> = [], people: Vec<SavedHabit> = [], visits: Vec<str> = [], pins: Vec<str> = [], picks: Vec<str> = [] }
+
+/// What a picker knows about a conversation. `wrote` breaks ties between equally good matches.
+/// `score` orders a list before anything is typed.
+@derive(Copy)
+priv struct HabitMark { wrote: u64 = 0, score: u64 = 0, hidden: bool = false }
+
+/// Taken once when a picker opens, by `query_place_key`, so rows never move while it is open.
+priv struct HabitView { ready: bool = false, marks: Map<str, HabitMark> = Map.new() }
+
+priv const HABIT_ROOMS: u64 = 200
+priv const HABIT_PEOPLE: u64 = 100
+priv const HABIT_VISITS: u64 = 24
+priv const HABIT_PINS: u64 = 50
+priv const HABIT_KEY: u64 = 512
+priv const HABIT_PICKS: u64 = 24
+priv const HABIT_PICK: u64 = 64
+/// How many actions can move ahead of the usual order.
+priv const HABIT_RAISED: u64 = 5
+
+/// One message. More of them within an hour of each other count less, so one long talk isn't a habit.
+priv const HABIT_UNIT: u64 = 1_000_000
+priv const HABIT_MORE: u64 = 200_000
+priv const HABIT_HEAVY: u64 = 1_000_000_000
+/// These add up to less than one fresh message.
+priv const HABIT_PINNED: u64 = 400_000
+priv const HABIT_VISITED: u64 = 300_000
+priv const HABIT_NAMED: u64 = 150_000
+
+/// Two weeks and an hour, in seconds.
+priv const HABIT_HALF: u64 = 1_209_600
+priv const HABIT_HOUR: u64 = 3_600
+/// 2010 and 2100, in microseconds. A time outside is not a time.
+priv const HABIT_FIRST: u64 = 1_262_304_000_000_000
+priv const HABIT_LAST: u64 = 4_102_444_800_000_000
+priv const HABIT_DAY: u64 = 86_400_000_000
+
+/// The latest time to believe: a day from now, or 2100 while the clock hasn't been read.
+priv fn habit_limit(s: State) -> u64 {
+    let now: u64 = if s.sync.wall > 0 { (s.sync.wall / 1000).to_u64() } else { 0 }
+    if now < HABIT_FIRST { now = (inbox_days(s.today) ?? 0) * HABIT_DAY }
+    if now < HABIT_FIRST || now > HABIT_LAST - HABIT_DAY { return HABIT_LAST }
+    now + HABIT_DAY
+}
+
+priv fn habit_valid(at: u64, limit: u64) -> bool { at >= HABIT_FIRST && at <= limit }
+
+/// Whole halvings, with a straight line between them. Integers only, so no value can be unordered.
+priv fn habit_faded(count: HabitCount, at: u64) -> u64 {
+    let weight = std.num.min(count.weight, HABIT_HEAVY)
+    if at <= count.at { return weight }
+    let seconds = (at - count.at) / 1_000_000
+    let halves = seconds / HABIT_HALF
+    if halves >= 32 { return 0 }
+    (weight >> halves) * (HABIT_HALF * 2 - seconds % HABIT_HALF) / (HABIT_HALF * 2)
+}
+
+/// Make room for one more by dropping what has faded most.
+priv fn habit_trim(mut counts: Map<str, HabitCount>, most: u64) {
+    if counts.len() < most { return }
+    let last: u64 = 0
+    for key in counts.keys_view() { last = std.num.max(last, (counts.get_cloned(key) ?? HabitCount {}).at) }
+    let least = std.u64.MAX
+    let drop = ""
+    for key in counts.keys_view() {
+        let left = habit_faded(counts.get_cloned(key) ?? HabitCount {}, last)
+        if left < least { least = left; drop = key.clone() }
+    }
+    let _ = counts.remove(drop)
+}
+
+/// Count one message, unless it was counted before. Google can give the same message in milliseconds
+/// and in microseconds. A count from the future is worth nothing, and starts over.
+priv fn habit_add(mut counts: Map<str, HabitCount>, key: str, at: u64, limit: u64, most: u64) -> bool {
+    if key.is_empty() || key.len() > HABIT_KEY || !habit_valid(at, limit) { return false }
+    let weight = HABIT_UNIT
+    if counts.get_cloned(key) is .Some(old) {
+        if habit_valid(old.at, limit) {
+            if at <= old.at + 999 { return false }
+            let more = if (at - old.at) / 1_000_000 < HABIT_HOUR { HABIT_MORE } else { HABIT_UNIT }
+            weight = std.num.min(HABIT_HEAVY, habit_faded(old, at) + more)
+        }
+    } else { habit_trim(mut counts, most) }
+    counts.insert(key.clone(), HabitCount { weight, at })
+    true
+}
+
+/// When you wrote this, or 0 if you didn't or the server hasn't said.
+priv fn habit_own(post: Post, limit: u64) -> u64 {
+    if !post.mine || post.notice || post.ts.is_empty() || post.text == ACTIONS_GONE { return 0 }
+    let at = inbox_at(post)
+    if habit_valid(at, limit) { at } else { 0 }
+}
+
+/// The newest message counted in a room, or 0.
+priv fn habit_last(habits: Habits, room: str, limit: u64) -> u64 {
+    let count = habits.rooms.get_cloned(room) ?? HabitCount {}
+    if habit_valid(count.at, limit) { count.at } else { 0 }
+}
+
+/// Count your messages in what is loaded. A broadcast reply is in two places and counts once.
+priv fn habit_learn(mut storage: LocalStorage, history: Map<str, Vec<Post>>, threads: Vec<Thread>, limit: u64) {
+    let found: Vec<(str, u64)> = []
+    for room in history.keys_view() {
+        let .Some(posts) = history.get_view(room) else { continue }
+        let last = habit_last(storage.habits, room, limit)
+        for post in posts {
+            let at = habit_own(post, limit)
+            if at > last { found.push((room.clone(), at)) }
+        }
+    }
+    for t in threads {
+        let last = habit_last(storage.habits, t.room, limit)
+        let first = habit_own(t.root, limit)
+        if first > last { found.push((t.room.clone(), first)) }
+        for post in t.replies {
+            let at = habit_own(post, limit)
+            if at > last { found.push((t.room.clone(), at)) }
+        }
+    }
+    found.sort_by { a, b => a.1.cmp(b.1) }
+    let news = false
+    for (room, at) in found { if habit_add(mut storage.habits.rooms, room, at, limit, HABIT_ROOMS) { news = true } }
+    if news { storage.history.changed = true }
+}
+
+/// Start over if the open slot has another account now.
+priv fn habit_owner(mut s: State) {
+    if s.storage.habits.owner == s.account { return }
+    if !s.storage.habits.owner.is_empty() { s.storage.habits = Habits {} }
+    s.storage.habits.owner = s.account.clone()
+}
+
+/// Before a picker opens. Looks only at messages in memory, and never at the demo's.
+priv fn habits_learn(mut s: State) {
+    if !s.live { return }
+    habit_visit(mut s)
+    let limit = habit_limit(s)
+    if !s.locked { habit_learn(mut s.storage, s.history, s.threads.items, limit) }
+    for i in 0..s.accounts.len() {
+        s.accounts.with_value_mut(i) { mut a => if !a.locked { habit_learn(mut a.storage, a.history, a.threads.items, limit) } }
+    }
+}
+
+/// The open conversation was on screen. Not worth a save of its own.
+priv fn habit_visit(mut s: State) {
+    if !s.live { return }
+    habit_owner(mut s)
+    let room = current(s)
+    if room.is_empty() { return }
+    if s.nav_known && s.storage.habits.pins != s.nav.prefs.pins {
+        s.storage.habits.pins = s.nav.prefs.pins.slice(0, std.num.min(s.nav.prefs.pins.len(), HABIT_PINS))
+    }
+    let n = s.storage.habits.visits.len()
+    if n > 0 && s.storage.habits.visits[n - 1] == room { return }
+    if s.storage.habits.visits.find_index(|id| id == room) is .Some(i) { let _ = s.storage.habits.visits.try_remove(i) }
+    while s.storage.habits.visits.len() >= HABIT_VISITS { let _ = s.storage.habits.visits.try_remove(0) }
+    s.storage.habits.visits.push(room)
+}
+
+/// An action was chosen in the palette. Account names are yours, so switching to one isn't kept.
+priv fn habit_pick(mut s: State, name: str, action: Msg) {
+    if !s.live || s.locked || action is .Provider(_) || name.is_empty() || name.len() > HABIT_PICK { return }
+    habit_owner(mut s)
+    while s.storage.habits.picks.len() >= HABIT_PICKS { let _ = s.storage.habits.picks.try_remove(0) }
+    s.storage.habits.picks.push(name.clone())
+    s.storage.history.changed = true
+}
+
+/// Every action before anything is typed: the few chosen most often lately, the latest first among
+/// equals, then the others in their usual order. A pick that isn't available now has no place.
+priv fn habit_actions(commands: Vec<SwitchCommand>, picks: Vec<str>) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.with_capacity(commands.len())
+    let latest: Vec<u64> = Vec.with_capacity(commands.len())
+    let out: Vec<u64> = []
+    for i in 0..commands.len() {
+        let count: u64 = 0
+        let last: u64 = 0
+        if !(commands[i].action is .Provider(_)) {
+            for j in 0..picks.len() { if picks[j] == commands[i].entry.name { count += 1; last = j + 1 } }
+        }
+        counts.push(count)
+        latest.push(last)
+        if count > 0 { out.push(i) }
+    }
+    out.sort_by { a, b => if counts[a] != counts[b] { counts[b].cmp(counts[a]) } else { latest[b].cmp(latest[a]) } }
+    while out.len() > HABIT_RAISED { let _ = out.try_remove(out.len() - 1) }
+    for i in 0..commands.len() { if counts[i] == 0 || !out.contains(i) { out.push(i) } }
+    move out
+}
+
+/// The people a request was allowed to notify.
+priv fn habit_people(r: Request) -> Vec<str> {
+    let out: Vec<str> = []
+    let host = slot_host(r.slot)
+    for flag in [r.argument.clone(), r.extra.clone()] {
+        if !flag.starts_with("--mentions=") { continue }
+        let ids: str = flag[11..flag.len()].clone()
+        for id in ids.split(",") {
+            if out.len() < 50 && (mention_id("slack", id) || mention_id("google", id)) && (host.is_empty() || mention_id(host, id)) { out.push(id.clone()) }
+        }
+    }
+    move out
+}
+
+/// Nothing before the newest counted message is ever counted, so what you wrote in this room since the
+/// last count, perhaps on a phone, has to go in with the new message, in order. Other rooms wait for a picker.
+priv fn habit_count(mut storage: LocalStorage, history: Map<str, Vec<Post>>, threads: Vec<Thread>, room: str, people: Vec<str>, at: u64, limit: u64) {
+    let last = habit_last(storage.habits, room, limit)
+    let found: Vec<u64> = [at]
+    if history.get_view(room) is .Some(posts) {
+        for post in posts {
+            let time = habit_own(post, limit)
+            if time > last { found.push(time) }
+        }
+    }
+    for t in threads {
+        if t.room != room { continue }
+        let first = habit_own(t.root, limit)
+        if first > last { found.push(first) }
+        for post in t.replies {
+            let time = habit_own(post, limit)
+            if time > last { found.push(time) }
+        }
+    }
+    found.sort_by { a, b => a.cmp(b) }
+    for time in found { if habit_add(mut storage.habits.rooms, room, time, limit, HABIT_ROOMS) { storage.history.changed = true } }
+    for id in people { if habit_add(mut storage.habits.people, id, at, limit, HABIT_PEOPLE) { storage.history.changed = true } }
+}
+
+/// The server accepted a message of yours. Call it with its receipt, never for a draft or an attempt.
+priv fn habit_sent(mut s: State, slot: str, r: Request, at: u64) {
+    let limit = habit_limit(s)
+    if !habit_valid(at, limit) { return }
+    let people = habit_people(r)
+    let room = r.id.clone()
+    if slot == active_slot(s) {
+        habit_owner(mut s)
+        habit_count(mut s.storage, s.history, s.threads.items, room, people, at, limit)
+    }
+    else if (try s.accounts.index_of(slot)) is .Ok(i) {
+        s.accounts.with_value_mut(i) { mut a => habit_count(mut a.storage, a.history, a.threads.items, room, people, at, limit) }
+    }
+}
+
+// ---- in the encrypted history
+
+priv fn habit_list(counts: Map<str, HabitCount>) -> Vec<SavedHabit> {
+    let out: Vec<SavedHabit> = []
+    for key in counts.keys_view() {
+        if counts.get_cloned(key) is .Some(count) { out.push(SavedHabit { key: key.clone(), weight: count.weight, at: count.at }) }
+    }
+    move out
+}
+
+priv fn habits_save(habits: Habits) -> SavedHabits {
+    SavedHabits { rooms: habit_list(habits.rooms), people: habit_list(habits.people), visits: habits.visits.clone(), pins: habits.pins.clone(), picks: habits.picks.clone() }
+}
+
+/// The same messages may have been counted here since, so take the larger count, never the sum.
+priv fn habit_recall(mut counts: Map<str, HabitCount>, saved: Vec<SavedHabit>, most: u64) {
+    for item in saved {
+        if item.key.is_empty() || item.key.len() > HABIT_KEY || item.weight == 0 || !habit_valid(item.at, HABIT_LAST) { continue }
+        let old = HabitCount { weight: std.num.min(item.weight, HABIT_HEAVY), at: item.at }
+        if counts.get_cloned(item.key) is .Some(now) {
+            let at = std.num.max(old.at, now.at)
+            counts.insert(item.key.clone(), HabitCount { weight: std.num.max(habit_faded(old, at), habit_faded(now, at)), at })
+        } else if counts.len() < most { counts.insert(item.key.clone(), old) }
+    }
+}
+
+/// Saved picks, then those made since. A file read a second time has some of the same ones, which
+/// end the saved list and start the other.
+priv fn habit_repick(saved: Vec<str>, now: Vec<str>) -> Vec<str> {
+    let old: Vec<str> = []
+    for name in saved { if !name.is_empty() && name.len() <= HABIT_PICK { old.push(name.clone()) } }
+    let n = old.len()
+    let same = std.num.min(n, now.len())
+    while same > 0 && old.slice(n - same, n) != now.slice(0, same) { same -= 1 }
+    let out: Vec<str> = old.slice(0, n - same)
+    for name in now { out.push(name.clone()) }
+    let all = out.len()
+    out.slice(all - std.num.min(all, HABIT_PICKS), all)
+}
+
+/// Rooms are not checked here. A picker only ever looks up the ones that are listed.
+priv fn habits_restore(mut habits: Habits, saved: SavedHabits) {
+    habit_recall(mut habits.rooms, saved.rooms, HABIT_ROOMS)
+    habit_recall(mut habits.people, saved.people, HABIT_PEOPLE)
+    habits.picks = habit_repick(saved.picks, habits.picks)
+    // What was open since comes after what was saved.
+    let visits: Vec<str> = []
+    for id in saved.visits {
+        if visits.len() < HABIT_VISITS && !id.is_empty() && id.len() <= HABIT_KEY && !visits.contains(id) && !habits.visits.contains(id) { visits.push(id.clone()) }
+    }
+    for id in habits.visits { visits.push(id.clone()) }
+    let n = visits.len()
+    habits.visits = visits.slice(n - std.num.min(n, HABIT_VISITS), n)
+    if habits.pins.is_empty() {
+        for id in saved.pins { if habits.pins.len() < HABIT_PINS && !id.is_empty() && id.len() <= HABIT_KEY { habits.pins.push(id.clone()) } }
+    }
+}
+
+// ---- for a picker
+
+priv fn habit_storage(s: State, source: u64) -> view LocalStorage from { s } {
+    if source == 0 { return s.storage }
+    let cached: [Account] = s.accounts.values_view()
+    cached[source - 1].storage
+}
+
+/// The rooms an account hides, if that is known. A room that may be hidden isn't offered first.
+priv fn habit_hidden(s: State, source: u64) -> Option<Vec<str>> {
+    if source == 0 { return .Some(s.nav.prefs.hidden.clone()) }
+    let cached: [Account] = s.accounts.values_view()
+    cached[source - 1].hidden.clone()
+}
+
+priv fn habit_mark(book: HabitView, slot: str, room: str) -> HabitMark {
+    if book.marks.is_empty() { return HabitMark {} }
+    book.marks.get_cloned(query_place_key(slot, room)) ?? HabitMark {}
+}
+
+priv fn habit_raise(mut book: HabitView, slot: str, room: str, by: u64) {
+    let key = query_place_key(slot, room)
+    let mark = book.marks.get_cloned(key) ?? HabitMark {}
+    mark.score += by
+    book.marks.insert(key, mark)
+}
+
+/// The newest time in one set of counts, or 0.
+priv fn habit_latest(counts: Map<str, HabitCount>, limit: u64) -> u64 {
+    let last: u64 = 0
+    for key in counts.keys_view() {
+        let at = (counts.get_cloned(key) ?? HabitCount {}).at
+        if habit_valid(at, limit) { last = std.num.max(last, at) }
+    }
+    last
+}
+
+/// The time that counts fade towards: the newest one in any account. They share one half-life, so this
+/// needs no clock, and a week away doesn't make everything look equally old.
+priv fn habit_newest(s: State, limit: u64) -> u64 {
+    let last: u64 = 0
+    for source in search_sources(s, true) {
+        last = std.num.max(last, habit_latest(habit_storage(s, source).habits.rooms, limit))
+    }
+    last
+}
+
+/// Rooms where someone named you in the loaded messages. How often doesn't matter.
+priv fn habit_named(s: State, source: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let history = search_history(s, source)
+    for room in history.keys_view() {
+        let .Some(posts) = history.get_view(room) else { continue }
+        if posts.find_index(|post| post.personal && !post.mine).is_some() { out.push(room.clone()) }
+    }
+    for t in search_threads(s, source) {
+        if out.contains(t.room) { continue }
+        if (t.root.personal && !t.root.mine) || t.replies.find_index(|post| post.personal && !post.mine).is_some() { out.push(t.room.clone()) }
+    }
+    move out
+}
+
+priv fn habit_view(s: State) -> HabitView {
+    let book = HabitView { ready: true }
+    let limit = habit_limit(s)
+    let newest = habit_newest(s, limit)
+    for source in search_sources(s, true) {
+        let slot = search_slot(s, source)
+        let habits = habit_storage(s, source).habits
+        let hidden = habit_hidden(s, source)
+        for room in habits.rooms.keys_view() {
+            let count = habits.rooms.get_cloned(room) ?? HabitCount {}
+            if !habit_valid(count.at, limit) { continue }
+            let wrote = habit_faded(count, newest)
+            book.marks.insert(query_place_key(slot, room), HabitMark { wrote, score: if hidden.is_some() { wrote } else { 0 } })
+        }
+        let .Some(away) = hidden else { continue }
+        if source == 0 { for room in s.nav.prefs.pins { habit_raise(mut book, slot, room, HABIT_PINNED) } }
+        else { for room in habits.pins { habit_raise(mut book, slot, room, HABIT_PINNED) } }
+        let n = habits.visits.len()
+        for i in 0..n { habit_raise(mut book, slot, habits.visits[n - 1 - i], HABIT_VISITED / (i + 1)) }
+        for room in habit_named(s, source) { habit_raise(mut book, slot, room, HABIT_NAMED) }
+        for room in away {
+            let key = query_place_key(slot, room)
+            let mark = book.marks.get_cloned(key) ?? HabitMark {}
+            book.marks.insert(key, HabitMark { hidden: true, ..mark })
+        }
+    }
+    move book
+}
+
+/// How much you write to each person in the open account: direct messages, and mentions you sent.
+priv fn habit_faces(s: State) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let habits = s.storage.habits
+    if (!habits.owner.is_empty() && habits.owner != s.account) || (habits.rooms.is_empty() && habits.people.is_empty()) { return move out }
+    let limit = habit_limit(s)
+    let last = std.num.max(habit_latest(habits.rooms, limit), habit_latest(habits.people, limit))
+    for id in habits.people.keys_view() {
+        let count = habits.people.get_cloned(id) ?? HabitCount {}
+        if habit_valid(count.at, limit) { out.insert(id.clone(), habit_faded(count, last)) }
+    }
+    if habits.rooms.is_empty() { return move out }
+    for room in s.rooms {
+        if !room.dm || room.group || room.gone || room.user.is_empty() { continue }
+        let .Some(count) = habits.rooms.get_cloned(room.id) else { continue }
+        if habit_valid(count.at, limit) { out.insert(room.user.clone(), (out.get_cloned(room.user) ?? 0) + habit_faded(count, last)) }
+    }
+    move out
+}

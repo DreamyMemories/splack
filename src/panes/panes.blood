@@ -54,6 +54,8 @@ priv struct Panes {
     tabs: Vec<PaneTab> = []
     tab: u64 = 0
     solo: bool = false
+    /// The conversation each pane was in before. See back.blood.
+    trail: Vec<PaneTrail> = []
     /// Show just the active pane. A window too small for the layout does the same by itself.
     zoom: bool = false
     /// The window at the last frame, for actions that depend on the geometry.
@@ -77,6 +79,7 @@ priv enum PaneMsg {
     Go(PaneSide), Next(bool), Swap(PaneSide)
     Zoom, Rotate, Even
     Scroll { id: u64, at: u64, lift: f32, head: Option<f32>, view: f32 }
+    /// A click returns the keyboard to the active editor. The wheel only scrolls.
     Latest(u64)
     Grip { node: u64, at: f32 }, Slide(f32), Release(f32), Cancel
     Step { node: u64, by: f32 }, Reset(u64)
@@ -96,7 +99,7 @@ priv fn pane_dragging(s: State) -> bool {
 priv fn pane_acts(msg: Msg) -> bool {
     let .Pane(action) = msg else { return false }
     match action {
-        .Scroll { .. } | .Latest(_) | .Grip { .. } | .Slide(_) | .Step { .. } | .Lift { .. } | .Carry { .. } => false
+        .Scroll { .. } | .Grip { .. } | .Slide(_) | .Step { .. } | .Lift { .. } | .Carry { .. } => false
         _ => true
     }
 }
@@ -269,7 +272,7 @@ priv fn pane_park(mut s: State) {
     let .Some(i) = pane_index(s, s.panes.active) else { return }
     lane_settle(mut s)
     remember_position(mut s)
-    compose_remember(mut s.composer)
+    compose_rest(mut s)
     s.composer.rows = []
     s.composer.naming = false
     s.composer.panel = .Closed
@@ -440,7 +443,8 @@ priv fn pane_cycle(mut s: State, ids: Vec<u64>, at: u64, forward: bool) -> bool 
 /// Back to one pane. The thread keeps its scroll position under its new ID.
 priv fn pane_collapse(mut s: State) {
     let window = s.panes.window
-    s.panes = Panes { window, solo: s.panes.solo && thread_open(s), ready: s.panes.ready, frozen: s.panes.frozen, saved: std.mem.take(mut s.panes.saved) }
+    let trail = back_kept(s.panes)
+    s.panes = Panes { window, trail: move trail, solo: s.panes.solo && thread_open(s), ready: s.panes.ready, frozen: s.panes.frozen, saved: std.mem.take(mut s.panes.saved) }
     if s.threads.selected.is_some() && !s.viewport.list.is_none() {
         s.viewport.list = vim_list(s, .Replies)
         s.viewport.partial = true
@@ -514,6 +518,7 @@ priv fn pane_begin(mut s: State) {
     let side = if s.threads.selected.is_some() { shot_scope(s, compose_key(s, true)) } else { "" }
     s.panes.next = 2
     s.panes.active = 1
+    for i in 0..s.panes.trail.len() { if s.panes.trail[i].pane == 0 { s.panes.trail[i].pane = 1 } }
     s.panes.nodes = [.Leaf(1)]
     s.panes.items = [Pane { id: 1, lane, main: PaneHold { at: shot_scope(s, current(s)) }, side: PaneHold { at: side } }]
 }
@@ -565,8 +570,8 @@ priv fn pane_open(mut s: State, down: bool, room: str = "") {
     // Both panes show the same conversation until one is chosen. Escape keeps it that way.
     s.switching = false
     update(mut s, .Switch)
-    switch_tab(mut s, .Conversations)
     s.quick.split = true
+    switch_tab(mut s, .Conversations)
 }
 
 /// Forget the panes of an account that signed out here.
@@ -710,7 +715,10 @@ priv fn pane_update(mut s: State, move msg: PaneMsg) {
         .Rotate => { let _ = tree_rotate(mut s.panes.nodes, s.panes.active) }
         .Even => tree_even(mut s.panes.nodes)
         .Scroll { id, at, lift, head, view } => pane_scroll(mut s, id, at, lift, head, view)
-        .Latest(id) => if id != s.panes.active && pane_index(s, id) is .Some(i) { s.panes.items[i].timeline.held = false; pane_note(mut s, i) }
+        .Latest(id) => {
+            if id == s.panes.active { timeline_update(mut s, .Latest) }
+            else if pane_index(s, id) is .Some(i) { s.panes.items[i].timeline.held = false; pane_note(mut s, i) }
+        }
         .Grip { node, at } => if pane_divided(s) && pane_edge(s, node) is .Some(edge) && std.f32.is_finite(at) && s.panes.nodes[node] is .Split { share, .. } {
             s.panes.grip = .Some(PaneGrip { node, down: edge.down, from: at, size: edge.size, lo: edge.lo, hi: edge.hi, span: edge.span, share })
         }
