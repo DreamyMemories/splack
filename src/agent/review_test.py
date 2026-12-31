@@ -26,6 +26,7 @@ elif account != "--account=" + "a" * 32 or (plan.get("switch_at_send") and args[
     reply.update({"error": "account changed", "accountChanged": True})
 elif args[0] == "replies":
     reply["messages"] = plan.get("messages", [])
+    reply.update(plan.get("thread_info", {}))
 else:
     time.sleep(plan.get("slow", 0))
     if "raw" in plan: print(plan["raw"]); sys.exit()
@@ -91,9 +92,14 @@ def run(home, real):
     attempt("signed out at the last check", "not_sent", second={"error": "not signed in", "rooms": []})
     attempt("an unknown room", "not_sent", list={"rooms": []}, reason="couldn't find")
     attempt("a cut-short room list", "not_sent", list={"error": "room list truncated at 1000"})
+    attempt("a cut-short room list with only the flag", "not_sent", list={"roomsTruncated": True})
+    attempt("a cut-short list at the last check", "not_sent", second={"roomsTruncated": True})
+    attempt("a changed account flag at the last check", "not_sent", second={"accountChanged": True})
     attempt("no account key", "not_sent", list={"account": ""}, reason="which account")
     attempt("two rooms with one ID", "not_sent", list={"rooms": [{"id": "C123", "name": "a"}, {"id": "C123", "name": "b"}]})
     attempt("a thread from elsewhere", "not_sent", thread=TS, messages=[{**ROOT[0], "ts": "1.000001"}])
+    for info in ({"accountChanged": True}, {"account": "b" * 32}, {"readRoom": "C777"}):
+        attempt("a thread from a different account or room", "not_sent", thread=TS, messages=ROOT, thread_info=info, reason="changed")
     attempt("a send with an unclear error", "unconfirmed", send="offline; message may have been sent", sends=1)
     attempt("a send with a broken answer", "unconfirmed", raw="{oops", sends=1)
 

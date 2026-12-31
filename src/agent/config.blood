@@ -1,22 +1,28 @@
 namespace splack_mcp
 
 priv const MAX_ROOMS: u64 = 20
-priv const USAGE: str = "usage: splack-mcp [--demo | --allow slack:ROOM | --allow google:spaces/ROOM ...] [--interval SECONDS]"
+priv const USAGE: str = "usage: splack-mcp [--demo | --allow slack:ROOM | --allow google:spaces/ROOM ...] [--interval SECONDS]\n       splack-mcp --read-only --slot=slack[:2-8] --account=KEY --allow slack:ROOM"
+priv const MAX_SLOT: u64 = 8
 
 @derive(Copy, Eq, Show)
-priv enum Mode { Off, Demo, Live }
+priv enum Mode { Off, Demo, Live, ReadOnly }
 
 @derive(Eq, Show)
 priv struct Room { provider: str, id: str }
 
+/// The one sign-in that read-only access is tied to. An empty account means no tie.
 @derive(Eq, Show)
-priv struct Config { mode: Mode = .Off, rooms: Vec<Room> = [], interval: u64 = 30 }
+priv struct Bound { slot: u64 = 1, account: str = "" }
+
+@derive(Eq, Show)
+priv struct Config { mode: Mode = .Off, rooms: Vec<Room> = [], interval: u64 = 30, bound: Bound = Bound {} }
 
 @derive(Eq, Show)
 priv struct BadArgs { message: str }
 
 /// Access comes only from the command line, so nothing a client or a message says can widen it.
 priv fn parse_args(args: [str]) -> Config fails { BadArgs } {
+    for arg in args { if arg == "--read-only" || arg.starts_with("--slot") || arg.starts_with("--account") { return parse_read_only(args)? } }
     let c = Config {}
     let i: u64 = 0
     while i < args.len() {
@@ -48,6 +54,59 @@ priv fn parse_args(args: [str]) -> Config fails { BadArgs } {
     }
     if c.mode is .Demo { c.rooms = demo_rooms() }
     c
+}
+
+/// Each of the four options exactly once and nothing else. The message never repeats what was typed.
+priv fn parse_read_only(args: [str]) -> Config fails { BadArgs } {
+    let bad = BadArgs { message: "read-only access needs exactly --read-only, --slot=slack or --slot=slack:2 to :$MAX_SLOT, --account=KEY and one --allow slack:ROOM" }
+    let c = Config { mode: .ReadOnly }
+    let on = false
+    let slot: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--read-only" && !on { on = true }
+        else if arg.starts_with("--slot=") && slot == 0 {
+            slot = slot_number(arg[7..arg.len()])
+            if slot == 0 { fail bad }
+        } else if arg.starts_with("--account=") && c.bound.account.is_empty() {
+            let key = arg[10..arg.len()].clone()
+            if !valid_account(key) { fail bad }
+            c.bound.account = key
+        } else if arg == "--allow" && c.rooms.is_empty() && i < args.len() {
+            let value = args[i].clone()
+            i += 1
+            if !value.starts_with("slack:") || !valid_bound_room(value[6..value.len()]) { fail bad }
+            c.rooms.push(Room { provider: "slack", id: value[6..value.len()].clone() })
+        } else { fail bad }
+    }
+    if !on || slot == 0 || c.bound.account.is_empty() || c.rooms.len() != 1 { fail bad }
+    c.bound.slot = slot
+    c
+}
+
+/// Only the spellings the helper knows. 0 means anything else.
+priv fn slot_number(text: str) -> u64 {
+    if text == "slack" { return 1 }
+    for n in 2..MAX_SLOT + 1 { if text == "slack:$n" { return n } }
+    0
+}
+
+priv fn valid_account(key: str) -> bool {
+    if key.len() != 32 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// As strict as the helper, which takes only capitals and digits.
+priv fn valid_bound_room(id: str) -> bool {
+    if !valid_room("slack", id) || id.len() > 64 { return false }
+    for i in 0..id.len() { if id.byte(i) >= 'a' && id.byte(i) <= 'z' { return false } }
+    true
 }
 
 priv fn word(text: str, extra: str) -> bool {

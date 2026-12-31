@@ -97,6 +97,144 @@ def alive(pid):
     return True
 
 
+# Answers bound reads as the Slack helper does: slot first, then account, and no data for another account.
+BOUND = r'''#!PYTHON
+import json, os, sys, time
+from pathlib import Path
+home, args = Path(sys.argv[0]).resolve().parent, sys.argv[1:]
+with open(home / "log", "a") as log: log.write(json.dumps({"name": Path(sys.argv[0]).name, "args": args, "env": sorted(os.environ)}) + "\n")
+slot = args.pop(0) if args[0].startswith("--slot=") else "--slot=slack"
+account = args.pop(0) if args[0].startswith("--account=") else ""
+state = json.loads((home / "state.json").read_text())
+owner = state["owners"].get(slot[7:])
+reply = {"error": "", "rooms": [], "messages": []}
+if account != f"--account={owner}":
+    reply.update(error="Account of Maya Chen changed", accountChanged=True)
+elif args == ["list"]:
+    reply.update(account=owner, accountName="Hidden Workspace", people=[{"id": "U9", "name": "Hidden Person"}],
+                 rooms=[{"id": "C123", "name": "support", "dm": False}, {"id": "C777", "name": "private-room", "dm": False}])
+elif args[0] in ("history", "replies"):
+    reply.update(account=owner, readRoom=args[1], messages=state["messages"])
+else:
+    sys.exit("not a read")
+reply.update(state.get("odd", {}))
+print(json.dumps(reply))
+'''
+
+
+def read_only(home, server, step):
+    mine, other = "a1" * 16, "b2" * 16
+    base = int(time.time()) - 600
+    root = post(base, "root text")
+    thread = [root, post(base + 1, "reply text", thread=root["ts"])]
+    def state(**s): (home / "state.json").write_text(json.dumps({"owners": {"slack": mine, "slack:3": other}, "messages": thread, **s}))
+    def log(): return [json.loads(l) for l in (home / "log").read_text().splitlines()]
+    def options(slot, key): return ["--read-only", f"--slot={slot}", f"--account={key}", "--allow", "slack:C123"]
+    for name in ("slack", "google", "splack-review"):
+        (home / name).write_text(BOUND.replace("PYTHON", sys.executable))
+        (home / name).chmod(0o755)
+    (home / "log").write_text("")
+    state()
+
+    step("read-only: unsafe combinations exit with 2 and don't repeat the key")
+    good = options("slack", mine)
+    for bad in (good[1:], good[:1] + good[2:], good[:2] + good[3:], good[:3], good + ["--demo"], good + ["--interval", "30"],
+                good + good[3:], good + ["--allow", "slack:C777"], good + ["--allow", "google:spaces/A"], good + [good[0]], good + [good[1]], good + [good[2]],
+                options("slack:1", mine), options("slack:9", mine), options("google", mine), options("slack", mine.upper()), options("slack", mine[1:])):
+        r = subprocess.run([server, *bad], capture_output=True, stdin=subprocess.DEVNULL, timeout=10)
+        assert (r.returncode, r.stdout) == (2, b"") and b"usage" in r.stderr, bad
+        assert mine.encode() not in r.stderr and mine.upper().encode() not in r.stderr
+    assert not log()
+
+    for modern in (True, False):
+        for slot, key in (("slack", mine), ("slack:3", other)):
+            step(f"read-only: {'current' if modern else 'older'} handshake, {slot}")
+            (home / "log").write_text("")
+            state()
+            s = Server(server, list(reversed(options(slot, key)[:3])) + ["--allow", "slack:C123"], {**os.environ, "SLACK_TOKEN": "not-real"})
+            seen = []
+            def ask(method, params=None):
+                seen.append(s.ask(method, params, modern=modern))
+                return seen[-1]
+            def tool(name, **args):
+                r = ask("tools/call", {"name": name, "arguments": args})
+                return r["result"].get("structuredContent") or r["result"]["content"][0]["text"] if "result" in r else r["error"]
+            if modern:
+                assert "extensions" not in ask("server/discover")["result"]["capabilities"]
+            else:
+                r = ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+                assert r["result"]["protocolVersion"] == "2025-06-18" and "extensions" not in r["result"]["capabilities"]
+                s.send("notifications/initialized", modern=False)
+            assert [t["name"] for t in ask("tools/list")["result"]["tools"]] == ["diagnostics", "list_rooms", "read_history", "read_thread"]
+            for method in ("events/list", "events/stream"):
+                assert ask(method, {"name": "message.received", "arguments": ROOM})["error"]["code"] == -32601
+            for name in ("send_message", "reply_in_thread", "draft_message", "review"):
+                assert "unknown tool" in json.dumps(tool(name, **ROOM, thread=root["ts"], text="Hi"))
+            assert "hasn't allowed" in tool("read_history", provider="slack", room="C777")
+            assert "hasn't allowed" in tool("read_history", provider="google", room="spaces/A")
+            r = tool("diagnostics")
+            assert r["mode"] == "read_only" and not r["providers"][0]["checked"] and not log()
+
+            lead = ([] if slot == "slack" else [f"--slot={slot}"]) + [f"--account={key}"]
+            assert tool("diagnostics", check=True)["providers"][0]["status"] == "ok"
+            assert tool("list_rooms")["rooms"] == [{"provider": "slack", "room": "C123", "name": "support", "direct_message": False, "found": True}]
+            assert len(tool("read_history", **ROOM)["messages"]) == 2
+            assert len(tool("read_thread", **ROOM, thread=root["ts"])["messages"]) == 2
+            assert [(l["name"], l["args"]) for l in log()] == [("slack", lead + rest) for rest in (["list"], ["list"], ["history", "C123"], ["replies", "C123", root["ts"]])]
+            assert all("SLACK_TOKEN" not in l["env"] for l in log())
+            told = json.dumps(seen)
+            for private in (mine, other, "Hidden", "C777", "private-room", "slack:3"): assert private not in told, private
+
+            def refused(word):
+                n = len(seen)
+                r = tool("list_rooms")
+                assert not r["rooms"][0]["found"] and r["unavailable"][0]["status"] == word, r
+                assert tool("diagnostics", check=True)["providers"][0]["status"] == word
+                nothing(n)
+            def nothing(n):
+                for private in ("Maya", "root text", "reply text", "elsewhere text", "support", "C777", "Hidden", mine, other): assert private not in json.dumps(seen[n:]), private
+
+            state(owners={"slack": other, "slack:3": mine})
+            refused("account_changed")
+            for name, args in (("read_history", ROOM), ("read_thread", {**ROOM, "thread": root["ts"]})):
+                n = len(seen)
+                assert "couldn't confirm" in tool(name, **args)
+                nothing(n)
+                # A reply that reports a change isn't used, whatever else it holds.
+                state(odd={"error": "", "accountChanged": True})
+                assert "couldn't confirm" in tool(name, **args)
+                state(odd={"messages": [{**root, "room": "C777"}]})
+                assert "usable answer" in tool(name, **args)
+                for wrong in ("", "C777"):
+                    state(odd={"readRoom": wrong})
+                    assert "usable answer" in tool(name, **args)
+                for wrong in ("", "c3" * 16):
+                    state(odd={"account": wrong})
+                    assert "couldn't confirm" in tool(name, **args)
+                nothing(n)
+                state(owners={"slack": other, "slack:3": mine})
+            for odd in ({"account": "c3" * 16}, {"account": ""}): state(odd=odd); refused("account_changed")
+            state(odd={"account": "", "error": "offline"})
+            refused("network")
+            state(odd={"error": "offline"})
+            refused("network")
+            state(odd={"roomsTruncated": True})
+            refused("bad_response")
+            state(odd={"rooms": [{"id": "C123", "name": "support"}, {"id": "C123", "name": "Hidden"}]})
+            refused("bad_response")
+            state(messages=[post(base + 5, "elsewhere text")])
+            n = len(seen)
+            assert "usable answer" in tool("read_thread", **ROOM, thread=root["ts"])
+            nothing(n)
+
+            n = len(log())
+            time.sleep(1)
+            assert len(log()) == n and not s.held, "nothing should run or arrive by itself"
+            s.close()
+    assert {l["name"] for l in log()} == {"slack"}
+
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as d:
@@ -261,6 +399,8 @@ def run(home, server):
     assert len(s.tool("read_thread", provider="google", room="spaces/DEMO", thread=h[0]["thread"])["messages"]) == 2
     s.close()
     assert len(log()) == n
+
+    read_only(home, server, step)
 
     step("the older handshake works")
     s = Server(server, ALLOW)

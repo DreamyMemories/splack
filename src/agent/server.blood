@@ -1,6 +1,6 @@
 namespace splack_mcp
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.2.2"
 priv const EVENTS: str = "io.modelcontextprotocol/events"
 priv const SUBSCRIPTION: str = "io.modelcontextprotocol/subscriptionId"
 priv const MAX_LINE: u64 = 1_048_576
@@ -33,10 +33,10 @@ priv fn open_app(move config: Config, home: str, env: Vec<str>, run: str) -> App
     let settings = mcp.Session.Config.new("splack", VERSION.clone())
     settings.max_message_bytes = MAX_LINE
     settings.max_in_flight = 16
-    if !(config.mode is .Off) { settings.instructions = .Some(INSTRUCTIONS) }
+    if !(config.mode is .Off) { settings.instructions = .Some(if config.mode is .ReadOnly { READ_ONLY } else { INSTRUCTIONS }) }
     let session = mcp.Session.new(move settings, catalog(config.mode)?)?
     let watches: Vec<Watch> = []
-    for room in config.rooms { watches.push(Watch { room: room.clone() }) }
+    if has_events(config.mode) { for room in config.rooms { watches.push(Watch { room: room.clone() }) } }
     App { config, home: home.clone(), env: env.clone(), run: run.clone(), session: move session, watches: move watches }
 }
 
@@ -51,6 +51,7 @@ priv fn submit(mut a: App, move job: Job, move purpose: Purpose) {
     job.serial = a.serial
     job.home = a.home.clone()
     job.env = a.env.clone()
+    job.bound = a.config.bound.clone()
     // People wait on calls; background checks don't mind.
     let ready = if purpose is .Call { std.mem.take(mut a.queue) } else { [] }
     a.work.push(Work { serial: a.serial, purpose: move purpose })
@@ -79,7 +80,7 @@ priv fn feed(mut a: App, line: [u8], t: Moment) {
             return
         }
         if req.method == "server/discover" { return discover(mut a, line) }
-        if (req.method == "events/list" || req.method == "events/stream") && !(a.config.mode is .Off) { return events(mut a, line, req, t) }
+        if (req.method == "events/list" || req.method == "events/stream") && has_events(a.config.mode) { return events(mut a, line, req, t) }
     }
     if a.session.feed(line) is .Some(event) {
         match move event {
@@ -119,7 +120,7 @@ priv fn discover(mut a: App, line: [u8]) {
     let plain = "\"capabilities\":{\"tools\":{}"
     for m in move a.session.take_outbound() {
         let text = m.bytes.into_str_lossy()
-        if !(a.config.mode is .Off) { text = text.replace(plain, "$plain,\"extensions\":{\"$EVENTS\":{}}") }
+        if has_events(a.config.mode) { text = text.replace(plain, "$plain,\"extensions\":{\"$EVENTS\":{}}") }
         let bytes = std.bytes.Bytes.new()
         bytes.push_str(text)
         a.out.push(move bytes)
@@ -319,6 +320,8 @@ priv fn answer(mut a: App, call: mcp.CallId, move result: mcp.Tool.Result) { let
 
 priv fn begin_call(mut a: App, move call: mcp.Tool.Call, t: Moment) {
     let id = call.id
+    // The catalog leaves these out too. Neither check relies on the other.
+    if a.config.mode is .ReadOnly && !read_only_tool(call.name) { return answer(mut a, id, mcp.Tool.Result.error(explain("read_only"))) }
     let args = read_args(call.name, call.arguments_raw) catch { BadCall { message } => return answer(mut a, id, mcp.Tool.Result.error(message)) }
     let tool = call.name.clone()
     if tool != "diagnostics" && tool != "list_rooms" {
@@ -350,6 +353,11 @@ priv fn begin_call(mut a: App, move call: mcp.Tool.Call, t: Moment) {
     let verb = match tool { "read_history" => "history", "read_thread" => "replies", "send_message" | "reply_in_thread" => "review", _ => "status" }
     let job = Job { verb, provider: args.provider.clone(), room: args.room.clone(), thread: args.thread.clone(), text: args.text.clone(), providers: providers(a), check: args.check || tool == "list_rooms" }
     let _ = t
+    // Lets the list be narrowed to this room before anything leaves the helper thread.
+    if a.config.mode is .ReadOnly && job.verb == "status" {
+        job.provider = a.config.rooms[0].provider.clone()
+        job.room = a.config.rooms[0].id.clone()
+    }
     submit(mut a, move job, .Call { call: id, tool, args })
 }
 
@@ -367,12 +375,13 @@ priv fn report(a: App, o: Outcome) -> mcp.Tool.Result {
         .Off => "Access is off. The user must start splack-mcp with --allow slack:ROOM or --allow google:spaces/ROOM, or try --demo."
         .Demo => "Demo mode: every conversation is invented and nothing can be sent."
         .Live => "Statuses other than ok are fixed categories. The user can find details in Splack."
+        .ReadOnly => "Read-only access to one Slack conversation. Statuses other than ok are fixed categories. The user can find details in Splack."
     }
     let health: Vec<Health> = []
     for h in o.health { health.push(h.clone()) }
     structured(Report {
-        version: VERSION, mode: match a.config.mode { .Off => "off", .Demo => "demo", .Live => "live" }, allowed_rooms: a.config.rooms.len()
-        poll_seconds: a.config.interval, review_helper_installed: o.review_installed, providers: move health, watches: move watches, help
+        version: VERSION, mode: match a.config.mode { .Off => "off", .Demo => "demo", .Live => "live", .ReadOnly => "read_only" }, allowed_rooms: a.config.rooms.len()
+        poll_seconds: if a.config.mode is .ReadOnly { 0u64 } else { a.config.interval }, review_helper_installed: o.review_installed, providers: move health, watches: move watches, help
     })
 }
 

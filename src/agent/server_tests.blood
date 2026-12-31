@@ -316,3 +316,50 @@ test "the demo sends nothing and starts no program" {
         assert refusal is .Err(_)
     }
 }
+
+priv fn reader() -> App fails { BadArgs, mcp.Error } { app(["--read-only", "--slot=slack:2", "--account=$KEY", "--allow", "slack:C123"])? }
+
+test "read-only access has four tools and no events" {
+    let a = reader()?
+    let hello = ask_app(mut a, "1", "server/discover", "", 0)
+    assert hello.contains("2026-07-28") && !hello.contains("extensions") && !hello.contains("send_message")
+    let tools = ask_app(mut a, "2", "tools/list", "", 0)
+    for name in ["diagnostics", "list_rooms", "read_history", "read_thread"] { assert tools.contains("\"name\":\"$name\"") }
+    for word in ["draft_message", "send_message", "reply_in_thread", "google", "event"] { assert !tools.contains(word) }
+    assert ask_app(mut a, "3", "events/list", "", 0).contains("-32601")
+    assert follow(mut a, "4", "message.received", "", 0).contains("-32601")
+    tick(mut a, at(3_600))
+    assert a.queue.is_empty() && a.streams.is_empty() && a.watches.is_empty()
+}
+
+test "read-only access refuses writes even if they were listed" {
+    let write = "\"provider\":\"slack\",\"room\":\"C123\",\"thread\":\"1767045000.000100\",\"text\":\"Hi\""
+    let a = reader()?
+    // The first server doesn't list them. The second does, so only the call itself is left to refuse.
+    let listed = live()?
+    listed.config = parse_args(["--read-only", "--slot=slack", "--account=$KEY", "--allow", "slack:C123"])?
+    for tool in ["draft_message", "send_message", "reply_in_thread"] {
+        assert use_tool(mut a, "1", tool, write).contains("unknown tool")
+        assert use_tool(mut listed, "1", tool, write).contains("This access is read-only")
+    }
+    assert a.queue.is_empty() && listed.queue.is_empty()
+}
+
+test "read-only jobs are tied to the account and show none of it" {
+    let a = reader()?
+    assert use_tool(mut a, "1", "read_history", "\"provider\":\"slack\",\"room\":\"C999\"").contains("isError")
+    assert use_tool(mut a, "1", "read_history", "\"provider\":\"google\",\"room\":\"spaces/A\"").contains("isError")
+    assert a.queue.is_empty()
+    let _ = use_tool(mut a, "2", "read_history", "\"provider\":\"slack\",\"room\":\"C123\"")
+    let job = take(mut a)
+    assert job.bound == Bound { slot: 2, account: KEY }
+    finish(mut a, job.serial, Outcome { failure: "account_changed" }, at(1))
+    assert sent(mut a).contains("couldn't confirm that the account")
+    let _ = use_tool(mut a, "3", "diagnostics", "\"check\":true")
+    let check = take(mut a)
+    assert check.bound.slot == 2 && check.room == "C123" && check.check
+    finish(mut a, check.serial, Outcome { health: [Health { provider: "slack", helper_installed: true, checked: true, status: "ok" }] }, at(1))
+    let r = sent(mut a)
+    assert r.contains("\"mode\":\"read_only\"") && r.contains("\"poll_seconds\":0")
+    assert !r.contains(KEY) && !r.contains("slack:2") && !r.contains("C123")
+}
