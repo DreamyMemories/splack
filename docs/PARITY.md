@@ -89,6 +89,6 @@ A separate Slack self-DM check verified a parent and reply, edits, reactions, fi
 
 On macOS we verified notification permission, audio output during a sound preview and delivery of a local test to Notification Center. We tested clicks and replies with a simulated notification center and account helpers. Banner appearance and a real inline reply still need a manual check. Google unread search and inline thumbnails, Slack reply broadcasts and authenticated private link previews have offline coverage only. Complex Slack app cards and forwarded content can differ from the official client.
 
-We downloaded both [0.2.0 archives](https://github.com/DreamyMemories/splack/releases/tag/v0.2.0) from GitHub, checked their SHA-256 checksums and verified the signed update manifest against the public ZIP. The packaged updater confirmed the release is current. We tested installation, restart and rollback with simulated releases.
+We downloaded both [0.2.1 archives](https://github.com/DreamyMemories/splack/releases/tag/v0.2.1) from GitHub, checked both SHA-256 checksums and verified the signed update manifest against the public ZIP. In isolated tests, the updater shipped in 0.2.0 found, downloaded and verified 0.2.1 both automatically and on request. The 0.2.1 updater reported **Up to date**. We tested installation, restart and rollback with simulated releases.
 
 See [local storage and recovery](STORAGE.md), [performance measurements](PERFORMANCE.md), [Slack limits](SLACK.md#limits) and [Google Chat limits](GOOGLE.md#limits).
