@@ -117,7 +117,7 @@ Every command takes a leading `--slot=google:N`, with N from 2 to 8, for a furth
 
 `ROOM` is an `id` from `list`. `THREAD` and `TS` are the `thread` and `ts` of a message in that room.
 
-- **`login`** signs you in, replacing any saved session. Use **`--reconnect=KEY login`** to accept only the original Google account, with the `account` key from `list`.
+- **`login`** can replace the session saved when the command started. If another window changes it during sign-in, the command stops. Use **`login --new`** for an empty slot or **`--reconnect=KEY login`** to accept only the original Google account, with the `account` key from `list`.
 - **`--account=KEY check`** refreshes one saved sign-in and calls `spaces.list` with `pageSize=1`. It requires the account key from `list`. A success returns `check: "ok"` and the account key. A failed check reports a short reason without including Google’s response body. A changed account or Keychain approval requirement is reported separately.
 - **`unlock`** explicitly requests Keychain access. Background commands return `needsApproval: true` if you need to reconnect.
 - **`logout`** revokes access and removes the session and cache. If Google cannot be reached, the local copy is still removed and `error` says so. `google.json` stays. Revocation can sign your Google account out of other clients in the same Cloud project. Colleagues who signed in with their own Google accounts keep their access.

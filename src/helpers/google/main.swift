@@ -2172,13 +2172,9 @@ struct TokenReply: Decodable {
     }
 }
 
-func login(from config: URL = Installed.file, reconnect account: String? = nil) async throws {
-    try await login(with: Installed.load(from: config), reconnect: account)
-}
-
 /// With an account to `reconnect`, saves only a sign-in to that account. Anything else leaves this Mac as it was.
-func login(with installed: Installed, reconnect account: String? = nil) async throws {
-    let reconnect = try account.map(Reconnect.init)
+func login(with installed: Installed, reconnect account: String?, newSlot: Bool) async throws {
+    let slot = try SignInSlot(reconnect: account, newSlot: newSlot)
     let state = try OAuth.randomToken()
     let verifier = try OAuth.randomToken()
     let manual = OAuth.isManual
@@ -2199,11 +2195,9 @@ func login(with installed: Installed, reconnect account: String? = nil) async th
         ("redirect_uri", server.redirect),
     ])
     let session = try reply.session(client: installed)
-    try reconnect?.check(granted: session.account)
     let lock = try lockSession()
     defer { close(lock) }
-    try reconnect?.checkSlot()
-    try SavedState.saveSignIn(session)
+    try SavedState.saveSignIn(session, in: slot)
 }
 
 /// Drops a sign-in that turned out to be connected in another slot. Providers can share one grant between
@@ -2469,7 +2463,7 @@ enum Command {
     case thumbnail(String)
 
     private static let usage = """
-        usage: google login | logout | forget | check | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
+        usage: google login [--new] | logout | forget | check | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
         upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID | thumbnail FILE_ID display
         """
@@ -2605,7 +2599,8 @@ private func runInSlot(_ input: [String]) async -> Output {
     do {
         let request = try AccountCommand(input)
         if let shots = try Shots.run(request) { return Output(shots: shots) }
-        let arguments = request.arguments
+        let newSlot = request.arguments.first == "login" && request.arguments.last == "--new"
+        let arguments = newSlot ? Array(request.arguments.dropLast()) : request.arguments
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
         if arguments == ["unlock"] {
@@ -2624,12 +2619,12 @@ private func runInSlot(_ input: [String]) async -> Output {
             guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size <= 65_536 else {
                 throw GoogleError.usage("Choose a desktop client JSON file smaller than 64 KB.")
             }
-            try await login(from: file, reconnect: request.reconnect)
+            try await login(with: Installed.load(from: file), reconnect: request.reconnect, newSlot: newSlot)
             return Output()
         }
         if arguments == ["login", "--client-id-stdin"] {
             do {
-                try await login(with: Installed.readID(), reconnect: request.reconnect)
+                try await login(with: Installed.readID(), reconnect: request.reconnect, newSlot: newSlot)
             } catch let error as GoogleError where error.isClientRefusal {
                 return Output(
                     error: "Google couldn’t use this client ID alone. Choose the desktop client JSON file from Google Cloud.",
@@ -2670,7 +2665,7 @@ private func runInSlot(_ input: [String]) async -> Output {
             else { throw GoogleError.usage("sync takes its plan as JSON on stdin") }
             plan = request
         case .login:
-            try await login(reconnect: request.reconnect)
+            try await login(with: Installed.load(), reconnect: request.reconnect, newSlot: newSlot)
             return Output()
         case .logout:
             try await logout()
