@@ -9,6 +9,8 @@ struct SyncRequest: Decodable, Sendable {
         var id: String
         var after: String  // the newest message already known
         var active: String  // Google's lastActiveTime when it was last read, or empty
+        var before: String?  // Slack only: read the gap between `after` and this time instead of the newest messages
+        var gapEnd: String? { before?.isEmpty == false ? before : nil }
     }
     struct Thread: Decodable, Sendable {
         var room: String
@@ -18,7 +20,7 @@ struct SyncRequest: Decodable, Sendable {
 
     /// Messages up to here are old news. Empty on the first run, which sets the clock without reading history.
     var epoch = ""
-    /// Every known conversation, most important first. At most `take` of them are read.
+    /// Every known conversation, most important first. The first `take` can also include Slack gaps.
     var rooms: [Room] = []
     var take = 0
     /// Slack only: the most conversations to read for any reason, so new ones and hints share the pass. 0 sets no limit.
@@ -68,10 +70,20 @@ struct SyncRequest: Decodable, Sendable {
         }
     }
 
-    func isValid(room: (String) -> Bool, thread: (String, String) -> Bool, time: (String) -> Bool) -> Bool {
-        rooms.count <= Self.entries && threads.count <= Self.entries
-            && (0...20).contains(take) && (0...20).contains(takeThreads) && (0...20).contains(historyReads) && (epoch.isEmpty || time(epoch))
-            && rooms.allSatisfy { room($0.id) && time($0.after) }
+    /// `gap` gets both ends of a gap and decides whether there can be one.
+    func isValid(
+        room: (String) -> Bool, thread: (String, String) -> Bool, time: (String) -> Bool, gap: (String, String) -> Bool
+    ) -> Bool {
+        guard (0...20).contains(take), (0...20).contains(takeThreads), (0...20).contains(historyReads) else { return false }
+        // A gap uses a read, but the conversation also needs its own cursor for discovery and search.
+        // Keep the full roster valid even when it has already reached the limit.
+        let gaps = rooms.prefix(take).count { $0.gapEnd != nil }
+        return rooms.count <= Self.entries + gaps && threads.count <= Self.entries && (epoch.isEmpty || time(epoch))
+            && rooms.allSatisfy { item in
+                guard room(item.id), time(item.after) else { return false }
+                guard let end = item.gapEnd else { return true }
+                return time(end) && gap(item.after, end)
+            }
             && threads.allSatisfy { room($0.room) && thread($0.room, $0.id) && time($0.after) }
     }
 }
@@ -82,7 +94,10 @@ struct SyncPage: Encodable, Sendable {
     var room: String
     var thread = ""
     var messages: [Message] = []
-    var more = false  // some messages after the cursor are missing
+    var before: String?  // the end of the gap this was read for, as asked
+    // There is more to read: before this page in a Slack conversation, after it in a Slack thread or a Google conversation.
+    var more = false
+    var tied: Bool?  // Google only: goes on from the page before it in this answer, possibly at the very same time
     var gone = false  // no longer accessible
     var active: String?  // Google's lastActiveTime, to pass back next time
 }

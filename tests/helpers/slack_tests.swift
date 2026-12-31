@@ -1010,7 +1010,7 @@ do {
         check(output.messages.count == 1 && output.limits?.contains { $0.method == "conversations.history" } == true, "a partial history")
         Stub.answer(cutShort(info: info))
         output = await slack("replies", "C1", ts)
-        check(output.error.hasPrefix("thread is too long") && output.errorCode == nil && output.messages.count == 1, "a partial thread: \(output.error)")
+        check(output.hasMore == true && !output.error.isEmpty && output.errorCode == nil && output.messages.count == 1, "a partial thread: \(output.error)")
     }
 
     setenv("SLACK_TOKEN", "xoxp-ended-identity", 1)
@@ -1221,6 +1221,41 @@ Stub.answer { call in
 output = await slack("replies", "C1", ts)
 check(output.error.contains("newest replies") && output.messages.map(\.text) == ["root"], "a missing cursor leaves the thread incomplete")
 
+// A limited read can resume on a later pass without re-reading the first five pages.
+do {
+    func replyTime(_ index: Int) -> String { "\(1_712_345_700 + index).000000" }
+    let page: (Stub.Call) -> Stub.Answer? = { call in
+        guard call.method == "conversations.replies" else { return workspace(call) }
+        let start = Int(call.fields["cursor"] ?? "") ?? (call.fields["oldest"] == nil ? 0 : 999)
+        let end = min(start + 200, 1_009)
+        let rows = (start..<end).map { #"{"user":"UME","text":"r\#($0)","ts":"\#(replyTime($0))","thread_ts":"\#(ts)"}"# }
+        let cursor = end == 1_009 ? "" : String(end)
+        return ok(#"{"ok":true,"messages":[{"text":"root","ts":"\#(ts)"},\#(rows.joined(separator: ","))],"response_metadata":{"next_cursor":"\#(cursor)"}}"#)
+    }
+    Stub.answer(page)
+    output = await slack("replies", "C1", ts)
+    check(output.hasMore == true && output.messages.last?.text == "r999" && output.messages.count == Limit.replies,
+          "the next read can resume at the newest available reply")
+    check(Stub.calls.filter { $0.method == "conversations.replies" }.count == Limit.replyPages, "a bounded first pass")
+    Stub.answer(page)
+    output = await slack("replies", "C1", ts, "--from=" + replyTime(999))
+    let query = Stub.calls.first { $0.method == "conversations.replies" }?.fields
+    check(query?["inclusive"] == "true" && query?["oldest"] == replyTime(999) && query?["cursor"] == "", "use an inclusive time range")
+    check(output.error.isEmpty && output.hasMore == nil && output.messages.map(\.text) == ["root"] + (999..<1_009).map { "r\($0)" },
+          "a short final page reaches the newest reply")
+    Stub.answer { call in
+        if call.method == "conversations.replies" && call.fields["cursor"] == "200" { return (429, "{}", ["Retry-After": "90"]) }
+        return page(call)
+    }
+    output = await slack("replies", "C1", ts)
+    check(output.hasMore == true && output.error.contains("retry after 90s") && output.messages.last?.text == "r199", "keep progress and the quota")
+    for option in ["--from=", "--from=\(ts)", "--from=0.000001", "--from=invalid", "--other=1.000000"] {
+        Stub.answer(page)
+        output = await slack("replies", "C1", ts, option)
+        check(!output.error.isEmpty && Stub.calls.isEmpty, "invalid thread starting point rejected locally")
+    }
+}
+
 // MARK: Sync
 
 setenv("SLACK_TOKEN", "xoxp-sync", 1)
@@ -1253,6 +1288,27 @@ for bad in ["", "{", #"{"epoch":"x"}"#, #"{"epoch":"","rooms":[{"id":"C1&x","aft
     Stub.answer { _ in ok() }
     let refusal = await syncRun(bad)
     check(!refusal.error.isEmpty && Stub.calls.isEmpty, "refuses the plan \(bad)")
+}
+
+// Even at the roster limit, the first reads can include older gaps for the same conversations.
+do {
+    var plan = SyncRequest()
+    func valid() -> Bool {
+        plan.isValid(room: { isSlackID($0, kinds: "CDG") }, thread: { isTimestamp($1) }, time: isTimestamp, gap: isEarlier)
+    }
+    plan.take = 1
+    plan.rooms = (0..<SyncRequest.entries).map { .init(id: "C\($0)", after: "400.000000", active: "") }
+    check(valid(), "all the known Slack conversations fit")
+    let gap = SyncRequest.Room(id: "C1", after: "100.000000", active: "", before: "300.000000")
+    plan.rooms.insert(gap, at: 0)
+    check(valid(), "a scheduled gap fits beside a full roster")
+    plan.rooms.append(gap)
+    check(!valid(), "no extra room for unscheduled gaps")
+    plan.rooms.removeLast()
+    plan.rooms[0].before = nil
+    check(!valid(), "an ordinary conversation cannot use the extra space")
+    plan.take = -1
+    check(!valid(), "reject negative take before slicing")
 }
 
 // The first run reads nothing: it only learns from Slack what time it is.
@@ -1304,6 +1360,48 @@ if let pages = output.pages, pages.count == 6 {
 }
 check(Stub.calls.first { $0.method == "conversations.history" && $0.fields["channel"] == "C1" }?.fields["oldest"] == "200.000000", "incremental")
 check(Stub.methods.filter { $0 == "search.messages" }.count == 2 && Stub.calls.allSatisfy { $0.host == "slack.com" }, "two searches")
+
+// A long gap is read backwards over several passes. The conversation itself goes on from its own time.
+do {
+    Stub.answer { call in
+        guard call.method == "conversations.history" else { return ok(syncMe) }
+        let from = Int(call.fields["oldest"]?.prefix { $0 != "." } ?? "") ?? 0
+        let to = Int(call.fields["latest"]?.prefix { $0 != "." } ?? "") ?? 451
+        let range = Array((from + 1)..<max(from + 1, to))
+        let rows = range.suffix(SyncLimit.messages).reversed().map { #"{"ts":"\#($0).000000","user":"U1","text":"m"}"# }
+        return syncAnswer(rows.joined(separator: ","), more: range.count > SyncLimit.messages)
+    }
+    func gapPass(_ after: String, _ before: String) async -> SyncPage? {
+        await syncRun(#"{"epoch":"200.000000","take":1,"rooms":[{"id":"C1","after":"\#(after)","active":"","before":"\#(before)"}]}"#).pages?.first
+    }
+    var end = ""
+    var found: [String] = []
+    for (index, left) in [true, true, false].enumerated() {
+        let page = await gapPass("200.000000", end)
+        check(page?.more == left && page?.before == (end.isEmpty ? nil : end), "gap before \(end): \(String(describing: page?.more))")
+        check(Stub.calls.filter { $0.method == "conversations.history" }.count == index + 1, "one read a pass")
+        found = (page?.messages.map(\.ts) ?? []) + found
+        end = page?.messages.first?.ts ?? end
+    }
+    check(found == (201...450).map { "\($0).000000" }, "every message once: \(found.count)")
+    Stub.answer { _ in ok() }
+    // A gap ends after it starts.
+    for bad in ["x", "9.999999", "10.000000"] {
+        let badEnd = await syncRun(#"{"epoch":"1.000000","rooms":[{"id":"C1","after":"10.000000","active":"","before":"\#(bad)"}]}"#)
+        check(!badEnd.error.isEmpty && Stub.calls.isEmpty, "refuses the end \(bad)")
+    }
+    // Search still gets the newest messages read when only the gap has its turn.
+    Stub.answer { call in
+        switch call.method {
+        case "auth.test": return ok(syncMe)
+        case "search.messages": return ok(#"{"ok":true,"messages":{"matches":[{"channel":{"id":"C1"},"ts":"900.000000","user":"U2","text":"x"}]}}"#)
+        default: return syncAnswer("")
+        }
+    }
+    let both = await syncRun(#"{"epoch":"100.000000","take":1,"historyReads":4,"hints":true,"rooms":[{"id":"C1","after":"100.000000","active":"","before":"300.000000"},{"id":"C1","after":"500.000000","active":""}]}"#)
+    check(both.pages?.map(\.before) == ["300.000000", nil], "the gap and the conversation")
+    check(Stub.calls.filter { $0.method == "conversations.history" }.map { $0.fields["oldest"] } == ["100.000000", "500.000000"], "each from its own time")
+}
 
 // A quota ends that kind of read, keeps what arrived and leaves the other method alone.
 Stub.answer { call in

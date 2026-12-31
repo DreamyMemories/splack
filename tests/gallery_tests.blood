@@ -1,0 +1,171 @@
+namespace splack
+
+/// `p` is a picture and `f` another file, in the order they were sent.
+priv fn gallery_files(kinds: str) -> Vec<FileInfo> {
+    let sizes: [(u64, u64); 4] = [(1600, 900), (600, 2400), (40, 40), (4000, 30)]
+    let out: Vec<FileInfo> = []
+    for i in 0..kinds.len() {
+        let (width, height) = if kinds.byte(i) == 'p' { sizes[i % 4] } else { (0u64, 0u64) }
+        out.push(FileInfo { id: "F$i", name: if width > 0 { "$i.png" } else { "$i.pdf" }, width, height })
+    }
+    move out
+}
+
+priv fn gallery_live(kinds: str) -> State {
+    let s = queue_live()
+    let post = queue_post("1", "Some files")
+    post.files = gallery_files(kinds)
+    s.history.insert("C1", [move post, queue_post("2", "after")])
+    move s
+}
+
+/// Files come in reading order, never touch, and stay within the content above.
+priv fn gallery_check(b: NavBench, content: ui.Id, files: Vec<FileInfo>) {
+    let space = nav_rect(b, content)
+    let last = nav_rect(b, content.child("body"))
+    let first: Option<ui.Rect> = .None
+    for j in 0..files.len() {
+        let picture = files[j].width > 0
+        let r = nav_rect(b, attachment_id(content, true, j).child(if picture { "preview" } else { "open" }))
+        assert r.w >= PREVIEW_HIT && r.h >= PREVIEW_HIT
+        assert r.y >= last.y + last.h || (r.y == last.y && r.x >= last.x + last.w)
+        assert r.x >= space.x && r.x + r.w <= space.x + space.w + 0.6 && r.y + r.h <= space.y + space.h + 0.6
+        last = r
+        if !picture { continue }
+        if first is .Some(one) { assert r.w == one.w && r.h == one.h } else { first = .Some(r) }
+    }
+}
+
+test "a gallery keeps the order of a mixed post, equal tiles and exact row heights at any width" {
+    for (w, h) in [(1100.0f32, 1400.0f32), (820.0f32, 1400.0f32), (480.0f32, 1400.0f32)] {
+        for kinds in ["pp", "ppp", "pppp", "ppppppp", "fppf", "pfp", "pppfppf"] {
+            let b = nav_bench(gallery_live(kinds), w, h)
+            gallery_check(b, feed_content(0), gallery_files(kinds))
+            assert feed_faults(b.s, b.scene, 2) == ""
+        }
+    }
+}
+
+test "a gallery shows whole pictures and opens the one that is clicked" {
+    let s = gallery_live("ppfp")
+    let files = gallery_files("ppfp")
+    for file in files { if file.width > 0 { s.art.previews.images.insert(file.id.clone(), Preview { id: ui.ImageId.none(), w: file.width.to_f32(), h: file.height.to_f32(), sharp: true }) } }
+    let b = nav_bench(move s, 1100.0, 900.0)
+    for j in [0u64, 1u64, 3u64] {
+        let tile = attachment_id(feed_content(0), true, j).child("preview")
+        let (box, picture) = (nav_rect(b, tile), nav_rect(b, tile.child("picture")))
+        let scale = std.num.min(1.0f32, std.num.min(box.w / files[j].width.to_f32(), box.h / files[j].height.to_f32()))
+        assert feed_near(picture.w, std.num.max(1.0f32, files[j].width.to_f32() * scale)) && feed_near(picture.h, std.num.max(1.0f32, files[j].height.to_f32() * scale))
+        assert feed_near(picture.x + picture.w / 2.0, box.x + box.w / 2.0) && feed_near(picture.y + picture.h / 2.0, box.y + box.h / 2.0)
+        nav_click(mut b, tile)
+        assert b.s.art.previews.viewer is .Some(view) && view.target.id == files[j].id
+        editor_input(mut b, .Key { key: .Escape })
+        assert !viewer_open(b.s)
+    }
+}
+
+test "a gallery shows Google pictures, which come without a size, as large as the same ones from Slack" {
+    // The size of each file, and of the small picture that is loaded for it.
+    let sizes: [(u64, u64, f32, f32); 4] = [(600, 900, 180.0, 270.0), (1200, 600, 360.0, 180.0), (800, 800, 270.0, 270.0), (48, 48, 48.0, 48.0)]
+    let slack = queue_post("1", "Maps")
+    let google = gi_post("a", [])
+    let s = queue_live()
+    let t = gi_live([])
+    for j in 0..sizes.len() {
+        let (width, height, w, h) = sizes[j]
+        slack.files.push(FileInfo { id: "F$j", name: "$j.png", width, height })
+        google.files.push(gi_file("p$j"))
+        let picture = Preview { id: ui.ImageId.none(), w, h, sharp: true, small: true }
+        s.art.previews.images.insert("F$j", picture)
+        t.art.previews.images.insert(gi_id("p$j"), picture)
+    }
+    s.history.insert(current(s), [move slack])
+    t.history.insert(current(t), [move google])
+    let a = nav_bench(move s, 1100.0, 900.0)
+    let b = nav_bench(move t, 1100.0, 900.0)
+    for j in 0..sizes.len() {
+        let tile = attachment_id(feed_content(0), true, j).child("preview")
+        let (one, two) = (nav_rect(a, tile), nav_rect(b, tile))
+        let (first, second) = (nav_rect(a, tile.child("picture")), nav_rect(b, tile.child("picture")))
+        assert one.w == two.w && one.h == two.h && first.w > 0.0
+        assert feed_near(first.w, second.w) && feed_near(first.h, second.h)
+        assert feed_near(first.x - one.x, second.x - two.x) && feed_near(first.y - one.y, second.y - two.y)
+    }
+}
+
+test "a thread shows the same gallery below a first message and a grouped reply" {
+    let reply = thread_grouped("3", "09:02")
+    reply.files = gallery_files("pfppp")
+    reply.reactions = [Reaction { name: "eyes", count: 2, glyph: "👀" }]
+    let full = Post { files: gallery_files("pp"), ..thread_grouped("2", "09:01") }
+    let b = thread_group_bench([full, reply, thread_grouped("4", "09:03")])
+    let list = vim_list(b.s, .Replies)
+    assert b.scene.rect_of(list.index(1).child("avatar")).is_some() && b.scene.rect_of(list.index(2).child("avatar")).is_none()
+    gallery_check(b, list.index(1).child("content"), gallery_files("pp"))
+    let content = list.index(2).child("content")
+    gallery_check(b, content, gallery_files("pfppp"))
+    let last = nav_rect(b, attachment_id(content, true, 4).child("preview"))
+    let chip = nav_rect(b, content.child("reactions").index(0).index(0))
+    assert chip.h > 0.0 && chip.y >= last.y + last.h
+    assert nav_rect(b, list.index(3)).y >= chip.y + chip.h
+}
+
+test "only the tiles near the view of a long gallery are wanted, and only visible ones in full" {
+    let s = queue_live()
+    let post = queue_post("1", "")
+    for i in 0..90u64 { post.files.push(FileInfo { id: "F$i", name: "$i.png", width: 800, height: 600 }) }
+    s.history.insert("C1", [move post])
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let view = nav_rect(b, feed_view())
+    let needs = art_visible(b.s, b.scene, LOOK)
+    assert !needs.files.is_empty() && needs.files.len() < 60
+    for n in needs.files {
+        let r = nav_rect(b, attachment_id(feed_content(0), true, (try std.num.parse_u64(n.file[1..n.file.len()])).ok() ?? 0).child("preview"))
+        assert n.visible == (r.y < view.y + view.h && r.y + r.h > view.y)
+    }
+    assert needs.files.find_index(|n| n.file == "F89" && n.visible).is_some() && needs.files.find_index(|n| n.file == "F0").is_none()
+}
+
+test "a Slack picture that failed says so in its tile and can still be opened" {
+    let b = nav_bench(gallery_live("pp"), 1100.0, 760.0)
+    let tile = attachment_id(feed_content(0), true, 0).child("preview")
+    let before = nav_rect(b, tile)
+    assert b.scene.rect_of(tile.child("failed")).is_none()
+    preview_fail(mut b.s.art.previews, "display:F0", LOOK)
+    nav_frame(mut b)
+    assert nav_rect(b, tile.child("failed")).w > 0.0 && nav_rect(b, tile) == before
+    assert b.scene.rect_of(attachment_id(feed_content(0), true, 1).child("preview").child("failed")).is_none()
+    nav_click(mut b, tile)
+    assert viewer_open(b.s) && waiting(b.s, "preview", "F0")
+}
+
+test "every visible picture of a large gallery loads, each once, within the memory of ten display images" {
+    for google in [false, true] {
+        let post = if google { gi_post("a", []) } else { queue_post("1", "Maps") }
+        for i in 0..15u64 { post.files.push(if google { gi_file("a") } else { FileInfo { id: "F$i", name: "$i.png", width: 800, height: 600 } }) }
+        if google { for i in 0..15u64 { post.files[i].id = "spaces/ONE/messages/a.a/attachments/P$i" } }
+        let s = if google { gi_live([]) } else { queue_live() }
+        s.history.insert(current(s), [move post])
+        let b = nav_bench(move s, 1100.0, 1000.0)
+        let shown: Vec<str> = []
+        let needs = if google { preview_google_visible(b.s, b.scene) } else { art_visible(b.s, b.scene, LOOK).files }
+        for need in needs {
+            assert need.small
+            if need.visible { shown.push(need.file.clone()) }
+        }
+        assert shown.len() >= 12 && shown.len() <= 15
+        let seen: Set<str> = Set.new()
+        for step in 0..24u64 {
+            gi_scan(mut b, LOOK + step * SYNC_SECOND)
+            for r in b.s.work {
+                if r.verb != "thumbnail" { continue }
+                assert r.small == (r.argument == "display") && seen.insert("${r.argument}:${r.id}")
+            }
+            let _ = look_arrive(mut b.s)
+            assert preview_used(b.s.art.previews) <= PREVIEW_ROOM && b.s.art.previews.images.len() <= PREVIEW_TINY_MAX
+        }
+        for id in shown { assert b.s.art.previews.images.get_view(id) is .Some(picture) && picture.sharp }
+        gi_scan(mut b, LOOK_LATER)
+        assert !waiting(b.s, "thumbnail", "")
+    }
+}

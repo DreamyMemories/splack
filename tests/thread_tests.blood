@@ -307,6 +307,217 @@ test "absorbing scattered posts merges the thread and keeps loaded replies" {
     assert names.len() == 1 && names[0] == "Ana" && ids[0] == ""
 }
 
+priv fn thread_sent(move files: Vec<FileInfo>, text: str = "") -> Post { Post { author: "Ana", time: "10:00", text: text.clone(), files: move files } }
+
+test "files without text are named after what they are" {
+    let photo = FileInfo { id: "F1", name: "IMG_2041.HEIC" }
+    let paper = FileInfo { id: "F2", name: "plan.pdf" }
+    for title in [false, true] {
+        assert thread_excerpt(thread_sent([photo.clone()]), title) == "Photo" && thread_excerpt(thread_sent([photo.clone(), photo.clone()]), title) == "2 photos"
+        assert thread_excerpt(thread_sent([paper.clone()]), title) == "plan.pdf" && thread_excerpt(thread_sent([photo.clone(), paper.clone()]), title) == "plan.pdf"
+        assert thread_excerpt(thread_sent([photo.clone()], "Look"), title) == "Look"
+    }
+}
+
+/// A connected thread with these replies, open.
+priv fn thread_group_bench(move replies: Vec<Post>) -> NavBench {
+    let s = queue_live()
+    let root = Post { author: "Ana", user: "U1", time: "09:00", date: "2026-12-29", ts: "1", thread: "1", text: "Root", replies: replies.len() }
+    s.history.insert("C1", [root.clone()])
+    s.threads.items.push(Thread { id: "1", room: "C1", root: move root, count: replies.len(), loaded: true, replies: move replies })
+    s.threads.selected = .Some(0)
+    nav_bench(move s, 1100.0, 760.0)
+}
+
+priv fn thread_grouped(ts: str, time: str) -> Post {
+    Post { author: "Ana", user: "U1", time: time.clone(), date: "2026-12-29", ts: ts.clone(), thread: "1", text: "reply $ts" }
+}
+
+test "replies of one person within five minutes share an author and keep their own actions" {
+    let other = Post { author: "Ben", user: "U2", ..thread_grouped("7", "09:13") }
+    let edited = Post { edited: true, ..thread_grouped("8", "09:14") }
+    let later = Post { date: "2026-12-30", ..thread_grouped("9", "09:15") }
+    let nobody = Post { author: "", user: "", ..thread_grouped("10", "09:16") }
+    let again = Post { author: "", user: "", ..thread_grouped("11", "09:16") }
+    let b = thread_group_bench([
+        // The first reply never joins the first message, though it is Ana's too.
+        thread_grouped("2", "09:01"), thread_grouped("3", "09:06"), thread_grouped("4", "09:12"), thread_grouped("5", "Now"), thread_grouped("6", "09:13")
+        other, edited, later, nobody, again
+    ])
+    let list = vim_list(b.s, .Replies)
+    for at in 0..11u64 {
+        let row = list.index(at)
+        assert b.scene.rect_of(row.child("avatar")).is_none() == (at == 2)
+        let body = nav_rect(b, row.child("content").child("body"))
+        assert body.h > 0.0 && body.x == nav_rect(b, list.index(0).child("content").child("body")).x
+        for part in ["react", "more"] { assert nav_rect(b, row.child("content").child("meta").child(part)).w > 0.0 }
+    }
+    editor_input(mut b, .Activate { id: list.index(2).child("content").child("meta").child("more") })
+    assert b.s.actions.target is .Some(t) && t.post.ts == "3" && t.thread == "1"
+    editor_input(mut b, .Key { key: .Escape })
+    editor_input(mut b, .Activate { id: list.index(2).child("content").child("meta").child("react") })
+    assert emoji_open(b.s) && b.s.picker.target == "3"
+}
+
+test "a grouped reply stacks its files and reactions below its text" {
+    let full = thread_grouped("3", "09:02")
+    full.files = [FileInfo { id: "F1", name: "a.pdf" }, FileInfo { id: "F2", name: "b.png", width: 200, height: 100 }]
+    full.reactions = [Reaction { name: "eyes", count: 2, glyph: "👀" }]
+    let b = thread_group_bench([thread_grouped("2", "09:01"), full, thread_grouped("4", "09:03")])
+    let list = vim_list(b.s, .Replies)
+    let content = list.index(2).child("content")
+    assert b.scene.rect_of(list.index(2).child("avatar")).is_none()
+    let last = nav_rect(b, content.child("body"))
+    for part in [content.child("file0").child("open"), content.child("file1").child("preview"), content.child("reactions").index(0).index(0)] {
+        let r = nav_rect(b, part)
+        assert r.w > 0.0 && r.h > 0.0 && r.y >= last.y + last.h
+        last = r
+    }
+    let row = nav_rect(b, list.index(2))
+    assert last.y + last.h <= row.y + row.h && nav_rect(b, list.index(3)).y >= row.y + row.h
+}
+
+test "a picture without text in a grouped reply never covers the actions beside it" {
+    let photo = thread_grouped("3", "09:02")
+    photo.text = ""
+    photo.files = [FileInfo { id: "F1", name: "wide.png", width: 1600, height: 900 }]
+    for width in [820.0f32, 1100.0, 1700.0] {
+        let b = thread_group_bench([thread_grouped("2", "09:01"), photo.clone(), thread_grouped("4", "09:03")])
+        editor_input(mut b, .Resize { width, height: 760.0 })
+        let list = vim_list(b.s, .Replies)
+        assert b.scene.rect_of(list.index(2).child("avatar")).is_none()
+        let content = list.index(2).child("content")
+        let picture = content.child("file0").child("preview")
+        let (r, react) = (nav_rect(b, picture), nav_rect(b, content.child("meta").child("react")))
+        assert r.w > 0.0 && react.w > 0.0 && r.x + r.w <= react.x
+        assert nav_rect(b, list.index(3)).y >= r.y + r.h
+        nav_click(mut b, content.child("meta").child("more"))
+        assert b.s.actions.target is .Some(t) && t.post.ts == "3" && !viewer_open(b.s)
+        editor_input(mut b, .Key { key: .Escape })
+        nav_click(mut b, picture)
+        assert viewer_open(b.s)
+    }
+}
+
+test "the pointer anywhere on a reply counts as on that reply, which shows its actions" {
+    let b = thread_group_bench([thread_grouped("2", "09:01"), thread_grouped("3", "09:02")])
+    let list = vim_list(b.s, .Replies)
+    for at in 1..3u64 {
+        let r = nav_rect(b, list.index(at).child("content").child("body"))
+        editor_input(mut b, .Move { x: r.x + 4.0, y: r.y + r.h / 2.0 })
+        assert b.scene.hovered() == list.index(at)
+        let .Some(button) = b.scene.slab.v.decl.find(actions_more(b, true, at)) else { assert false; return }
+        assert b.scene.slab.shown.alpha[button.to_u64()] == 1.0
+    }
+}
+
+test "an open menu follows its reply through a refresh and never moves to another message" {
+    let b = thread_group_bench([thread_grouped("2", "09:01"), thread_grouped("4", "09:20")])
+    let list = vim_list(b.s, .Replies)
+    editor_input(mut b, .Activate { id: actions_more(b, true, 2) })
+    assert actions_attached(b, actions_more(b, true, 2))
+    b.s.threads.items[0].replies = [thread_grouped("2", "09:01"), thread_grouped("3", "09:10"), thread_grouped("4", "09:20")]
+    nav_frame(mut b)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+    assert actions_attached(b, actions_more(b, true, 3))
+    let before = nav_rect(b, popover_id("actions"))
+    // The chosen reply is gone, and a different one takes its first place.
+    b.s.threads.items[0].replies = [thread_grouped("2", "09:01"), thread_grouped("5", "09:30")]
+    nav_frame(mut b)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+    assert nav_rect(b, list.index(2)).w > 0.0 && nav_rect(b, popover_id("actions")) == before
+}
+
+test "unread threads can be read one after another and then lead back to the list" {
+    let s = demo()
+    thread_sync(mut s)
+    thread_update(mut s, .Inbox)
+    let first = thread_rows(s)[0]
+    thread_update(mut s, .Jump(first))
+    let read: Vec<u64> = [first]
+    while thread_next(s) is .Some(i) {
+        assert !read.contains(i) && read.len() < 5
+        read.push(i)
+        thread_update(mut s, .Jump(i))
+        assert s.threads.selected == .Some(i) && s.threads.from_inbox
+    }
+    assert read.len() == 3 && thread_mentions(s) == 0
+    thread_update(mut s, .Back)
+    assert s.threads.inbox && s.threads.selected.is_none()
+    // A thread that was opened from its conversation has no list to go through or back to.
+    thread_update(mut s, .Close)
+    thread_update(mut s, .Open(0))
+    assert thread_next(s).is_none()
+    thread_update(mut s, .Back)
+    assert !thread_open(s)
+}
+
+/// Two threads and a shared reply of the first one in C1, and a thread with the same ID in C2.
+priv fn thread_unsent_live() -> State {
+    let s = queue_live()
+    s.history.insert("C1", [
+        Post { replies: 3, ..queue_post("1", "plan") }
+        Post { replies: 1, ..queue_post("2", "lunch") }
+        Post { broadcast: true, thread: "1", ..queue_post("3", "shared") }
+    ])
+    s.history.insert("C2", [Post { replies: 2, ..queue_post("1", "other room") }])
+    move s
+}
+
+priv fn thread_link(b: NavBench, at: u64) -> str { hint_label(b.scene, feed_content(at).child("replies").child("open")) }
+
+test "a reply count shows an unsent reply of its own thread only, moves nothing and leaves unread alone" {
+    let b = nav_bench(thread_unsent_live(), 1100.0, 760.0)
+    editor_action(mut b, .Thread(.Open(0)))
+    let open = feed_content(0).child("replies").child("open")
+    let before = nav_rect(b, open)
+    assert before.w > 0.0 && thread_link(b, 0).is_empty() && thread_link(b, 2).is_empty()
+    editor_action(mut b, .Thread(.Edit(" \n ")))
+    assert thread_link(b, 0).is_empty() && thread_link(b, 2).is_empty()
+    editor_action(mut b, .Thread(.Edit("On my way")))
+    assert thread_link(b, 0) == "3 replies, unsent reply" && thread_link(b, 2) == "View thread, unsent reply" && thread_link(b, 1).is_empty()
+    assert nav_rect(b, open) == before && b.scene.rect_of(open.child("fresh")).is_none()
+    // It is most useful once the thread is closed.
+    editor_action(mut b, .Thread(.Close))
+    assert thread_link(b, 0) == "3 replies, unsent reply"
+    let .Some(i) = thread_find(b.s, "C1", "1") else { assert false; return }
+    b.s.threads.items[i].fresh = true
+    nav_frame(mut b)
+    assert thread_link(b, 0) == "3 replies, unread, unsent reply" && b.scene.rect_of(open.child("fresh")).is_some()
+    let _ = b.s.threads.drafts.remove("C1/1")
+    nav_frame(mut b)
+    assert thread_link(b, 0) == "3 replies, unread" && b.s.threads.items[i].fresh
+    editor_action(mut b, .Thread(.Open(0)))
+    capture_request(mut b.s)
+    editor_action(mut b, .Thread(.Edit("Again")))
+    editor_action(mut b, .Open(1))
+    assert current(b.s) == "C2" && nav_rect(b, open).w > 0.0 && thread_link(b, 0).is_empty()
+    editor_action(mut b, .Open(0))
+    editor_action(mut b, .Thread(.Open(0)))
+    assert thread_link(b, 0) == "3 replies, unsent reply"
+    editor_action(mut b, .Thread(.Edit("")))
+    assert thread_link(b, 0).is_empty() && nav_rect(b, open) == before
+}
+
+test "an attached file counts as an unsent reply once it is ready, in its own thread, room and account" {
+    let s = thread_unsent_live()
+    let (first, second) = (queue_post("1", "plan"), queue_post("2", "lunch"))
+    shot_add(mut s, "C1/1", .Files(["a"]))
+    assert !thread_unsent(s, first)
+    receive(mut s, s.serial, Reply { shots: [shot_named("a")] })
+    assert thread_unsent(s, first) && !thread_unsent(s, second)
+    s.active = 1
+    assert !thread_unsent(s, first)
+    s.active = 0
+    let account = std.mem.replace(mut s.account, "99992222333344445555666677778888")
+    assert !thread_unsent(s, first)
+    s.account = move account
+    assert thread_unsent(s, first)
+    let scope = shot_scope(s, "C1/1")
+    shot_discard(mut s, scope, ["a"])
+    assert !thread_unsent(s, first)
+}
+
 test "titles are cut between characters" {
     assert thread_cut("ééééé", 3) == "éé…" && thread_cut("ééé", 3) == "ééé" && thread_cut("", 3) == ""
     assert thread_is_mention("@You,") && !thread_is_mention("@Young")

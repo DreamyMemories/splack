@@ -6,6 +6,8 @@ Splack saves drafts for connected accounts on this Mac. You can quit with a half
 
 - Unsent messages and replies, including the people you explicitly chose to mention. Two panes on the same conversation can keep separate drafts. If the layout can’t be restored and there are two drafts, open the conversation and split it to see the other draft. If a send was still in progress when Splack closed, check the conversation before trying again. Reopening never sends a draft.
 - Up to 20 saved searches per account, each at most 1,024 UTF-8 bytes. Searches live in encrypted history. When the list fills up, saving another search replaces the least recently used one.
+- Conversation and mention suggestions use counts from your confirmed sends and your own messages in loaded history. Splack keeps up to 200 conversations, 100 people and 24 recent visits per account. A burst of messages counts less than repeated conversations over time. A count loses half its weight every 14 days relative to the latest activity. These numbers stay in encrypted history on this Mac. Opening a picker doesn’t change your sidebar order.
+- The blank command palette promotes up to five actions you use frequently. Splack remembers the last 24 palette actions per account, excluding account switches. Typing still ranks commands by how closely they match.
 - Recent messages from up to 12 conversations. The open conversation can hold 200 top-level messages. Other conversations normally keep the most recent 40. Splack also remembers the latest known message time for each conversation so it can sort the sidebar after a restart.
 - Up to 100 threads, the open thread or My threads view, the selected filter, followed threads, expanded messages and reading positions. While Splack runs, threads open in any pane can keep 200 replies each. On reopening, Splack restores up to 200 replies in the selected thread and 20 in each other thread.
 - Inbox: up to 200 recent direct messages, mentions and thread replies per account, and what you have read or marked unread. Splack can pick up what you read elsewhere in Google Chat. A thread can stay unread after you open its conversation. Your own choices in Splack stay on this Mac and never change read state in Slack or Google Chat.
@@ -32,6 +34,8 @@ The helpers use Apple CryptoKit’s AES-256-GCM with a random key stored in that
 
 Each account has 2 MiB for drafts and 8 MiB for history, including encoded metadata. If history gets too large, Splack drops inactive replies and conversations first, then the messages listed in Inbox. Read markers stay. An oversized draft collection causes a save warning. A history eviction cannot remove a saved draft.
 
+If Splack can’t identify a damaged sign-in, it checks that the saved session is still the one that failed before starting sign-in and again before replacing it. If another window repaired or replaced the session, reopen Splack to pick up that change. The check stays in memory.
+
 **Signing out removes the local key and clears saved drafts and history for that account.** Other accounts keep theirs, and switching between accounts keeps them all. Use **Reconnect** or **Sign in again** to keep your drafts. When Splack knows which account you’re reconnecting, it checks the identity before saving the new sign-in. Use **Add Slack workspace** or **Add Google account** for a different account. Replacing a session from the command line can discard its key. Copy important drafts before signing out, replacing a sign-in or reverting to a build that predates encrypted storage.
 
 If you start adding accounts in two windows at once, the first sign-in to finish keeps its place. Reopen Splack and add the other account in a separate slot.
@@ -40,7 +44,7 @@ If you start adding accounts in two windows at once, the first sign-in to finish
 
 | Location | Contents |
 | --- | --- |
-| `~/Library/Preferences/local.splack.theme` and companion files | Theme, message font, app zoom, panel widths, arrow editing, Vim navigation, changed keyboard shortcuts, last provider and conversation IDs, sidebar order and section sort choices, pins, hidden conversations, collapsed sections and the public Slack Client ID |
+| `~/Library/Preferences/local.splack.theme` and companion files | Theme, message font, text cursor style, app zoom, panel widths, arrow editing, Vim navigation, changed keyboard shortcuts, last provider and conversation IDs, sidebar order and section sort choices, pins, hidden conversations, collapsed sections and the public Slack Client ID |
 | `~/Library/Preferences/local.splack.theme.panes` | Tab order, split layouts, focused panes, opaque account keys, conversation and thread IDs and which pane uses each draft. Draft text stays encrypted. Splack confirms membership before showing a conversation. |
 | `~/Library/Preferences/local.splack.theme.updates` | Whether to check for and download updates automatically |
 | `~/Library/Application Support/Splack/updates/` | The time and signed details of the last update check, any downloaded update with its signature, and the result of the last installation. During installation it also holds the previous version. [How updates work](UPDATES.md) |

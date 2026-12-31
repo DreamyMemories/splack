@@ -11,6 +11,24 @@ priv fn look_put(mut s: State, id: str, sharp: bool) {
 
 priv fn look_picture() -> image.Image { image.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] } }
 
+/// A picture that takes as much room as any.
+priv fn look_large() -> Preview { Preview { id: ui.ImageId.none(), w: 720.0, h: 540.0, sharp: true } }
+
+/// Stand in for the worker and the window: every thumbnail that was asked for arrives.
+priv fn look_land(mut c: Previews, r: Request) {
+    let sharp = r.argument == "display"
+    let (w, h) = if !sharp { (12.0f32, 9.0f32) } else if r.small { (360.0f32, 270.0f32) } else { (720.0f32, 540.0f32) }
+    let _ = c.images.shift_remove(r.id)
+    c.images.insert(r.id.clone(), Preview { id: ui.ImageId.none(), w, h, sharp, small: r.small })
+}
+
+/// Let everything the open account asked for arrive. Returns what that was.
+priv fn look_arrive(mut s: State) -> str {
+    let out = look_asked(s)
+    for r in std.mem.take(mut s.work) { if r.verb == "thumbnail" { look_land(mut s.art.previews, r) } }
+    move out
+}
+
 /// The thumbnail requests, such as `display:F1;`.
 priv fn look_asked(s: State) -> str {
     let out = ""
@@ -86,8 +104,12 @@ test "the preview cache stays bounded and keeps what is on screen" {
         if probe.is_none() { return }
         window.release_image(probe)
         let s = queue_live()
+        // Just too many pixels for a small picture.
+        let pixels: Vec<u8> = []
+        for _ in 0..361u64 * 270 * 4 { pixels.push(255) }
         for i in 0..40u64 {
-            s.art.previews.queue.push(PreviewUpload { file: "F$i", sharp: i % 2 == 0, image: look_picture() })
+            let sharp = i % 2 == 0
+            s.art.previews.queue.push(PreviewUpload { file: "F$i", sharp, image: if sharp { image.Image { w: 361, h: 270, pixels: pixels.clone() } } else { look_picture() } })
             preview_sync(mut s.art.previews, window.host_handle())
         }
         let sharp: u64 = 0
@@ -95,9 +117,97 @@ test "the preview cache stays bounded and keeps what is on screen" {
         assert s.art.previews.images.len() <= PREVIEW_TINY_MAX && sharp == PREVIEW_MAX
         // Scrolled past, but near: F38. On screen: F20, the oldest full picture.
         preview_scan(mut s, [look_need("F20", true), look_need("F38", false)], LOOK)
-        for i in 50..59u64 { s.art.previews.queue.push(PreviewUpload { file: "F$i", sharp: true, image: look_picture() }) }
+        for i in 50..59u64 { s.art.previews.queue.push(PreviewUpload { file: "F$i", sharp: true, image: image.Image { w: 361, h: 270, pixels: pixels.clone() } }) }
         preview_sync(mut s.art.previews, window.host_handle())
         assert s.art.previews.images.contains("F20") && !s.art.previews.images.contains("F38")
+        assert preview_used(s.art.previews) == PREVIEW_ROOM
+        // Small ones take a quarter, so only their number is limited.
+        for i in 60..90u64 { s.art.previews.queue.push(PreviewUpload { file: "F$i", sharp: true, image: look_picture() }) }
+        preview_sync(mut s.art.previews, window.host_handle())
+        assert s.art.previews.images.len() == PREVIEW_TINY_MAX && preview_used(s.art.previews) == PREVIEW_TINY_MAX
+    }
+}
+
+test "a gallery's pictures are scaled down on the worker, keep their shape and are never enlarged" {
+    for (w, h, to_w, to_h) in [(720u32, 540u32, 360u32, 270u32), (720u32, 90u32, 360u32, 45u32), (90u32, 540u32, 45u32, 270u32), (720u32, 1u32, 360u32, 1u32), (300u32, 200u32, 300u32, 200u32)] {
+        let text = std.enc.base64_str(art_png(w, h, [9, 8, 7]).view_of(), .Standard)
+        let .Some(small) = preview_decode(text, true, true) else { assert false; return }
+        assert small.w == to_w && small.h == to_h && small.pixels.len() == to_w.to_u64() * to_h.to_u64() * 4
+        assert small.pixels[0] == 9u8 && small.pixels[1] == 8u8 && small.pixels[2] == 7u8 && small.pixels[3] == 255u8
+        let .Some(whole) = preview_decode(text, true) else { assert false; return }
+        assert whole.w == w && whole.h == h
+    }
+}
+
+test "a picture that was loaded for a gallery loads once more when it stands alone" {
+    let s = queue_live()
+    let small: Vec<PreviewNeed> = [PreviewNeed { small: true, direct: true, ..look_need("F1", true) }]
+    preview_scan(mut s, small, LOOK)
+    assert s.work.len() == 1 && s.work[0].small && !std.text.join(helper_args(s.work[0]), " ").contains("small")
+    receive(mut s, s.serial, Reply {}, LOOK, .Some(image.Image { w: 360, h: 1, pixels: [] }))
+    assert s.art.previews.queue.len() == 1 && s.art.previews.queue[0].small && s.art.previews.queue[0].sharp
+    s.art.previews.queue = []
+    look_put(mut s, "F1", true)
+    if s.art.previews.images.shift_remove("F1") is .Some(picture) { s.art.previews.images.insert("F1", Preview { small: true, ..picture }) }
+    preview_scan(mut s, small, LOOK)
+    assert s.work.is_empty()
+    let alone: Vec<PreviewNeed> = [PreviewNeed { direct: true, ..look_need("F1", true) }]
+    preview_scan(mut s, alone, LOOK)
+    assert s.work.len() == 1 && !s.work[0].small && look_arrive(mut s) == "display:F1;"
+    // The larger one also does for a gallery while there is room.
+    preview_scan(mut s, alone, LOOK_LATER)
+    preview_scan(mut s, small, LOOK_LATER)
+    assert s.work.is_empty()
+}
+
+test "the largest place a picture is shown at decides its size, on screen first" {
+    let file = FileInfo { id: "F1", name: "a.png", width: 800, height: 600 }
+    for (first, second, small) in [((true, true), (true, false), false), ((true, false), (true, true), false), ((true, true), (false, false), true),
+        ((false, false), (true, true), true), ((false, true), (false, false), false), ((true, true), (true, true), true)] {
+        let files: Vec<PreviewNeed> = []
+        preview_want(mut files, file, first.0, first.1)
+        preview_want(mut files, file, second.0, second.1)
+        assert files.len() == 1 && files[0].small == small && files[0].visible == (first.0 || second.0)
+    }
+}
+
+test "display images that a gallery shows now make room once, without pushing out a visible picture" {
+    let s = queue_live()
+    let files: Vec<PreviewNeed> = []
+    for i in 0..15u64 { files.push(PreviewNeed { small: true, direct: true, ..look_need("F$i", true) }) }
+    for i in 0..PREVIEW_MAX { s.art.previews.images.insert("F$i", look_large()) }
+    // Eight can stay as they are. The other two come first.
+    preview_scan(mut s, files, LOOK)
+    assert look_asked(s) == "display:F8;display:F9;" && s.work[0].small && s.work[1].small
+    // Nothing is asked for meanwhile that would not fit.
+    preview_scan(mut s, files, LOOK)
+    assert s.work.len() == 2
+    let asked = look_arrive(mut s)
+    for step in 1..10u64 {
+        preview_scan(mut s, files, LOOK + step)
+        asked.push(look_arrive(mut s))
+        assert preview_used(s.art.previews) <= PREVIEW_ROOM
+    }
+    assert asked == "display:F8;display:F9;display:F10;display:F11;display:F12;display:F13;display:F14;"
+    for file in files { assert s.art.previews.images.get_view(file.file) is .Some(picture) && picture.sharp }
+    // A large one that cannot be replaced does not hold up the others.
+    let t = queue_live()
+    for i in 0..PREVIEW_MAX { t.art.previews.images.insert("F$i", look_large()) }
+    for i in [8u64, 9u64] { preview_fail(mut t.art.previews, "display:F$i", LOOK) }
+    preview_scan(mut t, files, LOOK)
+    assert look_asked(t) == "display:F10;display:F11;"
+}
+
+test "pictures on screen are kept last while a limit or an upload puts off loading" {
+    for uploading in [false, true] {
+        let s = queue_live()
+        for i in 0..PREVIEW_MAX { s.art.previews.images.insert("F$i", look_large()) }
+        if uploading { s.art.previews.queue.push(PreviewUpload { file: "new", sharp: true, image: look_picture() }) }
+        preview_scan(mut s, [look_need("F0", true), look_need("F1", true), look_need("F2", true)], LOOK, LOOK_LATER)
+        // F2 is next to go only after everything that is not on screen.
+        assert s.work.is_empty() && s.art.previews.images.keys_view()[0] == "F3" && s.art.previews.images.keys_view()[PREVIEW_MAX - 1] == "F0"
+        for _ in 0..7u64 { assert preview_evict(mut s.art.previews, true).is_some() }
+        for id in ["F0", "F1", "F2"] { assert s.art.previews.images.contains(id) }
     }
 }
 
@@ -183,6 +293,45 @@ test "every person on a full screen gets a turn before anyone is checked again" 
         let _ = presence_expire(mut s.art.presence, now)
     }
     for id in people { assert presence_label(s.art, id) == "Active" }
+}
+
+test "presence is read only for the open profile, and only while the window is in front" {
+    let s = queue_live()
+    let post = queue_post("1", "hello")
+    post.user = "U1"
+    s.history.insert("C1", [move post])
+    s.rooms[1].dm = true
+    s.rooms[1].user = "U2"
+    let scene = ui.Scene.open<Msg>(512, 1100.0, 760.0)
+    feed_step(s, mut scene)
+    s.art.scan = true
+    art_scan(mut s, scene, LOOK, true)
+    // The photos are still wanted.
+    assert waiting(s, "art", "") && !waiting(s, "presence", "")
+    s.profile = .Some(queue_profile("U1", "Ana", ""))
+    for (step, active) in [(1u64, false), (2u64, true)] {
+        s.art.scan = true
+        art_scan(mut s, scene, LOOK + step * SYNC_INTERVAL, active)
+        assert waiting(s, "presence", "U1") == active
+    }
+}
+
+test "a tiny or very flat picture has a tile that is easy to click and keeps its shape" {
+    for (w, h) in [(16u64, 16u64), (4000u64, 20u64), (10u64, 1000u64)] {
+        let s = queue_live()
+        let post = queue_post("1", "")
+        post.files = [FileInfo { id: "F1", name: "small.png", width: w, height: h }]
+        s.history.insert("C1", [move post])
+        s.art.previews.images.insert("F1", Preview { id: ui.ImageId.none(), w: w.to_f32(), h: h.to_f32(), sharp: true })
+        let b = nav_bench(move s, 1100.0, 760.0)
+        let tile = feed_content(0).child("file0").child("preview")
+        let (box, picture) = (nav_rect(b, tile), nav_rect(b, tile.child("picture")))
+        assert box.w >= PREVIEW_HIT && box.h >= PREVIEW_HIT
+        let .Some(area) = preview_size(FileInfo { id: "F1", name: "", width: w, height: h }, 900.0) else { assert false; return }
+        assert feed_near(picture.w, area.w) && feed_near(picture.h, area.h)
+        assert feed_near(picture.x + picture.w / 2.0, box.x + box.w / 2.0) && feed_near(picture.y + picture.h / 2.0, box.y + box.h / 2.0)
+        assert feed_faults(b.s, b.scene, 1) == ""
+    }
 }
 
 test "a full picture cache keeps what is on screen and stops asking when it cannot fit" {

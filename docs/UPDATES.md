@@ -9,7 +9,7 @@ If the latest GitHub release has no `splack-update.json`, **Settings → Version
 ## Using it
 
 - **Settings → Version** shows your installed version and build on the left. Choose **Check for updates** on the right. Splack says **Up to date** after it verifies that you have the latest signed release. If a check fails, choose **Retry**.
-- A red dot on the Settings gear and beside **Version** means a newer signed release is available. If you’ve hidden the workspace rail, look for the dot on your account menu.
+- In 0.2.3, **Update ready** in the sidebar is the only update indicator. In 0.2.2 and earlier, a red dot on Settings or the account menu also signals an available release.
 - Under **What’s new**, click a version to expand or collapse its list of changes. The newest highlights open first. You can read a signed update’s highlights before downloading and browse earlier releases offline. If the update has no highlights, the list starts with your installed version.
 - Use **↑** and **↓** to move between versions, **→** to expand and **←** to collapse. Use **Page Up** and **Page Down** to read a long list.
 - Splack checks once a day and downloads updates automatically by default. If you turn this off, use **Check for updates** and then **Download**.

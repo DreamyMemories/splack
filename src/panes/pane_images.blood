@@ -56,22 +56,31 @@ priv fn pane_art_share(move counts: Vec<u64>, limit: u64) -> u64 {
     limit
 }
 
+/// What each account may hold, at most `limit` together. What is left over goes to all of them, for
+/// pictures that are not on screen. So whenever they hold too much, one of them is over its budget.
+priv fn pane_art_budgets(wants: Vec<u64>, limit: u64) -> Vec<u64> {
+    let share = pane_art_share(wants.clone(), limit)
+    let left = limit
+    for i in 0..wants.len() { left -= std.num.min(wants[i], share) }
+    let out: Vec<u64> = []
+    for i in 0..wants.len() { out.push(std.num.min(wants[i], share) + left / wants.len()) }
+    move out
+}
+
 priv fn pane_limit_art(mut s: State) {
     if !pane_split(s) || s.accounts.len() < 2 { return }
     let icons: Vec<u64> = []
     let files: Vec<u64> = []
-    let sharp: Vec<u64> = []
+    let used: Vec<u64> = []
     for a in s.accounts.values_view() {
         icons.push(a.art.images.len())
         files.push(a.art.previews.images.len())
-        let n: u64 = 0
-        for image in a.art.previews.images.values_view() { if image.sharp { n += 1 } }
-        sharp.push(n)
+        used.push(preview_used(a.art.previews))
     }
     let faces = pane_art_share(move icons, ART_MAX)
     let total = pane_art_share(move files, PREVIEW_TINY_MAX)
-    let full = pane_art_share(sharp.clone(), PREVIEW_MAX)
-    if faces == ART_MAX && total == PREVIEW_TINY_MAX && full == PREVIEW_MAX { return }
+    let full = pane_art_share(move used, PREVIEW_ROOM)
+    if faces == ART_MAX && total == PREVIEW_TINY_MAX && full == PREVIEW_ROOM { return }
     let stale: Vec<ui.ImageId> = []
     for i in 0..s.accounts.len() {
         s.accounts.with_value_mut(i) { mut a =>
@@ -79,15 +88,193 @@ priv fn pane_limit_art(mut s: State) {
                 let key = a.art.images.keys_view()[0].clone()
                 if a.art.images.shift_remove(key) is .Some(old) { stale.push(old.id) }
             }
-            let n = sharp[i]
-            while n > full || a.art.previews.images.len() > total {
-                let at = if n > full { a.art.previews.images.values_view().find_index(|p| p.sharp) ?? 0 } else { 0u64 }
-                let key = a.art.previews.images.keys_view()[at].clone()
-                if a.art.previews.images.shift_remove(key) is .Some(old) {
-                    if old.sharp { n -= 1 }
-                    stale.push(old.id)
+            loop {
+                let heavy = preview_used(a.art.previews) > full
+                if !heavy && a.art.previews.images.len() <= total { break }
+                let .Some(gone) = preview_evict(mut a.art.previews, heavy) else { break }
+                stale.push(gone)
+            }
+        }
+    }
+    s.art.stale.append_move(move stale)
+}
+
+// ---- pictures for accounts in the background
+
+/// Whether a pane on the open tab shows a conversation of an account in the background.
+priv fn pane_parked(s: State, pane: Pane) -> bool {
+    if pane.id == s.panes.active || active_slot_is(s, pane.slot) || tree_find(s.panes.nodes, pane.id).is_none() { return false }
+    let .Some(a) = s.accounts.get_view(pane.slot) else { return false }
+    !a.locked && !a.expired && !a.account.is_empty() && a.account == pane.account &&
+        a.rooms.find_index(|room| room.id == pane.room && !room.gone).is_some()
+}
+
+/// Whether the pane that wanted this picture still shows the same conversation of the same account.
+priv fn pane_wants(s: State, r: Request) -> bool {
+    s.live && pane_split(s) &&
+        s.panes.items.find_index(|pane| pane.slot == r.slot && pane.account == r.account && pane.room == r.thread && pane_parked(s, pane)).is_some()
+}
+
+/// Drop requests whose pane closed, moved to a hidden tab or lost access, without waiting for a
+/// scan. Returns whether any pane may load pictures now.
+priv fn pane_previews_ready(mut s: State) -> bool {
+    let stopped = !s.live || setup_visible(s) || changing_account(s)
+    let covered = s.settings || viewer_open(s)
+    let slot = request_slot(s)
+    let gone = [r.serial for r in s.work if r.verb == "thumbnail" && r.slot != slot && (stopped || (covered && !r.started) || !pane_wants(s, r))]
+    if !gone.is_empty() { s.work.retain { r => !gone.contains(r.serial) } }
+    !stopped && !covered && pane_split(s) && s.panes.items.find_index(|pane| pane_parked(s, pane)).is_some()
+}
+
+/// The pictures on screen in one account's panes, in their conversations and threads.
+priv fn pane_preview_needs(s: State, scene: ui.Scene<Msg>, slot: str) -> Vec<PreviewNeed> {
+    let files: Vec<PreviewNeed> = []
+    for pane in s.panes.items {
+        if pane.slot != slot || !pane_parked(s, pane) { continue }
+        let before = files.len()
+        let timeline = pane_body(pane.id).child("main").child("timeline")
+        let feed = timeline.child("feed").child("rows")
+        if pane_posts(s, pane) is .Some(posts) && scene.rect_of(timeline) is .Some(rect) {
+            for row in pane_rows(s, scene, .Messages, feed) {
+                if row.at >= posts.len() || posts[row.at].files.is_empty() { continue }
+                preview_find(mut files, scene, posts[row.at], feed.index(row.at).child("post").child("message").child("content"), rect)
+            }
+        }
+        if !pane.thread.is_empty() && pane_threads(s, pane).find_index(|t| t.room == pane.room && t.id == pane.thread) is .Some(i) {
+            let t = pane_threads(s, pane)[i]
+            let list = pane_body(pane.id).child("thread").child("feed${thread_draft_key(t)}")
+            if scene.rect_of(list) is .Some(rect) {
+                for row in pane_rows(s, scene, .Replies, list) {
+                    if row.at > t.replies.len() { continue }
+                    let post = if row.at == 0 { t.root } else { t.replies[row.at - 1] }
+                    if !post.files.is_empty() { preview_find(mut files, scene, post, list.index(row.at).child("content"), rect) }
                 }
             }
+        }
+        for i in before..files.len() { files[i].room = pane.room.clone() }
+    }
+    files.retain { file => file.visible }
+    move files
+}
+
+/// When a Google account in the background may read again, or 0. Messages and pictures share a quota.
+priv fn pane_previews_wait(s: State, slot: str, now: u64) -> u64 {
+    if slot_host(slot) != "google" { return 0 }
+    let .Some(a) = s.accounts.get_view(slot) else { return 0 }
+    if s.sync.slots.get_view(slot) is .Some(rec) && rec.account == a.account && rec.limited > now { return rec.limited }
+    let retry = history_returned(a.retry, now)
+    if retry.limited { std.num.max(retry.until, now + SYNC_INTERVAL) } else { 0 }
+}
+
+/// Load what is on screen in the panes of other accounts, each into its own cache.
+priv fn pane_previews(mut s: State, scene: ui.Scene<Msg>, now: u64) {
+    let slots: Vec<str> = []
+    let needs: Vec<Vec<PreviewNeed>> = []
+    let counts: Vec<u64> = []
+    let claims: Vec<u64> = []
+    let wanted = false
+    for slot in s.accounts.keys_view() {
+        let files = pane_preview_needs(s, scene, slot)
+        let claim: u64 = 0
+        for need in files { claim += preview_claim(need) }
+        if !files.is_empty() { wanted = true }
+        slots.push(slot.clone())
+        counts.push(files.len())
+        claims.push(claim)
+        needs.push(move files)
+    }
+    // No account wants more than its share, or two of them would keep evicting each other.
+    let totals = pane_art_budgets(counts, PREVIEW_TINY_MAX)
+    let fulls = pane_art_budgets(claims, PREVIEW_ROOM)
+    // They share one slot, so they take turns.
+    let turn = s.art.previews.turn.clone()
+    let first = if slots.find_index(|slot| slot == turn) is .Some(i) { i + 1 } else { 0u64 }
+    for k in 0..slots.len() {
+        let i = (first + k) % slots.len()
+        let slot = slots[i].clone()
+        let files = needs[i]
+        s.work.retain { r => r.verb != "thumbnail" || r.slot != slot || r.started || files.find_index(|need| need.file == r.id).is_some() }
+        let c = Previews {}
+        let account = ""
+        let _ = s.accounts.modify(slot, { mut a =>
+            c = std.mem.replace(mut a.art.previews, Previews {})
+            account = a.account.clone()
+        })
+        c.keep = totals[i]
+        c.keep_full = fulls[i]
+        // A picture that nobody sees anymore must not keep the slot from the others.
+        if files.is_empty() && wanted { let _ = preview_drop(mut s, mut c, slot, files, now) }
+        let until = std.num.max(pane_previews_wait(s, slot, now), s.art.previews.limited.lookup(account) ?? 0)
+        // The first slot is named too. An empty slot always means the open account.
+        let lane = PreviewLane { slot: slot.clone(), helper: workspace_helper(s, slot), until, account: move account, total: totals[i], full: fulls[i] }
+        let serial = s.serial
+        preview_fetch(mut s, mut c, lane, files, now)
+        if s.serial != serial { s.art.previews.turn = slot.clone() }
+        let _ = s.accounts.modify(slot, { mut a => a.art.previews = std.mem.replace(mut c, Previews {}) })
+    }
+}
+
+/// The answer for a pane of an account in the background. Returns whether to draw a new frame.
+priv fn pane_preview_receive(mut s: State, r: Request, reply: Reply, move picture: Option<image.Image>, now: u64) -> bool {
+    let .Some(a) = s.accounts.get_view(r.slot) else { return false }
+    if a.locked || a.expired || r.account.is_empty() || a.account != r.account || (!reply.accountChanged && !reply.account.is_empty() && reply.account != r.account) { return false }
+    if reply.needsApproval || reply.accountChanged || signed_out(reply.error) {
+        sync_stop(mut s, r.slot, reply.needsApproval)
+        inbox_index(mut s)
+        return true
+    }
+    // The window keeps every account's rate limit, so it still counts after a pane closed.
+    if preview_limit(mut s.art.previews, r, reply.error, now) || !pane_wants(s, r) { return false }
+    let _ = s.accounts.modify(r.slot, { mut a => preview_receive(mut a.art.previews, r, reply.error, std.mem.replace(mut picture, .None), now) })
+    true
+}
+
+/// Whether any account has a picture ready for the window.
+priv fn previews_queued(s: State) -> bool {
+    if !s.art.previews.queue.is_empty() { return true }
+    for a in s.accounts.values_view() { if !a.art.previews.queue.is_empty() { return true } }
+    false
+}
+
+/// Upload what arrived for accounts in the background, then keep them all within one extra cache.
+priv fn pane_previews_sync(mut s: State, host: u64) needs { ui.WindowHost } {
+    if host == 0 { return }
+    let slots: Vec<str> = []
+    for slot in s.accounts.keys_view() {
+        if s.accounts.get_view(slot) is .Some(a) && !a.art.previews.queue.is_empty() { slots.push(slot.clone()) }
+    }
+    if slots.is_empty() { return }
+    for slot in slots {
+        let c = Previews {}
+        let _ = s.accounts.modify(slot, { mut a => c = std.mem.replace(mut a.art.previews, Previews {}) })
+        preview_sync(mut c, host)
+        let _ = s.accounts.modify(slot, { mut a => a.art.previews = std.mem.replace(mut c, Previews {}) })
+    }
+    pane_trim_art(mut s)
+}
+
+/// Evict until all parked panes fit in one extra cache. The budgets never add up to more than that,
+/// so some account is always over its own, and what it touched longest ago is not on screen.
+priv fn pane_trim_art(mut s: State) {
+    let stale: Vec<ui.ImageId> = []
+    for heavy in [true, false] {
+        let limit = if heavy { PREVIEW_ROOM } else { PREVIEW_TINY_MAX }
+        loop {
+            let count: u64 = 0
+            let over: Option<u64> = .None
+            let accounts: [Account] = s.accounts.values_view()
+            for i in 0..accounts.len() {
+                let c = accounts[i].art.previews
+                let n = if heavy { preview_used(c) } else { c.images.len() }
+                count += n
+                if over.is_none() && n > (if heavy { c.keep_full } else { c.keep }) { over = .Some(i) }
+            }
+            if count <= limit { break }
+            let .Some(i) = over else { break }
+            let gone: Option<ui.ImageId> = .None
+            s.accounts.with_value_mut(i) { mut a => gone = preview_evict(mut a.art.previews, heavy) }
+            let .Some(id) = gone else { break }
+            stale.push(id)
         }
     }
     s.art.stale.append_move(move stale)

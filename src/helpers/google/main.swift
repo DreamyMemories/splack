@@ -117,6 +117,7 @@ struct Output: Encodable, Sendable {
     var accountName: String?  // only from `list`: the organization or person, to tell several sign-ins apart
     var needsApproval: Bool?
     var accountChanged: Bool?
+    var signInSeen: String?  // only from an unbound `list` or `unlock` that failed, or a `list` without rooms: see SeenSession
     var errorCode: ErrorCode?  // what `error` means, when the app has better advice than a command to run
     var clientRefused: Bool?  // only from `login` by client ID: Google wants the client file instead
     var check: String?  // only from `check`: a ConnectionCheck
@@ -766,13 +767,20 @@ struct Client: Sendable {
     private static let upload = "https://chat.googleapis.com/upload/v1/"
     private static let oauth = "https://oauth2.googleapis.com/"
     private let token: String?
+    private let recovery: ReadRecovery?
     private let session: BoundedHTTP
     private let transfers: URLSession  // for file contents, which take longer
 
+    /// For a command that only reads. When Google refuses the token early, the session is refreshed once.
+    init(reading session: Session) {
+        self.init(token: session.accessToken, recovery: ReadRecovery(session))
+    }
+
     /// Pass nil only for the OAuth endpoints, which take no bearer token.
     /// `protocols` lets the offline tests answer requests.
-    init(token: String?, protocols: [AnyClass]? = nil) {
+    init(token: String?, protocols: [AnyClass]? = nil, recovery: ReadRecovery? = nil) {
         self.token = token
+        self.recovery = recovery
         session = BoundedHTTP(configuration: Self.configuration(idle: 15, total: 30, protocols))
         transfers = URLSession(configuration: Self.configuration(idle: 60, total: Limit.transferSeconds, protocols))
     }
@@ -830,10 +838,27 @@ struct Client: Sendable {
     }
 
     private func perform<Reply: Decodable>(_ method: String, _ original: URLRequest) async throws -> Reply {
-        var request = original
-        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (data, http) = try await read(method, request, limit: Limit.responseBytes)
+        let (data, http) = try await exchange(method, original, limit: Limit.responseBytes)
         return try Self.decode(method, http, data)
+    }
+
+    /// Adds the bearer token. With `recovery`, a GET that Chat answers with 401 is asked once more with a new token.
+    /// Only that request is repeated, so the pages and lookups before it are kept. Nothing but a GET is ever repeated.
+    private func exchange(_ method: String, _ original: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
+        var request = original
+        let used = await recovery?.token ?? token
+        if let used { request.setValue("Bearer \(used)", forHTTPHeaderField: "Authorization") }
+        let refused = try await read(method, request, limit: limit)
+        guard let recovery, let used, refused.1.statusCode == 401, request.httpMethod == "GET",
+              Self.isChat(request.url), Self.isChat(refused.1.url),
+              let renewed = await recovery.renewedToken(after: used) else { return refused }
+        request.setValue("Bearer \(renewed)", forHTTPHeaderField: "Authorization")
+        let second = try await read(method, request, limit: limit)
+        return second.1.statusCode == 401 ? refused : second
+    }
+
+    private static func isChat(_ url: URL?) -> Bool {
+        url?.scheme == "https" && url?.host() == "chat.googleapis.com" && url?.port == nil
     }
 
     private func read(_ method: String, _ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
@@ -869,7 +894,7 @@ struct Client: Sendable {
     /// Keeps an image in memory, even while it is being transferred. A larger one is given up as soon as that is known.
     func picture(media: String, limit: Int) async throws -> Data {
         let method = "media.download"
-        let (data, http) = try await read(method, try mediaRequest(method, media), limit: limit)
+        let (data, http) = try await exchange(method, try mediaRequest(method, media), limit: limit)
         guard http.statusCode == 200 else { throw Self.failure(method, http, data) }
         guard http.mimeType != "text/html" else { throw GoogleError.usage("Google sent a web page instead of the image") }
         return data
@@ -1300,10 +1325,11 @@ func shrinking<Page>(from size: Int, _ read: (Int) async throws -> Page) async t
 }
 
 func messagePage(
-    _ room: String, filter: String?, token: String, size: Int, fields: String = MessagePage.fields, client: Client
+    _ room: String, filter: String?, token: String, size: Int, fields: String = MessagePage.fields,
+    oldestFirst: Bool = false, client: Client
 ) async throws -> MessagePage {
     var query = [
-        ("pageSize", String(size)), ("orderBy", "createTime DESC"), ("fields", fields),
+        ("pageSize", String(size)), ("orderBy", oldestFirst ? "createTime ASC" : "createTime DESC"), ("fields", fields),
     ]
     // Ask explicitly: the project's default can be either Chat or Markdown.
     if fields == MessagePage.fields { query.append(("markupSyntax", markdownMarkup)) }
@@ -1317,7 +1343,9 @@ func conversationPage(
     _ room: String, thread: String? = nil, after: String? = nil, token: String, size: Int = Limit.messagePageSize, client: Client
 ) async throws -> MessagePage {
     let filter = thread.map { "thread.name = \($0)" } ?? after.map { "createTime > \"\($0)\"" }
-    var page = try await messagePage(room, filter: filter, token: token, size: size, client: client)
+    // Sync resumes after a timestamp and needs the first messages after it.
+    // History and thread reads need the newest page.
+    var page = try await messagePage(room, filter: filter, token: token, size: size, oldestFirst: after != nil, client: client)
     for index in page.messages.indices {
         let root = page.messages[index].thread?.name
         guard let id = page.messages[index].name, isChild(id, "messages", of: room),
@@ -1968,6 +1996,12 @@ extension Session {
     var account: String? { accountKey(me) }
     /// Tells one sign-in from another when `account` is unknown.
     var signInID: String { refreshToken }
+
+    /// Whether this is the same person, OAuth client, grant and permissions. The access token may differ.
+    func isSameSignIn(as other: Session) -> Bool {
+        account != nil && me == other.me && signInID == other.signInID && client == other.client
+            && readState == other.readState
+    }
 }
 
 /// Whose session it is, even when the rest of it is damaged.
@@ -1984,7 +2018,9 @@ enum Keychain {
     }
 
     static func load() throws -> Session? {
-        guard let data = try read() else { return nil }
+        let data = try read()
+        SignInSlot.loaded(data)
+        guard let data else { return nil }
         guard let session = try? sharedDecoder.decode(Session.self, from: data) else {
             throw GoogleError.known("saved Google session is unreadable; run `google logout`, then `google login`", .signedOut)
         }
@@ -1993,7 +2029,11 @@ enum Keychain {
 
     #if GOOGLE_TESTS
     static func read() throws -> Data? { TestHooks.keychain }
-    static func save(_ session: Session) throws { TestHooks.keychain = try sharedEncoder.encode(session) }
+    static func save(_ session: Session) throws {
+        let data = try sharedEncoder.encode(session)
+        TestHooks.keychain = data
+        SignInSlot.saved(data)
+    }
     static func delete() throws { TestHooks.keychain = nil }
     #else
     static func read() throws -> Data? {
@@ -2009,13 +2049,15 @@ enum Keychain {
     }
 
     static func save(_ session: Session) throws {
-        let value: [CFString: Any] = [kSecValueData: try sharedEncoder.encode(session)]
+        let data = try sharedEncoder.encode(session)
+        let value: [CFString: Any] = [kSecValueData: data]
         var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
         if status == errSecItemNotFound {
             let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Google session" + (AccountSlot.number == 1 ? "" : " \(AccountSlot.number)")]) { $1 }
             status = SecItemAdd(new as CFDictionary, nil)
         }
         try check(status)
+        SignInSlot.saved(data)
     }
 
     static func delete() throws {
@@ -2064,10 +2106,54 @@ func currentSession() async throws -> Session {
     return refreshed
 }
 
-func refresh(_ session: Session, client: Client) async throws -> Session {
+/// Gives a command that only reads one new token, when Google refuses one that should still be good.
+/// Several requests can be refused together. They share a single attempt, and so does every later one.
+actor ReadRecovery {
+    /// What the next request should use.
+    private(set) var token: String
+    private let session: Session  // the one whose account this command has checked
+    private let slot = AccountSlot.number
+    private var attempt: Task<String?, Never>?
+
+    init(_ session: Session) {
+        self.session = session
+        token = session.accessToken
+    }
+
+    /// Nil when there is no other token to try, and then the refusal stands.
+    func renewedToken(after refused: String) async -> String? {
+        // Task, unlike Task.detached, stays in this command's slot.
+        let attempt = self.attempt ?? Task { [session, slot] in await Self.renew(session, slot: slot) }
+        self.attempt = attempt
+        guard let renewed = await attempt.value, renewed != refused else { return nil }
+        token = renewed
+        return renewed
+    }
+
+    /// Under the lock, so nobody can sign out or in between the check and the save. Whatever goes wrong, the
+    /// saved session stays as it was, and the caller reports Google's refusal of the read.
+    private static func renew(_ session: Session, slot: Int) async -> String? {
+        guard session.account != nil, AccountSlot.number == slot, let lock = try? lockSession() else { return nil }
+        defer { close(lock) }
+        do {
+            guard let saved = try Keychain.load(), saved.isSameSignIn(as: session) else { return nil }
+            // Another process was refused too, and has already refreshed it.
+            if saved.accessToken != session.accessToken, !saved.needsRefresh { return saved.accessToken }
+            let renewed = try await refresh(saved, client: Client(token: nil), confirmingUser: true)
+            try Keychain.save(renewed)
+            return renewed.accessToken
+        } catch {
+            return nil
+        }
+    }
+}
+
+/// With `confirmingUser`, Google must also say that the new token is for the same person and permissions.
+func refresh(_ session: Session, client: Client, confirmingUser: Bool = false) async throws -> Session {
     let reply: TokenReply = try await client.postOAuth("token", session.client.fields + [
         ("grant_type", "refresh_token"), ("refresh_token", session.refreshToken),
     ])
+    if confirmingUser { try reply.confirm(session) }
     var refreshed = session
     refreshed.accessToken = try reply.accessToken()
     refreshed.refreshToken = firstNonEmpty(reply.refresh_token) ?? session.refreshToken
@@ -2160,6 +2246,15 @@ struct TokenReply: Decodable {
             domain: firstNonEmpty(claims.hd).map { clean($0, limit: Limit.nameCharacters) })
     }
 
+    /// Google leaves `scope` out of a refresh when it can, and that means nothing changed. The ID token must be there.
+    func confirm(_ session: Session) throws {
+        let claims = try claims(clientID: session.client.client_id)
+        let granted = scope.map { Set($0.split(separator: " ").map(String.init)) }
+        guard "users/" + claims.sub == session.me,
+              granted.map({ $0.isSuperset(of: OAuth.scopes) && $0.contains(OAuth.readStateScope) == session.readState }) ?? true
+        else { throw GoogleError.usage("Google did not confirm the account") }
+    }
+
     /// The ID token comes straight from Google over TLS, so its signature needs no separate check.
     private func claims(clientID: String) throws -> Claims {
         let parts = (id_token ?? "").split(separator: ".")
@@ -2172,9 +2267,10 @@ struct TokenReply: Decodable {
     }
 }
 
-/// With an account to `reconnect`, saves only a sign-in to that account. Anything else leaves this Mac as it was.
-func login(with installed: Installed, reconnect account: String?, newSlot: Bool) async throws {
-    let slot = try SignInSlot(reconnect: account, newSlot: newSlot)
+/// With an account to `reconnect`, saves only a sign-in to that account, and with `seen`, only replaces that session.
+/// Anything else leaves this Mac as it was.
+func login(with installed: Installed, reconnect account: String?, newSlot: Bool, seen: SeenSession? = nil) async throws {
+    let slot = try SignInSlot(reconnect: account, newSlot: newSlot, seen: seen)
     let state = try OAuth.randomToken()
     let verifier = try OAuth.randomToken()
     let manual = OAuth.isManual
@@ -2462,6 +2558,15 @@ enum Command {
     case preview(String)
     case thumbnail(String)
 
+    /// Whether a refused token may be renewed on the way. Never for a command that changes something, not even
+    /// for the lookups it begins with, and not for `download`, which can wait in a save panel.
+    var onlyReads: Bool {
+        switch self {
+        case .list, .sync, .history, .replies, .preview, .thumbnail: true
+        case .login, .logout, .forget, .send, .reply, .edit, .delete, .react, .unreact, .upload, .download: false
+        }
+    }
+
     private static let usage = """
         usage: google login [--new] | logout | forget | check | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
@@ -2592,15 +2697,18 @@ func run(_ input: [String]) async -> Output {
     guard let (slot, arguments) = try? AccountSlot.split(input, provider: SavedState.provider) else {
         return Output(error: AccountSlot.Invalid.message)
     }
-    return await AccountSlot.$number.withValue(slot) { await runInSlot(arguments) }
+    return await AccountSlot.$number.withValue(slot) {
+        await SignInSlot.watching(arguments) { await runInSlot(arguments) }
+    }
 }
 
 private func runInSlot(_ input: [String]) async -> Output {
     do {
         let request = try AccountCommand(input)
         if let shots = try Shots.run(request) { return Output(shots: shots) }
-        let newSlot = request.arguments.first == "login" && request.arguments.last == "--new"
-        let arguments = newSlot ? Array(request.arguments.dropLast()) : request.arguments
+        let (given, seen) = try SignInSlot.split(request.arguments)
+        let newSlot = given.first == "login" && given.last == "--new"
+        let arguments = newSlot ? Array(given.dropLast()) : given
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
         if arguments == ["unlock"] {
@@ -2619,12 +2727,12 @@ private func runInSlot(_ input: [String]) async -> Output {
             guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size <= 65_536 else {
                 throw GoogleError.usage("Choose a desktop client JSON file smaller than 64 KB.")
             }
-            try await login(with: Installed.load(from: file), reconnect: request.reconnect, newSlot: newSlot)
+            try await login(with: Installed.load(from: file), reconnect: request.reconnect, newSlot: newSlot, seen: seen)
             return Output()
         }
         if arguments == ["login", "--client-id-stdin"] {
             do {
-                try await login(with: Installed.readID(), reconnect: request.reconnect, newSlot: newSlot)
+                try await login(with: Installed.readID(), reconnect: request.reconnect, newSlot: newSlot, seen: seen)
             } catch let error as GoogleError where error.isClientRefusal {
                 return Output(
                     error: "Google couldn’t use this client ID alone. Choose the desktop client JSON file from Google Cloud.",
@@ -2661,11 +2769,11 @@ private func runInSlot(_ input: [String]) async -> Output {
         switch command {
         case .sync:
             guard let request = SyncRequest.read(),
-                  request.isValid(room: isSpace, thread: { isChild($1, "threads", of: $0) }, time: isGoogleTime)
+                  request.isValid(room: isSpace, thread: { isChild($1, "threads", of: $0) }, time: isGoogleTime, gap: { _, _ in false })
             else { throw GoogleError.usage("sync takes its plan as JSON on stdin") }
             plan = request
         case .login:
-            try await login(with: Installed.load(), reconnect: request.reconnect, newSlot: newSlot)
+            try await login(with: Installed.load(), reconnect: request.reconnect, newSlot: newSlot, seen: seen)
             return Output()
         case .logout:
             try await logout()
@@ -2679,9 +2787,9 @@ private func runInSlot(_ input: [String]) async -> Output {
         case .download(let id):
             return try await download(id, client: request.signedIn, choose: chooseDestination)
         case .preview(let id):
-            return try await previewFile(id, client: request.signedIn())
+            return try await previewFile(id, client: Client(reading: request.session()))
         case .thumbnail(let id):
-            return try await thumbnail(id, client: request.signedIn())
+            return try await thumbnail(id, client: Client(reading: request.session()))
         case .send, .reply, .edit:
             text = try readMessage()
         default:
@@ -2699,7 +2807,7 @@ private func runInSlot(_ input: [String]) async -> Output {
         }
         var output = try await perform(
             command, text: text, plan: plan, me: session.me, unread: session.readState,
-            client: Client(token: session.accessToken), cache: &cache)
+            client: command.onlyReads ? Client(reading: session) : Client(token: session.accessToken), cache: &cache)
         // Two of someone's accounts usually share a name, but not an organization.
         if case .list = command { output.accountName = firstNonEmpty(session.domain, cache.users[session.me]) }
         return output

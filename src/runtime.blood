@@ -46,6 +46,8 @@ priv struct Worker {
 priv struct WorkerResult {
     reply: Reply
     picture: Option<image.Image> = .None
+    /// The PNG `picture` came from, for the image viewer only.
+    png: Vec<u8> = []
     restored: Option<Restored> = .None
     shots: Vec<Option<image.Image>> = []
     hidden: Option<Vec<str>> = .None
@@ -279,7 +281,7 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
         accounts_rest(mut s)
         if s.locked || s.expired { private_controls_clear(mut s) }
     }
-    let WorkerResult { reply, picture, restored, shots, hidden, art } = move result
+    let WorkerResult { reply, picture, png, restored, shots, hidden, art } = move result
     // Older Slack helpers report a name lookup limit in the page's error. The messages
     // themselves arrived, and a retry delay for names must not pause history or threads.
     if !reply.messages.is_empty() && (r.verb == "history" || r.verb == "earlier" || r.verb == "around" || r.verb == "replies" || r.verb == "search") &&
@@ -294,15 +296,19 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     if inline_write(r.verb) { inline_received(mut s, move r, move reply); return true }
     if sync_work(r) { return sync_receive(mut s, r, move reply, now) }
     if r.slot != request_slot(s) && r.slot != active_slot(s) {
+        if r.verb == "thumbnail" { return pane_preview_receive(mut s, r, reply, move picture, now) }
         return if r.prefetch { prefetch_away_receive(mut s, r, move reply, now) } else { false }
     }
-    if r.account == s.account && !reply.needsApproval && !reply.accountChanged { sync_rejoin(s, r, mut reply) }
+    if r.account == s.account && !reply.needsApproval && !reply.accountChanged &&
+        (s.host != "slack" || r.verb != "replies") { sync_rejoin(s, r, mut reply) }
+    // Even an identical page can clear the connection warning.
+    let reconnecting = r.background && r.verb == "history" && !r.prefetch && sync_unreachable(s, active_slot(s))
     let news = sync_note(mut s, r, reply, now)
-    let quiet = news.is_empty() && quiet_read(s, r, reply)
+    let quiet = !reconnecting && news.is_empty() && quiet_read(s, r, reply)
     let account = if news.is_empty() { "" } else { r.account.clone() }
     let slot = if news.is_empty() { "" } else { active_slot(s) }
     let stopped = s.locked || s.expired
-    receive_reply(mut s, move r, move reply, now, move picture, move restored, move art)
+    receive_reply(mut s, move r, move reply, now, move picture, move png, move restored, move art)
     // The inbox and the Dock only count accounts that can be read.
     if stopped != (s.locked || s.expired) { inbox_index(mut s) }
     if news.is_empty() { return !quiet }
@@ -310,7 +316,7 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     true
 }
 
-priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64, move picture: Option<image.Image>, move restored: Option<Restored>, move art: Vec<ArtUpload>) {
+priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64, move picture: Option<image.Image>, move png: Vec<u8>, move restored: Option<Restored>, move art: Vec<ArtUpload>) {
     if !r.account.is_empty() && r.account != s.account {
         // An expired account can still be in the account book at launch.
         if s.live || (r.verb != "login" && r.verb != "list") || r.account != account_owner(s, active_slot(s)) { return }
@@ -334,6 +340,7 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     }
     if r.verb == "list" && !s.live && !s.prefill.is_empty() {
         if reply.accountChanged || (!reply.rooms.is_empty() && !local_account(reply.account)) {
+            s.setup.seen = if reply.accountChanged { "" } else { reply.signInSeen.clone() }
             s.settings = true
             s.setup.page = .Problem
             s.error = "Couldn’t confirm the account. Try again or copy your draft before leaving."
@@ -350,16 +357,10 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
         if reply.accountChanged || signed_out(reply.error) { s.expired = true; s.paused = true }
     }
     if r.verb == "preview" {
-        viewer_receive(mut s, r, reply.error, move picture)
+        viewer_receive(mut s, r, reply.error, move picture, move png)
         return
     }
-    if r.verb == "download" && s.art.previews.viewer is .Some(open) && open.target.id == r.id {
-        if std.mem.replace(mut s.art.previews.viewer, .None) is .Some(view) {
-            if reply.error != "download cancelled" { view.download_error = move reply.error }
-            s.art.previews.viewer = .Some(move view)
-        }
-        return
-    }
+    if r.verb == "download" && viewer_downloaded(mut s, r.id, reply.error) { return }
     if r.verb == "thumbnail" {
         preview_receive(mut s.art.previews, r, reply.error, move picture, now)
         return
@@ -383,7 +384,7 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     if r.verb == "send" || r.verb == "reply" {
         s.storage.drafts.changed = true
         // Also a conversation that isn't loaded, or a reply that ended up outside its thread.
-        if reply.sent is .Some(sent) && sent.room == r.id { recent_note(mut s, active_slot(s), r.id, receipt_at(sent)) }
+        if reply.sent is .Some(sent) && sent.room == r.id { recent_note(mut s, active_slot(s), r.id, receipt_at(sent)); habit_sent(mut s, active_slot(s), r, receipt_at(sent)) }
         let key = delivery_key(r)
         // Two panes can be reading different places in the same history.
         // Only the originating composer should jump to its outgoing message.
@@ -499,6 +500,12 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     }
     // The panel was closed, or shows someone else by now.
     if r.verb == "profile" && !(s.profile is .Some(open) && open.id == r.id) { return }
+    if r.verb == "replies" {
+        thread_continue(mut s, r, mut reply)
+        // A broadcast might have reached the channel ahead of the rest of
+        // the thread. Only the original page may advance either cursor.
+        if s.host == "slack" && !reply.accountChanged { sync_rejoin(s, r, mut reply) }
+    }
     s.pending = r.verb.clone()
     s.background_sync = r.background
     if r.verb == "edit" { s.submitted = r.body.clone() }
@@ -591,10 +598,10 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
             hidden = resume_hidden(req, reply)
         }
     }
-    let picture: Option<image.Image> = if !reply.error.is_empty() || cancelled.is_closed() { .None }
-        else if preview { preview_decode(reply.thumbnail, sharp) }
+    let (picture, png): (Option<image.Image>, Vec<u8>) = if !reply.error.is_empty() || cancelled.is_closed() { (.None, []) }
+        else if preview { (preview_decode(reply.thumbnail, sharp, req.small), []) }
         else if req.verb == "preview" { bounded_png(reply.thumbnail, 2560, 3_240_000, 7_000_000) }
-        else { .None }
+        else { (.None, []) }
     reply.thumbnail = ""
     let shots = if req.verb == "shots" {
         if cancelled.is_closed() { reply.shots = []; [] } else { shot_decode_all(req.id, mut reply.shots, cancelled) }
@@ -603,22 +610,26 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
     // before this thread finishes returning.
     std.sync.Sink.release(move done)
     let _ = WindowInbox.post_event(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
-    WorkerResult { reply: move reply, picture: move picture, restored: move restored, shots: move shots, hidden: move hidden, art: move art }
+    WorkerResult { reply: move reply, picture: move picture, png: move png, restored: move restored, shots: move shots, hidden: move hidden, art: move art }
+}
+
+/// What a worker needs of a request. A field missing here is empty there, without an error. A pasted
+/// picture can be large, and only the worker needs it, so it moves. The draft history and what arrived
+/// meanwhile stay behind, because only the UI applies them after delivery.
+priv fn worker_request(mut r: Request) -> Request {
+    let blob = std.mem.take(mut r.blob)
+    Request {
+        helper: r.helper.clone(), verb: r.verb.clone(), id: r.id.clone(), body: r.body.clone()
+        argument: r.argument.clone(), extra: r.extra.clone(), account: r.account.clone(), slot: r.slot.clone()
+        wire: r.wire.clone(), serial: r.serial, background: r.background, thread: r.thread.clone()
+        broadcast: r.broadcast, prefetch: r.prefetch, restore: r.restore, nav: r.nav.clone(), files: r.files.clone(), blob: move blob, small: r.small
+    }
 }
 
 priv fn start_worker(mut r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, std.sys.Fs, WindowInbox } {
     let cancelled = std.sync.Channel.new<bool>(1)
     let stop = cancelled.sink()
-    // A pasted picture can be large, and only the worker needs it. Build the worker's
-    // copy without the draft history, which only the UI applies after delivery.
-    let blob = std.mem.take(mut r.blob)
-    let req = Request {
-        helper: r.helper.clone(), verb: r.verb.clone(), id: r.id.clone(), body: r.body.clone()
-        argument: r.argument.clone(), extra: r.extra.clone(), account: r.account.clone(), slot: r.slot.clone()
-        wire: r.wire.clone(), serial: r.serial, background: r.background, thread: r.thread.clone()
-        broadcast: r.broadcast, prefetch: r.prefetch, restore: r.restore, files: r.files.clone(), blob: move blob
-    }
-    let task = Task { req: move req, cancelled: move cancelled }
+    let task = Task { req: worker_request(mut r), cancelled: move cancelled }
     let done = std.sync.Channel.new<bool>(1)
     let work = WindowTask { task: move task, host, done: done.sink() }
     match std.sys.Thread.spawn(move work, std.sys.Thread.Options {}, fetch_and_wake) {
@@ -954,9 +965,12 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
                 scene.invalidate()
             }
         }
-        if !s.art.queue.is_empty() || !s.art.ready.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() || s.art.previews.full.is_some() {
+        if viewer_copy(mut s) { scene.invalidate() }
+        if !s.art.queue.is_empty() || !s.art.ready.is_empty() || !s.art.stale.is_empty() || previews_queued(s) || s.art.previews.full.is_some() {
             // A newly available emoji can change line wrapping.
             if s.art.queue.find_index(|item| item.key.starts_with("emoji:")).is_some() || s.art.ready.find_index(|item| item.key.starts_with("emoji:")).is_some() { thread_reflow(mut s) }
+            // First, because it adds what it replaces to the textures `art_sync` frees.
+            pane_previews_sync(mut s, window.host_handle())
             art_sync(mut s.art, window.host_handle())
             scene.invalidate()
         }
@@ -989,6 +1003,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
             if !active_slot_is(s, provider) { provider = active_slot(s) }
             if !current_is(s, room) { room = current(s) }
         }
+        if caret_measure(mut s, window.host_handle()) { scene.invalidate() }
         let kind = caret_step(mut caret, s, mut scene, mut window)
         if image_saved {
             scene.input_with(mut s, .Focus { id: editor_focus(s) }, draw, on)
@@ -1008,7 +1023,10 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         }
         // Scrolling to a row needs its laid out position. Place it before the frame is shown.
         for _ in 0..3u64 {
-            if kind is ui.engine.FrameKind.Idle || !view_settle(mut s, mut scene) { break }
+            if kind is ui.engine.FrameKind.Idle { break }
+            let settled = view_settle(mut s, mut scene)
+            if caret_measure(mut s, window.host_handle()) { scene.invalidate() }
+            else if !settled { break }
             kind = caret_step(mut caret, s, mut scene, mut window)
         }
         if hint_sync(mut s, scene, now) {
@@ -1039,7 +1057,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         let wait = if next > time { (next - time + 999_999) / 1_000_000 } else { 0u64 }
         if prefetch > 0 { wait = std.num.min(wait, if prefetch > time { (prefetch - time + 999_999) / 1_000_000 } else { 0 }) }
         if sync > 0 { wait = std.num.min(wait, if sync > time { (sync - time + 999_999) / 1_000_000 } else { 0 }) }
-        if !s.art.previews.queue.is_empty() || next_work(s, jobs.len()).is_some() { wait = 0 }
+        if previews_queued(s) || next_work(s, jobs.len()).is_some() { wait = 0 }
         else if animating || !s.art.queue.is_empty() || !s.art.ready.is_empty() { wait = std.num.min(wait, 16u64) }
         else if s.art.scan && s.art.next_scan > now {
             wait = if s.art.next_scan > time { std.num.min(wait, (s.art.next_scan - time + 999_999) / 1_000_000) } else { 0 }

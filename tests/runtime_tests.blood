@@ -750,6 +750,71 @@ test "an interrupted Slack thread refresh keeps the newest replies until a compl
     }
 }
 
+test "a long Slack thread resumes after a quota and refreshes its tail including edits and deletions" {
+    let s = queue_live()
+    let root = Post { replies: 1050, ..queue_post("1.000000", "root") }
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    let first = sync_post("999.000000", "earlier", root.ts)
+    let overlap = sync_post("1000.000000", "before", root.ts)
+    queue_answer(mut s, "replies", "C1", Reply {
+        messages: [root.clone(), first.clone(), overlap.clone()], hasMore: true
+        error: "rate limited by Slack (conversations.replies); retry after 60s"
+    })
+    assert s.threads.limited > 0 && s.threads.items[0].slack_from == overlap.ts
+    queue_do(mut s, .Thread(.Edit("keep drafting")))
+    thread_request(mut s, 0, "replies")
+    assert s.pending.is_empty()
+    s.threads.limited = 0
+    thread_request(mut s, 0, "replies")
+    s.background_sync = true
+    capture_request(mut s)
+    assert s.work.len() == 1 && s.work[0].thread == root.ts && s.work[0].extra == "--from=${overlap.ts}"
+    let last = sync_post("1001.000000", "newest", root.ts)
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), sync_post(overlap.ts, "after", root.ts), last.clone()] })
+    assert s.error.is_empty() && s.threads.error.is_empty()
+    assert s.threads.items[0].replies.len() == 3 && s.threads.items[0].replies[0].text == first.text
+    assert s.threads.items[0].replies[1].text == "after" && s.threads.items[0].replies[2].ts == last.ts
+    thread_request(mut s, 0, "replies")
+    capture_request(mut s)
+    assert s.work[0].extra == "--from=${first.ts}"
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), first.clone(), last.clone()] })
+    assert s.threads.items[0].replies.len() == 2 && s.threads.items[0].replies[1].ts == last.ts
+    assert s.threads.drafts.lookup("C1/${root.ts}") == .Some("keep drafting")
+}
+
+test "a long thread fills its tail even when it was closed or the previous page could not be joined" {
+    for cached in [false, true] {
+        let s = queue_live()
+        let root = Post { replies: 1050, ..queue_post("1.000000", "root") }
+        // The room was last read before most replies were sent.
+        s.history.insert("C1", [Post { replies: 2, ..root.clone() }])
+        queue_do(mut s, .Thread(.Open(0)))
+        if cached {
+            for i in 1031..1051u64 { s.threads.items[0].replies.push(sync_post("$i.000000", "cached", root.ts)) }
+        }
+        let page = Reply { messages: [root.clone()], hasMore: true, error: "Catching up on newer replies." }
+        for i in 801..1000u64 { page.messages.push(sync_post("$i.000000", "r$i", root.ts)) }
+        queue_answer(mut s, "replies", "C1", move page)
+        assert s.threads.items[0].slack_from == "801.000000"
+        if cached { assert s.threads.items[0].replies[0].text == "cached" }
+        else {
+            queue_do(mut s, .Thread(.Close))
+            assert s.threads.items[0].replies.len() == REPLIES_RESTING
+            queue_do(mut s, .Thread(.Open(0)))
+        }
+        if !waiting(s, "replies", "C1") { thread_request(mut s, 0, "replies"); capture_request(mut s) }
+        assert s.work.find_index(|r| r.verb == "replies" && r.extra == "--from=801.000000").is_some()
+        let final = Reply { messages: [root.clone()] }
+        for i in 852..1051u64 { final.messages.push(sync_post("$i.000000", "r$i", root.ts)) }
+        queue_answer(mut s, "replies", "C1", move final)
+        let t = s.threads.items[0]
+        assert t.replies.len() == 199 && t.replies[0].text == "r852" && t.replies[198].text == "r1050"
+        assert t.count == 1050 && t.root.replies == 1050 && (s.history.lookup("C1") ?? [])[0].replies == 1050
+        assert t.slack_from == "852.000000" && s.error.is_empty()
+    }
+}
+
 test "a reply acknowledged during a read limit never demotes the next send" {
     let s = queue_live()
     s.history.insert("C1", [queue_post("1", "root")])
@@ -785,4 +850,46 @@ test "a partial Google history with a wait does not start an automatic thread re
     queue_do(mut s, .Refresh)
     queue_answer(mut s, "history", "C1", Reply { error: "Google returned HTTP 503 (messages.list); retry after 600s", messages: [root.clone()] })
     assert s.paused && !waiting(s, "replies", "C1")
+}
+
+test "a worker gets every field it reads, and what only the window needs stays behind" {
+    let r = Request {
+        helper: "/helpers/google", verb: "thumbnail", id: "F1", body: "body", argument: "display", extra: "--extra", account: "me", slot: "google:2"
+        wire: "wire", serial: 9, started: true, background: true, thread: "shape", broadcast: true, prefetch: true, restore: true, small: true
+        nav: "/prefs/theme", files: ["/a.png"], blob: [1, 2, 3], draft: "lane", trail: delivery_start("private"), outread: ["T"], known: 5, landed: ["1.1"]
+    }
+    let args = helper_args(r)
+    let sent = posting_text(r)
+    let w = worker_request(mut r)
+    assert w.helper == "/helpers/google" && w.verb == "thumbnail" && w.id == "F1" && w.body == "body" && w.argument == "display"
+    assert w.extra == "--extra" && w.account == "me" && w.slot == "google:2" && w.wire == "wire" && w.serial == 9 && w.thread == "shape"
+    assert w.background && w.broadcast && w.prefetch && w.restore && w.small && w.nav == "/prefs/theme" && w.files == ["/a.png"]
+    // The picture moves, so there is only one.
+    assert w.blob.len() == 3 && r.blob.is_empty()
+    assert !w.started && w.draft.is_empty() && w.trail.is_empty() && w.outread.is_empty() && w.known == 0 && w.landed.is_empty()
+    // The settings path is for the worker alone. A helper gets arguments and this text.
+    assert helper_args(w) == args && !std.text.join(args, " ").contains("/prefs")
+    assert posting_text(w) == sent && !sent.contains("/prefs")
+}
+
+test "a worker's copy finds which rooms are hidden, and an unreadable file stays unknown" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let account = "88887777666655554444333322221111"
+        for slot in ["google", "slack:2"] {
+            let r = Request { helper: "/helpers/x", verb: "resume-slot", id: "", body: "", slot: slot.clone(), restore: true, nav: "/prefs/theme" }
+            let w = worker_request(mut r)
+            let reply = Reply { account: account.clone(), rooms: [Room { id: "C1", name: "one" }] }
+            let file = sidebar_path("/prefs/theme", slot_host(slot), account)
+            // Without a file nothing is hidden.
+            assert resume_hidden(w, reply) == .Some([])
+            std.sys.write_text(file, std.json.encode(RoomPrefs { hidden: ["C1"] }))?
+            assert resume_hidden(w, reply) == .Some(["C1"])
+            std.sys.write_text(file, "{broken")?
+            assert resume_hidden(w, reply).is_none()
+            // Nor does a request without the path claim to know.
+            let bare = Request { helper: "/helpers/x", verb: "resume-slot", id: "", body: "", slot: slot.clone(), restore: true }
+            assert resume_hidden(worker_request(mut bare), reply).is_none()
+        }
+    }
 }

@@ -78,6 +78,8 @@ priv struct Reply {
     /// What `error` means, when the app has its own advice for it. See `advice`.
     errorCode: str = ""
     accountChanged: bool = false
+    /// From a failed `list` or `unlock`: the session it used, for the sign-in that may replace it.
+    signInSeen: str = ""
     active: str = ""
     savedDrafts: str = "", savedHistory: str = ""
     draftsRevision: str = "", historyRevision: str = ""
@@ -98,6 +100,8 @@ priv struct Reply {
 priv struct Request {
     helper: str, verb: str, id: str, body: str, argument: str = "", extra: str = ""
     account: str = ""
+    /// The worker scales this thumbnail down for a gallery. Never given to a helper.
+    small: bool = false
     /// Which sign-in issued this request. For first-slot foreground work, empty is the legacy default.
     slot: str = ""
     wire: str = ""
@@ -120,12 +124,13 @@ priv struct Request {
     outread: Vec<str> = []
     /// The latest known activity when a Google conversation read was queued.
     known: u64 = 0
-    /// Google messages that sync brought to this room or thread while its read was running.
+    /// Messages that sync brought to this room or thread while its read was running.
     landed: Vec<str> = []
 }
 priv enum Msg {
     NoticeProblem { serial: u64, copy: bool }
     Open(u64), Edit(str), Filter(str), Send, Refresh, Compose(ComposeMsg), Vim(VimMsg), DismissFailure(str)
+    Back
     Huddle(bool), Settings, Shortcuts(bool), ToggleSidebar, ShowSidebar, Focus, AccountMenu, AccountStep { from: u64, down: bool }, Pick(u64), Font(FontMsg)
     Emoji, Picker(EmojiMsg), Channels, Switch, Step(bool), SwitchHover(u64), SwitchScroll { dy: f32, y: f32 }, Choose, Close, Thread(ThreadMsg), Search(SearchMsg)
     SwitchTab(SwitchTab), SwitchPick { index: u64, revision: u64 }
@@ -135,11 +140,14 @@ priv enum Msg {
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg), Panel(PanelMsg)
     Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg), Viewer(ViewerMsg)
     Updates(UpdateMsg), Zoom(ZoomMsg), ZoomRestore, SettingsStep(SettingsSection), Guide(GuideMsg)
+    Cursor { style: CursorStyle, step: bool }
 }
 @derive(Copy, Eq, std.Json)
 priv struct Layout {
     expanded: bool = false, focus: bool = false, vim: bool = false, arrow_edit: bool = false
     rooms: u64 = 0, thread: u64 = 0, zoom: u64 = 100
+    /// The text cursor's shape. Read it with `cursor_style`.
+    caret: u64 = 0
 }
 priv struct State {
     helper: str = ""
@@ -300,6 +308,8 @@ priv fn current(s: State) -> str {
 
 priv fn apply_reply(mut s: State, move reply: Reply) {
     if s.pending == "forget" { s.pending = ""; account_forgotten(mut s); return }
+    // Each answer replaces the last one. Without an observation, a sign-in can only fill an empty slot.
+    if s.pending == "list" || s.pending == "unlock" { s.setup.seen = reply.signInSeen.clone() }
     if reply.needsApproval {
         let verb = std.mem.take(mut s.pending)
         s.paused = true
@@ -411,7 +421,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         forget_arrivals(mut s)
         s.locked = false
         s.setup.signed_in = true
-        s.setup.empty_slot = false
+        s.setup.seen = ""
         s.setup.google_file = ""
         s.setup.google_id = ""
         s.setup.google_options = false
@@ -429,7 +439,9 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
     } else if verb == "list" && setup_resume(mut s, mut reply) {
         // The same account is open again with its drafts.
     } else if verb == "list" {
-        if s.live && reply.account != s.account { shot_forget(mut s); setup_replace(mut s) }
+        // An empty list leaves the account's saved searches and drafts in memory,
+        // even though there is no live conversation. A different owner gets none.
+        if (s.live || !s.account.is_empty()) && reply.account != s.account { shot_forget(mut s); setup_replace(mut s) }
         actions_identity(mut s, reply.account)
         s.live = !reply.rooms.is_empty()
         s.locked = false
@@ -594,6 +606,7 @@ priv fn update(mut s: State, move msg: Msg) {
     }
     if setup_holds(mut s, msg) { return }
     lane_settle(mut s)
+    back_settle(mut s)
     if (s.locked || s.expired) && (msg is .Send || msg is .Thread(.Send) || msg is .Upload || msg is .Thread(.Upload)) { return }
     let id = current(s)
     let switching = s.switching
@@ -633,6 +646,7 @@ priv fn update(mut s: State, move msg: Msg) {
             zoom_change(mut s, .Reset)
             s.keys.focus = .Some(zoom_focus(s))
         }
+        .Cursor { style, step } => cursor_choose(mut s, style, step)
         .Card(action) => cards_update(mut s, move action)
         .Notify(action) => notification_update(mut s, move action)
         .Pane(action) => pane_update(mut s, move action)
@@ -814,6 +828,7 @@ priv fn update(mut s: State, move msg: Msg) {
             else { s.drafts.insert(key, move text) }
         }
         .Open(i) => open_room(mut s, i)
+        .Back => back_go(mut s)
         .Refresh => {
             if s.live && s.pending.is_empty() {
                 if !s.context.is_empty() { leave_context(mut s); s.found = .None; timeline_update(mut s, .Latest) }
@@ -826,7 +841,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Send => {
             let key = compose_key(s, false)
             let body = s.drafts.lookup(key) ?? ""
-            if id.is_empty() || !s.pending.is_empty() || (body.trim().is_empty() && shot_files(s, key).is_empty()) || draft_sending(s, key) || !shot_ready(mut s, key) { return }
+            if id.is_empty() || !s.pending.is_empty() || !draft_has_content(s, key, body) || draft_sending(s, key) || !shot_ready(mut s, key) { return }
             if !s.live {
                 let files = shot_demo(mut s, key)
                 let posts = s.history.remove(id) ?? []
@@ -846,6 +861,7 @@ priv fn update(mut s: State, move msg: Msg) {
     google_check_settle(mut s)
     accounts_rest(mut s)
     lane_settle(mut s)
+    back_settle(mut s)
     if s.inbox.visit.due { inbox_watch(mut s) }
     if switching && !s.switching { s.quick = SwitchResults {}; s.switch_field = ui.TextField {} }
     cards_settle(mut s, other)
@@ -1034,6 +1050,7 @@ priv fn rail_tiles(s: State, mut v: ui.View<Msg>, p: Palette, slots: Vec<str>) {
         let selected = slot == active_slot(s)
         let (locked, expired) = account_stopped(s, slot)
         let stopped = locked || expired
+        let retrying = sync_unreachable(s, slot)
         let shared = slot_shared(s, host)
         let tile = v.style(ui.Style {
             bg: .Some(ink(if selected { p.accent } else { p.bg })), radius: 14.0
@@ -1042,16 +1059,17 @@ priv fn rail_tiles(s: State, mut v: ui.View<Msg>, p: Palette, slots: Vec<str>) {
         v.stack("workspace$slot", ui.Box { style: tile, w: .Fixed(40.0), h: .Fixed(40.0) }) { mut v =>
             v.on_click(if selected && !stopped { .Channels } else { .Provider(slot.clone()) })
             v.on_right_click(.Setup(.Show))
-            v.describe_label(if stopped { "Reconnect ${slot_title(s, slot)}" } else { slot_title(s, slot) })
+            v.describe_label(if stopped { "Reconnect ${slot_title(s, slot)}" } else if retrying { "${slot_title(s, slot)}, reconnecting" } else { slot_title(s, slot) })
             v.col("face", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
                 v.text("initial", slot_initials(s, slot), type_style(mut v, if shared { 13.0 } else { 18.0 }, if selected { p.on_accent } else { p.text }, true))
             }
             // Say which service it is once letters alone no longer do, and whether it needs attention.
-            if shared || stopped {
+            if shared || stopped || retrying {
                 v.row("corner", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .End, justify: .End }) { mut v =>
                     let badge = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 8.0 })
                     v.col("badge", ui.Box { style: badge, w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
-                        v.icon("service", if stopped { "exclamationmark" } else { slot_symbol(host) }, ui.Size { w: 9.0, h: 9.0 }, ui.IconSpec { tint: .Color(ink(if stopped { p.accent } else { p.muted })) })
+                        let symbol = if stopped { "exclamationmark" } else if retrying { "wifi.exclamationmark" } else { slot_symbol(host) }
+                        v.icon("service", symbol, ui.Size { w: 9.0, h: 9.0 }, ui.IconSpec { tint: .Color(ink(if stopped || retrying { p.accent } else { p.muted })) })
                     }
                 }
             }
@@ -1082,7 +1100,7 @@ priv fn rail(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.icon(HINT_MARK, "plus", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             }
         }
-        settings_gear(s, mut v, p, "settings", 40.0)
+        settings_gear(mut v, p, "settings", 40.0)
     }
 }
 
@@ -1093,7 +1111,7 @@ priv fn sidebar_toggle(s: State, mut v: ui.View<Msg>, p: Palette, narrow: bool =
 }
 
 priv fn search_button(mut v: ui.View<Msg>, p: Palette) {
-    icon_action(mut v, p, IconAction { key: "search", label: "Search and run commands", symbol: "magnifyingglass", size: TOOLBAR_BUTTON, icon: 18.0, tint: p.muted, pressed: p.border }, .Switch)
+    icon_action(mut v, p, IconAction { key: "search", label: "Search and run commands", symbol: "command", size: TOOLBAR_BUTTON, icon: 16.0, tint: p.muted, pressed: p.border }, .Switch)
 }
 
 priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
@@ -1127,14 +1145,12 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
             // The chevron alone keeps enough padding to be easy to click.
             let pad = if name.is_empty() { std.num.clamp((left + 18.0) * 0.5, 3.0, 6.0) } else { std.num.clamp((left + 12.0 - size) * 0.5, 0.0, 6.0) }
-            // Signed-in windows without the workspace rail reach Settings through this menu.
-            let dot = s.live && !s.layout.expanded && update_available(s.updates)
             let menu = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(pad, 0.0), hover_bg: .Some(ink(p.selected)) })
             v.row("account", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: menu, gap: 4.0 }) { mut v =>
                 v.on_click(.AccountMenu)
-                v.describe_label("${slot_title(s, active_slot(s))} account menu${if dot { ", update available" } else { "" }}")
+                v.describe_label("${slot_title(s, active_slot(s))} account menu")
                 if !name.is_empty() { v.text("name", name, title) }
-                settings_icon(mut v, p, "chevron.down", p.muted, dot, true)
+                v.icon("menu", "chevron.down", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             }
             v.space()
             search_button(mut v, p)
@@ -1142,7 +1158,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
         room_nav(s, mut v, p)
         update_notice(s, mut v, p)
         if !s.layout.expanded && !s.live && s.pending.is_empty() && !changing_account(s) {
-            settings_gear(s, mut v, p, "Settings", 28.0)
+            settings_gear(mut v, p, "Settings", 28.0)
         }
     }
 }
@@ -1191,14 +1207,16 @@ priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
                 key_bind(s, mut v, .ClosePane, .AccountMenu)
                 for i in 0..items.len() {
                     let (label, msg) = items[i]
-                    // With the rail hidden, a signed-in window has no gear to carry the dot.
-                    let dot = msg is .Settings && !s.layout.expanded && update_available(s.updates)
+                    let retrying = msg is .Provider(slot) && sync_unreachable(s, slot)
                     let item = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(10.0, 0.0) })
                     v.row_ix(i, ui.Box { style: item, h: .Fixed(row), align: .Center }) { mut v =>
                         v.on_click(msg.clone())
-                        v.describe_label(if dot { "Settings, update available" } else { label })
-                        v.text("label", fit_line(mut v, label, 13.0, false, 180.0), type_style(mut v, 13.0, p.text, false))
-                        if dot { v.space(); update_dot(mut v, p) }
+                        v.describe_label(if retrying { "$label, reconnecting" } else { label })
+                        v.text("label", fit_line(mut v, label, 13.0, false, if retrying { 158.0 } else { 180.0 }), type_style(mut v, 13.0, p.text, false))
+                        if retrying {
+                            v.space()
+                            v.icon("retry", "wifi.exclamationmark", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(p.accent)) })
+                        }
                     }
                     v.on_key(.Down, ui.Mods {}, .AccountStep { from: i, down: true })
                     v.on_key(.Up, ui.Mods {}, .AccountStep { from: i, down: false })
@@ -1267,10 +1285,13 @@ priv fn title_width(s: State, mut v: ui.View<Msg>, focus: bool) -> f32 {
     // The pane's padding, and the gap after the space that pushes the buttons right.
     let used: f32 = 32.0 + 4.0
     if focus { used += 77.0 + zoom_inset(s) + 4.0 + button * 2.0 }
-    if !s.rooms.is_empty() { used += button }
-    if s.live { used += if !current(s).is_empty() && s.host == "slack" { button * 3.0 } else { button } }
-    else if s.host == "demo" && !thread_open(s) { used += v.measure_text("Local demo", ui.Font.sized(11.0, ui.FACE_REGULAR)) + 4.0 }
-    if !current(s).is_empty() { used += button * 3.0 }
+    if s.inbox.open { used += button }
+    else {
+        if !s.rooms.is_empty() { used += button }
+        if s.live { if !current(s).is_empty() && s.host == "slack" { used += button } }
+        else if s.host == "demo" && !thread_open(s) { used += v.measure_text("Local demo", ui.Font.sized(11.0, ui.FACE_REGULAR)) + 4.0 }
+        if !current(s).is_empty() { used += button }
+    }
     std.num.max(0.0f32, panel_sizes(s, v.width()).main - used - 1.0)
 }
 
@@ -1365,17 +1386,44 @@ priv fn main_header(s: State, mut v: ui.View<Msg>, p: Palette, title: str, focus
         if s.inbox.open { icon_button(mut v, p, "xmark", "Close inbox", .Inbox(.Close), TOOLBAR_BUTTON); return }
         if !s.rooms.is_empty() { icon_button(mut v, p, "text.magnifyingglass", "Find messages", .Search(.Open), TOOLBAR_BUTTON) }
         if s.live {
-            if !id.is_empty() && s.host == "slack" {
-                icon_button(mut v, p, "headphones", "Open Huddle", .Huddle(false), TOOLBAR_BUTTON)
-                icon_button(mut v, p, "safari", "Open Huddle in browser", .Huddle(true), TOOLBAR_BUTTON)
-            }
-            icon_button(mut v, p, "arrow.clockwise", "Refresh messages", .Refresh, TOOLBAR_BUTTON)
+            if !id.is_empty() && s.host == "slack" { icon_button(mut v, p, "headphones", "Open Huddle", .Huddle(false), TOOLBAR_BUTTON) }
         } else if s.host == "demo" && !thread_open(s) { v.text("mode", "Local demo", type_style(mut v, 11.0, p.muted, false)) }
-        if !id.is_empty() {
-            icon_button(mut v, p, "bubble.left.and.bubble.right", "My threads", .Thread(.Inbox), TOOLBAR_BUTTON)
-            icon_button(mut v, p, "plus.square.on.square", "New tab", .Pane(.NewTab), TOOLBAR_BUTTON)
-            icon_button(mut v, p, "rectangle.split.2x1", "Split right", .Pane(.Split { down: false }), TOOLBAR_BUTTON)
-        }
+        if !id.is_empty() { icon_button(mut v, p, "plus.square.on.square", "New tab", .Pane(.NewTab), TOOLBAR_BUTTON) }
+    }
+}
+
+/// The failure to show above the composers. One that already has its warning beside its own
+/// composer needs no second notice, and must not hide one about the conversation.
+priv fn failure_next(s: State, id: str) -> Option<str> {
+    let .Some(key) = send_failure(s, id) else { return .None }
+    if !shot_warned(s, key) { return .Some(key) }
+    let mine = compose_key(s, false)
+    if s.failures.contains(mine) && !shot_warned(s, mine) { return .Some(mine) }
+    .None
+}
+
+/// Whether the current error is from an uncertain send whose warning is beside its composer.
+priv fn failure_told(s: State) -> bool {
+    for reply in [false, true] {
+        let key = compose_key(s, reply)
+        if shot_warned(s, key) && s.failures.get_view(key) is .Some(failure) && failure.reason == s.error { return true }
+    }
+    false
+}
+
+/// A draft can be held after an uncertain send. The way to release it must
+/// stay visible when the thread takes the place of the conversation.
+priv fn failure_view(s: State, mut v: ui.View<Msg>, p: Palette, key: str, failure: SendFailure, inset: bool = false) {
+    let pad = if inset { ui.Insets.xy(16.0, 4.0) } else { ui.Insets {} }
+    v.row("failure", ui.Box { align: .Center, gap: 10.0, pad }) { mut v =>
+        let what = if failure.file { if failure.reply { "Thread attachment" } else { "Attachment" } }
+            else if failure.reply { "Thread reply" } else { "Message" }
+        v.text_box("reason", "$what: ${advice_failure(s, failure.reason, failure.reply)}", .Fill, .Hug, type_style(mut v, 13.0, p.accent, false))
+        v.describe_live_polite()
+        advice_button(s, mut v, p, failure.reason)
+        control(mut v, p, "Dismiss", false, .DismissFailure(key.clone()))
+        // Held down, Return would go on to send the draft that this releases.
+        if shot_doubtful(failure.reason) { v.on_key(.Enter, ui.Mods {}, .Shot(.Stay)) }
     }
 }
 
@@ -1410,6 +1458,7 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
             }
         }
         let status = room_status(s, id)
+        let retry = if status { "" } else { retry_notice(s) }
         if status { room_status_view(s, mut v, p) } else { conversation(s, mut v, id, p, focus) }
         notice_failure_view(s, mut v, p)
         if s.locked || s.expired {
@@ -1418,23 +1467,22 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
                 v.space()
                 control(mut v, p, "Settings", false, .Setup(.Show))
             }
-        } else if send_failure(s, id) is .Some(key) && s.failures.get_view(key) is .Some(failure) {
-            v.row("failure", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                let what = if failure.file { if failure.reply { "Thread attachment" } else { "Attachment" } }
-                    else if failure.reply { "Thread reply" } else { "Message" }
-                v.text_box("reason", "$what: ${advice_failure(s, failure.reason)}", .Fill, .Hug, hint)
-                advice_button(s, mut v, p, failure.reason)
-                control(mut v, p, "Dismiss", false, .DismissFailure(key.clone()))
-            }
-        } else if !status && s.paused && s.retry.failures > 0 && (s.error.is_empty() || s.error == s.history_error) {
-            v.text("retry", if s.retry.limited { "Refresh limit reached. Splack will retry automatically." } else { "Couldn’t refresh. Splack will retry automatically." }, hint)
-        } else if !s.error.is_empty() && (!status || s.error != s.history_error) {
+        } else if failure_next(s, id) is .Some(key) && s.failures.get_view(key) is .Some(failure) {
+            failure_view(s, mut v, p, key, failure)
+        } else if !retry.is_empty() {
+            v.text_box("retry", retry, .Fill, .Hug, hint)
+            v.describe_live_polite()
+        } else if !s.error.is_empty() && (!status || s.error != s.history_error) && !failure_told(s) {
             if advice_signs_in(s, s.error) {
                 v.row("permission", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                     v.text_box("error", advice(s, s.error, true), .Fill, .Hug, hint)
+                    v.describe_live_polite()
                     advice_button(s, mut v, p, s.error)
                 }
-            } else { v.text_box("error", advice(s, s.error), .Fill, .Hug, hint) }
+            } else {
+                v.text_box("error", advice(s, s.error), .Fill, .Hug, hint)
+                v.describe_live_polite()
+            }
         } else if !status && s.paused && s.history_error == HISTORY_REPLIES && s.history.contains(id) {
             v.text_box("recent", ROOM_REPLIES, .Fill, .Hug, hint)
         }

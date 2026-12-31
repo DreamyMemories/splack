@@ -100,7 +100,7 @@ priv enum NavMsg {
 
 priv const NAV_NONE: u64 = 0xffff_ffff
 priv const NAV_ROW: f32 = 32.0
-priv const NAV_HEAD: f32 = 36.0
+priv const NAV_HEAD: f32 = 28.0
 priv const NAV_END: f32 = 8.0
 priv const NAV_OVER: f32 = 96.0
 priv const NAV_SLOP: f32 = 6.0
@@ -266,11 +266,23 @@ priv fn nav_steady(nav: RoomNav, shelf: Vec<(u64, f32)>) -> Option<u64> {
     .None
 }
 
+/// A lone open section needs no heading. Hidden keeps its label and its way to close the list again.
+priv fn nav_sole(nav: RoomNav) -> Option<RoomSection> {
+    let sole: Option<RoomSection> = .None
+    for section in [RoomSection.Pinned, RoomSection.Channels, RoomSection.Groups, RoomSection.Direct, RoomSection.Hidden] {
+        let k = nav_index(section)
+        if k >= nav.sections.len() || nav.sections[k].is_empty() { continue }
+        if section == .Hidden || sole.is_some() || nav.prefs.collapsed.contains(nav_key(section)) { return .None }
+        sole = .Some(section)
+    }
+    sole
+}
+
 /// Rebuild the rows. What is on screen stays where it is, unless it is the room `moved`.
 priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
     let next = nav_stamp(s, nav)
     let held = nav.offset
-    let anchor: Option<(NavRow, f32)> = .None
+    let anchors: Vec<(NavRow, f32)> = []
     let shelf: Vec<(u64, f32)> = []
     // Within a generation rooms are only added at the end, so the old rows still name the same ones.
     if nav.built is .Some(old) && old.generation == next.generation && (old.rooms == next.rooms || (old.rooms > 0 && old.rooms < next.rooms)) {
@@ -290,7 +302,10 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
         if nav.offset > 0.0 {
             for r in nav_at(nav, nav.offset)..nav.rows.len() {
                 let steady = match nav.rows[r] { .Room(i) => s.rooms[i].id != moved, .Threads => false, _ => true }
-                if steady { anchor = .Some((nav.rows[r], nav.tops[r] - nav.offset)); break }
+                if !steady { continue }
+                anchors.push((nav.rows[r], nav.tops[r] - nav.offset))
+                // A heading can go away, so the room below it is the next choice.
+                if !(nav.rows[r] is .Head(_)) { break }
             }
         }
     } else {
@@ -315,10 +330,11 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
     tops.clear()
     spots.clear()
     if !s.rooms.is_empty() { rows.push(.Unified); rows.push(.Inbox) }
+    let sole = nav_sole(nav)
     for section in [RoomSection.Pinned, RoomSection.Channels, RoomSection.Direct, RoomSection.Groups, RoomSection.Hidden] {
         let k = nav_index(section)
         if nav.sections[k].is_empty() { continue }
-        rows.push(.Head(section))
+        if sole.is_none() { rows.push(.Head(section)) }
         let closed = nav.prefs.collapsed.contains(nav_key(section))
         for i in nav.sections[k] {
             // The open conversation stays in sight in a closed section.
@@ -339,8 +355,12 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
         }
     }
     tops.push(y)
-    if anchor is .Some((row, above)) {
-        for r in 0..rows.len() { if rows[r] == row { nav.offset = std.num.max(0.0f32, tops[r] - above); break } }
+    let anchor: Option<NavRow> = .None
+    for (row, above) in anchors {
+        let .Some(r) = rows.find_index({ x => x == row }) else { continue }
+        nav.offset = std.num.max(0.0f32, tops[r] - above)
+        anchor = .Some(row)
+        break
     }
     nav.rows = move rows
     nav.tops = move tops
@@ -348,7 +368,7 @@ priv fn nav_build(s: State, mut nav: RoomNav, moved: str) {
     nav.built = .Some(next)
     nav.arranged += 1
     // A heading in view stays put. Below it, follow a room that kept its place.
-    if !shelf.is_empty() && (anchor.is_none() || anchor is .Some((.Room(_), _))) {
+    if !shelf.is_empty() && (anchor.is_none() || anchor is .Some(.Room(_))) {
         if nav_steady(nav, shelf) is .Some(k) {
             let (i, above) = shelf[k]
             nav.offset = std.num.max(0.0f32, nav.tops[nav.spots[i]] - above)
@@ -508,12 +528,22 @@ priv fn nav_pull(nav: RoomNav, view: f32, offset: f32) -> f32 {
 }
 
 @derive(Copy, Eq)
-priv enum NavAction { Pin, Unpin, Up, Down, Mute, Unmute, Hide, Show, Read, Unread, Tab, Right, Below }
+priv enum NavAction { Pin, Unpin, Up, Down, Mute, Unmute, Hide, Show, Read, Unread, Tab, Right, Below, Sort }
 
+/// What a room's menu offers. The rows can be out of date, or not built at all, before the first input.
 priv fn nav_actions(s: State, nav: RoomNav, room: u64) -> Vec<NavAction> {
+    if nav.built == .Some(nav_stamp(s, nav)) && !nav.sections.is_empty() { return nav_room_actions(s, nav, room) }
+    let fresh = nav.clone()
+    nav_build(s, mut fresh, "")
+    nav_room_actions(s, fresh, room)
+}
+
+priv fn nav_room_actions(s: State, nav: RoomNav, room: u64) -> Vec<NavAction> {
     let section = nav_section_at(s, nav, room)
     let mark = if s.rooms[room].unread { NavAction.Read } else { NavAction.Unread }
     if section == .Hidden { return [.Show, mark] }
+    // Without a heading there is no sort button.
+    let sort = nav_sortable(section) && nav_sole(nav) == .Some(section)
     let list: Vec<NavAction> = [if section == .Pinned { .Unpin } else { .Pin }]
     let k = nav_index(section)
     if nav.sections[k].find_index({ i => i == room }) is .Some(at) {
@@ -526,6 +556,7 @@ priv fn nav_actions(s: State, nav: RoomNav, room: u64) -> Vec<NavAction> {
     list.push(.Tab)
     list.push(.Right)
     list.push(.Below)
+    if sort { list.push(.Sort) }
     move list
 }
 
@@ -631,6 +662,9 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
             nav_settle(s, mut nav, view)
             nav_toggle(mut nav.prefs.collapsed, nav_key(section))
             nav_changed(s, mut nav, "")
+            // Opening the only section takes its heading away, and the keyboard goes to its first room.
+            let rooms = nav.sections[nav_index(section)]
+            if nav_sole(nav) == .Some(section) && !rooms.is_empty() { nav.focus = .Some(nav_row_id(s.rooms[rooms[0]].id)) }
         }
         .Pin(id) => {
             nav.menu = .None
@@ -702,19 +736,24 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
             nav.drag = .None
             let by = nav_sort(nav.prefs, section)
             let at = NAV_SORTS.find_index({ x => x == by }) ?? 0
-            nav.menu = .Some(NavMenu { section: .Some(section), at })
+            // Chosen in a room's menu, it opens beside that room and goes back to it.
+            let room = if nav.menu is .Some(from) { from.room.clone() } else { "" }
+            nav.menu = .Some(NavMenu { room, section: .Some(section), at })
             nav.focus = .Some(nav_item_id(at))
         }
         .Sort { section, by, view } => {
             nav_settle(s, mut nav, view)
+            let room = if nav.menu is .Some(from) { from.room.clone() } else { "" }
             nav.menu = .None
-            nav.focus = .Some(nav_sort_id(section))
+            nav.focus = .Some(nav_sort_home(nav, section, room))
             if nav_sort_choose(s, mut nav, section, by) {
                 // The heading stays under the pointer. Only the rows below it trade places.
                 let offset = nav.offset
                 nav.sections = []
                 nav_changed(s, mut nav, "")
                 nav.offset = offset
+                // Without a heading, focus follows the room to its new place.
+                if nav_sole(nav).is_some() && nav_find(s, room) is .Some(i) && nav.spots[i] != NAV_NONE { nav_show(mut nav, nav.spots[i], view) }
             }
         }
         .MenuStep(down) => if nav.menu is .Some(menu) {
@@ -728,7 +767,7 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
             nav.focus = .Some(nav_item_id(at))
         }
         .CloseMenu => if nav.menu is .Some(menu) {
-            nav.focus = .Some(if menu.section is .Some(section) { nav_sort_id(section) } else { nav_row_id(menu.room) })
+            nav.focus = .Some(if menu.section is .Some(section) { nav_sort_home(nav, section, menu.room) } else { nav_row_id(menu.room) })
             nav.menu = .None
         }
         .DismissMenu => {
@@ -912,7 +951,7 @@ priv fn nav_head(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, sectio
 priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64, top: f32, view: f32, lifted: bool, slide: bool) {
     let room = s.rooms[i]
     let selected = !s.settings && !s.inbox.open && s.active == i
-    let draft = room_drafted(s, room.id)
+    let draft = room_drafted(s, room.id, true)
     let muted = notify_muted(s, s.account, room.id)
     let section = nav_section_at(s, nav, i)
     let list = nav_index(section)
@@ -921,8 +960,7 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
     v.row("room${room.id}", ui.Box { style: v.style(ui.Style { animate: slide }), h: .Fixed(NAV_ROW), pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
         v.on_click(.Nav(.Open(room.id.clone())))
         v.on_right_click(.Nav(.Menu { room: room.id.clone(), view }))
-        let status = if room.dm && !room.group { presence_label(s.art, room.user) } else { "" }
-        v.describe_label("${if room.group { "Group chat" } else if room.dm { "Direct message" } else { "Channel" }}: ${room.name}${if status.is_empty() { "" } else { ", $status" }}${if room.unread { ", unread" } else { "" }}${if draft { ", draft" } else { "" }}${if muted { ", muted" } else { "" }}")
+        v.describe_label("${if room.group { "Group chat" } else if room.dm { "Direct message" } else { "Channel" }}: ${room.name}${if room.unread { ", unread" } else { "" }}${if draft { ", draft" } else { "" }}${if muted { ", muted" } else { "" }}")
         v.on_key(.Down, ui.Mods {}, .Nav(.Step { room: room.id.clone(), down: true, view }))
         v.on_key(.Up, ui.Mods {}, .Nav(.Step { room: room.id.clone(), down: false, view }))
         // A window shortcut switches Blood to keyboard focus. Release the
@@ -957,15 +995,14 @@ priv fn nav_room(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, i: u64
             v.row("content", ui.Box { style: content, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
                 v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
                     if room.group { v.icon("group", "person.2", ui.Size { w: 22.0, h: 22.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) }) }
-                    else if room.dm { room_avatar(s, mut v, room, 22.0, if selected { p.selected } else { p.sidebar }) }
+                    else if room.dm { room_avatar(s, mut v, room, 22.0) }
                     else { v.text("mark", "#", type_style(mut v, 19.0, if selected { p.link } else { p.muted }, false)) }
                 }
-                let width = panel_sizes(s, v.width()).rooms - 24.0 - 50.0 - (if room.unread { 18.0 } else { 0.0 }) - (if draft { 22.0 } else { 0.0 }) - (if muted { 20.0 } else { 0.0 })
+                let width = panel_sizes(s, v.width()).rooms - 24.0 - 50.0 - (if draft { 22.0 } else { 0.0 }) - (if muted { 20.0 } else { 0.0 })
                 v.text_box("name", nav_name(mut v, room.name, room.unread, width), .Hug, .Hug, type_style(mut v, 13.0, p.text, room.unread))
                 v.space()
                 if muted { v.icon("muted", "bell.slash", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) }) }
                 if draft { v.text("draft", "✎", type_style(mut v, 11.0, p.muted, true)) }
-                if room.unread { v.text("unread", "●", type_style(mut v, 9.0, p.emphasis ?? p.accent, true)) }
             }
             if !lifted {
                 v.row("tools", ui.Box { h: .Fill, align: .Center }) { mut v =>
@@ -1010,6 +1047,7 @@ priv fn nav_room_items(s: State, nav: RoomNav, room: u64, view: f32) -> Vec<NavI
             .Hide => ("Hide from sidebar", key_label(s, .Hide)), .Show => ("Show in sidebar", key_label(s, .Hide))
             .Read => ("Mark as read", key_label(s, .Read)), .Unread => ("Mark as unread", key_label(s, .Read))
             .Mute => ("Mute notifications", key_label(s, .Mute)), .Unmute => ("Unmute notifications", key_label(s, .Mute))
+            .Sort => ("Sort conversations", "")
         }
         let id = s.rooms[room].id.clone()
         let msg: NavMsg = match action {
@@ -1022,6 +1060,7 @@ priv fn nav_room_items(s: State, nav: RoomNav, room: u64, view: f32) -> Vec<NavI
             .Below => .Split { room: id, down: true }
             .Up => .Move { room: id, down: false, view }
             .Down => .Move { room: id, down: true, view }
+            .Sort => .SortMenu { section: nav_section_at(s, nav, room), view }
         }
         items.push(NavItem { label, hint, msg })
     }
@@ -1043,8 +1082,11 @@ priv fn nav_menu(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
     let inset: f32 = 0.0
     let items: Vec<NavItem> = []
     if menu.section is .Some(section) {
-        r = nav.rows.find_index({ row => row == .Head(section) }) ?? NAV_NONE
-        inset = NAV_HEAD - 24.0
+        if nav.rows.find_index({ row => row == .Head(section) }) is .Some(head) {
+            r = head
+            inset = NAV_HEAD - 24.0
+        } else if nav_find(s, menu.room) is .Some(i) { r = nav.spots[i] }
+        else { r = nav.rows.find_index({ row => row is .Room(_) }) ?? NAV_NONE }
         items = nav_sort_items(nav, section, view)
     } else if nav_find(s, menu.room) is .Some(i) {
         r = nav.spots[i]
@@ -1075,7 +1117,7 @@ priv fn nav_menu(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, view: 
                 zoom_keys(s, mut v)
                 v.key(.Escape, ui.Mods {}, .Nav(.CloseMenu))
                 key_bind(s, mut v, .ClosePane, .Nav(.CloseMenu))
-                nav_keys(s, mut v, menu.room, true, view)
+                if menu.section.is_none() { nav_keys(s, mut v, menu.room, true, view) }
                 for k in 0..items.len() {
                     let item = items[k]
                     let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(10.0, 0.0) })

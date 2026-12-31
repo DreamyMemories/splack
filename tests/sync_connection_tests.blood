@@ -1,0 +1,124 @@
+namespace splack
+
+priv const LINK_DOWN: str = "network error (conversations.history): offline"
+
+/// One pass of an account and whether it asks for a new frame.
+priv fn link_pass(mut s: State, move reply: Reply, slot: str = "slack", account: str = "11112222333344445555666677778888", verb: str = "sync") -> bool {
+    let r = Request { helper: "", verb: verb.clone(), id: "", body: "", slot: slot.clone(), account: account.clone(), background: true }
+    sync_receive(mut s, r, move reply, T0 + 90 * SYNC_SECOND)
+}
+
+/// Slack behind Google, after two passes without a connection. Slack's helper still names the account.
+priv fn link_down() -> State {
+    let s = sync_two()
+    for _ in 0..2u64 { let _ = link_pass(mut s, Reply { account: SYNC_ME, error: LINK_DOWN.clone() }) }
+    assert sync_unreachable(s, "slack")
+    move s
+}
+
+test "an account is unreachable after two passes without a connection, until one works" {
+    let s = sync_two()
+    assert !sync_unreachable(s, "slack") && !sync_unreachable(s, "google") && !sync_unreachable(s, "slack:2")
+    assert link_pass(mut s, Reply { account: SYNC_ME, error: LINK_DOWN.clone() }) && !sync_unreachable(s, "slack")
+    assert link_pass(mut s, Reply { error: LINK_DOWN.clone() }) && sync_unreachable(s, "slack") && !sync_unreachable(s, "google")
+    // Even an empty pass draws the recovery, and only once.
+    assert link_pass(mut s, Reply { account: SYNC_ME }) && !sync_unreachable(s, "slack")
+    assert !link_pass(mut s, Reply { account: SYNC_ME })
+    // The open account works the same way, and lists count as passes.
+    for _ in 0..2u64 { let _ = link_pass(mut s, Reply { account: SYNC_OTHER, error: "network error (spaces.list): timed out" }, "google", SYNC_OTHER) }
+    for _ in 0..2u64 { let _ = link_pass(mut s, Reply { error: LINK_DOWN.clone() }, "slack", SYNC_ME, "sync-list") }
+    assert sync_unreachable(s, "google") && sync_unreachable(s, "slack")
+}
+
+test "only connection errors in a row make an account unreachable" {
+    for error in ["rate limited by Slack (conversations.history); retry after 90s", "Slack error (conversations.history): missing_scope", "Slack returned HTTP 500 (conversations.history)"] {
+        let s = sync_two()
+        for _ in 0..3u64 { let _ = link_pass(mut s, Reply { account: SYNC_ME, error: error.clone() }) }
+        assert !sync_unreachable(s, "slack")
+        for next in [LINK_DOWN.clone(), error.clone(), LINK_DOWN.clone()] { let _ = link_pass(mut s, Reply { account: SYNC_ME, error: next.clone() }) }
+        assert !sync_unreachable(s, "slack")
+    }
+    // A pass that brought something before the connection broke did reach the provider.
+    let s = link_down()
+    for _ in 0..2u64 {
+        let _ = link_pass(mut s, Reply { account: SYNC_ME, error: LINK_DOWN.clone(), pages: [SyncPage { room: "C2" }] })
+        assert !sync_unreachable(s, "slack")
+    }
+}
+
+test "an unclear failure does not say that an unreachable account is back, but a limit does" {
+    let s = link_down()
+    let _ = link_pass(mut s, Reply { account: SYNC_ME, error: "Slack error (conversations.history): missing_scope" })
+    assert sync_unreachable(s, "slack")
+    let _ = link_pass(mut s, Reply { account: SYNC_ME, error: "rate limited by Slack (conversations.history); retry after 90s" })
+    assert !sync_unreachable(s, "slack")
+}
+
+test "a locked, expired, replaced or removed account is not called unreachable" {
+    for way in 0..4u64 {
+        let s = link_down()
+        if way == 3 { let _ = s.accounts.remove("slack") }
+        else { let _ = s.accounts.modify("slack", { mut a => if way == 0 { a.locked = true } else if way == 1 { a.expired = true } else { a.account = "99998888777766665555444433332222" } }) }
+        assert !sync_unreachable(s, "slack")
+    }
+}
+
+test "reading the open conversation shows that the provider is back, but a failed read does not" {
+    let s = sync_ready()
+    for _ in 0..2u64 { let _ = link_pass(mut s, Reply { error: LINK_DOWN.clone() }) }
+    let _ = sync_refresh(mut s, Reply { error: LINK_DOWN.clone() })
+    assert sync_unreachable(s, "slack")
+    let _ = sync_refresh(mut s, Reply {})
+    assert !sync_unreachable(s, "slack")
+    let g = sync_two()
+    for _ in 0..2u64 { let _ = link_pass(mut g, Reply { error: "network error (spaces.list): offline" }, "google", SYNC_OTHER) }
+    assert sync_unreachable(g, "google")
+    let _ = sync_refresh(mut g, Reply { error: HISTORY_REPLIES.clone() }, "history", current(g))
+    assert !sync_unreachable(g, "google")
+}
+
+test "a background account that is reconnecting still opens normally and clears its warning on recovery" {
+    let s = link_down()
+    s.layout.expanded = true
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let rail = ui.key("window").child("root").child("rail")
+    assert hint_label(b.scene, rail.child("workspaceslack")) == "Slack, reconnecting"
+    assert hint_label(b.scene, rail.child("workspacegoogle")) == "Google Chat"
+    editor_action(mut b, .AccountMenu)
+    assert hint_label(b.scene, account_item_id(0)) == "Slack, reconnecting"
+    editor_action(mut b, .Close)
+    editor_action(mut b, .Setup(.Show))
+    let rows = shortcut_page().child("onboarding").child("Your accounts").child("providers")
+    assert hint_label(b.scene, rows.child("slack")) == "Open Slack, reconnecting"
+    assert hint_label(b.scene, rows.child("google")) == "Open Google Chat"
+    nav_click(mut b, rows.child("slack"))
+    assert active_slot(b.s) == "slack" && b.s.live && !setup_visible(b.s)
+    assert !waiting(b.s, "login", "") && !waiting(b.s, "list", "")
+    assert link_pass(mut b.s, Reply { account: SYNC_ME })
+    nav_frame(mut b)
+    assert hint_label(b.scene, rail.child("workspaceslack")) == "Slack"
+}
+
+test "an unchanged page still redraws once when it clears a connection warning" {
+    let s = sync_ready()
+    let page = Reply { messages: [queue_post("99.000000", "kept")] }
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", page.clone())
+    for _ in 0..2u64 { let _ = link_pass(mut s, Reply { error: LINK_DOWN.clone() }) }
+    for first in [true, false] {
+        queue_do(mut s, .Sync(s.generation))
+        assert sync_unreachable(s, "slack") == first
+        assert receive_work(mut s, s.serial, WorkerResult { reply: page.clone() }, T0 + 120 * SYNC_SECOND) == first
+    }
+}
+
+test "a failure from before the Mac slept does not count towards the next ones" {
+    let s = sync_ready()
+    let _ = link_pass(mut s, Reply { error: LINK_DOWN.clone() })
+    let _ = sync_look(mut s, T0 + 600 * SYNC_SECOND)
+    let _ = link_pass(mut s, Reply { error: LINK_DOWN.clone() })
+    assert !sync_unreachable(s, "slack")
+    let _ = link_pass(mut s, Reply { error: LINK_DOWN.clone() })
+    let _ = sync_look(mut s, T0 + 1200 * SYNC_SECOND)
+    assert sync_unreachable(s, "slack")
+}

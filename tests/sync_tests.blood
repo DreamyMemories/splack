@@ -677,3 +677,334 @@ test "a full list looks for no new conversations and loses none" {
     let _ = sync_look(mut s, now)
     assert sync_answer(mut s, "slack", now, Reply { account: SYNC_ME }).discover
 }
+
+// Catching up over several pages
+
+priv fn sync_marked(s: State, key: str, slot: str = "slack") -> SyncMark { sync_rec(s, slot).marks.get_cloned(key) ?? SyncMark {} }
+
+priv fn sync_google(n: u64) -> Post {
+    Post { author: "Ana", time: "", text: "$n", ts: "spaces/A/messages/$n", thread: "spaces/A/threads/$n", createTime: "2026-01-02T09:00:0${n}Z", created: "2026-01-02T09:00:0${n}.000" }
+}
+
+test "a gap in a busy Slack conversation is read backwards over several passes, and new messages still arrive" {
+    let s = sync_ready()
+    assert sync_apply(mut s, [SyncPage { room: "C2", more: true, messages: [sync_post("190.0", "d"), sync_post("200.0", "e")] }]) == ":d;:e;"
+    let now = T0 + 40 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, pages: [SyncPage { room: "C2", before: "190.0", more: true, messages: [sync_post("150.0", "b"), sync_post("160.0", "c")] }] })
+    // The conversation itself and its gap, each from its own time.
+    assert ask.rooms.find_index(|r| r.id == "C2" && r.before.is_empty() && r.after == "200.0") is .Some(head) && head < ask.take
+    assert ask.rooms.find_index(|r| r.id == "C2" && r.before == "190.0" && r.after == "100.000000") is .Some(gap) && gap < ask.take
+    let mark = sync_marked(s, "C2")
+    assert mark.after == "200.0" && mark.gaps.len() == 1 && mark.gaps[0].before == "150.0" && mark.gaps[0].after == "100.000000"
+    assert sync_rec(s).seen.contains("C2|150.0") && sync_rec(s).due == now + 5 * SYNC_SECOND
+    // An answer for a gap that has moved since changes nothing, and neither does a failed read.
+    assert sync_apply(mut s, [SyncPage { room: "C2", before: "190.0", messages: [sync_post("120.0", "a")] }]) == ""
+    assert sync_apply(mut s, [SyncPage { room: "C2", before: "150.0", more: true }]) == "" && sync_marked(s, "C2").gaps.len() == 1
+    assert sync_apply(mut s, [SyncPage { room: "C2", messages: [sync_post("210.0", "f")] }]) == ":f;"
+    assert sync_apply(mut s, [SyncPage { room: "C2", before: "150.0", messages: [sync_post("120.0", "a")] }]) == ":a;"
+    assert sync_marked(s, "C2").gaps.is_empty() && sync_marked(s, "C2").after == "210.0" && !sync_behind(sync_rec(s))
+}
+
+test "catching up keeps to the budget" {
+    let s = sync_ready()
+    let _ = sync_apply(mut s, [SyncPage { room: "C2", more: true, messages: [sync_post("190.0", "d")] }])
+    let now = T0 + 40 * SYNC_SECOND
+    let read = Request { helper: "", slot: request_slot(s), account: SYNC_ME, verb: "history", id: "C1", body: "" }
+    for _ in 0..35u64 { history_spend(mut s, read, now - SYNC_SECOND) }
+    let _ = sync_look(mut s, now)
+    let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, pages: [SyncPage { room: "C2", before: "190.0", more: true, messages: [sync_post("150.0", "b")] }] })
+    // Two rooms and a gap are due. Discovery and search can spend the rest of the five reads.
+    assert ask.take == 3 && ask.historyReads == 5 && ask.rooms.find_index(|r| r.before == "190.0") is .Some(i) && i < ask.take
+    assert history_spent(s, "slack", now) == 36 && sync_rec(s).due == now + SYNC_INTERVAL
+}
+
+test "a conversation with too many gaps fills one before it reads on, and loses nothing" {
+    let s = sync_ready()
+    for n in 2..6u64 { assert sync_apply(mut s, [SyncPage { room: "C2", more: true, messages: [sync_post("${n}00.0", "$n")] }]) == ":$n;" }
+    let last = SyncPage { room: "C2", more: true, messages: [sync_post("600.0", "6")] }
+    assert sync_apply(mut s, [last.clone()]) == "" && sync_marked(s, "C2").after == "500.0" && sync_marked(s, "C2").gaps.len() == SYNC_GAPS
+    let now = T0 + 40 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME })
+    for i in 0..ask.take { assert ask.rooms[i].id != "C2" || ask.rooms[i].before == "200.0" }
+    assert sync_apply(mut s, [SyncPage { room: "C2", before: "200.0" }]) == "" && sync_apply(mut s, [last]) == ":6;"
+    assert sync_marked(s, "C2").gaps.len() == SYNC_GAPS && sync_marked(s, "C2").gaps[3].after == "500.0"
+}
+
+test "reading the newest page of a Slack conversation leaves its gap to the passes" {
+    let s = sync_ready()
+    let page = Reply { hasMore: true, messages: [sync_post("180.0", "b"), sync_post("190.0", "c")] }
+    assert sync_refresh(mut s, page.clone(), "history", "C2") == ":b;:c;" && sync_refresh(mut s, page, "history", "C2") == ""
+    let mark = sync_marked(s, "C2")
+    assert mark.after == "190.0" && mark.gaps.len() == 1 && mark.gaps[0].after == "100.000000" && mark.gaps[0].before == "180.0"
+    // It was opened, so an ordinary message from before does not make it unread. A mention does.
+    assert sync_apply(mut s, [SyncPage { room: "C2", before: "180.0", more: true, messages: [sync_post("170.0", "a")] }]) == ":a;" && !s.rooms[1].unread
+    let named = sync_post("160.0", "you")
+    named.mentioned = true
+    assert sync_apply(mut s, [SyncPage { room: "C2", before: "170.0", messages: [named] }]) == ":you;" && s.rooms[1].unread
+    // Pages that meet leave no gap.
+    assert sync_refresh(mut s, Reply { hasMore: true, messages: [sync_post("190.0", "c"), sync_post("195.0", "d")] }, "history", "C2") == ":d;"
+    assert sync_marked(s, "C2").gaps.is_empty() && sync_marked(s, "C2").after == "195.0"
+}
+
+test "a Slack thread read that skipped replies does not move the cursor past them" {
+    let read = Request { helper: "", verb: "replies", id: "C2", body: "", account: SYNC_ME, thread: "9.0" }
+    // Only the newest replies of a long read are returned.
+    let s = sync_ready()
+    let long = Reply { messages: [sync_post("9.0", "root")] }
+    for i in 0..SYNC_REPLIES { long.messages.push(sync_post("${200 + i}.0", "r", "9.0")) }
+    assert sync_note(mut s, read, long, T0).len() == SYNC_REPLIES
+    assert sync_floor(sync_rec(s), "C2/9.0") == "100.000000" && sync_marked(s, "C2/9.0").rest
+    assert sync_apply(mut s, [SyncPage { room: "C2", thread: "9.0", messages: [sync_post("150.0", "missed", "9.0"), sync_post("200.0", "r", "9.0")] }]) == "" && sync_rec(s).seen.contains("C2|150.0")
+    // One that starts later cannot say what came before it.
+    s = sync_ready()
+    let later = read.clone()
+    later.extra = "--from=300.000000"
+    let tail = Reply { messages: [sync_post("9.0", "root"), sync_post("300.000000", "x", "9.0"), sync_post("301.0", "y", "9.0")] }
+    let _ = sync_note(mut s, later, tail, T0)
+    assert sync_floor(sync_rec(s), "C2/9.0") == "100.000000" && sync_marked(s, "C2/9.0").rest
+    // From before the cursor nothing is missing, although more follows.
+    s = sync_ready()
+    later.extra = "--from=90.000000"
+    tail.hasMore = true
+    let _ = sync_note(mut s, later, tail, T0)
+    assert sync_floor(sync_rec(s), "C2/9.0") == "301.0" && sync_marked(s, "C2/9.0").rest
+    tail.hasMore = false
+    let _ = sync_note(mut s, later, tail, T0)
+    assert !sync_marked(s, "C2/9.0").rest
+}
+
+test "a long Slack thread goes on from its last page, even before it is known to be yours" {
+    let s = sync_ready()
+    let _ = sync_apply(mut s, [SyncPage { room: "C3", thread: "7.0", more: true, messages: [sync_post("7.0", "root"), sync_post("101.0", "one", "7.0")] }])
+    assert s.threads.items.is_empty() && sync_marked(s, "C3/7.0").rest
+    let named = sync_post("102.0", "you", "7.0")
+    named.mentioned = true
+    let now = T0 + 40 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, pages: [SyncPage { room: "C3", thread: "7.0", messages: [sync_post("7.0", "root"), move named] }] })
+    assert ask.takeThreads == 1 && ask.threads.len() == 1 && ask.threads[0].room == "C3" && ask.threads[0].id == "7.0" && ask.threads[0].after == "101.0"
+    assert thread_find(s, "C3", "7.0").is_some() && !sync_marked(s, "C3/7.0").rest && sync_marked(s, "C3/7.0").after == "102.0"
+}
+
+test "a full Slack roster leaves room for an older gap and bounds unfinished thread requests" {
+    let s = sync_ready()
+    while s.rooms.len() < ROSTER_MOST { s.rooms.push(Room { id: "C${s.rooms.len() + 1}", name: "also here" }) }
+    let rec = sync_rec(s)
+    let now = T0 + 40 * SYNC_SECOND
+    rec.marks.insert("C2", SyncMark { after: "500.0", gaps: [SyncGap { after: "100.0", before: "300.0", filled: T0 }] })
+    for i in 0..ROSTER_MOST + 1 {
+        rec.marks.insert("C2/${i + 1}.0", SyncMark { after: "${3000 + i}.0", rest: true, turn: SyncTurn { checked: now } })
+    }
+    let ask = sync_plan(s, "slack", rec, now)
+    assert ask.rooms.len() == ROSTER_MOST + 1 && ask.rooms.find_index(|r| r.before == "300.0") is .Some(i) && i < ask.take
+    assert ask.threads.len() == ROSTER_MOST && ask.takeThreads == SYNC_THREADS
+    // A continuation outside this plan is still due. Give the others later turns.
+    let last = "${ROSTER_MOST + 1}.0"
+    let _ = rec.marks.modify("C2/$last", { mut mark => mark.turn.checked = T0 })
+    let next = sync_plan(s, "slack", rec, now)
+    assert next.threads[0].id == last && next.threads[0].after == "${3000 + ROSTER_MOST}.0"
+}
+
+test "Google pages go forwards, so the history grows without a gap until it has caught up" {
+    let s = sync_two()
+    assert sync_refresh(mut s, Reply { messages: [sync_google(2)] }, "history", "spaces/A") == ":2;"
+    s.history.insert("spaces/A", [sync_google(2)])
+    let end = "2026-01-02T09:00:05Z"
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", active: end.clone(), more: true, messages: [sync_google(3), sync_google(4)] }]) == ":3;:4;"
+    let mark = sync_marked(s, "spaces/A", "google")
+    // Without the time of the last activity, the next pass reads it again.
+    assert mark.after == "2026-01-02T09:00:04Z" && mark.active.is_empty() && mark.rest && mark.joined && queue_text(s, "spaces/A") == "2;3;4;"
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", active: end.clone(), messages: [sync_google(5)] }]) == ":5;"
+    mark = sync_marked(s, "spaces/A", "google")
+    assert mark.after == end && mark.active == end && !mark.rest && queue_text(s, "spaces/A") == "2;3;4;5;"
+}
+
+test "older Google pages are never put after a newer history" {
+    let s = sync_two()
+    let _ = sync_refresh(mut s, Reply { messages: [sync_google(6)] }, "history", "spaces/A")
+    s.history.insert("spaces/A", [sync_google(6)])
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", more: true, messages: [sync_google(3), sync_google(4)] }]) == ":3;:4;"
+    assert queue_text(s, "spaces/A") == "6;"
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", messages: [sync_google(5), sync_google(6), sync_google(7)] }]) == ":5;:7;"
+    assert queue_text(s, "spaces/A") == "6;7;"
+    // Around a search result nothing is added, and later messages must not hide that.
+    s.context = "spaces/A/messages/6"
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", messages: [sync_google(8)] }]) == ":8;"
+    s.context = ""
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", messages: [sync_google(9)] }]) == ":9;" && queue_text(s, "spaces/A") == "6;7;"
+}
+
+/// Announce more messages elsewhere than `seen` holds.
+priv fn sync_flood(mut s: State, room: str) {
+    let google = s.host == "google"
+    for page in 0..6u64 {
+        let posts: Vec<Post> = []
+        for i in 0..200u64 {
+            let n = 1000 + page * 200 + i
+            posts.push(if google { Post { ts: "$room/messages/$n", thread: "$room/threads/$n", createTime: "2026-01-02T10:00:00.${n}Z", created: "2026-01-02T10:00:00.000", ..sync_google(1) } } else { sync_post("$n.0", "x") })
+        }
+        let _ = sync_apply(mut s, [SyncPage { room: room.clone(), messages: move posts }])
+    }
+    assert sync_rec(s, active_slot(s)).seen.len() == SYNC_SEEN
+}
+
+test "replies read ahead of the cursor are announced once, however long the passes take to get there" {
+    let s = sync_ready()
+    let _ = thread_add(mut s, Thread { room: "C2", id: "9.0", root: sync_post("9.0", "root"), following: true, count: 1 })
+    let read = Request { helper: "", verb: "replies", id: "C2", body: "", account: SYNC_ME, thread: "9.0" }
+    let long = Reply { messages: [sync_post("9.0", "root")] }
+    for i in 0..SYNC_REPLIES { long.messages.push(sync_post("${200 + i}.0", "r", "9.0")) }
+    assert sync_note(mut s, read, long, T0).len() == SYNC_REPLIES && sync_rec(s).ahead.len() == 1
+    sync_flood(mut s, "C3")
+    assert !sync_rec(s).seen.contains("C2|200.0") && !sync_rec(s).seen.contains("C2|398.0")
+    // Neither the same read again nor a pass repeats them, and a longer read extends what is known.
+    assert sync_note(mut s, read, long, T0).is_empty()
+    let next = Reply { messages: long.messages.slice(2, long.messages.len()) }
+    next.messages.push(sync_post("399.0", "later", "9.0"))
+    assert sync_told(sync_note(mut s, read, next, T0)) == "9.0:later;" && sync_rec(s).ahead.len() == 1
+    sync_flood(mut s, "C1")
+    assert sync_apply(mut s, [SyncPage { room: "C2", thread: "9.0", more: true, messages: [sync_post("150.0", "missed", "9.0"), sync_post("200.0", "r", "9.0"), sync_post("300.0", "r", "9.0")] }]) == "9.0:missed;"
+    assert sync_rec(s).ahead.len() == 1
+    assert sync_apply(mut s, [SyncPage { room: "C2", thread: "9.0", messages: [sync_post("398.0", "r", "9.0"), sync_post("399.0", "later", "9.0"), sync_post("400.0", "new", "9.0")] }]) == "9.0:new;"
+    assert sync_rec(s).ahead.is_empty()
+}
+
+test "Google messages read ahead of the cursor are announced once, and the replies between them still are" {
+    let s = sync_two()
+    assert sync_refresh(mut s, Reply { hasMore: true, messages: [sync_google(4), sync_google(6)] }, "history", "spaces/A") == ":4;:6;"
+    sync_flood(mut s, "spaces/D")
+    assert !sync_rec(s, "google").seen.contains("spaces/A|spaces/A/messages/4")
+    assert sync_refresh(mut s, Reply { hasMore: true, messages: [sync_google(4), sync_google(6)] }, "history", "spaces/A") == ""
+    let reply = sync_google(5)
+    reply.reply = true
+    reply.mentioned = true
+    // Another message at the very time where the read ended was not part of it.
+    let twin = Post { ts: "spaces/A/messages/other", text: "twin", ..sync_google(6) }
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", more: true, messages: [sync_google(3), sync_google(4)] }]) == ":3;"
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", messages: [move reply, sync_google(6), move twin, sync_google(7)] }]) == "spaces/A/threads/5:5;:twin;:7;"
+    assert sync_rec(s, "google").ahead.is_empty()
+}
+
+test "a full record of reads ahead leaves the announcement to the pass" {
+    let s = sync_two()
+    let _ = s.sync.slots.modify("google", { mut rec =>
+        for i in 0..SYNC_SPANS { rec.ahead.push(SyncSpan { room: "spaces/X$i", low: "2026-01-02T09:00:01Z", high: "2026-01-02T09:00:02Z" }) }
+    })
+    assert sync_refresh(mut s, Reply { messages: [sync_google(3)] }, "history", "spaces/A") == "" && sync_rec(s, "google").ahead.len() == SYNC_SPANS
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", messages: [sync_google(3)] }]) == ":3;"
+}
+
+test "one Google time can take several pages of the same pass" {
+    let s = sync_two()
+    let twin = Post { ts: "spaces/A/messages/other", text: "twin", ..sync_google(3) }
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", more: true, messages: [sync_google(3)] }, SyncPage { room: "spaces/A", tied: true, messages: [move twin, sync_google(4)] }]) == ":3;:twin;:4;"
+    assert !sync_marked(s, "spaces/A", "google").rest && sync_marked(s, "spaces/A", "google").after == "2026-01-02T09:00:04Z"
+}
+
+/// Reply `n` of a Google thread. Its time only depends on `at`.
+priv fn sync_google_reply(n: u64, at: u64) -> Post {
+    Post { ts: "spaces/A/messages/r$n", text: "r$n", reply: true, createTime: "2026-01-02T09:01:00.${100 + at}Z", created: "2026-01-02T09:01:00.${100 + at}", ..sync_google(1) }
+}
+
+test "a pass does not make a closed Slack thread unread with replies that were read" {
+    let s = sync_ready()
+    let root = Post { replies: SYNC_REPLIES, ..sync_post("9.0", "root") }
+    let long = Reply { messages: [root.clone()] }
+    for i in 0..SYNC_REPLIES { long.messages.push(sync_post("${200 + i}.0", "r", "9.0")) }
+    long.messages[5].mentioned = true
+    assert !sync_refresh(mut s, long.clone(), "replies", "C2", "9.0").is_empty() && sync_rec(s).ahead.len() == 1
+    // Closed again, it only holds its end.
+    let n = long.messages.len()
+    let at = s.threads.items.len()
+    s.threads.items.push(Thread { room: "C2", id: "9.0", root, following: true, count: SYNC_REPLIES, replies: long.messages.slice(n - REPLIES_RESTING, n) })
+    assert sync_apply(mut s, [SyncPage { room: "C2", thread: "9.0", more: true, messages: long.messages.slice(1, 100) }]) == ""
+    let t = s.threads.items[at].clone()
+    assert !t.fresh && !t.ping && t.count == SYNC_REPLIES && t.replies.len() == REPLIES_RESTING && t.replies[0].ts == "379.0"
+    // An edit still arrives, for what the thread holds.
+    let page = SyncPage { room: "C2", thread: "9.0", more: true, messages: long.messages.slice(100, n) }
+    let last = page.messages.len() - 1
+    page.messages[last].text = "edited"
+    assert sync_apply(mut s, [move page]) == ""
+    t = s.threads.items[at].clone()
+    assert !t.fresh && !t.ping && t.count == SYNC_REPLIES && t.replies.len() == REPLIES_RESTING && t.replies[REPLIES_RESTING - 1].text == "edited"
+    // What nobody read is still new.
+    assert sync_apply(mut s, [SyncPage { room: "C2", thread: "9.0", messages: [sync_post("400.0", "new", "9.0")] }]) == "9.0:new;"
+    assert s.threads.items[at].fresh && s.threads.items[at].replies[REPLIES_RESTING - 1].text == "new" && sync_rec(s).ahead.is_empty()
+}
+
+test "a pass does not count the replies of a closed Google thread twice" {
+    let s = sync_two()
+    let id = "spaces/A/threads/1"
+    let posts: Vec<Post> = []
+    for i in 0..60u64 { posts.push(sync_google_reply(i, i)) }
+    posts[5].mentioned = true
+    assert !sync_refresh(mut s, Reply { messages: posts.clone() }, "replies", "spaces/A", id).is_empty()
+    let at = s.threads.items.len()
+    s.threads.items.push(Thread { room: "spaces/A", id: id.clone(), root: sync_google(1), following: true, count: 60, replies: posts.slice(60 - REPLIES_RESTING, 60) })
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", more: true, messages: posts.slice(0, 30) }]) == ""
+    assert s.threads.items[at].count == 60 && !s.threads.items[at].fresh && !s.threads.items[at].ping
+    let rest = posts.slice(30, 60)
+    rest.push(sync_google_reply(60, 60))
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", messages: move rest }]) == "$id:r60;"
+    assert s.threads.items[at].count == 61 && s.threads.items[at].fresh && !s.threads.items[at].ping && sync_rec(s, "google").ahead.is_empty()
+}
+
+test "replies read ahead at one Google time stay known until the last page of that time" {
+    let s = sync_two()
+    let id = "spaces/A/threads/1"
+    assert !sync_refresh(mut s, Reply { messages: [sync_google_reply(1, 5), sync_google_reply(2, 5)] }, "replies", "spaces/A", id).is_empty()
+    let at = s.threads.items.len()
+    s.threads.items.push(Thread { room: "spaces/A", id: id.clone(), root: sync_google(1), following: true, count: 2 })
+    sync_flood(mut s, "spaces/D")
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", more: true, messages: [sync_google_reply(1, 5)] }]) == ""
+    assert sync_rec(s, "google").ahead.len() == 1 && s.threads.items[at].count == 2
+    // Another reply of the same time was not part of that read.
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", tied: true, messages: [sync_google_reply(2, 5), sync_google_reply(3, 5)] }]) == "$id:r3;"
+    assert sync_rec(s, "google").ahead.is_empty() && s.threads.items[at].count == 3
+}
+
+test "old replies in a conversation you joined still reach their thread, but are not news" {
+    let s = sync_two()
+    let id = "spaces/A/threads/1"
+    let _ = s.sync.slots.modify("google", { mut rec => rec.ahead.push(SyncSpan { room: "spaces/A", low: "2026-01-02T09:00:01Z", high: "2026-01-02T09:02:00Z", whole: true }) })
+    let at = s.threads.items.len()
+    s.threads.items.push(Thread { room: "spaces/A", id, root: sync_google(1), following: true, count: 1 })
+    assert sync_apply(mut s, [SyncPage { room: "spaces/A", messages: [sync_google_reply(1, 5)] }]) == ""
+    assert s.threads.items[at].count == 2 && s.threads.items[at].replies.len() == 1
+}
+
+test "opening a Google conversation you just joined does not make its old messages news" {
+    let s = sync_two()
+    for name in ["J", "K", "L", "M"] { s.rooms.push(Room { id: "spaces/$name", name: name.clone() }) }
+    // In the middle of catching up, even with a page that seems complete.
+    assert sync_apply(mut s, [SyncPage { room: "spaces/J", more: true, messages: [sync_google(2)] }]) == ""
+    assert sync_refresh(mut s, Reply { messages: [sync_google(2), sync_google(6)] }, "history", "spaces/J") == ""
+    assert sync_apply(mut s, [SyncPage { room: "spaces/J", more: true, messages: [sync_google(3)] }]) == ""
+    assert sync_apply(mut s, [SyncPage { room: "spaces/J", messages: [sync_google(5), sync_google(6)] }]) == ""
+    assert sync_apply(mut s, [SyncPage { room: "spaces/J", messages: [sync_google(7)] }]) == ":7;"
+    // An empty conversation has nothing old. A failed read, or one without times, cannot say that.
+    assert sync_refresh(mut s, Reply {}, "history", "spaces/K") == "" && sync_apply(mut s, [SyncPage { room: "spaces/K", messages: [sync_google(2)] }]) == ":2;"
+    for reply in [Reply { error: "network error" }, Reply { hasMore: true }, Reply { messages: [Post { author: "Ana", time: "", text: "?" }] },
+                  Reply { error: "network error", messages: [sync_google(3)] }, Reply { hasMore: true, messages: [sync_google(3)] }] {
+        assert sync_refresh(mut s, reply.clone(), "history", "spaces/L") == "" && !sync_rec(s, "google").known.contains("spaces/L")
+    }
+    // Everything was read, but the pass still brings an older reply, and then something new.
+    assert sync_refresh(mut s, Reply { messages: [sync_google(4)] }, "history", "spaces/M") == "" && sync_rec(s, "google").known.contains("spaces/M")
+    let old = sync_google(3)
+    old.reply = true
+    old.mentioned = true
+    assert sync_apply(mut s, [SyncPage { room: "spaces/M", messages: [move old, sync_google(4), sync_google(5)] }]) == ":5;"
+}
+
+test "what was said before you joined stays quiet on every page" {
+    let s = sync_two()
+    s.rooms.push(Room { id: "spaces/J", name: "joined" })
+    assert sync_apply(mut s, [SyncPage { room: "spaces/J", more: true, messages: [sync_google(2)] }]) == ""
+    assert sync_apply(mut s, [SyncPage { room: "spaces/J", messages: [sync_google(3)] }]) == ""
+    assert sync_apply(mut s, [SyncPage { room: "spaces/J", messages: [sync_google(4)] }]) == ":4;"
+    let slack = sync_ready()
+    slack.rooms.push(Room { id: "C9", name: "joined" })
+    assert sync_apply(mut slack, [SyncPage { room: "C9", more: true, messages: [sync_post("150.0", "old")] }]) == "" && sync_marked(slack, "C9").gaps.is_empty()
+}

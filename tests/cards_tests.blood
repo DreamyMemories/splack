@@ -211,30 +211,31 @@ test "turning previews off removes the cards and what was loaded" {
     update(mut b.s, .Card(.Mode(CardPrefs { off: true, auto: true })))
     nav_frame(mut b)
     assert b.scene.rect_of(feed_content(0).child("card0")).is_none() && b.s.cards.entries.len() == 0 && b.s.cards.jobs.is_empty()
-    assert feed_near(tall - feed_rect(b.scene, feed_row(0)).h, CARD_HEIGHT + TIMELINE_GAP) && !b.s.cards.prefs.auto
+    assert feed_near(tall - feed_rect(b.scene, feed_row(0)).h, CARD_STUB + TIMELINE_GAP) && !b.s.cards.prefs.auto
 }
 
-test "a card has one height in every state, in messages and in threads" {
+test "rows are as high as their cards, loaded or not, in messages and in threads" {
     for width in [820.0f32, 1100.0f32] {
         let s = demo()
         cards_demo(mut s)
         thread_update(mut s, .Open(0))
         let b = nav_bench(move s, width, 1400.0)
-        let feed = ui.key("window").child("root").child("thread").child("feed${thread_draft_key(b.s.threads.items[b.s.threads.selected ?? 0])}")
+        let t = b.s.threads.items[b.s.threads.selected ?? 0].clone()
+        let feed = ui.key("window").child("root").child("thread").child("feed${thread_draft_key(t)}")
         let seen: u64 = 0
-        for i in 0..b.s.threads.items[b.s.threads.selected ?? 0].replies.len() + 1 {
+        for i in 0..t.replies.len() + 1 {
             for j in 0..3u64 { if b.scene.rect_of(feed.index(i).child("content").child("card$j").child("face")) is .Some(r) { assert feed_near(r.h, CARD_HEIGHT); seen += 1 } }
         }
         assert seen == 2
         let posts = b.s.history.lookup("G") ?? []
         let last: f32 = 0.0
         for i in 0..posts.len() {
-            for j in 0..3u64 {
+            let links = card_links(b.s, posts[i])
+            for j in 0..links.len() {
                 let face = feed_content(i).child("card$j").child("face")
                 if b.scene.rect_of(face) is .Some(r) {
-                    assert feed_near(r.h, CARD_HEIGHT) && r.y > last
+                    assert feed_near(r.h, if card_loaded(b.s, "G", links[j]) { CARD_HEIGHT } else { CARD_STUB }) && r.y > last
                     last = r.y + r.h
-                    if b.scene.rect_of(face.child("about").child("title")) is .Some(t) { assert t.x + t.w <= r.x + r.w }
                     // The row was measured with its cards.
                     let row = feed_rect(b.scene, feed_row(i))
                     assert last <= row.y + row.h + 0.6
@@ -243,14 +244,97 @@ test "a card has one height in every state, in messages and in threads" {
             }
         }
         assert seen >= 5
-        // Loading and failing change nothing about the layout.
-        let height = feed_rect(b.scene, feed_row(posts.len() - 1)).h
-        for entry in [CardEntry { busy: true }, CardEntry { error: "keychain" }, CardEntry { error: "limited" }, CardEntry {}] {
+        // Loading and failing change nothing about the layout. An answer adds one line, and a failed refresh keeps it.
+        let end = feed_row(posts.len() - 1)
+        let height = feed_rect(b.scene, end).h
+        let info = cards_good("Lens").card
+        for entry in [
+            CardEntry { busy: true }, CardEntry { error: "keychain" }, CardEntry { error: "limited" }, CardEntry {}
+            CardEntry { info: info.clone() }, CardEntry { info: info.clone(), busy: true }, CardEntry { info: info.clone(), error: "network" }
+        ] {
+            let more = if entry.info.is_some() { CARD_HEIGHT - CARD_STUB } else { 0.0f32 }
             b.s.cards.entries.insert(card_key("G", "https://github.com/splack-demo/private/pull/4"), entry.clone())
             nav_frame(mut b)
-            assert feed_near(feed_rect(b.scene, feed_row(posts.len() - 1)).h, height)
+            assert feed_near(feed_rect(b.scene, end).h, height + more)
         }
     }
+}
+
+/// Two cards of the open room, as wide as the window.
+priv fn cards_narrow(s: State, mut v: ui.View<Msg>) {
+    let width = v.width()
+    v.col("window", ui.Box.fill()) { mut v => cards_view(s, mut v, palette(s.theme), "C1", card_links(s, queue_post("1", "$CARD_PULL $CARD_ISSUE")), width, TIMELINE_GAP) }
+}
+
+test "a narrow card keeps its button inside, whatever happened" {
+    let s = cards_live()
+    let info = cards_good("A long title that never fits on a line this narrow").card
+    for width in [120.0f32, 180.0f32, 260.0f32, 500.0f32] {
+        let scene = ui.Scene.open<Msg>(256, width, 300.0)
+        let shell = ui.FakeShell {}
+        for entry in [
+            CardEntry {}, CardEntry { busy: true }, CardEntry { error: "connect" }, CardEntry { error: "missing" }, CardEntry { error: "keychain" }, CardEntry { error: "network" }
+            CardEntry { info: info.clone() }, CardEntry { info: info.clone(), busy: true }, CardEntry { info: info.clone(), error: "network" }
+        ] {
+            for url in [CARD_PULL, CARD_ISSUE] { s.cards.entries.insert(card_key("C1", url), entry.clone()) }
+            scene.invalidate()
+            let _ = scene.step_with(s, mut shell, ui.OutlineText {}, cards_narrow)
+            for j in 0..2u64 {
+                let face = ui.key("window").child("card$j").child("face")
+                let r = feed_rect(scene, face)
+                let button = feed_rect(scene, face.child("action"))
+                let about = feed_rect(scene, face.child("about"))
+                assert feed_near(r.w, width) && button.w >= 22.0 && button.x + button.w <= r.x + r.w + 0.6
+                assert about.x >= r.x && about.x + about.w <= button.x + 0.6
+            }
+        }
+    }
+}
+
+test "the preview button keeps keyboard focus from loading to refreshing" {
+    let b = nav_bench(cards_live(), 1100.0, 760.0)
+    let button = feed_content(0).child("card0").child("face").child("action")
+    nav_input(mut b, .Focus { id: button })
+    nav_input(mut b, .Key { key: .Enter })
+    assert b.s.cards.jobs.len() == 1 && b.scene.focused() == button
+    cards_receive(mut b.s, 1, cards_good("Lens"), CARD_NOW)
+    nav_frame(mut b)
+    assert b.scene.focused() == button
+    nav_input(mut b, .Key { key: .Enter })
+    assert b.s.cards.jobs.len() == 1 && b.s.cards.jobs[0].serial == 2 && b.s.url.is_empty()
+}
+
+test "a thread is measured again only when a card changes height" {
+    let s = cards_live()
+    let serial: u64 = 0
+    for (error, moved) in [("", true), ("", false), ("network", false), ("missing", true), ("rejected", false)] {
+        cards_load_one(mut s, "C1", CARD_PULL)
+        assert !s.viewport.partial
+        serial += 1
+        cards_receive(mut s, serial, if error.is_empty() { cards_good("Lens") } else { CardReply { error: error.clone(), signed: true } }, CARD_NOW)
+        assert s.viewport.partial == moved
+        s.viewport.partial = false
+    }
+    // Cards also go with a new key, the oldest when there are too many, and all with the account.
+    cards_load_one(mut s, "C1", CARD_PULL)
+    cards_receive(mut s, serial + 1, cards_good("Lens"), CARD_NOW)
+    s.viewport.partial = false
+    s.prefs = "/nowhere/prefs"
+    update(mut s, .Card(.Disconnect("github")))
+    cards_receive(mut s, serial + 2, CardReply {}, CARD_NOW)
+    assert s.viewport.partial && s.cards.entries.is_empty()
+    s.viewport.partial = false
+    for i in 0..CARD_MAX { s.cards.entries.insert("C1 $i", CardEntry { info: if i == 0 { cards_good("Old").card } else { .None } }) }
+    cards_load_one(mut s, "C1", CARD_PULL)
+    assert s.viewport.partial && s.cards.entries.len() == CARD_MAX
+    s.viewport.partial = false
+    cards_receive(mut s, serial + 3, cards_good("Lens"), CARD_NOW)
+    s.viewport.partial = false
+    cards_sync(mut s)
+    assert !s.viewport.partial
+    s.account = "88887777666655554444333322221111"
+    cards_sync(mut s)
+    assert s.viewport.partial
 }
 
 test "the demo answers from fixtures and starts nothing" {

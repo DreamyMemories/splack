@@ -3,10 +3,15 @@ namespace splack
 /// Private attachments live only in their account's window. A tiny
 /// texture and its replacement use the same box, even across a reflow.
 @derive(Copy)
-priv struct Preview { id: ui.ImageId, w: f32, h: f32, sharp: bool }
-/// `direct` pictures have no tiny version to ask for first.
-priv struct PreviewNeed { file: str, tiny: str, visible: bool, direct: bool = false }
-priv struct PreviewUpload { file: str, sharp: bool, image: image.Image }
+priv struct Preview {
+    id: ui.ImageId, w: f32, h: f32, sharp: bool
+    /// Scaled down for a gallery. On its own the picture deserves a larger one.
+    small: bool = false
+}
+/// `direct` pictures have no tiny version to ask for first. `small` ones are only shown in a gallery.
+/// `room` is only set for a pane of an account in the background.
+priv struct PreviewNeed { file: str, tiny: str, visible: bool, direct: bool = false, small: bool = false, room: str = "" }
+priv struct PreviewUpload { file: str, sharp: bool, small: bool = false, image: image.Image }
 @derive(Copy)
 priv struct PreviewRetry { until: u64, failures: u64 }
 /// Shown through the clear parts of a received picture. Black and white both
@@ -27,18 +32,42 @@ priv struct Previews {
     drop: u64 = 0
     /// When each rate-limited account may ask again. One provider's limit never holds back another.
     limited: Map<str, u64> = Map.new()
+    /// For an account in the background: how many pictures it may hold, and how much of
+    /// `PREVIEW_ROOM`, once all of them no longer fit. See `pane_trim_art`.
+    keep: u64 = 0
+    keep_full: u64 = 0
+    /// The background account that asked last. The next one goes first.
+    turn: str = ""
 }
 
-// Each display image is at most 720 × 540 RGBA. Tiny images are at most
-// 12 × 12. Keep the number of full-sized textures bounded independently.
+/// The account that pictures are read for, how many it may hold, and how much of `PREVIEW_ROOM`.
+/// `slot` is what its requests carry.
+priv struct PreviewLane {
+    slot: str, account: str, helper: str
+    /// When its rate limit ends.
+    until: u64 = 0
+    total: u64
+    full: u64
+}
+
+// Each display image is at most 720 × 540 RGBA, and four small ones take no more than that.
+// Tiny images are at most 12 × 12. Keep the pixels of display and small textures bounded
+// independently of the number of pictures.
 priv const PREVIEW_MAX: u64 = 10
 priv const PREVIEW_TINY_MAX: u64 = 24
+priv const PREVIEW_SMALL_W: u32 = 360
+priv const PREVIEW_SMALL_H: u32 = 270
+/// What a display image takes, counted in small ones, and the room for all of them.
+priv const PREVIEW_LARGE: u64 = 4
+priv const PREVIEW_ROOM: u64 = PREVIEW_MAX * PREVIEW_LARGE
 priv const PREVIEW_RETRY: u64 = 120_000_000_000
 priv const PREVIEW_DROP: u64 = 1_000_000_000
 /// Google Chat does not say how large a picture is, so every one gets the same box, at most
 /// this wide. Its shape stays the same in a narrow list and when the picture arrives.
 priv const PREVIEW_BOX: f32 = 300.0
 priv const PREVIEW_SHAPE: f32 = 7.0 / 12.0
+/// The height of the tallest picture in a message.
+priv const PREVIEW_MOST: f32 = 248.0
 
 priv fn preview_clear(mut c: ArtCache) {
     if c.previews.viewer is .Some(view) && view.picture is .Some(picture) { c.stale.push(picture.id) }
@@ -87,23 +116,45 @@ priv fn google_upload(post: Post, file: FileInfo) -> bool {
 /// Whether this file has a box for its picture. Slack gives a size for every picture it can show.
 priv fn preview_boxed(file: FileInfo) -> bool { (file.width > 0 && file.height > 0) || google_picture(file) }
 
-priv fn preview_size(file: FileInfo, width: f32) -> Option<ui.Size> {
+/// The size to show a picture at, at most `width` by `most`. Its shape is kept and it is never enlarged.
+/// `spare` is room beside `width` that must stay clear. The box of a picture that came without a size
+/// is as high as if it had that room too, so that an upright picture is no smaller for it.
+priv fn preview_size(file: FileInfo, width: f32, most: f32 = PREVIEW_MOST, spare: f32 = 0.0) -> Option<ui.Size> {
     if (file.width == 0 || file.height == 0) && width > 0.0 && google_picture(file) {
-        let w = std.num.min(width, PREVIEW_BOX)
-        return .Some(ui.Size { w, h: w * PREVIEW_SHAPE })
+        let w = std.num.min(std.num.min(width + spare, PREVIEW_BOX), most / PREVIEW_SHAPE)
+        return .Some(ui.Size { w: std.num.min(width, w), h: w * PREVIEW_SHAPE })
     }
     if file.width == 0 || file.height == 0 || file.width > 20000 || file.height > 20000 || width <= 0.0 { return .None }
     let w = file.width.to_f32()
     let h = file.height.to_f32()
-    let scale = std.num.min(1.0f32, std.num.min(std.num.min(width, 360.0f32) / w, 248.0f32 / h))
+    let scale = std.num.min(1.0f32, std.num.min(std.num.min(width, 360.0f32) / w, most / h))
     .Some(ui.Size { w: std.num.max(1.0f32, w * scale), h: std.num.max(1.0f32, h * scale) })
 }
 
-priv fn preview_want(mut files: Vec<PreviewNeed>, file: FileInfo, visible: bool) {
+/// The smallest side of a picture's tile, so that even a tiny picture is easy to click.
+priv const PREVIEW_HIT: f32 = 24.0
+
+/// The tile around a picture of size `area`. The picture keeps its own size in the middle.
+priv fn preview_tile(area: ui.Size) -> ui.Size {
+    ui.Size { w: std.num.max(PREVIEW_HIT, area.w), h: std.num.max(PREVIEW_HIT, area.h) }
+}
+
+/// The height `attachment` draws, without the space above it.
+priv fn attachment_height(file: FileInfo, width: f32, spare: f32 = 0.0) -> f32 {
+    if preview_size(file, width, PREVIEW_MOST, spare) is .Some(area) { preview_tile(area).h } else { TIMELINE_FILE }
+}
+
+priv fn preview_want(mut files: Vec<PreviewNeed>, file: FileInfo, visible: bool, small: bool = false) {
     if file.id.is_empty() || !preview_boxed(file) { return }
-    if files.find_index(|n| n.file == file.id) is .Some(i) { files[i].visible = visible || files[i].visible; return }
+    if files.find_index(|n| n.file == file.id) is .Some(i) {
+        // The largest place it is shown at decides, and what is on screen before what is near.
+        if visible == files[i].visible { files[i].small = small && files[i].small }
+        else if visible { files[i].small = small }
+        files[i].visible = visible || files[i].visible
+        return
+    }
     if files.len() < PREVIEW_TINY_MAX || visible {
-        files.push(PreviewNeed { file: file.id.clone(), tiny: file.tiny.clone(), visible, direct: google_picture(file) })
+        files.push(PreviewNeed { file: file.id.clone(), tiny: file.tiny.clone(), visible, small, direct: google_picture(file) })
     }
 }
 
@@ -111,19 +162,24 @@ priv fn preview_want(mut files: Vec<PreviewNeed>, file: FileInfo, visible: bool)
 /// several screens of files. Only a visible picture may request display size.
 priv fn preview_find(mut files: Vec<PreviewNeed>, scene: ui.Scene<Msg>, post: Post, content: ui.Id, view: ui.Rect) {
     let bottom = view.y + view.h
+    let gallery = gallery_has(post.files)
     for j in 0..post.files.len() {
         let file = post.files[j]
         if !preview_boxed(file) || (google_picture(file) && !google_upload(post, file)) { continue }
-        let .Some(box) = scene.rect_of(content.child("file$j").child("preview")) else { continue }
+        let place = attachment_id(content, gallery, j)
+        let .Some(tile) = scene.rect_of(place.child("preview")) else { continue }
+        let box = tile
+        // Count the space below a loaded picture too, or it would turn from visible to hidden by loading.
+        if !gallery && scene.rect_of(place) is .Some(space) { box.h = std.num.max(box.h, space.y + space.h - box.y) }
         if box.y >= bottom + view.h { break }
         if box.y + box.h <= view.y - view.h { continue }
-        preview_want(mut files, file, box.y < bottom && box.y + box.h > view.y)
+        preview_want(mut files, file, box.y < bottom && box.y + box.h > view.y, gallery)
     }
 }
 
 priv fn preview_near(mut files: Vec<PreviewNeed>, post: Post) {
     for file in post.files {
-        if file.width > 0 { preview_want(mut files, file, false); break }
+        if file.width > 0 { preview_want(mut files, file, false, gallery_has(post.files)); break }
     }
 }
 
@@ -171,9 +227,10 @@ priv fn preview_google_visible(s: State, scene: ui.Scene<Msg>) -> Vec<PreviewNee
     move files
 }
 
-/// Forget Google pictures that have not started to load, or all of them.
+/// Forget the open account's Google pictures that have not started to load, or all of them.
 priv fn preview_google_drop(mut s: State, all: bool) {
-    s.work.retain { r => r.verb != "thumbnail" || (r.started && !all) }
+    let slot = request_slot(s)
+    s.work.retain { r => r.verb != "thumbnail" || r.slot != slot || (r.started && !all) }
 }
 
 /// Stop loading for rooms that are no longer open. This does not wait for the next scan.
@@ -183,7 +240,8 @@ priv fn preview_google_leave(mut s: State) {
     if s.threads.selected is .Some(i) { rooms.push(s.threads.items[i].room.clone()) }
     if pane_split(s) { for pane in s.panes.items { if pane.slot == active_slot(s) { rooms.push(pane.room.clone()) } } }
     rooms.retain { room => preview_google_listed(s, room) }
-    s.work.retain { r => r.verb != "thumbnail" || rooms.find_index(|room| r.id.starts_with("$room/messages/")).is_some() }
+    let slot = request_slot(s)
+    s.work.retain { r => r.verb != "thumbnail" || r.slot != slot || rooms.find_index(|room| r.id.starts_with("$room/messages/")).is_some() }
 }
 
 /// Access ended: private pictures leave memory. Rate limits stay.
@@ -193,8 +251,18 @@ priv fn preview_google_end(mut s: State) {
     if !c.images.is_empty() || !c.queue.is_empty() || !c.manual.is_empty() || !c.retry.is_empty() { preview_clear(mut s.art) }
 }
 
-/// Display images are decoded on a background worker, before waking the UI.
-priv fn preview_decode(text: str, sharp: bool) -> Option<image.Image> {
+/// Scale a picture down to fit a gallery's tile. It keeps its shape and is never enlarged.
+priv fn preview_shrink(move picture: image.Image) -> Option<image.Image> {
+    let (w, h) = (picture.w, picture.h)
+    if w <= PREVIEW_SMALL_W && h <= PREVIEW_SMALL_H { return .Some(move picture) }
+    let wide = w * PREVIEW_SMALL_H >= h * PREVIEW_SMALL_W
+    let to_w = if wide { PREVIEW_SMALL_W } else { std.num.max(1u32, (w * PREVIEW_SMALL_H + h / 2) / h) }
+    let to_h = if wide { std.num.max(1u32, (h * PREVIEW_SMALL_W + w / 2) / w) } else { PREVIEW_SMALL_H }
+    (try image.resize(picture, to_w, to_h)).ok()
+}
+
+/// Display images are decoded, and scaled if `small`, on a background worker, before waking the UI.
+priv fn preview_decode(text: str, sharp: bool, small: bool = false) -> Option<image.Image> {
     if text.is_empty() || text.len() > (if sharp { 2_796_204u64 } else { 16_384u64 }) { return .None }
     let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return .None }
     let w = if sharp { 720u32 } else { 12u32 }
@@ -202,7 +270,34 @@ priv fn preview_decode(text: str, sharp: bool) -> Option<image.Image> {
     let caps = image.Caps { max_pixels: w.to_u64() * h.to_u64() }
     let .Some(header) = image.probe(bytes.view_of(), caps) else { return .None }
     if header.format != .Png || header.w < 1 || header.h < 1 || header.w > w || header.h > h { return .None }
-    (try image.decode(bytes.view_of(), caps)).ok()
+    let .Ok(picture) = (try image.decode(bytes.view_of(), caps)) else { return .None }
+    if sharp && small { return preview_shrink(move picture) }
+    .Some(move picture)
+}
+
+/// How much of `PREVIEW_ROOM` a picture takes. A tiny one takes next to nothing.
+priv fn preview_cost(picture: Preview) -> u64 {
+    if !picture.sharp { 0 }
+    else if picture.w * picture.h <= PREVIEW_SMALL_W.to_f32() * PREVIEW_SMALL_H.to_f32() { 1 }
+    else { PREVIEW_LARGE }
+}
+
+/// The most that a picture still to come can take.
+priv fn preview_claim(need: PreviewNeed) -> u64 { if need.small { 1 } else { PREVIEW_LARGE } }
+
+priv fn preview_used(c: Previews) -> u64 {
+    let used: u64 = 0
+    for picture in c.images.values_view() { used += preview_cost(picture) }
+    used
+}
+
+/// Take out the picture that was touched longest ago, or with `heavy` the first that takes any room.
+/// The caller frees its texture.
+priv fn preview_evict(mut c: Previews, heavy: bool) -> Option<ui.ImageId> {
+    let at: u64 = if heavy { c.images.values_view().find_index(|p| preview_cost(p) > 0) ?? 0 } else { 0 }
+    if at >= c.images.len() { return .None }
+    let key = c.images.keys_view()[at].clone()
+    if c.images.shift_remove(key) is .Some(old) { .Some(old.id) } else { .None }
 }
 
 /// Wait longer each time the same picture fails. A network problem says nothing
@@ -220,45 +315,117 @@ priv fn preview_blocked(c: Previews, key: str, now: u64) -> bool {
 
 /// Free one of the two slots from a picture that has scrolled away or belongs to
 /// a room that was left. Spaced out, so a long fling does not start a helper each time.
-priv fn preview_drop(mut s: State, mut c: Previews, files: Vec<PreviewNeed>, now: u64) -> bool {
-    let .Some(at) = s.work.find_index(|r| r.verb == "thumbnail" && files.find_index(|n| n.file == r.id).is_none()) else { return false }
+/// Another account's pictures are not in `files`, so they are left alone.
+priv fn preview_drop(mut s: State, mut c: Previews, slot: str, files: Vec<PreviewNeed>, now: u64) -> bool {
+    let .Some(at) = s.work.find_index(|r| r.verb == "thumbnail" && r.slot == slot && files.find_index(|n| n.file == r.id).is_none()) else { return false }
     if c.drop > now { art_wake(mut s.art, c.drop); return false }
     c.drop = now + PREVIEW_DROP
     s.work.try_remove(at).is_some()
 }
 
-priv fn preview_scan(mut s: State, files: Vec<PreviewNeed>, now: u64) {
+/// While the account may not read before `hold`, what is on screen is still kept.
+priv fn preview_scan(mut s: State, files: Vec<PreviewNeed>, now: u64, hold: u64 = 0) {
     let c = std.mem.replace(mut s.art.previews, Previews {})
+    let lane = PreviewLane { slot: request_slot(s), account: s.account.clone(), helper: helper_path(s)
+        until: std.num.max(hold, c.limited.lookup(s.account) ?? 0), total: PREVIEW_TINY_MAX, full: PREVIEW_ROOM }
+    preview_fetch(mut s, mut c, lane, files, now)
+    s.art.previews = move c
+}
+
+priv fn preview_running(s: State, slot: str, id: str) -> bool {
+    // Two workspaces can use the same file ID.
+    s.work.find_index(|r| r.verb == "thumbnail" && r.slot == slot && r.id == id).is_some()
+}
+
+/// For each ranked picture, whether it may load in full, and whether a display image that only a
+/// gallery shows now has to become a small one, because others need the room.
+priv struct PreviewPlan {
+    full: Vec<bool> = []
+    shrink: Vec<bool> = []
+    /// What the pictures that may load in full take already, also those on their way.
+    held: u64 = 0
+}
+
+priv fn preview_plan(s: State, c: Previews, lane: PreviewLane, files: Vec<PreviewNeed>, ranked: Vec<u64>) -> PreviewPlan {
+    let plan = PreviewPlan {}
+    let left = lane.full
+    for n in 0..ranked.len() {
+        let need = files[ranked[n]]
+        let fits = need.visible && preview_claim(need) <= left
+        if fits { left -= preview_claim(need) }
+        plan.full.push(fits)
+    }
+    // Only what nobody needs is left for pictures that are larger than their tile.
+    for n in 0..ranked.len() {
+        let need = files[ranked[n]]
+        let shrink = false
+        if plan.full[n] {
+            let cost: u64 = if c.images.get_view(need.file) is .Some(image) { preview_cost(image) } else { 0 }
+            if cost > preview_claim(need) {
+                let extra = cost - preview_claim(need)
+                shrink = extra > left
+                if !shrink { left -= extra }
+            }
+            plan.held += if cost == 0 && preview_running(s, lane.slot, need.file) { preview_claim(need) } else { cost }
+        }
+        plan.shrink.push(shrink)
+    }
+    move plan
+}
+
+/// Keep what is wanted from the cache `c` of one account, and ask for what is missing. All accounts
+/// share the two slots, but those in the background only get one, so the open account never waits
+/// for both.
+priv fn preview_fetch(mut s: State, mut c: Previews, lane: PreviewLane, files: Vec<PreviewNeed>, now: u64) {
     for key in std.mem.take(mut c.failed) { preview_fail(mut c, key, now) }
-    if files.is_empty() || !c.queue.is_empty() { s.art.previews = move c; return }
-    if c.retry.len() > 96 { c.retry.retain { _, last => last.until > now } }
-    let running: u64 = 0
-    for r in s.work { if r.verb == "thumbnail" { running += 1 } }
+    if files.is_empty() { return }
     // Never want more than the cache holds, or the pictures would keep evicting each other.
     let ranked: Vec<u64> = []
     for visible in [true, false] {
         for i in 0..files.len() {
             if files[i].direct && c.manual.contains(files[i].file) { continue }
-            if files[i].visible == visible && ranked.len() < PREVIEW_TINY_MAX { ranked.push(i) }
+            if files[i].visible == visible && ranked.len() < lane.total { ranked.push(i) }
         }
     }
-    // Eviction starts with what was touched first, so touch the most important last.
-    let left = ranked.len()
-    while left > 0 {
-        left -= 1
-        let id = files[ranked[left]].file
-        if c.images.shift_remove(id) is .Some(image) { c.images.insert(id.clone(), move image) }
+    let plan = preview_plan(s, c, lane, files, ranked)
+    // Eviction starts with what was touched first, so touch the most important last. This comes
+    // before anything that can put off loading, because pictures on their way still arrive then.
+    for full in [false, true] {
+        let left = ranked.len()
+        while left > 0 {
+            left -= 1
+            if plan.full[left] != full { continue }
+            let id = files[ranked[left]].file
+            if c.images.shift_remove(id) is .Some(image) { c.images.insert(id.clone(), move image) }
+        }
+    }
+    if !c.queue.is_empty() { return }
+    if c.retry.len() > 96 { c.retry.retain { _, last => last.until > now } }
+    let open = request_slot(s)
+    let beside = lane.slot != open
+    let running: u64 = 0
+    let behind: u64 = 0
+    for r in s.work {
+        if r.verb != "thumbnail" { continue }
+        running += 1
+        if r.slot != open { behind += 1 }
+    }
+    let shrinking = false
+    for n in 0..ranked.len() {
+        if plan.shrink[n] && !preview_blocked(c, "display:${files[ranked[n]].file}", now) { shrinking = true }
     }
     for n in 0..ranked.len() {
         let need = files[ranked[n]]
         let id = need.file
-        let full = need.visible && n < PREVIEW_MAX
+        let full = plan.full[n]
         let have = false
+        let fresh = true
         if c.images.get_view(id) is .Some(image) {
-            if image.sharp || !full { continue }
+            if !full || (image.sharp && !plan.shrink[n] && (need.small || !image.small)) { continue }
             have = true
+            fresh = !image.sharp
         }
-        if waiting(s, "thumbnail", id) { continue }
+        if preview_running(s, lane.slot, id) { continue }
         let failed = preview_blocked(c, "tiny:$id", now)
         if !have && !failed && !need.tiny.is_empty() && !preview_blocked(c, "inline:$id", now) {
             if preview_decode(need.tiny, false) is .Some(image) {
@@ -268,25 +435,44 @@ priv fn preview_scan(mut s: State, files: Vec<PreviewNeed>, now: u64) {
         }
         let sharp = have || failed || need.direct
         if !full && sharp { continue }
+        // Wait until the larger ones have made room, or this one would push a visible picture out.
+        if sharp && fresh && shrinking && plan.held + preview_claim(need) > lane.full { continue }
         let size = if sharp { "display" } else { "tiny" }
-        let until = c.limited.lookup(s.account) ?? 0
-        if until > now { art_wake(mut s.art, until); continue }
+        if lane.until > now { art_wake(mut s.art, lane.until); continue }
         if preview_blocked(c, "$size:$id", now) { continue }
-        if running >= 2 && need.visible && preview_drop(mut s, mut c, files, now) { running -= 1 }
-        if running >= 2 || s.work.len() >= MAX_WORKERS - 1 { continue }
+        if (running >= 2 || (beside && behind > 0)) && need.visible && preview_drop(mut s, mut c, lane.slot, files, now) {
+            running -= 1
+            if beside { behind -= 1 }
+        }
+        if running >= 2 || (beside && behind > 0) || s.work.len() >= MAX_WORKERS - 1 { continue }
         s.serial += 1
-        s.work.push(Request { slot: request_slot(s), helper: helper_path(s), account: s.account.clone(), verb: "thumbnail"
-            id: id.clone(), argument: size, body: "", background: true, serial: s.serial })
+        // The helper never receives `thread` or `small`.
+        s.work.push(Request { slot: lane.slot.clone(), helper: lane.helper.clone(), account: lane.account.clone(), verb: "thumbnail"
+            id: id.clone(), argument: size, body: "", small: sharp && need.small, thread: need.room.clone(), background: true, serial: s.serial })
         running += 1
+        if beside { behind += 1 }
+        if sharp && fresh { plan.held += preview_claim(need) }
     }
-    s.art.previews = move c
+}
+
+/// Whether the answer is a rate limit. The wait holds back every picture of that account.
+/// This one did nothing wrong.
+priv fn preview_limit(mut c: Previews, r: Request, error: str, now: u64) -> bool {
+    if !error.starts_with("rate limited") && (retry_delay(error) ?? 0) == 0 { return false }
+    let skip = history_retry(error, HistoryRetry {}).skip
+    let until = now + std.num.min(skip, (std.u64.MAX - now) / SYNC_INTERVAL) * SYNC_INTERVAL
+    c.limited.retain { _, last => last > now }
+    c.limited.insert(r.account.clone(), std.num.max(until, c.limited.lookup(r.account) ?? 0))
+    true
 }
 
 priv fn preview_receive(mut c: Previews, r: Request, error: str, move decoded: Option<image.Image>, now: u64) {
     let key = "${r.argument}:${r.id}"
     if move decoded is .Some(image) {
-        // Forget earlier failures only once the picture is on screen.
-        c.queue.push(PreviewUpload { file: r.id.clone(), sharp: r.argument == "display", image: move image })
+        // Forget earlier failures only once the picture is on screen. One that reaches the
+        // small limit was probably scaled down to it.
+        let small = r.small && (image.w >= PREVIEW_SMALL_W || image.h >= PREVIEW_SMALL_H)
+        c.queue.push(PreviewUpload { file: r.id.clone(), sharp: r.argument == "display", small, image: move image })
         return
     }
     // `clickToPreview` in the Google helper. A file too large for the inline limit can still open.
@@ -296,14 +482,7 @@ priv fn preview_receive(mut c: Previews, r: Request, error: str, move decoded: O
         c.manual.insert(r.id.clone(), true)
         return
     }
-    if error.starts_with("rate limited") || (retry_delay(error) ?? 0) > 0 {
-        // The wait holds back every picture. This one did nothing wrong.
-        let skip = history_retry(error, HistoryRetry {}).skip
-        let until = now + std.num.min(skip, (std.u64.MAX - now) / SYNC_INTERVAL) * SYNC_INTERVAL
-        c.limited.retain { _, last => last > now }
-        c.limited.insert(r.account.clone(), std.num.max(until, c.limited.lookup(r.account) ?? 0))
-        return
-    }
+    if preview_limit(mut c, r, error, now) { return }
     preview_fail(mut c, key, now, error.starts_with("network error"))
 }
 
@@ -325,21 +504,14 @@ priv fn preview_sync(mut c: Previews, host: u64) needs { ui.WindowHost } {
             continue
         }
         let _ = c.retry.shift_remove(key)
-        let sharp: u64 = 0
-        let first: Option<str> = .None
-        if item.sharp {
-            for key in c.images.keys_view() {
-                if c.images.get_view(key) is .Some(image) && image.sharp {
-                    if first.is_none() { first = .Some(key.clone()) }
-                    sharp += 1
-                }
-            }
+        let next = Preview { id: ui.ImageId { raw: raw.to_u32() }, w: picture.w.to_f32(), h: picture.h.to_f32(), sharp: item.sharp, small: item.small }
+        loop {
+            let heavy = preview_used(c) + preview_cost(next) > PREVIEW_ROOM
+            if !heavy && c.images.len() < PREVIEW_TINY_MAX { break }
+            let .Some(gone) = preview_evict(mut c, heavy) else { break }
+            let _ = ui.WindowHost.release_image(host, gone.raw.to_u64())
         }
-        if c.images.len() >= PREVIEW_TINY_MAX || (item.sharp && sharp >= PREVIEW_MAX) {
-            let key = if item.sharp && sharp >= PREVIEW_MAX { first ?? "" } else { c.images.keys_view()[0].clone() }
-            if c.images.shift_remove(key) is .Some(gone) { let _ = ui.WindowHost.release_image(host, gone.id.raw.to_u64()) }
-        }
-        c.images.insert(item.file.clone(), Preview { id: ui.ImageId { raw: raw.to_u32() }, w: picture.w.to_f32(), h: picture.h.to_f32(), sharp: item.sharp })
+        c.images.insert(item.file.clone(), next)
     }
 }
 
@@ -367,15 +539,73 @@ priv fn picture_view(mut v: ui.View<Msg>, picture: Preview, name: str, size: ui.
     }
 }
 
-priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j: u64, width: f32, top: f32, reader: Reader, reply: bool = false) {
-    let size = preview_size(file, width)
-    let image = file_picture(file)
+/// The size a loaded picture is drawn at within `area`.
+priv fn preview_fit(file: FileInfo, picture: Preview, area: ui.Size) -> ui.Size {
+    if !picture.sharp { return area }
+    let scale = std.num.min(area.w / picture.w, area.h / picture.h)
+    // Without a known size, a small icon must not be blown up to fill the box.
+    if file.width == 0 || file.height == 0 { scale = std.num.min(1.0f32, scale) }
+    ui.Size { w: picture.w * scale, h: picture.h * scale }
+}
+
+/// A picture with a known box, or else a row with the file's name. In a gallery every picture has
+/// the tile of `place`, and is shown whole in the middle of it. On its own, a picture that came
+/// without a size starts at the top left of its box. The rest of the box stays empty and only keeps
+/// the height, so that nothing moves.
+priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j: u64, width: f32, place: GalleryPlace, reader: Reader, reply: bool = false, spare: f32 = 0.0) {
     let active = reader == .Active && s.live && !s.locked && !s.expired
     // The frame that shows a paused account can come before its pictures are released.
     let shown = reader is .Foreign(_) || !((s.locked || s.expired) && google_picture(file))
     let previews = reader_art(s, reader).previews
-    v.col("file$j", ui.Box { pad: ui.Insets { top }, gap: TIMELINE_GAP }) { mut v =>
-        let box = v.style(ui.Style { bg: if size.is_some() { .None } else { .Some(ink(p.panel)) }, hover_bg: .Some(ink(p.selected)), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let unsized = file.width == 0 || file.height == 0
+    let size: Option<ui.Size> = if place.tile is .Some(tile) { if unsized { .Some(tile) } else { preview_size(file, tile.w, tile.h) } } else { preview_size(file, width, PREVIEW_MOST, spare) }
+    // `box` is what can be clicked, `below` the height that a loaded picture leaves unused.
+    let box = ui.Size { w: 0.0, h: 0.0 }
+    let below: f32 = 0.0
+    let bare = false
+    if size is .Some(area) {
+        box = place.tile ?? preview_tile(area)
+        if place.tile.is_none() && unsized && shown && previews.images.get_view(file.id) is .Some(picture) {
+            let hit = preview_tile(preview_fit(file, picture, area))
+            below = std.num.max(0.0f32, box.h - hit.h)
+            box = hit
+            bare = true
+        }
+    }
+    v.col("file$j", ui.Box { pad: ui.Insets { top: place.y, left: place.x, bottom: below } }) { mut v =>
+        if size is .Some(area) {
+            // A picture that fills the tile shares its rounded corners.
+            let fills = false
+            if shown && previews.images.get_view(file.id) is .Some(picture) {
+                let fit = preview_fit(file, picture, area)
+                fills = box.w - fit.w < 2.0 && box.h - fit.h < 2.0
+            }
+            // Without a color behind it, rounded corners would only cut into a smaller picture.
+            let tile = v.style(ui.Style { radius: if bare && !fills { 0.0 } else { 9.0 }, clip_children: true, bg: if bare { .None } else { .Some(ink(p.panel)) } })
+            v.col("preview", ui.Box { style: tile, w: .Fixed(box.w), h: .Fixed(box.h), align: if bare { .Start } else { .Center }, justify: if bare { .Start } else { .Center } }) { mut v =>
+                let loaded = shown && previews.images.contains(file.id)
+                // Opening the picture tries again.
+                let failed = shown && !loaded && previews.retry.contains("display:${file.id}")
+                let note = if failed { ", preview unavailable" } else { "" }
+                if active { v.on_click(viewer_action(s, file, reply)); v.describe_label("Preview image ${file.name}$note") }
+                else if !loaded { v.describe_label("Image ${file.name}$note") }
+                if shown && previews.images.get_view(file.id) is .Some(picture) {
+                    picture_view(mut v, picture, file.name, preview_fit(file, picture, area), ui.StyleId.none(), 1.0, if fills { 8.0 } else { 0.0 })
+                } else if box.w >= 32.0 && box.h >= 32.0 {
+                    v.icon("waiting", if failed { "exclamationmark.circle" } else { "photo" }, ui.Size { w: 24.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                    // The box keeps its size, so nothing moves. A small one has no room for words.
+                    if box.w < 88.0 || box.h < 48.0 { return }
+                    if shown && google_picture(file) && previews.manual.contains(file.id) {
+                        v.text("open", fit_line(mut v, "Open image", 12.0, false, box.w - 16.0), type_style(mut v, 12.0, p.text, false))
+                    } else if failed {
+                        v.text("failed", fit_line(mut v, if box.w < 140.0 { "Unavailable" } else { "Preview unavailable" }, 12.0, false, box.w - 16.0), type_style(mut v, 12.0, p.muted, false))
+                    }
+                }
+            }
+            return
+        }
+        let image = file_picture(file)
+        let box = v.style(ui.Style { bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
         v.row("open", ui.Box { w: .Hug, h: .Fixed(TIMELINE_FILE), gap: 7.0, align: .Center, style: box }) { mut v =>
             if active {
                 v.on_click(if image { viewer_action(s, file, reply) } else { .Download(file.id.clone()) })
@@ -383,29 +613,6 @@ priv fn attachment(s: State, mut v: ui.View<Msg>, p: Palette, file: FileInfo, j:
             }
             v.icon("icon", if image { "photo" } else { "arrow.down.circle" }, ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             v.text_box("name", thread_fit(mut v, file.name, 13.0, false, std.num.min(360.0, width - 60.0)), .Hug, .Hug, type_style(mut v, 13.0, p.text, false))
-        }
-        if size is .Some(area) {
-            let tile = v.style(ui.Style { radius: 9.0, clip_children: true, bg: .Some(ink(p.panel)) })
-            v.col("preview", ui.Box { style: tile, w: .Fixed(area.w), h: .Fixed(area.h), align: .Center, justify: .Center }) { mut v =>
-                if active { v.on_click(viewer_action(s, file, reply)); v.describe_label("Preview image ${file.name}") }
-                if shown && previews.images.get_view(file.id) is .Some(picture) {
-                    let scale = std.num.min(area.w / picture.w, area.h / picture.h)
-                    // Without a known size, a small icon must not be blown up to fill the box.
-                    if file.width == 0 || file.height == 0 { scale = std.num.min(1.0f32, scale) }
-                    let fit = if picture.sharp { ui.Size { w: picture.w * scale, h: picture.h * scale } } else { area }
-                    // A picture that fills the tile shares its rounded corners.
-                    let fills = area.w - fit.w < 2.0 && area.h - fit.h < 2.0
-                    picture_view(mut v, picture, file.name, fit, ui.StyleId.none(), 1.0, if fills { 8.0 } else { 0.0 })
-                } else if area.w >= 32.0 && area.h >= 32.0 {
-                    v.icon("waiting", "photo", ui.Size { w: 24.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
-                    // The box keeps its size, so nothing moves. Opening the image tries again.
-                    if shown && google_picture(file) && previews.manual.contains(file.id) {
-                        v.text("open", fit_line(mut v, "Open image", 12.0, false, area.w - 16.0), type_style(mut v, 12.0, p.text, false))
-                    } else if shown && google_picture(file) && previews.retry.contains("display:${file.id}") {
-                        v.text("failed", fit_line(mut v, "Preview unavailable", 12.0, false, area.w - 16.0), type_style(mut v, 12.0, p.muted, false))
-                    }
-                }
-            }
         }
     }
 }

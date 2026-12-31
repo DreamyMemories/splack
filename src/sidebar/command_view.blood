@@ -45,27 +45,157 @@ priv fn switch_tabs(s: State, mut v: ui.View<Msg>, p: Palette) {
     }
 }
 
-/// A small key name beside what it does.
-priv fn switch_cap(mut v: ui.View<Msg>, p: Palette, key: str) {
-    let cap = v.style(ui.Style { bg: .Some(ink(p.panel)), border: .Some(ink(p.border)), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(6.0, 2.0) })
-    v.row("cap$key", ui.Box { w: .Hug, style: cap }) { mut v => v.text_box("key", key, .Hug, .Hug, type_style(mut v, 11.0, p.label, true)) }
+/// The width for one result's words, right of its icon and inside the padding.
+priv fn switch_line_width(mut v: ui.View<Msg>) -> f32 { switch_width(v.width()) - 72.0 }
+
+/// An account by provider and workspace. Titles are free text, so two accounts can share one.
+priv fn switch_account(s: State, slot: str) -> str {
+    let host = slot_host(slot)
+    let provider = provider_name(host)
+    let label = slot_label(s, slot)
+    let name = if label == provider { slot_name(s, slot) } else { label.clone() }
+    if name == provider { name = "" }
+    let twin = for other in known_slots(s) {
+        if other != slot && slot_host(other) == host && slot_label(s, other) == label { break true }
+    } else { false }
+    if twin { name = "${if name.is_empty() { provider.clone() } else { name.clone() }} (${slot_number(slot)})" }
+    if name.is_empty() { return provider.clone() }
+    if name.starts_with("$provider ") { return move name }
+    "$provider · $name"
 }
 
 /// Where a result was said, with its account when there are several.
 priv fn switch_where(s: State, hit: SearchHit) -> str {
+    let room = switch_room_name(s, hit)
     if hit.slot.is_empty() {
-        let here = search_where(s, hit.post)
-        return if s.accounts.len() > 0 { "${slot_label(s, active_slot(s))} · $here" } else { move here }
+        if s.accounts.is_empty() { return move room }
+        let account = switch_account(s, active_slot(s))
+        return "$account · $room"
     }
-    let label = slot_label(s, hit.slot)
-    let .Some(a) = s.accounts.get_view(hit.slot) else { return move label }
+    let account = switch_account(s, hit.slot)
+    if room.is_empty() { move account } else { "$account · $room" }
+}
+
+priv fn switch_room_name(s: State, hit: SearchHit) -> str {
+    if hit.slot.is_empty() { return search_where(s, hit.post) }
+    let .Some(a) = s.accounts.get_view(hit.slot) else { return "" }
     for room in a.rooms {
-        if room.id == hit.post.room {
-            let name = if room.dm || room.group || slot_host(hit.slot) == "google" { room.name.clone() } else { "#${room.name}" }
-            return "$label · $name"
+        if room.id == hit.post.room { return search_origin(room, hit.post, slot_host(hit.slot)) }
+    }
+    ""
+}
+
+/// Whether the conversation, or the thread in it, already has a pane or a tab besides the one a
+/// choice would open in.
+priv fn switch_open(s: State, slot: str, account: str, room: str, thread: Option<str> = .None) -> bool {
+    if s.quick.new_tab && !s.quick.split && account == s.account && slot == active_slot(s) && !s.inbox.open && current(s) == room {
+        let here = if s.threads.selected is .Some(i) { s.threads.items[i].id.clone() } else { "" }
+        let shown = if thread is .Some(id) { !id.is_empty() && here == id } else { !pane_solo(s) }
+        if shown { return true }
+    }
+    for pane in s.panes.items {
+        // The active pane's own place is in `State`.
+        if pane.id == s.panes.active || pane.inbox || pane.slot != slot || pane.account != account || pane.room != room { continue }
+        let shown = if thread is .Some(id) { !id.is_empty() && pane.thread == id } else { !pane.solo || pane.thread.is_empty() }
+        if shown { return true }
+    }
+    false
+}
+
+/// What to mark in the names: the whole query when a name has it, otherwise its first word that does.
+/// Filters such as `is:unread` say nothing about a name.
+priv fn switch_marks(s: State) -> Vec<str> {
+    let marks: Vec<str> = []
+    let typed = s.filter.trim()
+    if typed.is_empty() || typed.starts_with(">") { return move marks }
+    let text = if typed.starts_with("@") || typed.starts_with("#") { typed[1..typed.len()].trim() } else { typed.clone() }
+    let tokens = query_tokens(text.replace(",", " "))
+    if tokens.find_index(|token| token.op.is_some()).is_none() { marks.push(text.clone()) }
+    for token in tokens { if token.op.is_none() { marks.push(token.value.clone()) } }
+    marks.retain { mark => !mark.is_empty() }
+    move marks
+}
+
+priv fn switch_mark(name: str, marks: Vec<str>) -> Option<(u64, u64)> {
+    for mark in marks {
+        if search_at(name, mark) is .Some(at) { return .Some((at, at + mark.len())) }
+        if std.text.is_ascii(mark) { continue }
+        // Unicode lowercase can change byte lengths. Keep the original name's
+        // boundaries when splitting the visible label.
+        let lower = std.text.lower(mark)
+        let folded = std.text.lower(name)
+        let start = folded.find(lower) catch { NotFound => continue }
+        let offset: u64 = 0
+        let from: u64 = 0
+        let end: u64 = 0
+        for c in name.chars() {
+            if offset == start { from = end }
+            let letter = std.text.from_scalar(c)
+            end += letter.len()
+            offset += std.text.lower(letter).len()
+            if offset == start + lower.len() { return .Some((from, end)) }
         }
     }
-    move label
+    .None
+}
+
+/// A conversation's name with the match in color. The weight stays, so the width does too.
+priv fn switch_name(mut v: ui.View<Msg>, p: Palette, name: str, marks: Vec<str>, width: f32) {
+    let shown = fit_line(mut v, name, 14.0, false, width)
+    let plain = type_style(mut v, 14.0, p.label, false)
+    let .Some((from, to)) = switch_mark(shown, marks) else {
+        v.text_box("name", shown, .Hug, .Hug, plain)
+        return
+    }
+    v.row("name", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        if from > 0 { v.text_box("before", shown[0..from], .Hug, .Hug, plain) }
+        v.text_box("found", shown[from..to], .Hug, .Hug, type_style(mut v, 14.0, p.link, false))
+        if to < shown.len() { v.text_box("after", shown[to..shown.len()], .Hug, .Hug, plain) }
+    }
+}
+
+/// Keep the provider in text: a number sign beside a Slack DM can look like a channel.
+/// Keep the slot number too when shortening names could make two workspaces look alike.
+priv fn switch_account_fit(s: State, mut v: ui.View<Msg>, slot: str, width: f32) -> str {
+    let full = switch_account(s, slot)
+    let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    if v.measure_text(full, font) <= width { return move full }
+    if !slot_shared(s, slot_host(slot)) { return fit_line(mut v, full, 12.0, false, width) }
+    let suffix = " (${slot_number(slot)})"
+    let name = fit_line(mut v, full, 12.0, false, width - v.measure_text(suffix, font))
+    "$name$suffix"
+}
+
+priv fn switch_badge(mut v: ui.View<Msg>, p: Palette, text: str, selected: bool) {
+    let rgb = if selected { p.label } else { p.soft }
+    v.row("place", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        v.text_box("account", text, .Hug, .Hug, type_style(mut v, 12.0, rgb, false))
+    }
+}
+
+priv fn switch_open_icon(mut v: ui.View<Msg>, p: Palette, selected: bool) {
+    v.icon("open", "rectangle.on.rectangle", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(if selected { p.label } else { p.muted })) })
+}
+
+/// What VoiceOver says for a conversation, including what only its icons show.
+priv fn switch_spoken(s: State, name: str, kind: str, slot: str, open: bool) -> str {
+    let account = if s.accounts.is_empty() { "" } else { switch_account(s, slot) }
+    "$name, $kind${if account.is_empty() { "" } else { ", $account" }}${if open { ", already open" } else { "" }}"
+}
+
+/// The rest of a conversation's row. Its name gets what the account leaves, which is most of it.
+priv fn switch_place(s: State, mut v: ui.View<Msg>, p: Palette, name: str, slot: str, open: bool, selected: bool, marks: Vec<str>) {
+    let line = switch_line_width(mut v)
+    let several = !s.accounts.is_empty()
+    let account = if several { switch_account_fit(s, mut v, slot, std.num.min(210.0f32, line * 0.4)) } else { "" }
+    // The gaps around the space, the account and the open mark.
+    let used: f32 = 20.0
+    if several { used += v.measure_text(account, ui.Font.sized(12.0, ui.FACE_REGULAR)) }
+    if open { used += 23.0 }
+    switch_name(mut v, p, name, marks, line - used)
+    if open { switch_open_icon(mut v, p, selected) }
+    v.space()
+    if several { switch_badge(mut v, p, account, selected) }
 }
 
 priv fn switch_line(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, detail: str, selected: bool, room: f32) {
@@ -80,38 +210,38 @@ priv fn switch_line(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, de
     if !detail.is_empty() { v.text_box("detail", fit_line(mut v, detail, 12.0, false, 210.0), .Hug, .Hug, type_style(mut v, 12.0, quiet, false)) }
 }
 
-priv fn switch_row(s: State, mut v: ui.View<Msg>, p: Palette, item: SwitchItem, selected: bool, tab: bool) {
+priv fn switch_row(s: State, mut v: ui.View<Msg>, p: Palette, item: SwitchItem, selected: bool, marks: Vec<str>) {
     let quiet = if selected { p.label } else { p.soft }
     let small = type_style(mut v, 12.0, quiet, false)
     let name = type_style(mut v, 14.0, p.label, false)
     let tone = ui.IconSpec { tint: .Color(ink(if selected { p.label } else { p.muted })) }
-    let key: f32 = if tab { 44.0 } else { 0.0 }
     match item {
         .Complete(i) => {
             let c = s.quick.completions[i]
-            switch_line(mut v, p, c.symbol, c.label, c.detail, selected, key)
+            switch_line(mut v, p, c.symbol, c.label, c.detail, selected, 0.0)
         }
         .Away(i) => {
             let place = s.quick.known.places[i]
             let kind = match place.group { 0 => if place.host == "google" { "Space" } else { "Channel" }, 1 => "Group chat", _ => "Direct message" }
-            switch_line(mut v, p, match place.group { 0 => "number", 1 => "person.2", _ => "person" }, s.quick.known.names[i], "${slot_label(s, place.slot)} · $kind", selected, key)
+            let open = switch_open(s, place.slot, place.account, place.room)
+            v.describe_label(switch_spoken(s, s.quick.known.names[i], kind, place.slot, open))
+            v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
+                v.icon("symbol", match place.group { 0 => "number", 1 => "person.2", _ => "person" }, ui.Size { w: 17.0, h: 17.0 }, tone)
+            }
+            switch_place(s, mut v, p, s.quick.known.names[i], place.slot, open, selected, marks)
         }
-        .Saved(i) => if i < s.storage.searches.len() { switch_line(mut v, p, "star", s.storage.searches[i], "", selected, key + 34.0) }
+        .Saved(i) => if i < s.storage.searches.len() { switch_line(mut v, p, "star", s.storage.searches[i], "", selected, 34.0) }
         .Room(i) => {
             let room = s.rooms[i]
-            let kind = room_kind(room, s.host)
-            if s.quick.mixed && room.dm && !room.group { kind = "${slot_label(s, active_slot(s))} · $kind" }
-            v.describe_label("${room.name}, $kind")
-            kind = fit_line(mut v, kind, 12.0, false, 210.0)
+            let slot = active_slot(s)
+            let open = switch_open(s, slot, s.account, room.id)
+            v.describe_label(switch_spoken(s, room.name, room_kind(room, s.host), slot, open))
             v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
                 if room.group { v.icon("group", "person.2", ui.Size { w: 20.0, h: 18.0 }, tone) }
-                else if room.dm { room_avatar(s, mut v, room, 20.0, if selected { p.selected } else { p.bg }) }
+                else if room.dm { room_avatar(s, mut v, room, 20.0) }
                 else { v.text_box("mark", "#", .Hug, .Hug, type_style(mut v, 18.0, quiet, false)) }
             }
-            let width = switch_width(v.width()) - 100.0 - key - v.measure_text(kind, ui.Font.sized(12.0, ui.FACE_REGULAR))
-            v.text("name", fit_line(mut v, room.name, 14.0, false, width), name)
-            v.space()
-            v.text_box("kind", kind, .Hug, .Hug, small)
+            switch_place(s, mut v, p, room.name, slot, open, selected, marks)
         }
         .Command(i) => {
             let command = s.quick.commands[i]
@@ -127,44 +257,68 @@ priv fn switch_row(s: State, mut v: ui.View<Msg>, p: Palette, item: SwitchItem, 
         .Message(i) => {
             let hit = s.quick.messages[i]
             let where = switch_where(s, hit)
+            let slot = if hit.slot.is_empty() { active_slot(s) } else { hit.slot.clone() }
+            let threads = s.quick.new_tab && s.quick.tab == .Threads
+            let open = threads && switch_open(s, slot, if hit.account.is_empty() { s.account.clone() } else { hit.account.clone() }, hit.post.room, .Some(hit.post.thread.clone()))
             let excerpt = "${hit.before}${hit.found}${hit.after}"
-            v.describe_label(if hit.post.author.is_empty() { "$where. $excerpt" } else { "${hit.post.author}, $where. $excerpt" })
+            let spoken = "$where${if open { ", already open" } else { "" }}. $excerpt"
+            v.describe_label(if hit.post.author.is_empty() { move spoken } else { "${hit.post.author}, $spoken" })
             v.col("lead", ui.Box { w: .Fixed(22.0), align: .Center }) { mut v =>
                 v.icon("message", if hit.reply { "bubble.left.and.bubble.right" } else { "text.bubble" }, ui.Size { w: 18.0, h: 18.0 }, tone)
             }
+            let line = switch_line_width(mut v)
+            let several = !s.accounts.is_empty()
+            let account = if several { switch_account_fit(s, mut v, slot, std.num.min(190.0f32, line * 0.4)) } else { "" }
+            let left = line - (if several { 10.0 + v.measure_text(account, ui.Font.sized(12.0, ui.FACE_REGULAR)) } else { 0.0 }) - (if open { 23.0 } else { 0.0 })
             v.col("message", ui.Box { justify: .Center, gap: 2.0 }) { mut v =>
                 v.row("meta", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    let when = fit_line(mut v, search_when(hit.post), 12.0, false, 126.0)
+                    let rest = line - 24.0 - v.measure_text(when, ui.Font.sized(12.0, ui.FACE_REGULAR))
                     if !hit.post.author.is_empty() {
-                        v.text_box("author", fit_line(mut v, hit.post.author, 13.0, true, 160.0), .Hug, .Hug, type_style(mut v, 13.0, p.label, true))
+                        let author = fit_line(mut v, hit.post.author, 13.0, true, std.num.min(160.0f32, rest * 0.5))
+                        rest -= v.measure_text(author, ui.Font.sized(13.0, ui.FACE_SEMIBOLD))
+                        v.text_box("author", author, .Hug, .Hug, type_style(mut v, 13.0, p.label, true))
                     }
-                    v.text_box("room", fit_line(mut v, where, 12.0, false, 158.0), .Hug, .Hug, small)
+                    v.text_box("room", fit_line(mut v, switch_room_name(s, hit), 12.0, false, rest), .Hug, .Hug, small)
                     v.space()
-                    v.text_box("when", fit_line(mut v, search_when(hit.post), 12.0, false, 126.0), .Hug, .Hug, small)
+                    v.text_box("when", when, .Hug, .Hug, small)
                 }
-                v.text_box("excerpt", fit_line(mut v, excerpt, 13.0, false, switch_width(v.width()) - 80.0), .Hug, .Hug, type_style(mut v, 13.0, quiet, false))
+                v.row("text", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                    v.text_box("excerpt", fit_line(mut v, excerpt, 13.0, false, left), .Hug, .Hug, type_style(mut v, 13.0, quiet, false))
+                    v.space()
+                    if open { switch_open_icon(mut v, p, selected) }
+                    if several { switch_badge(mut v, p, account, selected) }
+                }
             }
         }
+    }
+}
+
+/// Why nothing is listed. The palette only looks in loaded messages, so it offers the full search.
+priv fn switch_empty(s: State, mut v: ui.View<Msg>, p: Palette, height: f32) {
+    let typed = s.filter.trim()
+    let query = thread_cut(typed, 40)
+    let label = match s.quick.tab {
+        .All | .Conversations | .Threads | .Messages if s.locked || s.expired => "Reconnect in Settings → Accounts to search this account"
+        .Conversations => if typed.is_empty() { "No conversations yet" } else { "No conversations match “$query”" }
+        .Threads => if typed.is_empty() { "No threads in loaded messages" } else { "No threads match “$query” in loaded messages" }
+        .Messages => if typed.is_empty() { "No loaded messages" } else { "No loaded messages match “$query”" }
+        .Actions => "No actions match “$query”"
+        .All => if typed.is_empty() { "No results" } else { "No results for “$query”" }
+    }
+    let messages = !typed.is_empty() && !typed.starts_with(">") && !s.locked && !s.expired && (s.quick.tab == .All || s.quick.tab == .Messages)
+    v.col("empty", ui.Box { h: .Fixed(height), align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        v.text_box("label", fit_line(mut v, label, 14.0, false, switch_width(v.width()) - 60.0), .Hug, .Hug, type_style(mut v, 14.0, p.soft, false))
+        v.describe_live_polite()
+        if messages { control(mut v, p, "Search messages", false, .Search(.Open)) }
     }
 }
 
 priv fn switch_list(s: State, mut v: ui.View<Msg>, p: Palette) {
     let n = s.quick.rows.len()
     let view = switch_view(s)
-    if n == 0 {
-        let label = match s.quick.tab {
-            .All | .Conversations | .Threads | .Messages if s.locked || s.expired => "Reconnect in Settings → Accounts to search this account"
-            .Conversations => "No matching conversations"
-            .Threads => "No matching threads in loaded messages"
-            .Messages => "No matches in loaded messages"
-            .Actions => "No matching actions"
-            .All => if s.quick.commands.is_empty() || !s.filter.contains(":") { "No results" } else { "No matches in loaded messages" }
-        }
-        v.col("empty", ui.Box { h: .Fixed(view), align: .Center, justify: .Center }) { mut v =>
-            v.text_box("label", label, .Hug, .Hug, type_style(mut v, 14.0, p.soft, false))
-        }
-        return
-    }
-    let target = switch_target(s)
+    if n == 0 { switch_empty(s, mut v, p, view); return }
+    let marks = switch_marks(s)
     let first = switch_at(s.quick, s.switch_scroll)
     let end = switch_at(s.quick, s.switch_scroll + view - 0.01) + 1
     let at = ui.ListAt { first, end, anchor: first, top: s.quick.rows[first].top - s.switch_scroll, sticky: .None, count: n }
@@ -184,8 +338,7 @@ priv fn switch_list(s: State, mut v: ui.View<Msg>, p: Palette) {
                     }
                     v.row("item", ui.Box { h: .Fill, style: if i == s.cursor { chosen } else { plain }, gap: 10.0, align: .Center }) { mut v =>
                         v.on_click(.SwitchPick { index: i, revision: s.quick.revision })
-                        switch_row(s, mut v, p, row.item, i == s.cursor, target == .Some(i))
-                        if target == .Some(i) { switch_cap(mut v, p, "Tab") }
+                        switch_row(s, mut v, p, row.item, i == s.cursor, marks)
                         if row.item is .Saved(_) { icon_button(mut v, p, "xmark", "Remove saved search", .SwitchForget { index: i, revision: s.quick.revision }, 22.0) }
                     }
                     v.on_input_masked(ui.InputMask.of(.Move)) { move _event => if i == s.cursor { .Pass } else { .Send(.SwitchHover(i)) } }
@@ -217,7 +370,6 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
         pad: ui.Insets.all(10.0)
     })
     let field = v.style(ui.Style { bg: .Some(ink(p.bg)), color: .Some(ink(if s.filter.is_empty() { p.soft } else { p.label })), caret_ink: .Some(ink(p.accent)), font: ui.Font.sized(17.0, ui.FACE_REGULAR) })
-    let line = v.style(ui.Style { bg: .Some(ink(p.border)) })
     v.stack("switcher", ui.Box { style: dim, h: .Fill }) { mut v =>
         v.rect("backdrop", ui.Box.fill())
         v.on_click(.Switch)
@@ -244,42 +396,23 @@ priv fn switcher(s: State, mut v: ui.View<Msg>, p: Palette) {
                     icon_button(mut v, p, "xmark", if opening { "Cancel new tab" } else { "Close command palette" }, .Switch, 24.0)
                 }
                 switch_tabs(s, mut v, p)
-                v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
                 switch_list(s, mut v, p)
-                v.rect("bottom", ui.Box { h: .Fixed(1.0), style: line })
                 v.row("help", ui.Box { align: .Center, h: .Fixed(26.0), pad: ui.Insets.xy(10.0, 0.0), gap: 12.0 }) { mut v =>
                     if !s.quick.problem.is_empty() {
                         v.text("problem", fit_line(mut v, s.quick.problem, 12.0, false, switch_width(v.width()) - 44.0), muted)
                         v.describe_live_polite()
                         return
                     }
-                    v.text("count", if n == 0 { "0 results" } else { "${s.cursor + 1} of $n" }, muted)
+                    if n == 0 { return }
+                    v.text("count", "${s.cursor + 1} of $n", muted)
                     v.describe_live_polite()
                     v.space()
-                    if opening || n > 0 || target.is_some() {
-                        v.row("tab", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                            switch_cap(mut v, p, "Tab")
-                            v.text_box("does", if target.is_some() { "Complete" } else { switch_title(next) }, .Hug, .Hug, muted)
-                        }
-                    }
-                    let save_key = key_label(s, .SaveSearch)
-                    if (saved || switch_savable(s)) && !save_key.is_empty() {
-                        v.row("save", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                            switch_cap(mut v, p, save_key)
-                            v.text_box("does", if saved || kept { "Remove" } else { "Save" }, .Hug, .Hug, muted)
-                        }
-                    }
-                    if opening {
-                        v.row("open", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                            switch_cap(mut v, p, "Return")
-                            v.text_box("does", "Open in new tab", .Hug, .Hug, muted)
-                        }
-                    } else if tab == .Actions { v.text("prefix", "Start with > to search actions", muted) }
-                    else {
+                    // A typed query goes along, to messages that aren't loaded here.
+                    if switch_savable(s) && (tab == .All || tab == .Messages) {
                         v.row("messages", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(ink(p.panel)), pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v =>
                             v.on_click(.Search(.Open))
                             v.describe_label("Open message search")
-                            v.text_box("key", "Search messages  ${key_label(s, .Find)}".trim(), .Hug, .Hug, muted)
+                            v.text_box("label", "Search messages", .Hug, .Hug, muted)
                         }
                     }
                 }

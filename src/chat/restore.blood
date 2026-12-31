@@ -47,6 +47,8 @@ priv struct SavedHistory {
     thread_scroll: Option<f32> = .None
     /// Read state and recent activity. Older builds ignore it.
     activity: SavedInbox = SavedInbox {}
+    /// Whom you write to, for the pickers. Older builds ignore it too.
+    habits: SavedHabits = SavedHabits {}
 }
 
 priv struct Restored {
@@ -164,7 +166,9 @@ priv fn local_drafts(s: State, include_deferred: bool = true) -> SavedDrafts {
             let room = key[0..split].clone()
             let thread = if reply { key[split + 1..key.len()].clone() } else { "" }
             let parent = if reply && thread_find(s, lane_base(room), thread) is .Some(i) { s.threads.items[i].root.ts.clone() } else { "" }
-            let uncertain = s.failures.contains(key) || s.work.find_index(|r| (r.verb == "send" || r.verb == "reply") && delivery_key(r) == key).is_some()
+            // A definite failure must not come back as a message that may have been sent.
+            let doubt = if s.failures.get_view(key) is .Some(failure) { shot_doubtful(failure.reason) } else { false }
+            let uncertain = doubt || s.work.find_index(|r| (r.verb == "send" || r.verb == "reply") && delivery_key(r) == key).is_some()
             book.items.push(SavedDraft { room, thread, parent, text: text.to_owned(), mentions: s.mentions.marks.lookup(key) ?? [], uncertain })
         }
     }
@@ -231,6 +235,7 @@ priv fn restore_deferred(mut s: State) {
 }
 
 priv fn remember_position(mut s: State) {
+    habit_visit(mut s)
     if !s.context.is_empty() || s.timeline.room != current(s) { return }
     let spot = position_of(s, s.timeline)
     position_save(mut s, s.timeline.room.clone(), move spot)
@@ -283,7 +288,7 @@ priv fn local_history(s: State) -> SavedHistory {
 priv fn history_book(account: str, room: str, skip: str, history: Map<str, Vec<Post>>, more: Map<str, bool>, threads: Threads, storage: LocalStorage) -> SavedHistory {
     let book = SavedHistory {
         version: 1, account: account.clone(), room: room.clone()
-        searches: storage.searches.clone()
+        searches: storage.searches.clone(), habits: habits_save(storage.habits)
         inbox: threads.inbox, from_inbox: threads.from_inbox, nearby: threads.nearby
         filter: match threads.filter { .All => "", .Mentions => "mentions", .Unread => "unread", .Following => "following" }
     }
@@ -360,6 +365,7 @@ priv fn restore_searches(mut storage: LocalStorage, move searches: Vec<str>) {
 
 priv fn restore_history(mut s: State, move book: SavedHistory, allowed: Set<str>, prefill: bool) {
     restore_searches(mut s.storage, move book.searches)
+    habits_restore(mut s.storage.habits, book.habits)
     for page in move book.pages {
         if !allowed.contains(page.id) || page.posts.len() > HISTORY_LIMIT || s.history.contains(page.id) { continue }
         if move page.position is .Some(pos) { s.storage.positions.insert(page.id.clone(), move pos) }
@@ -399,11 +405,15 @@ priv fn local_restore(mut s: State, move data: Restored, prefill: bool) {
     s.storage.history.revision = move data.history_revision
     local_warning(mut s.storage)
     if data.locked { s.locked = true; s.paused = true; return }
+    habit_owner(mut s)
     let allowed: Set<str> = Set.new()
     for room in s.rooms { let _ = allowed.insert(room.id.clone()) }
     if move data.history is .Some(book) && book.account == s.account {
         inbox_restore(mut s, std.mem.take(mut book.activity), allowed)
         restore_history(mut s, move book, allowed, prefill)
+        // Files from before `habits` still have some of your messages.
+        let limit = habit_limit(s)
+        habit_learn(mut s.storage, s.history, s.threads.items, limit)
         sender_restore(mut s)
         for id in s.history.keys_view().to_vec() { if id != current(s) || s.inbox.away { inbox_scan(mut s, id) } }
         for i in 0..s.threads.items.len() { inbox_scan_thread(mut s, i) }
@@ -434,6 +444,8 @@ priv fn local_recover(mut s: State, move data: Restored) {
         s.storage.history.revision = move data.history_revision
         if move data.history is .Some(book) && book.account == s.account {
             restore_searches(mut s.storage, move book.searches)
+            habit_owner(mut s)
+            habits_restore(mut s.storage.habits, book.habits)
             let allowed: Set<str> = Set.new()
             for room in s.rooms { let _ = allowed.insert(room.id.clone()) }
             inbox_restore(mut s, std.mem.take(mut book.activity), allowed)

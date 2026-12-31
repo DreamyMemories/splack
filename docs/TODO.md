@@ -4,7 +4,7 @@
 - [x] **Sidebar.** Drag to reorder, pin favourites, collapse groups and restore hidden conversations.
 - [x] **Keyboard.** Offer Vim navigation for conversations, messages and threads.
 - [x] **Panes.** Split, resize, rearrange and restore conversations from both services.
-- [ ] **Image previews after 0.2.2.** Hide filenames on inline image previews in conversations and threads. Keep them in the viewer and when saving a file.
+- [x] **Image previews.** Show pictures together in conversations and threads. Keep filenames in the viewer, accessible labels and save dialog.
 - [x] **Performance.** Publish [reproducible macOS measurements](PERFORMANCE.md).
 - [x] **Slack messaging.** Confirm replies, edits, reactions, uploads, downloads and cleanup in a self-DM.
 - [x] **Google Chat.** Sent a reply from Splack and confirmed a two-way exchange in the same DM thread.

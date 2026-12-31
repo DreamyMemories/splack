@@ -247,10 +247,10 @@ test "Google restore never launches a browser and a configured login remains can
     start_account(mut s, Place { host: "google:2", room: "C2" }, "")
     s.setup.page = .Restoring
     capture_request(mut s)
-    queue_answer(mut s, "list", "", Reply { error: "invalid_grant" })
+    queue_answer(mut s, "list", "", Reply { error: "invalid_grant", signInSeen: "saw1" })
     assert s.setup.page == .Google && !s.setup.choosing && s.work.is_empty()
     queue_do(mut s, .Setup(.Authorize))
-    assert helper_args(s.work[0]) == ["--slot=google:2", "login", "--client-id-stdin"] && s.work[0].body == id
+    assert helper_args(s.work[0]) == ["--slot=google:2", "login", "--client-id-stdin", "--seen=saw1"] && s.work[0].body == id
     let old = s.serial
     queue_do(mut s, .Setup(.SignIn))
     assert s.setup.page == .Google && s.setup.google_options && s.work.is_empty()
@@ -347,12 +347,12 @@ test "a team can use a public Google client ID without an OAuth file or a precon
     assert s.work.len() == 1 && helper_args(s.work[0]) == ["login", "--client-id-stdin", "--new"] && s.work[0].body == id
     queue_answer(mut s, "login", "--client-id-stdin", Reply {})
     assert s.setup.google_id.is_empty() && s.google_client.is_empty() && waiting(s, "list", "")
-    queue_answer(mut s, "list", "", Reply { error: "invalid_grant" })
+    queue_answer(mut s, "list", "", Reply { error: "invalid_grant", signInSeen: "own" })
     assert s.setup.page == .Google && s.work.is_empty()
     // This window's own sign-in is there now, and can be replaced.
     queue_do(mut s, .Setup(.GoogleID(id.clone())))
     queue_do(mut s, .Setup(.Authorize))
-    assert helper_args(s.work[0]) == ["login", "--client-id-stdin"]
+    assert helper_args(s.work[0]) == ["login", "--client-id-stdin", "--seen=own"]
 }
 
 test "a sign-in that another window saved first is never replaced, and opens after Back" {
@@ -374,6 +374,110 @@ test "a sign-in that another window saved first is never replaced, and opens aft
         assert s.work.len() == 1 && helper_args(s.work[0]) == ["list"]
         queue_answer(mut s, "list", "", account_reply())
         assert s.live && s.setup.page == .Ready && !waiting(s, "login", "")
+    }
+}
+
+test "a sign-in without a known owner replaces only the session that the failed list used" {
+    for host in ["slack", "google"] {
+        let id = if host == "slack" { "1.2" } else { "--client-id-stdin" }
+        for reason in ["saved session is unreadable", "invalid_auth"] {
+            let s = setup_fixture(host)
+            s.slack_client = "1.2"
+            s.google_client = "123-abc.apps.googleusercontent.com"
+            let failed = std.json.decode<Reply>("{\"error\":\"$reason\",\"signInSeen\":\"ab+/12==\"}")?
+            queue_answer(mut s, "list", "", move failed)
+            // Neither a cancelled nor a refused attempt lets the next one replace anything else.
+            for problem in ["sign-in cancelled", "The saved sign-in changed in another window."] {
+                assert s.work.len() == 1 && helper_args(s.work[0]) == ["login", id.clone(), "--seen=ab+/12=="]
+                queue_answer(mut s, "login", id, Reply { error: problem.clone() })
+                assert s.setup.page == setup_form(s) && !s.error.is_empty() && s.work.is_empty()
+                queue_do(mut s, .Setup(.Authorize))
+            }
+            // Looking again finds what the other window saved.
+            queue_do(mut s, .Setup(.Back))
+            assert s.setup.seen.is_empty()
+            queue_do(mut s, .Setup(.Connect(host.clone())))
+            assert helper_args(s.work[0]) == ["list"]
+            queue_answer(mut s, "list", "", account_reply())
+            assert s.live && s.setup.page == .Ready && !waiting(s, "login", "")
+        }
+    }
+}
+
+test "an account without conversations can be replaced by a new sign-in" {
+    for host in ["slack", "google"] {
+        let s = setup_fixture(host)
+        s.slack_client = "1.2"
+        s.google_client = "123-abc.apps.googleusercontent.com"
+        queue_answer(mut s, "list", "", Reply { account: ACCOUNT_A, signInSeen: "bare" })
+        assert s.setup.page == .Problem && !s.live && s.work.is_empty()
+        queue_do(mut s, .Setup(.SignIn))
+        assert s.setup.page == setup_form(s)
+        queue_do(mut s, .Setup(.Authorize))
+        let id = if host == "slack" { "1.2" } else { "--client-id-stdin" }
+        assert s.work.len() == 1 && helper_args(s.work[0]) == ["login", id.clone(), "--seen=bare"]
+        queue_answer(mut s, "login", id, Reply {})
+        assert s.setup.seen.is_empty()
+        queue_answer(mut s, "list", "", slot_reply(ACCOUNT_B, "Beta"))
+        assert s.live && s.account == ACCOUNT_B && s.setup.page == .Ready
+    }
+}
+
+test "a closed Keychain offers a new sign-in only when it could replace something" {
+    for host in ["slack", "google"] {
+        for known in [false, true] {
+            let s = setup_fixture(host)
+            s.slack_client = "1.2"
+            s.google_client = "123-abc.apps.googleusercontent.com"
+            if known { s.book.items = [SavedAccount { slot: host.clone(), account: ACCOUNT_A }] }
+            queue_answer(mut s, "list", "", Reply { needsApproval: true })
+            assert s.setup.page == .Keychain && setup_signs_in(s) == known
+            let title = setup_heading(s).0
+            let b = nav_bench(move s, 820.0, 620.0)
+            let row = shortcut_page().child("onboarding").child(title).child("keychain")
+            assert b.scene.rect_of(row.child("unlock")).is_some() && b.scene.rect_of(row.child("signin")).is_some() == known
+            queue_do(mut b.s, .Setup(.SignIn))
+            if known {
+                assert b.s.setup.page == setup_form(b.s)
+                queue_do(mut b.s, .Setup(.Authorize))
+                let id = if host == "slack" { "1.2" } else { "--client-id-stdin" }
+                assert slot_list(helper_args(b.s.work[0])) == "--reconnect=$ACCOUNT_A login $id"
+            } else {
+                assert b.s.setup.page == .Unlocking && b.s.work.len() == 1 && helper_args(b.s.work[0]) == ["unlock"]
+            }
+        }
+    }
+}
+
+test "a failed list or unlock that cannot say what it saw lets a sign-in replace nothing" {
+    for host in ["slack", "google"] {
+        let id = if host == "slack" { "1.2" } else { "--client-id-stdin" }
+        for first in ["", "saw1"] {
+            let s = setup_fixture(host)
+            s.slack_client = "1.2"
+            s.google_client = "123-abc.apps.googleusercontent.com"
+            queue_answer(mut s, "list", "", Reply { error: "offline", signInSeen: first.clone() })
+            assert s.setup.page == .Problem && s.work.is_empty()
+            // The latest answer counts, also when it says less than the one before.
+            queue_do(mut s, .Setup(.Retry))
+            queue_answer(mut s, "list", "", Reply { error: "invalid_auth" })
+            assert s.setup.page == setup_form(s) && s.work.is_empty()
+            queue_do(mut s, .Setup(.Authorize))
+            assert helper_args(s.work[0]) == ["login", id.clone(), "--new"]
+        }
+        for seen in ["", "saw2"] {
+            let s = setup_fixture(host)
+            s.slack_client = "1.2"
+            s.google_client = "123-abc.apps.googleusercontent.com"
+            queue_answer(mut s, "list", "", Reply { error: "locked", needsApproval: true })
+            assert s.setup.page == .Keychain
+            queue_do(mut s, .Setup(.Unlock))
+            queue_answer(mut s, "unlock", "", Reply { error: "saved session is unreadable", signInSeen: seen.clone() })
+            assert s.setup.page == setup_form(s)
+            queue_do(mut s, .Setup(.Authorize))
+            let option = if seen.is_empty() { "--new" } else { "--seen=$seen" }
+            assert helper_args(s.work[0]) == ["login", id.clone(), option]
+        }
     }
 }
 
@@ -703,7 +807,7 @@ test "reconnecting reuses only confirmed rooms and defers the others' drafts unt
     queue_do(mut s, .Thread(.Edit("unsent reply")))
     let old = queue_serial(s, "replies", "C1")
     s.storage.deferred.push(SavedDraft { room: "C3", text: "not listed previously" })
-    s.failures.insert("C1/1", SendFailure { room: "C1", reply: true, reason: "uncertain" })
+    s.failures.insert("C1/1", SendFailure { room: "C1", reply: true, reason: "offline; message may have been sent, check before retrying" })
     s.expired = true
     queue_do(mut s, .Setup(.Show))
     queue_do(mut s, .Setup(.Connect("slack")))
@@ -855,8 +959,9 @@ test "a compose list requires an identity even when the requested conversation i
     let s = compose_fixture("C2")
     let unknown = account_reply()
     unknown.account = ""
+    unknown.signInSeen = "observed"
     queue_answer(mut s, "list", "", move unknown)
-    assert !s.live && s.setup.page == .Problem && s.prefill == "from the command line" && s.drafts.is_empty()
+    assert !s.live && s.setup.page == .Problem && s.setup.seen == "observed" && s.prefill == "from the command line" && s.drafts.is_empty()
     queue_do(mut s, .Setup(.Retry))
     queue_answer(mut s, "list", "", Reply { account: ACCOUNT_A, error: "network error" })
     assert !s.live && s.setup.page == .Problem && s.work.is_empty() && !invite_allowed(s)
@@ -872,11 +977,16 @@ test "a compose draft survives Keychain approval and a new sign-in without being
         let s = compose_fixture("C2")
         receive(mut s, s.serial, Reply { needsApproval: true })
         assert s.setup.page == .Keychain && s.work.is_empty()
+        // Nobody knows whose sign-in it is yet, so both lead to the Keychain first.
+        queue_do(mut s, .Setup(if signin { SetupMsg.SignIn } else { .Unlock }))
+        assert s.setup.page == .Unlocking && s.work.len() == 1 && helper_args(s.work[0]) == ["unlock"]
+        assert s.prefill == "from the command line" && s.destination == "C2"
         if signin {
-            update(mut s, .Setup(.SignIn))
-            update(mut s, .Setup(.Authorize))
-        } else { update(mut s, .Setup(.Unlock)) }
-        capture_request(mut s)
+            receive(mut s, s.serial, Reply { error: "session is unreadable", signInSeen: "saw1" })
+            assert s.setup.page == .Slack && s.prefill == "from the command line"
+            queue_do(mut s, .Setup(.Authorize))
+            assert helper_args(s.work[0]) == ["login", "1.2", "--seen=saw1"]
+        }
         receive(mut s, s.serial, Reply {})
         receive(mut s, s.serial, account_reply())
         assert s.live && !s.locked && current(s) == "C2"

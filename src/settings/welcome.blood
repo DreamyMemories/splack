@@ -19,8 +19,9 @@ priv struct Setup {
     choosing: bool = false
     signed_in: bool = false
     retrying: bool = false
-    /// Another window could sign in between the initial list and opening the browser.
-    empty_slot: bool = false
+    /// The session that the last failed list used, in the helper’s own words, or nothing if it found none.
+    /// Another window could sign in between that list and opening the browser. Never saved or shown.
+    seen: str = ""
     /// Even an empty first list can identify the account for a command-line draft.
     draft_account: str = ""
     /// Until authorization succeeds, opening a different account's sign-in form is temporary.
@@ -122,7 +123,8 @@ priv fn setup_origin(mut s: State, slot: str) -> Setup {
     }
     let origin = Setup { previous: active_slot(s), solo: s.panes.solo, editor: s.editor }
     if !active_slot_is(s, slot) && s.pending.is_empty() {
-        compose_remember(mut s.composer)
+        // The composer only comes back with Cancel. Any other way back uses the caret noted here.
+        compose_rest(mut s)
         s.composer.rows = []
         s.composer.naming = false
         s.composer.panel = .Closed
@@ -333,6 +335,7 @@ priv fn setup_resume(mut s: State, mut reply: Reply) -> bool {
     s.search = Search {}
     s.quick = SwitchResults {}
     s.viewport = ThreadWindow {}
+    compose_rest(mut s)
     s.composer = Composer {}
     s.vim = Vim {}
     s.before = ""
@@ -458,6 +461,12 @@ priv fn google_client_choice(s: State) -> str {
     if id.is_empty() { s.google_client.clone() } else { move id }
 }
 
+/// A saved sign-in that macOS keeps closed can only be replaced if we know whose it is or have seen it.
+/// Otherwise the helper would refuse the new one, so Keychain access has to come first.
+priv fn setup_signs_in(s: State) -> bool {
+    s.setup.page != .Keychain || !s.setup.seen.is_empty() || local_account(account_owner(s, active_slot(s)))
+}
+
 /// Both a button and a reply from the helper can open the form. Keep the keyboard in it.
 priv fn setup_show_form(mut s: State) {
     s.setup.page = setup_form(s)
@@ -545,6 +554,7 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
                 if s.host == "google" { s.setup.google_options = true }
             }
             else if changing_account(s) || !(s.setup.page == .Problem || s.setup.page == .Keychain) { return }
+            else if !setup_signs_in(s) { setup_update(mut s, .Unlock); return }
             setup_show_form(mut s)
             s.error = ""
         }
@@ -611,7 +621,6 @@ priv fn setup_failure(mut s: State, verb: str, reply: Reply) {
     if !setup_visible(s) { return }
     let reason = reply.error
     let ended = signed_out(reason)
-    if verb == "list" { s.setup.empty_slot = reason.starts_with("not signed in") }
     if verb == "list" && ended && !s.live { let slot = active_slot(s); let _ = s.recent.remove(slot) }
     if verb == "list" && !ended {
         s.setup.page = .Problem
@@ -687,6 +696,7 @@ priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, slot: str, tal
     let failed = !stopped && google_check_failed(s, slot)
     let lacking = !stopped && connected && s.advice.lacking.contains(slot)
     let again = lacking || google_check_again(s, slot)
+    let retrying = !stopped && !again && !failed && sync_unreachable(s, slot)
     let color = if host == "slack" { if thread_dark(p) { 0xd0b7fb } else { 0x78479d } } else { if thread_dark(p) { 0x89dfc2 } else { 0x1a745b } }
     let width = setup_width(s, v.width())
     let narrow = width < 510.0 && count > 0
@@ -706,7 +716,7 @@ priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, slot: str, tal
     let detail = std.num.max(48.0f32, width - used)
     v.row(slot, ui.Box { style: bg, align: .Center, h: .Fixed(if tall { 74.0 } else { SETUP_ROW }), gap }) { mut v =>
         v.on_click(.Setup(.Connect(slot.clone())))
-        v.describe_label(if stopped { "Reconnect $title" } else if available { "Open $title" } else { "Connect $title" })
+        v.describe_label(if stopped { "Reconnect $title" } else if retrying { "Open $title, reconnecting" } else if available { "Open $title" } else { "Connect $title" })
         v.col("icon", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: icon }) { mut v =>
             v.icon("service", slot_symbol(host), ui.Size { w: side * 0.525, h: side * 0.525 }, ui.IconSpec { tint: .Color(ink(color)) })
         }
@@ -714,13 +724,15 @@ priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, slot: str, tal
             v.text_box("name", setup_name(mut v, name, slot, detail), .Hug, .Hug, type_style(mut v, 15.0, p.text, true))
             let line = if locked { "Sync paused" } else if expired || (ended && slot_number(slot) > 1) { "Sign-in expired" }
                 else if lacking { "Permission missing" } else if again { "Check sign-in" } else if failed { "Test failed" }
-                else if connected { "Connected" } else if available { "Previously connected" }
-                else if host == "slack" { "Channels and direct messages" } else { "Spaces and group chats" }
+                else if retrying { "Reconnecting…" }
+                else if connected { "Connected" } else if available { "Previously connected" } else { "" }
             // The icon still identifies the service when only the warning fits.
-            let label = "${provider_name(host)} · $line"
-            let warning = stopped || again || failed
+            let label = if line.is_empty() { provider_name(host) } else { "${provider_name(host)} · $line" }
+            let warning = stopped || again || failed || retrying
             let summary = if name.starts_with(provider_name(host)) || (warning && v.measure_text(label, ui.Font.sized(13.0, ui.FACE_REGULAR)) > detail) { line } else { label }
-            v.text_box("summary", fit_line(mut v, summary, 13.0, false, detail), .Hug, .Hug, type_style(mut v, 13.0, if connected && !warning { p.green } else { p.muted }, false))
+            if !summary.is_empty() {
+                v.text_box("summary", fit_line(mut v, summary, 13.0, false, detail), .Hug, .Hug, type_style(mut v, 13.0, if connected && !warning { p.green } else { p.muted }, false))
+            }
         }
         v.space()
         if share { share_icon(s, mut v, p, slot) }
@@ -779,7 +791,7 @@ priv fn setup_welcome(s: State, mut v: ui.View<Msg>, p: Palette) {
     // Show whole rows. At high zoom keep actions in view while the list itself scrolls.
     let short = v.height() < 520.0
     // In the shortest windows allow 60 pt for Settings, 4 for the toolbar and 46 for the actions.
-    let reserve: f32 = if short { if s.live { 110.0 } else { 194.0 } } else if small { 288.0 } else { 350.0 }
+    let reserve: f32 = if short { if s.live { 110.0 } else { 170.0 } } else if small { 276.0 } else { 340.0 }
     if add { reserve += if short { 46.0f32 } else if small { 50.0 } else { 60.0 } }
     // The Settings header gets taller at 480 pt.
     if short && v.height() >= 480.0 { reserve += 22.0 }
@@ -916,7 +928,6 @@ priv fn setup_heading(s: State) -> (str, str) {
         .Welcome => if s.live { "Switch accounts or connect another one." } else { "Bring Slack and Google Chat together on your Mac." }
         .Slack | .Google if s.expired => "Your sign-in expired. Use the same account to keep your drafts."
         .Slack | .Google if s.live => "Sign in with the same account to keep your drafts."
-        .Paths => "Has someone on your team set up Splack for Slack?"
         .Join => "Use the setup message or Client ID from a teammate."
         .Review => "Only continue if you trust the person who sent this."
         .Slack if s.setup.team.creating => "Create the app, paste its Client ID, then approve access."
@@ -927,7 +938,9 @@ priv fn setup_heading(s: State) -> (str, str) {
         .Google => "Use a Google Workspace account with Chat enabled."
         .Restoring => "Restoring your last conversation…"
         .Waiting => if signing { "Approve Splack in your browser, then come back here." } else { "Checking your saved sign-in…" }
-        .Problem if !s.live && !s.prefill.is_empty() => "Leaving setup discards this draft. Nothing was sent."
+        .Problem if !s.live && !s.prefill.is_empty() => if connection_error(s.error) { "Splack needs a connection to verify your account. Leaving setup discards this draft. Nothing was sent." }
+            else { "Leaving setup discards this draft. Nothing was sent." }
+        .Problem if connection_error(s.error) => "Splack needs a connection to verify your account."
         .Problem => "Try again, or sign in again if that doesn’t help."
         .Keychain => "macOS needs permission to use your saved sign-in."
         .Unlocking => "Review the request from the ${s.host} helper on your Mac."
@@ -982,7 +995,7 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
                         v.text_box("title", title, .Hug, .Hug, type_style(mut v, if short { 22.0 } else { 26.0 }, p.text, true))
                         v.describe_heading()
                     }
-                    v.text_box("subtitle", detail, .Hug, .Hug, type_style(mut v, 15.0, p.muted, false))
+                    if !detail.is_empty() { v.text_box("subtitle", detail, .Hug, .Hug, type_style(mut v, 15.0, p.muted, false)) }
                 }
             }
             match page {
@@ -1006,14 +1019,15 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
                 }
                 .Problem => v.row("problem", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
                     if !s.live && !s.prefill.is_empty() { setup_button(mut v, p, "copy", "Copy draft", false, .CopyDraft) }
-                    setup_button(mut v, p, "signin", "Sign in again", false, .SignIn)
+                    // Without a connection, signing in can't work either.
+                    if !connection_error(s.error) { setup_button(mut v, p, "signin", "Sign in again", false, .SignIn) }
                     setup_button(mut v, p, "retry", "Try again", true, .Retry)
                 }
                 .Keychain => {
                     v.text_box("why", "After an update, macOS may ask again. Choose Always Allow only if you trust this build of Splack.", .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.text)) }))
                     v.row("keychain", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
                         setup_button(mut v, p, "cancel", "Not now", false, .Back)
-                        setup_button(mut v, p, "signin", "Sign in again", false, .SignIn)
+                        if setup_signs_in(s) { setup_button(mut v, p, "signin", "Sign in again", false, .SignIn) }
                         setup_button(mut v, p, "unlock", "Review Keychain access", true, .Unlock)
                     }
                 }
@@ -1037,7 +1051,10 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
         }
         if compact_accounts { return }
-        if short { v.spacer("belowForm", .Fixed(1.0), .Fixed(8.0)) } else { v.space() }
+        // Only where someone enters what they sign in with.
+        let entry = page == .Slack || page == .Google || page == .Join
+        if !short { v.space() } else if entry { v.spacer("belowForm", .Fixed(1.0), .Fixed(8.0)) }
+        if !entry { return }
         v.row("privacy", ui.Box { justify: .Center, align: .Center, gap: 6.0, h: .Fixed(20.0) }) { mut v =>
             v.icon("lock", "lock", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             v.text_box("note", "Sign-in tokens stay in your Mac’s Keychain.", .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))

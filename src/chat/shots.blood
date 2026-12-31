@@ -48,7 +48,7 @@ priv enum ShotMsg {
     Paste { key: str, reply: bool }
     Taken { reply: bool }
     Remove(str), Edit(str), Dismiss(bool)
-    /// Return on the dismiss button of a lost file. Held down, it would go on to send the caption.
+    /// Return on the dismiss button of a lost file or an uncertain send. Held down, it would go on to send.
     Stay
     Tool(ShotTool), Down { x: u64, y: u64 }, Move { x: u64, y: u64 }, Up, Undo, Clear, Apply, Cancel
 }
@@ -62,7 +62,7 @@ priv const SHOT_UNIT: u64 = 10_000
 priv const SHOT_THUMB: u64 = 128
 priv const SHOT_VIEW: u64 = 1_400
 priv const SHOT_WAIT: str = "Still attaching. Send again in a moment."
-priv const SHOT_DOUBT: str = "This may already have been sent. Check the conversation, then dismiss the notice to send it again."
+priv const SHOT_DOUBT: str = "This may already have been sent. Check first. Dismiss keeps your draft and lets you send again."
 
 /// The one place that says whose tray it is. Every caller goes through here.
 priv fn shot_scope(s: State, key: str) -> str { "${shot_owner(s)}$key" }
@@ -244,7 +244,9 @@ priv fn shot_forget(mut s: State) {
 }
 
 /// An answer that was lost may still have been carried out.
-priv fn shot_doubtful(reason: str) -> bool { reason.contains("may have been") || reason.contains("Couldn’t confirm the change") }
+priv fn shot_doubtful(reason: str) -> bool {
+    reason.contains("may have been") || reason.contains("Couldn’t confirm the change") || reason.starts_with("Delivery wasn’t confirmed")
+}
 
 /// Whether a draft may be sent now. Says why not beside the attachments.
 priv fn shot_ready(mut s: State, key: str) -> bool {
@@ -253,9 +255,8 @@ priv fn shot_ready(mut s: State, key: str) -> bool {
     // The notice already says why, and what to do.
     if shot_held(s, scope) { return false }
     if shot_promised(s, scope) || shot_adding(s, scope) > 0 { shot_fail(mut s, scope, SHOT_WAIT); return false }
-    let files = shot_files(s, key)
-    if files.is_empty() { shot_fail(mut s, scope, ""); return true }
-    for id in files { if shot_working(s, "edit", id) { shot_fail(mut s, scope, "Still saving your edits. Send again in a moment."); return false } }
+    for id in shot_files(s, key) { if shot_working(s, "edit", id) { shot_fail(mut s, scope, "Still saving your edits. Send again in a moment."); return false } }
+    // The same for text alone. Return must not repeat a message that may be there already.
     let doubt = if s.failures.get_view(key) is .Some(failure) { shot_doubtful(failure.reason) } else { false }
     if doubt {
         shot_fail(mut s, scope, SHOT_DOUBT)
@@ -263,6 +264,13 @@ priv fn shot_ready(mut s: State, key: str) -> bool {
     }
     shot_fail(mut s, scope, "")
     true
+}
+
+/// Whether the warning about an uncertain send is beside a composer that is on screen.
+priv fn shot_warned(s: State, key: str) -> bool {
+    let .Some(tray) = s.shots.trays.get_view(shot_scope(s, key)) else { return false }
+    if tray.error != SHOT_DOUBT || !tray.lost.is_empty() { return false }
+    (key == compose_key(s, false) && !main_covered(s)) || (s.threads.selected.is_some() && key == compose_key(s, true))
 }
 
 /// The notice about an uncertain send was dismissed, so the warning that points to it goes too.
@@ -303,16 +311,19 @@ priv fn shot_find(s: State, id: str) -> Option<(str, u64)> {
 /// PNG only, within the size this kind of picture may have. Runs on the worker.
 priv fn shot_decode(text: str, view: bool) -> Option<image.Image> {
     let side = if view { SHOT_VIEW } else { SHOT_THUMB }
-    bounded_png(text, side, side * side, if view { 7_000_000u64 } else { 200_000u64 })
+    let (picture, _) = bounded_png(text, side, side * side, if view { 7_000_000u64 } else { 200_000u64 })
+    move picture
 }
 
-priv fn bounded_png(text: str, side: u64, pixels: u64, length: u64) -> Option<image.Image> {
-    if text.is_empty() || text.len() > length { return .None }
-    let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return .None }
+/// The viewer also needs the validated PNG for Copy. Decode the base64 just once.
+priv fn bounded_png(text: str, side: u64, pixels: u64, length: u64) -> (Option<image.Image>, Vec<u8>) {
+    if text.is_empty() || text.len() > length { return (.None, []) }
+    let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return (.None, []) }
     let caps = image.Caps { max_pixels: pixels }
-    let .Some(header) = image.probe(bytes.view_of(), caps) else { return .None }
-    if header.format != .Png || header.w < 1 || header.h < 1 || header.w.to_u64() > side || header.h.to_u64() > side { return .None }
-    (try image.decode(bytes.view_of(), caps)).ok()
+    let .Some(header) = image.probe(bytes.view_of(), caps) else { return (.None, []) }
+    if header.format != .Png || header.w < 1 || header.h < 1 || header.w.to_u64() > side || header.h.to_u64() > side { return (.None, []) }
+    let .Ok(picture) = (try image.decode(bytes.view_of(), caps)) else { return (.None, []) }
+    (.Some(move picture), move bytes)
 }
 
 priv fn shot_decode_all(op: str, mut found: Vec<Shot>, cancelled: std.sync.Channel<bool>) -> Vec<Option<image.Image>> {
@@ -408,9 +419,16 @@ priv fn shot_update(mut s: State, move msg: ShotMsg) {
             shot_discard(mut s, scope, [id])
         }
         .Dismiss(reply) => {
-            let scope = shot_scope(s, compose_key(s, reply))
-            if s.shots.trays.remove(scope) is .Some(tray) { tray.lost = ""; s.shots.trays.insert(scope.clone(), move tray) }
+            let key = compose_key(s, reply)
+            let scope = shot_scope(s, key)
+            let doubt = false
+            if s.shots.trays.remove(scope) is .Some(tray) { tray.lost = ""; doubt = tray.error == SHOT_DOUBT; s.shots.trays.insert(scope.clone(), move tray) }
             shot_fail(mut s, scope, "")
+            // The warning stands for the uncertain send, so one press settles both.
+            if doubt {
+                if s.failures.remove(key) is .Some(failure) && failure.reason == s.error { s.error = "" }
+                s.storage.drafts.changed = true
+            }
         }
         .Edit(id) => shot_edit(mut s, id)
         action => shot_editor_update(mut s, move action)
@@ -441,8 +459,10 @@ priv fn shot_paste(window: ui.Window, clipboard: str, mut s: State, move msg: Ms
     .Shot(.Taken { reply })
 }
 
-priv const SHOT_TILE: f32 = 56.0
-priv const SHOT_CHIP: f32 = 176.0
+priv const SHOT_TILE: f32 = 48.0
+priv const SHOT_CHIP: f32 = 168.0
+/// Two rows of tiles, and enough of a third to show that there are more.
+priv const SHOT_TRAY: f32 = 132.0
 
 priv fn shot_bytes(n: u64) -> str {
     if n < 1000 { "$n bytes" } else if n < 1_000_000 { "${(n + 500) / 1000} KB" } else { "${(n + 50_000) / 1_000_000}.${(n + 50_000) % 1_000_000 / 100_000} MB" }
@@ -521,9 +541,12 @@ priv fn shot_tray(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bo
     let height = pane_height(s, v.width(), v.height()) - FRAME * 2.0 - (if reply && thread_broadcastable(s) { BROADCAST_HEIGHT } else { 0.0 })
     let side = if height < 300.0 { 38.0f32 } else { SHOT_TILE }
     let rows = shot_rows(tray, width, side)
-    let caption = if s.composer.key == key && s.composer.reply == reply { draft_height(s, s.composer.field) }
-        else { pane_draft_height(s, (if reply { s.threads.drafts.lookup(key) } else { s.drafts.lookup(key) }) ?? "", draft_limit(s, height, true)) }
-    let room = std.num.clamp(height - 144.0 - caption - (if tray.lost.is_empty() { 0.0 } else { 64.0 }), side, 206.0f32)
+    let caption: f32 = 50.0
+    let limit = draft_limit(s, height, true)
+    if s.composer.key == key && s.composer.reply == reply { caption = draft_height(s, s.composer.field) }
+    else if reply { if s.threads.drafts.get_view(key) is .Some(text) { caption = pane_draft_height(s, text, limit, draft_long(s, key, text, true, v.width())) } }
+    else if s.drafts.get_view(key) is .Some(text) { caption = pane_draft_height(s, text, limit, draft_long(s, key, text, false, v.width())) }
+    let room = std.num.clamp(height - 144.0 - caption - (if tray.lost.is_empty() { 0.0 } else { 64.0 }), side, SHOT_TRAY)
     let notice = shot_notice(tray, height < 300.0)
     // The reason nothing can be sent comes before the pictures. They return once it is dismissed.
     let folded = !tray.lost.is_empty() && height < 300.0 && !tray.items.is_empty()
@@ -542,7 +565,7 @@ priv fn shot_tray(s: State, mut v: ui.View<Msg>, p: Palette, key: str, reply: bo
             v.row("problem", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.text_box("text", notice, .Fill, .Hug, type_style(mut v, 12.0, p.accent, false))
                 icon_action(mut v, p, IconAction { key: "dismiss", label: "Dismiss", symbol: "xmark", size: 20.0, icon: 9.0, tint: p.muted, pressed: p.border }, .Shot(.Dismiss(reply)))
-                if !tray.lost.is_empty() { v.on_key(.Enter, ui.Mods {}, .Shot(.Stay)) }
+                if !tray.lost.is_empty() || tray.error == SHOT_DOUBT { v.on_key(.Enter, ui.Mods {}, .Shot(.Stay)) }
             }
         }
     }

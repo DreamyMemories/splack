@@ -90,10 +90,10 @@ priv const TIMELINE_AVATAR: f32 = 30.0
 priv const TIMELINE_REACH: f32 = 8.0
 priv const TIMELINE_BLEED: f32 = 12.0
 priv const TIMELINE_GUTTER: f32 = 40.0
-/// Kept free at the top right for the actions, so revealing them covers nothing.
-priv const TIMELINE_TOOLS: f32 = 116.0
 /// Size of an action. A message of one line without an author only has room for a lower one.
 priv const TIMELINE_TOOL: f32 = 32.0
+/// Kept free at the top right for the three actions, so revealing them covers nothing.
+priv const TIMELINE_TOOLS: f32 = TIMELINE_TOOL * 3.0 + 8.0
 priv const TIMELINE_TOOL_LOW: f32 = 24.0
 /// Height of everything else in the window: frame, header, composer and gaps.
 priv const TIMELINE_CHROME: f32 = 138.0
@@ -913,11 +913,8 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
     if row.long && row.opened { row.extra = height - rich_body_height(row.lines, size, shown) }
     row.height += height
     if active { row.cards = timeline_cards(s, post) }
-    row.height += cards_height(row.cards.len())
-    row.height += post.files.len().to_f32() * (TIMELINE_FILE + TIMELINE_GAP)
-    for file in post.files {
-        if preview_size(file, body) is .Some(size) { row.height += TIMELINE_GAP + size.h }
-    }
+    if active { row.height += cards_height(s, row.cards) }
+    row.height += attachments_height(post.files, body, TIMELINE_GAP)
     let x: f32 = 0.0
     let chip_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
     for j in 0..std.num.min(20u64, post.reactions.len()) {
@@ -1049,6 +1046,22 @@ priv fn timeline_fit(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     true
 }
 
+/// Center the same jump button over each conversation, without moving the rows underneath.
+priv fn timeline_latest(mut v: ui.View<Msg>, p: Palette, pane: u64) {
+    let size = 30.0f32
+    v.col("overlay", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+        let button = v.style(ui.Style {
+            bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border))
+            border: .Some(ink(p.border)), border_w: 1.0, radius: size / 2.0
+        })
+        v.row("latest", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: button }) { mut v =>
+            v.on_click(.Pane(.Latest(pane)))
+            v.describe_label("Latest messages")
+            v.icon(HINT_MARK, "arrow.down", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { weight: 2, tint: .Color(ink(p.text)) })
+        }
+    }
+}
+
 priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, more: bool, p: Palette, window: f32) {
     let n = posts.len()
     let width = timeline_width(s, v.width())
@@ -1104,19 +1117,7 @@ priv fn timeline_list(s: State, mut v: ui.View<Msg>, id: str, posts: Vec<Post>, 
             }
         }
         if inbox_line(s, id, posts) is .Some(line) && line < first { inbox_pill(mut v, p) }
-        if !latest {
-            v.col("overlay", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
-                let pill = v.style(ui.Style {
-                    bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), border: .Some(ink(p.border)), border_w: 1.0
-                    radius: 14.0, pad: ui.Insets.xy(12.0, 0.0)
-                })
-                v.row("latest", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: pill }) { mut v =>
-                    v.on_click(.Timeline(.Latest))
-                    v.icon("icon", "arrow.down", ui.Size { w: 10.0, h: 10.0 }, ui.IconSpec { weight: 2, tint: .Color(ink(p.muted)) })
-                    v.text_box("label", "Latest messages", .Hug, .Hug, type_style(mut v, 12.0, p.text, true))
-                }
-            }
-        }
+        if !latest { timeline_latest(mut v, p, s.panes.active) }
     }
     v.on_input_masked(ui.InputMask.of(.Wheel).with(.Move).with(.Leave)) { move event =>
         let up = event.rect.h - event.y
@@ -1166,8 +1167,9 @@ priv fn timeline_outline(mut v: ui.View<Msg>, p: Palette, row: TimelineRow, widt
 
 /// One message. `top` is the distance of its top edge above the bottom of the view.
 /// `reader` names the pane of an inactive conversation. It shows the same content, but nothing in
-/// it acts on a message: those actions are for the active conversation.
-priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, top: f32, hover: bool, reader: Reader = .Active) {
+/// it acts on a message: those actions are for the active conversation. `pane` is that pane's ID, or
+/// zero for the active one.
+priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, top: f32, hover: bool, reader: Reader = .Active, pane: u64 = 0) {
     let small = type_style(mut v, 11.0, p.muted, false)
     let size = message_size(s)
     let active = reader == .Active
@@ -1190,9 +1192,9 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                     if row.full {
                         v.col("person", ui.Box { w: .Fixed(TIMELINE_AVATAR), h: .Fixed(TIMELINE_AVATAR) }) { mut v =>
                             if person { v.on_click(.Profile(post.user.clone(), v.scope_id())); v.describe_label("Profile of ${post.author}") }
-                            art_avatar(s, mut v, "avatar", post.user, post.author, TIMELINE_AVATAR, p.bg, reader)
+                            art_avatar(s, mut v, "avatar", post.user, post.author, TIMELINE_AVATAR, reader)
                         }
-                    } else if hover {
+                    } else if hover || selected {
                         v.row("when", ui.Box { h: .Fixed(rich_height(size)), align: .Center }) { mut v =>
                             v.text_box("time", post.time, .Hug, .Hug, small)
                         }
@@ -1204,13 +1206,18 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                         v.row("meta", ui.Box { h: .Fixed(TIMELINE_META), gap: 7.0 }) { mut v =>
                             let color = author_color(p, post.user, post.author)
                             let tools = if active { TIMELINE_TOOLS } else { 0.0f32 }
-                            let name = fit_line(mut v, post.author, 13.0, true, width - TIMELINE_GUTTER - tools - (if post.edited { 114.0 } else { 70.0 }))
+                            let time = if post.edited { "${post.time} · edited" } else { post.time.clone() }
+                            let ping = post.mentioned && !post.mine && !post.text.contains("@You")
+                            // Only what the time and the mark really take, so a narrow pane keeps more of the name.
+                            let beside = 8.0 + v.measure_text(time, ui.Font.sized(11.0, ui.FACE_REGULAR)) +
+                                (if ping { 7.0 + v.measure_text("@", ui.Font.sized(12.0, ui.FACE_SEMIBOLD)) } else { 0.0 })
+                            let name = fit_line(mut v, post.author, 13.0, true, width - TIMELINE_GUTTER - tools - beside)
                             v.text_box("name", name, .Hug, .Hug, type_style(mut v, 13.0, color, true))
                             if person { v.on_click(.Profile(post.user.clone(), v.scope_id().child("name"))) }
                             v.row("when", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
-                                v.text_box("time", if post.edited { "${post.time} · edited" } else { post.time.clone() }, .Hug, .Hug, small)
+                                v.text_box("time", time, .Hug, .Hug, small)
                             }
-                            if post.mentioned && !post.mine && !post.text.contains("@You") {
+                            if ping {
                                 v.row("mention", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
                                     v.text_box("ping", "@", .Hug, .Hug, type_style(mut v, 12.0, p.emphasis ?? p.accent, true))
                                 }
@@ -1221,11 +1228,13 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                     if row.long {
                         // Opening keeps the top of the message still, and closing keeps its end.
                         v.row("more", ui.Box { h: .Fixed(TIMELINE_MORE), align: .Center }) { mut v =>
-                            v.text_box("toggle", if row.opened { "Show less" } else { "Show more" }, .Hug, .Hug, type_style(mut v, 13.0, p.accent, true))
-                            if active { v.on_click(.Timeline(.Expand { at: i, lift: top - row.extra, head: row.head })) }
+                            v.row("toggle", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                                if active { v.on_click(.Timeline(.Expand { at: i, lift: top - row.extra, head: row.head })) }
+                                v.text_box("label", if row.opened { "Show less" } else { "Show more" }, .Hug, .Hug, type_style(mut v, 13.0, p.accent, true))
+                            }
                         }
                     }
-                    timeline_extras(s, mut v, p, post, i, row, width - TIMELINE_GUTTER, reader)
+                    timeline_extras(s, mut v, p, post, i, row, width - TIMELINE_GUTTER, reader, pane)
                 }
             }
         }
@@ -1262,22 +1271,31 @@ priv fn timeline_tool(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, 
     }, move msg)
 }
 
+/// A custom emoji may only have an image. Name it and say what pressing the count will do.
+priv fn reaction_label(r: Reaction) -> str {
+    let name = if r.glyph.is_empty() { r.name.clone() } else { r.glyph.clone() }
+    if r.mine { "$name, ${r.count}, remove your reaction" } else { "$name, ${r.count}, add your reaction" }
+}
+
 /// Files, reactions and the reply count.
-priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, reader: Reader) {
+priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: u64, row: TimelineRow, width: f32, reader: Reader, pane: u64) {
     let above = ui.Insets { top: TIMELINE_GAP }
     let active = reader == .Active
     if active && !row.cards.is_empty() { cards_view(s, mut v, p, current(s), row.cards, width, TIMELINE_GAP) }
-    for j in 0..post.files.len() { attachment(s, mut v, p, post.files[j], j, width, TIMELINE_GAP, reader) }
+    attachments(s, mut v, p, post.files, width, TIMELINE_GAP, TIMELINE_GAP, reader)
     for k in 0..row.chips.len() {
         v.row("reactions$k", ui.Box { gap: TIMELINE_GAP, pad: above }) { mut v =>
             for chip in row.chips[k] {
                 let mine = post.reactions[chip.at].mine
                 let style = v.style(ui.Style {
                     bg: .Some(ink(if mine { p.selected } else { p.panel })), radius: 12.0, pad: ui.Insets.xy(9.0, 0.0)
-                    border: .Some(ink(if mine { p.accent } else { p.border })), border_w: 1.0
+                    border: if mine { .Some(ink(p.accent)) } else { .None }, border_w: if mine { 1.0 } else { 0.0 }
                 })
                 v.row_ix(chip.at, ui.Box { w: .Hug, h: .Fixed(TIMELINE_CHIP), gap: TIMELINE_GAP, align: .Center, style }) { mut v =>
-                    if active { v.on_click(.React(i, chip.at)) }
+                    if active {
+                        v.on_click(.React(i, chip.at))
+                        v.describe_label(reaction_label(post.reactions[chip.at]))
+                    }
                     if !chip.art.is_empty() { let _ = art_emoji(reader_art(s, reader), mut v, "art", chip.art, TIMELINE_ART) }
                     v.text_box("reaction", chip.label, .Hug, .Hug, type_style(mut v, 12.0, if mine { p.text } else { p.emphasis ?? p.text }, false))
                 }
@@ -1290,13 +1308,18 @@ priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i
             let label = if post.broadcast { "View thread" } else { thread_replies(post.replies) }
             // Another pane can show a different account, so only the active one looks its threads up.
             let unread = active && thread_unread(s, current(s), post)
+            // Like the send button, it lights up for an unsent reply. Only unread has the dot and the
+            // bold type, so typing changes no width.
+            let unsent = thread_unsent(s, post, pane)
             v.row("open", ui.Box { w: .Hug, h: .Fixed(TIMELINE_REPLIES), gap: 6.0, align: .Center, style }) { mut v =>
                 if active { v.on_click(.Thread(.Open(i))) }
+                if active && (unread || unsent) {
+                    v.describe_label("$label${if unread { ", unread" } else { "" }}${if unsent { ", unsent reply" } else { "" }}")
+                }
                 if unread {
-                    v.describe_label("$label, unread")
                     v.rect("fresh", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(ink(p.accent)), radius: 3.5 }) })
                 }
-                v.text_box("count", label, .Hug, .Hug, type_style(mut v, 12.0, p.accent, true))
+                v.text_box("count", label, .Hug, .Hug, type_style(mut v, 12.0, if unread || unsent { p.accent } else { p.muted }, unread))
             }
         }
     }

@@ -439,3 +439,51 @@ test "manual refresh retries failed local reads and keeps drafts typed in the me
     assert blocked.drafts.lookup("C2") == .Some("Unrelated") && blocked.storage.drafts.revision.is_empty()
     assert local_notice(blocked).contains("Copy your changes")
 }
+
+test "only a send that may have arrived holds its draft after a relaunch" {
+    for (reason, held) in [("not_in_channel", false), ("offline; message may have been sent, check before retrying", true),
+        ("Couldn’t confirm the change. Check the conversation before retrying.", true)] {
+        let first = storage_live()
+        queue_do(mut first, .Edit("hello @Ana"))
+        first.mentions.marks.insert("C1", [Mention { start: 6, end: 10, person: Person { id: "U1", name: "Ana" } }])
+        queue_do(mut first, .Send)
+        queue_answer(mut first, "send", "C1", Reply { error: reason.clone() })
+        let files = storage_read(mut first)
+        let second = storage_reopen(first, move files)
+        // Saving again must not forget the doubt.
+        let again = storage_read(mut second)
+        let third = storage_reopen(second, move again)
+        assert third.failures.contains("C1") == held && !writes_pending(third)
+        assert mention_payload(third, "C1", third.drafts.lookup("C1") ?? "") == ("hello <@U1>", "--mentions=U1")
+        assert shot_ready(mut third, "C1") == !held
+    }
+}
+
+test "drafts an older version saved as uncertain stay held, each on its own" {
+    let first = storage_live()
+    let files = storage_read(mut first)
+    files.savedDrafts = std.json.encode(SavedDrafts { version: 1, account: first.account.clone(), items: [
+        SavedDraft { room: "C1", text: "ordinary", uncertain: true }
+        SavedDraft { room: "C1#2", text: "copy", uncertain: true }
+        SavedDraft { room: "C1", thread: "1", parent: "1", text: "reply" }
+    ] })
+    let s = storage_reopen(first, move files)
+    assert s.drafts.lookup("C1") == .Some("ordinary") && s.drafts.lookup("C1#2") == .Some("copy")
+    assert !shot_ready(mut s, "C1") && !shot_ready(mut s, "C1#2") && shot_ready(mut s, "C1/1")
+    queue_do(mut s, .DismissFailure("C1"))
+    assert shot_ready(mut s, "C1") && !shot_ready(mut s, "C1#2")
+}
+
+test "one pane's doubt about a Google reply is not saved for the other pane's draft" {
+    let s = storage_live()
+    s.host = "google"
+    s.rooms[0].id = "spaces/R"
+    let base = "spaces/R/spaces/R/threads/T"
+    let copy = lane_copy(base, 2)
+    for key in [base.clone(), copy.clone()] { s.threads.drafts.insert(key.clone(), "text") }
+    s.failures.insert(base, SendFailure { room: "spaces/R", reply: true, reason: "PERMISSION_DENIED" })
+    s.failures.insert(copy, SendFailure { room: "spaces/R", reply: true, reason: "offline; message may have been sent, check before retrying" })
+    let items = local_drafts(s).items
+    assert items.len() == 2
+    for item in items { assert item.thread == "spaces/R/threads/T" && item.uncertain == (item.room == "spaces/R#2") }
+}

@@ -11,11 +11,41 @@ priv struct Caret {
     blink: ui.FieldBlink = ui.FieldBlink {}
     field: ui.Id = ui.Id.none()
     selection: ui.doc.Selection = ui.doc.Selection {}
-    ink: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 0.0)
     window: WindowFocus = .Unknown
     running: bool = false
     /// The loading dots move in the same finished frame.
     wave: Wave = Wave {}
+}
+
+/// Measure the active line once per edit so the wide cursors, text selection
+/// and mouse hits use the same grapheme boundaries. Keep the normal field
+/// fallback for very long pasted lines instead of caching a stop per character.
+priv struct CursorLine { row: u64, font: Typeface, zoom: u64, field: ui.TextField }
+
+/// A parked composer can return after the font or window zoom changed.
+priv fn caret_matches(s: State, m: CursorLine, row: u64, rev: u64, selection: ui.doc.Selection) -> bool {
+    m.row == row && m.field.rev == rev && m.field.selection == selection && m.zoom == s.layout.zoom && m.font == s.fonts.current
+}
+
+priv fn caret_measure(mut s: State, host: u64) -> bool needs { ui.WindowHost } {
+    let f = s.composer.field
+    if cursor_style(s) == .Bar && f.measured.is_none() { return false }
+    let i = draft_line(f.starts, f.selection.caret)
+    let lo = draft_begin(f, i)
+    let hi = draft_end(f, i)
+    if cursor_style(s) == .Bar || hi - lo > 4096 || hi == lo {
+        if f.measured.is_none() { return false }
+        s.composer.field.measured = .None
+        return true
+    }
+    let local = draft_local(f, i)
+    if f.measured is .Some(m) && caret_matches(s, m, i, f.rev, local) { return false }
+    let line = ui.TextField { value: f.value[lo..hi].clone(), selection: local, rev: f.rev }
+    let font = message_font(s, message_size(s), false)
+    // Leave scrolling to the scene. The stops it consumes are relative to the whole line.
+    line.layout(host, ui.FieldFont { size: font.effective_pt(), face: font.face }, 0.0)
+    s.composer.field.measured = .Some(CursorLine { row: i, font: s.fonts.current.clone(), zoom: s.layout.zoom, field: move line })
+    true
 }
 
 /// Read and clear the last batch of events. Typing restarts the blink even
@@ -44,7 +74,52 @@ priv fn caret_mark(scene: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
     .Some(i)
 }
 
-/// Apply the caret's height and blink to the current frame. Returns true when
+/// Distance to the next stop in reading order. A right-to-left character
+/// extends to the left of the insertion point. Avoid spanning a whole run
+/// where two writing directions meet.
+priv fn caret_advance(scene: ui.Scene<Msg>, node: u32, byte: u64, size: f32) -> f32 {
+    let v = scene.slab.v
+    for field in v.fields {
+        if field.node != node || field.stop_count < 2 { continue }
+        let lo = field.first_stop.to_u64()
+        let end = lo + field.stop_count.to_u64()
+        let hi = end
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if v.field_stops[mid].byte < byte { lo = mid + 1 } else { hi = mid }
+        }
+        if lo + 1 < end && v.field_stops[lo].byte == byte {
+            let dx = v.field_stops[lo + 1].x - v.field_stops[lo].x
+            if std.f32.abs(dx) >= 1.5 && std.f32.abs(dx) <= size * 2.0 { return dx }
+        }
+        break
+    }
+    size * 0.56
+}
+
+/// Use the untouched IME rectangle and style as the source on every blink.
+/// The last paint can already be a short underline or a transparent block.
+priv fn caret_shape(s: State, scene: ui.Scene<Msg>, node: u32, sel: ui.doc.Selection) -> (ui.Rect, ui.Color) {
+    let shown = scene.slab.shown
+    let box = shown.presented[node.to_u64()]
+    let caret = shown.ime_cursor
+    let color = shown.style[node.to_u64()].caret_ink ?? ink(palette(s.theme).accent)
+    let height = std.num.min(caret.h, message_size(s) + 4.0)
+    let x = caret.x - box.x
+    let y = caret.y - box.y + (caret.h - height) * 0.5
+    let style = cursor_style(s)
+    if style == .Bar || !sel.is_empty() || scene.eph.preedit.is_some() {
+        return (ui.Rect.new(x, y, caret.w, height), color)
+    }
+    let dx = caret_advance(scene, node, sel.caret, message_size(s))
+    let left = std.num.max(0.0f32, x + std.num.min(dx, 0.0))
+    let width = std.num.min(std.f32.abs(dx), std.num.max(caret.w, box.w - left))
+    if style == .Underline { return (ui.Rect.new(left, y + height - 2.0, width, 2.0), color) }
+    // Keep the character under the cursor legible, including a placeholder.
+    (ui.Rect.new(left, y, width, height), color.with_alpha(0.52))
+}
+
+/// Apply the caret's shape and blink to the current frame. Returns true when
 /// the frame must be encoded again.
 priv fn caret_sync(mut c: Caret, s: State, mut scene: ui.Scene<Msg>, now: u64) -> bool {
     c.running = false
@@ -59,13 +134,10 @@ priv fn caret_sync(mut c: Caret, s: State, mut scene: ui.Scene<Msg>, now: u64) -
     c.running = c.window == .Active && selection.is_empty() && scene.eph.preedit is .None
     if c.running { let _ = c.blink.tick(now) } else { c.blink.wake() }
     let item = scene.slab.shown.field_paints[i]
-    let at = item.mark.at
-    let height = std.num.min(at.h, message_size(s) + 4.0)
-    let fill = item.mark.fill
-    if fill.a > 0.0 { c.ink = fill }
-    let next = if c.blink.visible && (c.window != .Inactive || scene.eph.preedit is .Some(_)) { c.ink } else { ui.Color { a: 0.0, ..c.ink } }
-    if at.h == height && fill == next { return false }
-    item.mark.at = ui.Rect { y: at.y + (at.h - height) * 0.5, h: height, ..at }
+    let (at, color) = caret_shape(s, scene, item.node, selection)
+    let next = if c.blink.visible && (c.window != .Inactive || scene.eph.preedit is .Some(_)) { color } else { color.with_alpha(0.0) }
+    if item.mark.at == at && item.mark.fill == next { return false }
+    item.mark.at = at
     item.mark.fill = next
     scene.slab.shown.field_paints[i] = item
     true

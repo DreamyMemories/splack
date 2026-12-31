@@ -10,14 +10,18 @@ priv struct Mention { start: u64, end: u64, person: Person }
 priv struct Mentions {
     people: Vec<Person> = []
     marks: Map<str, Vec<Mention>> = Map.new()
+    /// Where the caret was in this account's other drafts, oldest first. In memory only.
+    places: Map<str, DraftPlace> = Map.new()
 }
+
+priv const PLACES_KEPT: u64 = 64
 
 /// A person or an emoji offered at the caret. `glyph` is empty for a workspace picture, and
 /// `match_at` is where the typed letters are in an emoji's name.
 priv struct Suggestion { id: str, name: str, emoji: bool = false, glyph: str = "", match_at: u64 = 0 }
 
 /// Keep undo and selection for the active editor only. Inactive rooms retain
-/// their plain drafts and chosen identities, never a copy of the undo stack.
+/// their plain drafts, chosen identities and caret, never a copy of the undo stack.
 priv struct Composer {
     key: str = ""
     reply: bool = false
@@ -55,7 +59,37 @@ priv fn compose_key(s: State, reply: bool) -> str {
 
 priv fn compose_forget(mut s: State, key: str) {
     let _ = s.mentions.marks.remove(key)
+    let _ = s.mentions.places.shift_remove(key)
     if s.composer.key == key { s.composer = Composer {} }
+}
+
+/// Note the caret before another draft, pane or account takes the editor.
+priv fn compose_rest(mut s: State) {
+    if s.composer.key.is_empty() { return }
+    compose_remember(mut s.composer)
+    let place = draft_mark(s.composer.field)
+    let key = s.composer.key.clone()
+    let _ = s.mentions.places.shift_remove(key)
+    if place.size == 0 { return }
+    if s.mentions.places.len() >= PLACES_KEPT { let _ = s.mentions.places.shift_remove(s.mentions.places.keys_view()[0].clone()) }
+    s.mentions.places.insert(key, place)
+}
+
+/// The caret noted for a draft, unless its text has changed length since.
+priv fn compose_place(s: State, key: str, reply: bool) -> Option<DraftPlace> {
+    let size: u64 = 0
+    if reply { if s.threads.drafts.get_view(key) is .Some(text) { size = text.len() } }
+    else if s.drafts.get_view(key) is .Some(text) { size = text.len() }
+    if size > 0 && s.mentions.places.lookup(key) is .Some(place) && place.size == size { return .Some(place) }
+    .None
+}
+
+/// A draft as the editor would open it, for drawing and binding alike.
+priv fn compose_resting(s: State, key: str, reply: bool) -> DraftField {
+    let f = DraftField {}
+    draft_set(mut f, if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" })
+    if compose_place(s, key, reply) is .Some(place) { draft_resume(mut f, place) }
+    move f
 }
 
 priv fn mention_id(host: str, id: str) -> bool {
@@ -149,8 +183,19 @@ priv fn mention_splice(mut book: Mentions, key: str, old: str, text: str, lo: u6
 
 priv fn mention_fold(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
 
-priv fn mention_offer(mut rows: Vec<Person>, s: State, id: str, name: str, query: str, prefix: bool) {
-    if rows.len() >= 5 || name.is_empty() { return }
+/// A candidate and how much you write to them. Lower stages always come first.
+priv struct MentionPick { person: Person, stage: u64, wrote: u64 }
+
+priv const MENTIONS_SHOWN: u64 = 5
+
+/// What was typed, and which candidates are being looked at.
+priv struct MentionSearch { query: str, prefix: bool = true, stage: u64 = 0, faces: Map<str, u64> = Map.new() }
+
+/// Keep the best few. Equal ones stay in the order they were offered.
+priv fn mention_offer(mut rows: Vec<MentionPick>, s: State, id: str, name: str, find: MentionSearch) {
+    if name.is_empty() { return }
+    let query = find.query
+    let prefix = find.prefix
     if std.text.is_ascii(name) {
         if prefix {
             if query.len() > name.len() { return }
@@ -164,48 +209,63 @@ priv fn mention_offer(mut rows: Vec<Person>, s: State, id: str, name: str, query
         if folded.starts_with(query) != prefix || (!prefix && !folded.contains(query)) { return }
     }
     if name.contains("<") || name.contains(">") || !mention_id(s.host, id) { return }
-    if rows.find_index(|p| p.id == id).is_some() { return }
+    if rows.find_index(|p| p.person.id == id).is_some() { return }
+    let wrote = find.faces.get_cloned(id) ?? 0
+    let at = rows.len()
+    while at > 0 && rows[at - 1].stage == find.stage && rows[at - 1].wrote < wrote { at -= 1 }
+    if at >= MENTIONS_SHOWN { return }
     let label = ui.field_single_line(name).trim()
-    if !label.is_empty() { rows.push(Person { id: id.clone(), name: label }) }
+    if label.is_empty() { return }
+    rows.insert(at, MentionPick { person: Person { id: id.clone(), name: label }, stage: find.stage, wrote }) catch { std.NotFound { .. } => return }
+    if rows.len() > MENTIONS_SHOWN { let _ = rows.try_remove(MENTIONS_SHOWN) }
+}
+
+/// The person you are writing to, the open thread, then the conversation.
+priv fn mention_nearby(mut rows: Vec<MentionPick>, s: State, reply: bool, find: MentionSearch) {
+    let r = s.rooms[s.active]
+    mention_offer(mut rows, s, r.user, r.name, find)
+    if reply && s.threads.selected is .Some(i) {
+        let t = s.threads.items[i]
+        mention_offer(mut rows, s, t.root.user, t.root.author, find)
+        for j in 0..t.replies.len() {
+            let post = t.replies[j]
+            if j > 0 && post.user == t.replies[j - 1].user && post.author == t.replies[j - 1].author { continue }
+            mention_offer(mut rows, s, post.user, post.author, find)
+        }
+    }
+    if s.history.get_view(r.id) is .Some(posts) {
+        for j in 0..posts.len() {
+            let post = posts[j]
+            if j > 0 && post.user == posts[j - 1].user && post.author == posts[j - 1].author { continue }
+            mention_offer(mut rows, s, post.user, post.author, find)
+        }
+    }
 }
 
 /// Suggestions use only information already returned by the provider. In
 /// Google Chat the candidates come from the current space and its open thread.
+/// Names that start with what was typed come first, then people in this conversation, and among
+/// those the ones you write to most.
 priv fn mention_matches(s: State, query: str, reply: bool) -> Vec<Person> {
-    let rows: Vec<Person> = []
-    if s.rooms.is_empty() { return [] }
-    let r = s.rooms[s.active]
-    let room = r.id
-    if room.is_empty() { return [] }
+    if s.rooms.is_empty() || s.rooms[s.active].id.is_empty() { return [] }
+    let rows: Vec<MentionPick> = []
+    let find = MentionSearch { query: query.clone(), faces: habit_faces(s) }
     for first in [true, false] {
-        mention_offer(mut rows, s, r.user, r.name, query, first)
-        if reply && s.threads.selected is .Some(i) {
-            let t = s.threads.items[i]
-            mention_offer(mut rows, s, t.root.user, t.root.author, query, first)
-            for j in 0..t.replies.len() {
-                let post = t.replies[j]
-                if j > 0 && post.user == t.replies[j - 1].user && post.author == t.replies[j - 1].author { continue }
-                mention_offer(mut rows, s, post.user, post.author, query, first)
-                if rows.len() == 5 { return move rows }
-            }
-        }
-        if s.history.get_view(room) is .Some(posts) {
-            for j in 0..posts.len() {
-                let post = posts[j]
-                if j > 0 && post.user == posts[j - 1].user && post.author == posts[j - 1].author { continue }
-                mention_offer(mut rows, s, post.user, post.author, query, first)
-                if rows.len() == 5 { return move rows }
-            }
-        }
+        find.prefix = first
+        mention_nearby(mut rows, s, reply, find)
+        // Later stages can only follow, so a full list is final.
+        if rows.len() >= MENTIONS_SHOWN { break }
+        find.stage += 1
         if s.host != "google" {
             for person in s.mentions.people {
-                mention_offer(mut rows, s, person.id, person.name, query, first)
-                if rows.len() == 5 { return move rows }
+                mention_offer(mut rows, s, person.id, person.name, find)
+                if find.faces.is_empty() && rows.len() >= MENTIONS_SHOWN { break }
             }
         }
-        if query.is_empty() { break }
+        if query.is_empty() || rows.len() >= MENTIONS_SHOWN { break }
+        find.stage += 1
     }
-    move rows
+    [p.person.clone() for p in rows]
 }
 
 priv fn compose_suggest(mut s: State) {
@@ -250,9 +310,9 @@ priv fn compose_store(mut s: State) {
 
 priv fn compose_bind(mut s: State, key: str, reply: bool) {
     if s.composer.key == key && s.composer.reply == reply { return }
-    let old = if reply { s.threads.drafts.lookup(key) ?? "" } else { s.drafts.lookup(key) ?? "" }
-    s.composer = Composer { key: key.clone(), reply }
-    draft_set(mut s.composer.field, old)
+    compose_rest(mut s)
+    let field = compose_resting(s, key, reply)
+    s.composer = Composer { key: key.clone(), reply, field: move field }
 }
 
 priv fn compose_remember(mut c: Composer) {
@@ -442,7 +502,7 @@ priv fn mention_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.row("person${r.id}", ui.Box { style, h: .Fixed(36.0), gap: 9.0, align: .Center }) { mut v =>
                     v.on_click(.Compose(.Pick(r.id.clone())))
                     v.describe_label("Mention ${r.name}, ${r.id}")
-                    art_avatar(s, mut v, "avatar", if s.host == "demo" { "" } else { r.id }, r.name, 24.0, if i == c.cursor { p.selected } else { p.bg })
+                    art_avatar(s, mut v, "avatar", if s.host == "demo" { "" } else { r.id }, r.name, 24.0)
                     let same = c.rows.find_index(|other| other.id != r.id && other.name == r.name).is_some()
                     let label = thread_fit(mut v, r.name, 13.0, false, if same { 116.0 } else { 220.0 })
                     v.text("name", label, type_style(mut v, 13.0, p.text, false))

@@ -128,6 +128,7 @@ struct Output: Encodable, Sendable {
     var slackClient: String?  // only from `list` with a saved session: the public ID of the app that signed it in
     var needsApproval: Bool?
     var accountChanged: Bool?
+    var signInSeen: String?  // only from an unbound `list` or `unlock` that failed, or a `list` without rooms: see SeenSession
     var errorCode: ErrorCode?  // what `error` means, when the app has better advice than a command to run
     var profile: Profile?
     var presence: [Presence]?
@@ -137,7 +138,7 @@ struct Output: Encodable, Sendable {
     var dmRecent: [DMRecent]?  // only from `sync`, and only when search found any
     var clock: String?  // only from the first `sync`: the server's time, from which messages are new
     var hintsFailed: Bool?  // only from `sync`: search could not point at mentions this time
-    var hasMore: Bool?  // only from `history`: whether there are older messages, when known
+    var hasMore: Bool?  // older messages in `history`, or newer ones still to read in `replies`
     var savedDrafts: String?  // from `state-load` or a conflicting draft save
     var savedHistory: String?
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
@@ -1548,33 +1549,50 @@ private func newerMessages(
     throw SlackError.usage("newer messages could not be loaded")
 }
 
-/// The thread root, then its newest replies, oldest first.
-func replies(channel: String, thread: String, client: Client, cache: Cache) async -> Output {
+/// Slack pages replies from the oldest. A later pass can start at the last reply we saw,
+/// inclusively, even if Slack's short-lived cursor expired while waiting for a quota.
+func replies(channel: String, thread: String, from: String? = nil, client: Client, cache: Cache) async -> Output {
     async let identity = identify(client: client, cached: cache.people.identity)
     var problem = ""
     var code: ErrorCode?
     var byTime: [String: RawMessage] = [:]  // Slack may repeat the root on every page
     var cursor = ""
+    var cursors = Set<String>()
+    var incomplete = false
     do {
         for _ in 0..<Limit.replyPages {
-            let page: HistoryPage = try await client.get("conversations.replies", [
-                "channel": channel, "ts": thread, "limit": "200", "cursor": cursor,
-            ])
-            for message in page.messages { if let ts = message.ts { byTime[ts] = message } }
+            var query: KeyValuePairs = ["channel": channel, "ts": thread, "limit": "200", "cursor": cursor]
+            if let from {
+                query = ["channel": channel, "ts": thread, "limit": "200", "cursor": cursor, "oldest": from, "inclusive": "true"]
+            }
+            let page: HistoryPage = try await client.get("conversations.replies", query)
+            for message in page.messages {
+                guard let ts = message.ts, isTimestamp(ts) else { continue }
+                if ts != thread, let from, isEarlier(ts, from) { continue }
+                byTime[ts] = message
+            }
+            // Keep only what can reach the screen. Pages may overlap, or omit the parent.
+            if byTime.count > Limit.replies {
+                let times = byTime.keys.filter { $0 != thread }.sorted(by: isEarlier)
+                for ts in times.dropLast(Limit.replies - 1) { byTime[ts] = nil }
+            }
+            incomplete = page.isPartial
             cursor = page.cursor
             if cursor.isEmpty {
                 if page.has_more == true { problem = "Slack didn’t return the newest replies. Try again later." }
                 break
             }
+            if !cursors.insert(cursor).inserted { break }
         }
-        if !cursor.isEmpty { problem = "thread is too long; the newest replies are missing" }
+        if !cursor.isEmpty { problem = "Catching up on newer replies." }
     } catch {
         problem = describe(error)
         code = errorCodeOf(error)
     }
-    var messages = byTime.sorted { isEarlier($0.key, $1.key) }.map(\.value)
-    if messages.count > Limit.replies { messages.removeSubrange(1...(messages.count - Limit.replies)) }
-    return await present(messages, error: problem, code: code, identity: await identity, client: client, cache: cache)
+    let messages = byTime.sorted { isEarlier($0.key, $1.key) }.map(\.value)
+    var output = await present(messages, error: problem, code: code, identity: await identity, client: client, cache: cache)
+    if incomplete { output.hasMore = true }
+    return output
 }
 
 /// Turns Slack's messages into output, resolving names and what concerns the signed-in user.
@@ -2215,7 +2233,9 @@ enum Keychain {
     }
 
     static func load() throws -> Session? {
-        guard let data = try read() else { return nil }
+        let data = try read()
+        SignInSlot.loaded(data)
+        guard let data else { return nil }
         guard let session = try? sharedDecoder.decode(Session.self, from: data) else {
             throw SlackError.known("saved Slack session is unreadable; run `slack logout`, then `slack login`", .signedOut)
         }
@@ -2224,7 +2244,11 @@ enum Keychain {
 
     #if SLACK_TESTS
     static func read() throws -> Data? { TestHooks.keychain }
-    static func save(_ session: Session) throws { TestHooks.keychain = try sharedEncoder.encode(session) }
+    static func save(_ session: Session) throws {
+        let data = try sharedEncoder.encode(session)
+        TestHooks.keychain = data
+        SignInSlot.saved(data)
+    }
     static func delete() throws { TestHooks.keychain = nil }
     #else
     static func read() throws -> Data? {
@@ -2240,13 +2264,15 @@ enum Keychain {
     }
 
     static func save(_ session: Session) throws {
-        let value: [CFString: Any] = [kSecValueData: try sharedEncoder.encode(session)]
+        let data = try sharedEncoder.encode(session)
+        let value: [CFString: Any] = [kSecValueData: data]
         var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
         if status == errSecItemNotFound {
             let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Slack session" + (AccountSlot.number == 1 ? "" : " \(AccountSlot.number)")]) { $1 }
             status = SecItemAdd(new as CFDictionary, nil)
         }
         try check(status)
+        SignInSlot.saved(data)
     }
 
     static func delete() throws {
@@ -2447,9 +2473,11 @@ struct TokenReply: Decodable {
 }
 
 /// With a `team`, saves only a sign-in to that workspace, and with an account to `reconnect`, only one to that
-/// account. Anything else leaves this Mac as it was.
-func login(clientID given: String?, team: String? = nil, newSlot: Bool = false, reconnect account: String? = nil) async throws {
-    let slot = try SignInSlot(reconnect: account, newSlot: newSlot || team != nil)
+/// account. With `seen`, it only replaces that session. Anything else leaves this Mac as it was.
+func login(
+    clientID given: String?, team: String? = nil, newSlot: Bool = false, reconnect account: String? = nil, seen: SeenSession? = nil
+) async throws {
+    let slot = try SignInSlot(reconnect: account, newSlot: newSlot || team != nil, seen: seen)
     let clientID: String
     if let given {
         clientID = given
@@ -2486,15 +2514,18 @@ func login(clientID given: String?, team: String? = nil, newSlot: Bool = false, 
     if let team { try reply.check(team: team) }
     var session = try reply.session(clientID: clientID)
     session.cacheID = try OAuth.randomToken()
-    if case .reconnect = slot {
-        // Ask with the new token alone. Without an `Access`, the client reads and writes no cache.
-        let me = try? await identify(client: Client(token: session.accessToken), cached: nil).get()
-        session.account = me.flatMap(accountKey)
-    }
+    if slot.owner != nil { session.account = await owner(of: session) }
     let lock = try lockSession()
     defer { close(lock) }
     try SavedState.saveSignIn(session, in: slot)
     Cache.removeAll()
+}
+
+/// Whom Slack says a new sign-in belongs to, or nil if it does not say. Asks with the new token alone:
+/// without an `Access`, the client reads and writes no cache.
+func owner(of session: Session) async -> String? {
+    let me = try? await identify(client: Client(token: session.accessToken), cached: nil).get()
+    return me.flatMap(accountKey)
 }
 
 /// Drops a sign-in that turned out to be connected in another slot. Providers can share one grant between
@@ -2852,7 +2883,7 @@ enum Command {
     case emoji
     case sync
     case history(String, HistoryRange)
-    case replies(String, thread: String)
+    case replies(String, thread: String, from: String?)
     case send(String, mentions: [String])
     case reply(String, thread: String, mentions: [String], broadcast: Bool)
     case edit(String, ts: String, parts: Bool)
@@ -2861,7 +2892,7 @@ enum Command {
     case huddle(String, browserOnly: Bool)
 
     private static let usage = """
-        usage: slack setup | login [CLIENT_ID [--team=TEAM_ID or --new]] | logout | forget | list [--refresh or --resume] | sync | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
+        usage: slack setup | login [CLIENT_ID [--team=TEAM_ID or --new]] | logout | forget | list [--refresh or --resume] | sync | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD [--from=TS] | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] [--broadcast] | edit ROOM TS [--parts] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
         """
 
@@ -2886,7 +2917,17 @@ enum Command {
         case ("sync", 1): self = .sync
         case ("history", 2), ("history", 3):
             self = .history(try Self.channel(arguments[1]), try Self.range(arguments.dropFirst(2).first))
-        case ("replies", 3): self = .replies(try Self.channel(arguments[1]), thread: try Self.timestamp(arguments[2]))
+        case ("replies", 3), ("replies", 4):
+            let thread = try Self.timestamp(arguments[2])
+            var from: String?
+            if arguments.count == 4 {
+                let flag = "--from="
+                guard arguments[3].hasPrefix(flag) else { throw SlackError.usage(Self.usage) }
+                let ts = try Self.timestamp(String(arguments[3].dropFirst(flag.count)))
+                guard isEarlier(thread, ts) else { throw SlackError.usage(Self.usage) }
+                from = ts
+            }
+            self = .replies(try Self.channel(arguments[1]), thread: thread, from: from)
         case ("send", 2), ("send", 3):
             self = .send(try Self.channel(arguments[1]), mentions: try Self.mentions(arguments.dropFirst(2).first))
         case ("reply", 3...5):
@@ -3005,14 +3046,16 @@ func run(_ input: [String]) async -> Output {
     guard let (slot, arguments) = try? AccountSlot.split(input, provider: SavedState.provider) else {
         return Output(error: AccountSlot.Invalid.message)
     }
-    return await AccountSlot.$number.withValue(slot) { await runInSlot(arguments) }
+    return await AccountSlot.$number.withValue(slot) {
+        await SignInSlot.watching(arguments) { await runInSlot(arguments) }
+    }
 }
 
 private func runInSlot(_ input: [String]) async -> Output {
     do {
         let request = try AccountCommand(input)
         if let shots = try Shots.run(request) { return Output(shots: shots) }
-        let arguments = request.arguments
+        let (arguments, seen) = try SignInSlot.split(request.arguments)
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
         if arguments == ["unlock"] {
@@ -3032,7 +3075,7 @@ private func runInSlot(_ input: [String]) async -> Output {
             try await setup()
             return Output()
         case .login(let clientID, let team, let newSlot):
-            try await login(clientID: clientID, team: team, newSlot: newSlot, reconnect: request.reconnect)
+            try await login(clientID: clientID, team: team, newSlot: newSlot, reconnect: request.reconnect, seen: seen)
             return Output()
         case .logout:
             try await logout()
@@ -3059,7 +3102,7 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
     switch command {
     case .sync:
         guard let request = SyncRequest.read(),
-              request.isValid(room: { isSlackID($0, kinds: "CDG") }, thread: { isTimestamp($1) }, time: isTimestamp)
+              request.isValid(room: { isSlackID($0, kinds: "CDG") }, thread: { isTimestamp($1) }, time: isTimestamp, gap: isEarlier)
         else { throw SlackError.usage("sync takes its plan as JSON on stdin") }
         plan = request
     case .send(_, let mentions), .reply(_, _, let mentions, _): text = try readMessage(mentions: mentions)
@@ -3102,8 +3145,8 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
         return await listEmoji(client: client, cache: access.cache)
     case .history(let channel, let range):
         return read(await history(channel: channel, range: range, client: client, cache: access.cache), in: channel)
-    case .replies(let channel, let thread):
-        return read(await replies(channel: channel, thread: thread, client: client, cache: access.cache), in: channel)
+    case .replies(let channel, let thread, let from):
+        return read(await replies(channel: channel, thread: thread, from: from, client: client, cache: access.cache), in: channel)
     case .send(let channel, _):
         return await send(channel: channel, text: text, client: client)
     case .reply(let channel, let thread, _, let broadcast):

@@ -56,7 +56,7 @@ priv fn advice_code(s: State, error: str) -> str {
 /// Whether to offer "Sign in again" beside this error. An uncertain change is checked first.
 priv fn advice_signs_in(s: State, error: str) -> bool {
     s.live && !s.locked && !s.expired && s.advice.lacking.contains(active_slot(s)) &&
-        advice_code(s, error) == "permission_missing" && !shot_doubtful(error)
+        advice_code(s, error) == "permission_missing" && !advice_uncertain(error)
 }
 
 /// The scope Slack named. The helper has already reduced it to a safe word.
@@ -67,12 +67,30 @@ priv fn advice_scope(error: str) -> str {
     if scope.is_empty() || scope.len() > 40 { "" } else { move scope }
 }
 
+/// Whether a helper got no answer from the provider. Both helpers write "network error (method): reason".
+/// A change that ends this way can still have been carried out, so check `advice_uncertain` first.
+priv fn connection_error(error: str) -> bool { error.starts_with("network error") }
+
+/// What happened, without the helper's words. macOS only calls it offline when it has no connection at all.
+priv fn connection_text(host: str, error: str) -> str {
+    if error.contains("): offline") { "You’re offline." } else { "Couldn’t reach ${provider_name(host)}." }
+}
+
+/// A lost response to a change can still mean it went through. Google only
+/// adds the explicit warning on sends, so recognize its other writes here.
+priv fn advice_uncertain(error: str) -> bool {
+    if shot_doubtful(error) || error.contains("check before retrying") { return true }
+    if !connection_error(error) { return false }
+    error.starts_with("network error (messages.patch)") || error.starts_with("network error (messages.delete)") ||
+        error.starts_with("network error (reactions.create)") || error.starts_with("network error (reactions.delete)")
+}
+
 /// `button` says whether "Sign in again" is right beside the text. Otherwise it says where to find it.
 priv fn advice(s: State, error: str, button: bool = false) -> str {
+    if advice_uncertain(error) { return "Couldn’t confirm whether this went through. Check the conversation before trying again." }
+    if connection_error(error) { return connection_text(s.host, error) }
     let code = advice_code(s, error)
     if code.is_empty() { return error.clone() }
-    // Never suggest repeating something that may already have happened.
-    if shot_doubtful(error) { return "Couldn’t confirm whether this went through. Check the conversation before trying again." }
     let google = s.host == "google"
     match code {
         "sign_in_timeout" => if google { "Sign-in timed out. Choose Continue in browser to try again." }
@@ -104,11 +122,16 @@ priv fn advice_setup(s: State) -> str {
     if text == s.error { thread_cut(text, if s.setup.page == .Review { 240 } else { 125 }) } else { move text }
 }
 
-/// An undelivered message or file. The draft is still there.
-priv fn advice_failure(s: State, reason: str) -> str {
-    let text = advice(s, reason, advice_signs_in(s, reason))
-    if text == reason { return thread_cut(text, 180) }
-    if shot_doubtful(reason) { text } else { "Not sent. $text" }
+/// An undelivered message or file. The draft is still there. Says first whether it was sent, may have
+/// been, or was not.
+priv fn advice_failure(s: State, reason: str, reply: bool = false) -> str {
+    if shot_doubtful(reason) {
+        let where = if reply { "thread" } else { "conversation" }
+        return "Couldn’t confirm delivery. Check the $where before sending again. Dismiss only clears this warning."
+    }
+    let text = thread_cut(advice(s, reason, advice_signs_in(s, reason)), 180)
+    // Google can accept a message and still report a problem with it.
+    if reason.starts_with("message sent, but") { text } else { "Not sent. $text" }
 }
 
 priv fn advice_button(s: State, mut v: ui.View<Msg>, p: Palette, error: str) {

@@ -6,6 +6,8 @@ priv struct ViewerTarget {
     id: str, name: str, scope: str, reply: bool, pane: u64, generation: u64
 }
 
+priv struct ViewerImage { id: str, name: str }
+
 @derive(Copy)
 priv struct ViewerDrag { x: f32, y: f32, start_x: f32, start_y: f32, outside: bool }
 
@@ -13,8 +15,15 @@ priv struct Viewer {
     target: ViewerTarget
     serial: u64 = 0
     picture: Option<Preview> = .None
+    /// The checked PNG behind `picture`, kept only to copy it. At most about 5 MB.
+    png: Vec<u8> = []
+    /// The window writes the clipboard, because only it may.
+    copying: bool = false, copied: bool = false
     error: str = ""
+    /// A save dialog can outlive the image that opened it.
+    download: Option<ViewerImage> = .None
     download_error: str = ""
+    copy_error: str = ""
     /// Zoom relative to fit. Pan is a fraction of the overflow on either side,
     /// so resizing the window never puts the whole picture out of view.
     zoom: u64 = 100
@@ -23,7 +32,9 @@ priv struct Viewer {
 }
 
 priv enum ViewerMsg {
-    Open(ViewerTarget), Close, Retry, Download, Zoom(ZoomMsg)
+    Open(ViewerTarget), Close, Retry, Download, DismissDownload, Copy, Zoom(ZoomMsg)
+    /// To the next image, or to the previous one.
+    Step(bool)
     Down { x: f32, y: f32, outside: bool }
     Move { x: f32, y: f32, frame: ViewerFrame }
     Up { x: f32, y: f32, outside: bool, frame: ViewerFrame }
@@ -46,11 +57,84 @@ priv fn viewer_here(s: State, target: ViewerTarget) -> bool {
         target.scope == shot_scope(s, compose_key(s, target.reply))
 }
 
-priv fn viewer_close(mut s: State) {
-    let .Some(view) = std.mem.replace(mut s.art.previews.viewer, .None) else { return }
-    if view.picture is .Some(picture) { s.art.stale.push(picture.id) }
+/// Scan in conversation order, counting an image only where it first appears.
+priv struct ViewerWalk {
+    seen: Set<str> = Set.new()
+    found: bool = false
+    previous: Option<ViewerImage> = .None
+    next: Option<ViewerImage> = .None
+}
+
+priv fn viewer_collect(mut walk: ViewerWalk, id: str, post: Post) {
+    for file in post.files {
+        if file.id.is_empty() || !file_picture(file) || !walk.seen.insert(file.id.clone()) { continue }
+        if file.id == id { walk.found = true; continue }
+        let image = ViewerImage { id: file.id.clone(), name: file.name.clone() }
+        if walk.found { walk.next = .Some(move image); return }
+        walk.previous = .Some(move image)
+    }
+}
+
+/// Find both neighbors in one pass, stopping at the next distinct image.
+priv fn viewer_neighbors(s: State, target: ViewerTarget) -> (Option<ViewerImage>, Option<ViewerImage>) {
+    let walk = ViewerWalk {}
+    if target.reply {
+        let .Some(i) = s.threads.selected else { return (.None, .None) }
+        viewer_collect(mut walk, target.id, s.threads.items[i].root)
+        for post in s.threads.items[i].replies {
+            if walk.next.is_some() { break }
+            viewer_collect(mut walk, target.id, post)
+        }
+    } else if s.history.get_view(current(s)) is .Some(posts) {
+        for post in posts {
+            viewer_collect(mut walk, target.id, post)
+            if walk.next.is_some() { break }
+        }
+    }
+    if !walk.found { return (.None, .None) }
+    (move walk.previous, move walk.next)
+}
+
+/// Free the large texture and any decoded pixels, and stop the read that would replace them.
+priv fn viewer_release(mut s: State, mut view: Viewer) {
+    if std.mem.replace(mut view.picture, .None) is .Some(picture) { s.art.stale.push(picture.id) }
+    view.png = []
     s.art.previews.full = .None
     s.work.retain { r => r.verb != "preview" }
+}
+
+/// Only a separate download may carry over to the next image.
+priv fn viewer_step(mut s: State, move view: Viewer, forward: bool) -> Viewer {
+    let (before, after) = viewer_neighbors(s, view.target)
+    let .Some(image) = (if forward { move after } else { move before }) else { return move view }
+    viewer_release(mut s, mut view)
+    let target = view.target.clone()
+    target.id = image.id.clone()
+    target.name = image.name.clone()
+    let next = Viewer { target: move target, download: move view.download, download_error: move view.download_error }
+    viewer_load(mut s, mut next)
+    move next
+}
+
+/// A failure stays with the file whose save dialog opened, even after browsing.
+priv fn viewer_downloaded(mut s: State, id: str, error: str) -> bool {
+    let .Some(view) = std.mem.replace(mut s.art.previews.viewer, .None) else { return false }
+    let ours = view.target.id == id || (view.download is .Some(file) && file.id == id)
+    if ours {
+        view.download_error = if error == "download cancelled" { "" } else { error.clone() }
+        if view.download_error.is_empty() { view.download = .None }
+        else if view.download.is_none() {
+            // The original viewer may have closed and reopened during the save.
+            view.download = .Some(ViewerImage { id: id.clone(), name: view.target.name.clone() })
+        }
+    }
+    s.art.previews.viewer = .Some(move view)
+    ours
+}
+
+priv fn viewer_close(mut s: State) {
+    let .Some(view) = std.mem.replace(mut s.art.previews.viewer, .None) else { return }
+    viewer_release(mut s, mut view)
     s.art.scan = true
     if s.inbox.visit.due { inbox_watch(mut s) }
 }
@@ -77,26 +161,41 @@ priv fn viewer_load(mut s: State, mut view: Viewer) {
         account: s.account.clone(), slot: request_slot(s), serial: s.serial })
 }
 
-priv fn viewer_receive(mut s: State, r: Request, error: str, move image: Option<image.Image>) {
+priv fn viewer_receive(mut s: State, r: Request, error: str, move image: Option<image.Image>, move png: Vec<u8> = []) {
     let .Some(view) = std.mem.replace(mut s.art.previews.viewer, .None) else { return }
     if view.serial == r.serial && view.target.id == r.id && viewer_here(s, view.target) {
         view.serial = 0
         if !error.is_empty() { view.error = error.clone() }
         else if image.is_none() { view.error = "This image couldn’t be displayed." }
         else {
-            // A successful open can recover a failed Google thumbnail on the next visible scan.
-            if google_file(r.id) { let _ = s.art.previews.retry.shift_remove("display:${r.id}") }
+            // A successful open can recover a failed thumbnail on the next visible scan.
+            let _ = s.art.previews.retry.shift_remove("display:${r.id}")
             s.art.previews.full = move image
+            view.png = move png
         }
     }
     s.art.previews.viewer = .Some(move view)
+}
+
+/// Write the picture to the clipboard if that was asked for. Returns whether to draw again.
+priv fn viewer_copy(mut s: State) -> bool needs { ui.desktop.Host } {
+    if !(s.art.previews.viewer is .Some(open) && open.copying) { return false }
+    let .Some(view) = std.mem.replace(mut s.art.previews.viewer, .None) else { return false }
+    view.copying = false
+    if viewer_here(s, view.target) && !view.png.is_empty() {
+        let failed = (try ui.desktop.clipboard_write_png(view.png.view_of())) is .Err(_)
+        view.copied = !failed
+        view.copy_error = if failed { "Couldn’t copy the image." } else { "" }
+    }
+    s.art.previews.viewer = .Some(move view)
+    true
 }
 
 priv fn viewer_upload(mut c: Previews, host: u64) needs { ui.WindowHost } {
     let .Some(image) = std.mem.replace(mut c.full, .None) else { return }
     let .Some(view) = std.mem.replace(mut c.viewer, .None) else { return }
     let raw = ui.WindowHost.image(host, 0, image.pixels.view_of(), image.w.to_u64(), image.h.to_u64())
-    if raw == 0 { view.error = "This image couldn’t be displayed." }
+    if raw == 0 { view.error = "This image couldn’t be displayed."; view.png = [] }
     else { view.picture = .Some(Preview { id: ui.ImageId { raw: raw.to_u32() }, w: image.w.to_f32(), h: image.h.to_f32(), sharp: true }) }
     c.viewer = .Some(move view)
 }
@@ -115,16 +214,27 @@ priv fn viewer_update(mut s: State, move msg: ViewerMsg) {
     if !close {
         match move msg {
             .Retry => if !view.error.is_empty() && view.serial == 0 { viewer_load(mut s, mut view) }
+            .Step(forward) => view = viewer_step(mut s, move view, forward)
+            .Copy => if !view.png.is_empty() { view.copying = true; view.copied = false; view.copy_error = "" }
+            .DismissDownload => {
+                view.download_error = ""
+                if !waiting(s, "download", "") { view.download = .None }
+            }
             .Download => if !waiting(s, "download", view.target.id) {
+                view.copy_error = ""
                 if waiting(s, "download", "") { view.download_error = "Finish the other download first." }
                 else if !s.pending.is_empty() || s.work.len() >= 12 { view.download_error = "Another request is running. Try again in a moment." }
                 else {
                     view.download_error = ""
+                    view.download = .Some(ViewerImage { id: view.target.id.clone(), name: view.target.name.clone() })
                     s.pending = "download"
                     s.action_ts = view.target.id.clone()
                 }
             }
-            action => close = viewer_input(mut view, move action)
+            // Without a picture there is nothing to zoom, and the arrow keys change the image.
+            action => if !(action is .Zoom(_)) || viewer_picture(s.art.previews, view).is_some() {
+                close = viewer_input(mut view, move action)
+            }
         }
     }
     s.art.previews.viewer = .Some(move view)
@@ -144,7 +254,10 @@ priv struct ViewerFrame {
 }
 
 priv fn viewer_frame(view: Viewer, picture: Preview, w: f32, h: f32) -> ViewerFrame {
-    let fit = std.num.min(1.5f32, std.num.min(std.num.max(1.0f32, w - 48.0) / picture.w, std.num.max(1.0f32, h - 24.0) / picture.h))
+    // A gallery texture is half the display resolution. Give it the same space while the larger
+    // image loads, so the picture under a click or drag doesn't suddenly double in size.
+    let limit = if picture.small { 3.0f32 } else { 1.5f32 }
+    let fit = std.num.min(limit, std.num.min(std.num.max(1.0f32, w - 48.0) / picture.w, std.num.max(1.0f32, h - 24.0) / picture.h))
     let size = ui.Size { w: picture.w * fit, h: picture.h * fit }
     let scale = view.zoom.to_f32() / 100.0
     let x = (w - size.w * scale) / 2.0
@@ -202,10 +315,10 @@ priv fn viewer_input(mut view: Viewer, move msg: ViewerMsg) -> bool {
 }
 
 priv const VIEWER_BAR: f32 = 56.0
-priv const VIEWER_NOTE: f32 = 36.0
+/// Height of the message over the bottom of the picture.
+priv const VIEWER_NOTE: f32 = 40.0
 
-priv fn viewer_canvas(mut v: ui.View<Msg>, view: Viewer, picture: Preview) {
-    let frame = viewer_frame(view, picture, v.width(), v.height() - VIEWER_BAR - VIEWER_NOTE)
+priv fn viewer_canvas(mut v: ui.View<Msg>, view: Viewer, picture: Preview, frame: ViewerFrame) {
     let box = frame.bounds
     let dragging = view.drag.is_some()
     let clip = v.style(ui.Style { clip_children: true })
@@ -213,9 +326,6 @@ priv fn viewer_canvas(mut v: ui.View<Msg>, view: Viewer, picture: Preview) {
     let style = v.style(ui.Style { scale: frame.scale,
         anchor_x: if stretched > 0.0 { 0.5 + view.x * frame.overflow_x / (frame.size.w * stretched) } else { 0.5 },
         anchor_y: if stretched > 0.0 { 0.5 + view.y * frame.overflow_y / (frame.size.h * stretched) } else { 0.5 } })
-    for (key, dx, dy) in [(ui.KeyIn.Left, -64.0f32, 0.0f32), (ui.KeyIn.Right, 64.0f32, 0.0f32), (ui.KeyIn.Up, 0.0f32, -64.0f32), (ui.KeyIn.Down, 0.0f32, 64.0f32)] {
-        v.key(key, ui.Mods {}, .Viewer(.Pan { dx, dy, frame }))
-    }
     v.col("canvas", ui.Box { style: clip, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         picture_view(mut v, picture, view.target.name, frame.size, style, 1.0 / frame.scale, 0.0)
     }
@@ -236,10 +346,10 @@ priv fn viewer_canvas(mut v: ui.View<Msg>, view: Viewer, picture: Preview) {
 
 /// An icon while the whole picture fits, and the magnification otherwise. The
 /// width stays the same, so the zoom buttons never move under the pointer.
-priv fn viewer_fit(mut v: ui.View<Msg>, p: Palette, zoom: u64) {
+priv fn viewer_fit(mut v: ui.View<Msg>, p: Palette, zoom: u64, disabled: bool) {
     let label = "Fit image to window"
     if zoom == 100 {
-        icon_action(mut v, p, IconAction { key: "fit", label, symbol: "arrow.up.left.and.arrow.down.right.rectangle", icon: 17.0, width: .Some(48.0), tint: p.muted, pressed: p.border }, .Viewer(.Zoom(.Reset)))
+        icon_action(mut v, p, IconAction { key: "fit", label, symbol: "arrow.up.left.and.arrow.down.right.rectangle", icon: 17.0, width: .Some(48.0), tint: p.muted, pressed: p.border, disabled }, .Viewer(.Zoom(.Reset)))
         return
     }
     let style = v.style(ui.Style { radius: 14.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)) })
@@ -250,11 +360,17 @@ priv fn viewer_fit(mut v: ui.View<Msg>, p: Palette, zoom: u64) {
     }
 }
 
+priv fn viewer_button(mut v: ui.View<Msg>, p: Palette, symbol: str, label: str, disabled: bool, move msg: Msg) {
+    icon_action(mut v, p, IconAction { key: label.clone(), label: label.clone(), symbol: symbol.clone(), tint: p.muted, pressed: p.border, disabled }, move msg)
+}
+
 priv fn viewer_panel(s: State, mut v: ui.View<Msg>, theme: Palette) {
     let .Some(view) = s.art.previews.viewer else { return }
     let p = readable(theme.clone())
     let picture = viewer_picture(s.art.previews, view)
     let saving = waiting(s, "download", view.target.id)
+    let blank = picture.is_none()
+    let (before, after) = viewer_neighbors(s, view.target)
     let style = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ink(p.bg)) })
     v.col("viewer", ui.Box { style, h: .Fill }) { mut v =>
         v.describe_dialog()
@@ -264,34 +380,73 @@ priv fn viewer_panel(s: State, mut v: ui.View<Msg>, theme: Palette) {
         key_bind(s, mut v, .ZoomIn, .Viewer(.Zoom(.In)))
         key_bind(s, mut v, .ZoomOut, .Viewer(.Zoom(.Out)))
         key_bind(s, mut v, .ZoomReset, .Viewer(.Zoom(.Reset)))
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Viewer(.Copy))
+        // On the whole viewer, because the focus stays in the bar.
+        let zoomed = !blank && view.zoom > 100
+        if !zoomed {
+            v.key(.Left, ui.Mods {}, .Viewer(.Step(false)))
+            v.key(.Right, ui.Mods {}, .Viewer(.Step(true)))
+        }
         let left = 92.0 + zoom_inset(s)
         v.row("bar", ui.Box { h: .Fixed(VIEWER_BAR), align: .Center, gap: 8.0, pad: ui.Insets { left, right: 14.0 } }) { mut v =>
-            // The buttons, the gaps between them and the right edge.
-            let title = fit_line(mut v, view.target.name, 14.0, true, v.width() - left - (if picture.is_some() { 215.0 } else { 87.0 }))
+            // The buttons, the gaps between them and the right edge. Every button is always there,
+            // so none of them moves under the pointer from one image to the next.
+            let title = fit_line(mut v, view.target.name, 14.0, true, v.width() - left - 323.0)
             v.text_box("title", title, .Fill, .Hug, type_style(mut v, 14.0, p.text, true))
-            if picture.is_some() {
-                icon_button(mut v, p, "minus.magnifyingglass", "Zoom out", .Viewer(.Zoom(.Out)))
-                viewer_fit(mut v, p, view.zoom)
-                icon_button(mut v, p, "plus.magnifyingglass", "Zoom in", .Viewer(.Zoom(.In)))
-            }
+            viewer_button(mut v, p, "chevron.left", "Previous image", before.is_none(), .Viewer(.Step(false)))
+            viewer_button(mut v, p, "chevron.right", "Next image", after.is_none(), .Viewer(.Step(true)))
+            viewer_button(mut v, p, "minus.magnifyingglass", "Zoom out", blank, .Viewer(.Zoom(.Out)))
+            viewer_fit(mut v, p, view.zoom, blank)
+            viewer_button(mut v, p, "plus.magnifyingglass", "Zoom in", blank, .Viewer(.Zoom(.In)))
+            icon_action(mut v, p, IconAction { key: "Copy image", label: if view.copied { "Image copied" } else { "Copy image" }, symbol: if view.copied { "checkmark" } else { "doc.on.doc" }, tint: p.muted, pressed: p.border, disabled: view.png.is_empty() }, .Viewer(.Copy))
             icon_action(mut v, p, IconAction { key: "Download", label: if saving { "Downloading…" } else { "Download" }, symbol: "arrow.down.to.line", tint: p.muted, pressed: p.border, disabled: saving }, .Viewer(.Download))
             icon_button(mut v, p, "xmark", "Close preview", .Viewer(.Close))
         }
-        if picture is .Some(image) { viewer_canvas(mut v, view, image) }
-        else {
+        if picture is .Some(image) {
+            let frame = viewer_frame(view, image, v.width(), v.height() - VIEWER_BAR)
+            if zoomed {
+                for (key, dx, dy) in [(ui.KeyIn.Left, -64.0f32, 0.0f32), (ui.KeyIn.Right, 64.0f32, 0.0f32), (ui.KeyIn.Up, 0.0f32, -64.0f32), (ui.KeyIn.Down, 0.0f32, 64.0f32)] {
+                    v.key(key, ui.Mods {}, .Viewer(.Pan { dx, dy, frame }))
+                }
+            }
+            v.stack("stage", ui.Box { h: .Fill }) { mut v =>
+                viewer_canvas(mut v, view, image, frame)
+                viewer_note(s, mut v, p, view, true, saving)
+            }
+            return
+        }
+        v.stack("stage", ui.Box { h: .Fill }) { mut v =>
             v.col("backdrop", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
                 v.on_click(.Viewer(.Close))
                 v.describe_label("Close preview")
                 v.icon("photo", "photo", ui.Size { w: 42.0, h: 36.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
                 v.text("state", if view.error.is_empty() { "Opening image…" } else { "Preview unavailable" }, type_style(mut v, 14.0, p.text, true))
             }
+            viewer_note(s, mut v, p, view, false, saving)
         }
-        v.row("note", ui.Box { h: .Fixed(VIEWER_NOTE), gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-            let failed = if !view.download_error.is_empty() { view.download_error.clone() } else if saving { "" } else { view.error.clone() }
-            let signing = advice_signs_in(s, failed)
-            let room = v.width() - if signing { 176.0f32 } else { 128.0 }
-            let note = if !failed.is_empty() { advice(s, failed, signing) } else if saving { "Downloading…" }
-                else if view.serial != 0 && picture.is_some() { "Loading larger image…" } else { "" }
+    }
+}
+
+/// Progress or an error, over the bottom of the picture, which never moves to make room for it.
+/// Draws nothing when there is nothing to say.
+priv fn viewer_note(s: State, mut v: ui.View<Msg>, p: Palette, view: Viewer, pictured: bool, saving: bool) {
+    let failed = if !view.copy_error.is_empty() { view.copy_error.clone() } else if !view.download_error.is_empty() { view.download_error.clone() }
+        else if saving { "" } else { view.error.clone() }
+    let download = view.copy_error.is_empty() && !view.download_error.is_empty()
+    let signing = advice_signs_in(s, failed)
+    let note = if !failed.is_empty() { advice(s, failed, signing) } else if saving { "Downloading…" }
+        else if view.serial != 0 && pictured { "Loading larger image…" } else { "" }
+    if download && view.download is .Some(file) && file.id != view.target.id {
+        note = "${thread_cut(file.name, 32)}: $note"
+    }
+    if note.is_empty() && view.error.is_empty() { return }
+    let room = v.width() - if signing { 208.0f32 } else { 160.0 }
+    let style = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ink(p.bg)), border: .Some(ink(p.border)), border_w: 1.0
+        radius: 12.0, pad: ui.Insets.xy(14.0, 0.0)
+    })
+    v.col("notice", ui.Box { h: .Fill, justify: .End, align: .Center, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+        v.row("note", ui.Box { style, w: .Hug, h: .Fixed(VIEWER_NOTE), gap: 10.0, align: .Center }) { mut v =>
             if !note.is_empty() {
                 let line = fit_line(mut v, note, 13.0, false, room)
                 let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
@@ -304,6 +459,7 @@ priv fn viewer_panel(s: State, mut v: ui.View<Msg>, theme: Palette) {
             }
             // Another try can’t work until the permission is there.
             if signing { advice_button(s, mut v, p, failed) }
+            else if download { control(mut v, p, "Dismiss", false, .Viewer(.DismissDownload)) }
             else if !view.error.is_empty() { control(mut v, p, "Retry", false, .Viewer(.Retry)) }
         }
     }

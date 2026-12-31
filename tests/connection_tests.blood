@@ -1,0 +1,136 @@
+namespace splack
+
+priv const NET_OFFLINE: str = "network error (conversations.history): offline"
+priv const NET_LOST: str = "network error (conversations.history): connection lost"
+priv const NET_AGAIN: str = "You’re offline. Messages will refresh automatically."
+
+/// An open conversation whose background refresh failed.
+priv fn net_failed(error: str, cached: bool) -> State {
+    let s = queue_live()
+    if cached { s.history.insert("C1", [queue_post("1", "kept")]) }
+    queue_do(mut s, .Sync(3))
+    queue_answer(mut s, "history", "C1", Reply { error: error.clone() })
+    move s
+}
+
+test "a lost connection reads plainly and never hides an uncertain change or another problem" {
+    let s = queue_live()
+    assert connection_error(NET_OFFLINE) && connection_error(NET_LOST)
+    for other in ["", "rate limited by Slack (conversations.history); retry after 30s", "Slack returned HTTP 500 (conversations.history)", NO_WRITE.clone()] {
+        assert !connection_error(other) && advice(s, other) == other
+    }
+    assert advice(s, NET_OFFLINE) == "You’re offline."
+    for reason in ["connection lost", "timed out", "cannot resolve slack.com", "code -1020"] {
+        assert advice(s, "network error (chat.update): $reason") == "Couldn’t reach Slack."
+    }
+    s.host = "google"
+    assert advice(s, "network error (messages.list): timed out") == "Couldn’t reach Google Chat."
+    // Nothing was posted yet when the sign-in could not be refreshed.
+    assert advice_failure(s, "network error (token): offline") == "Not sent. You’re offline."
+    for warning in ["message may have been edited", "message may have been deleted", "reaction may have changed"] {
+        let shown = advice(s, "network error (x): offline; $warning, check before retrying")
+        assert shown.contains("Couldn’t confirm") && !shown.contains("offline") && !shown.contains("network")
+    }
+    for method in ["messages.patch", "messages.delete", "reactions.create", "reactions.delete"] {
+        let shown = advice(s, "network error ($method): timed out")
+        assert shown.contains("Couldn’t confirm") && shown.contains("Check the conversation")
+    }
+    let uncertain = "network error (messages.create): offline; message may have been sent, check before retrying"
+    let sent = advice_failure(s, uncertain)
+    assert sent.contains("confirm delivery") && sent.contains("Check the conversation") && sent.contains("Dismiss only clears")
+    assert advice_failure(s, uncertain, true).contains("Check the thread")
+}
+
+test "a failed read promises a retry only while one will happen" {
+    let s = net_failed(NET_OFFLINE, true)
+    assert retry_notice(s) == NET_AGAIN && queue_text(s, "C1") == "kept;"
+    // The same words stay while the retry is running.
+    for _ in 0..2u64 { queue_do(mut s, .Sync(3)) }
+    assert waiting(s, "history", "C1") && !s.paused && retry_notice(s) == NET_AGAIN
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("2", "new")] })
+    assert retry_notice(s).is_empty() && s.error.is_empty()
+
+    let server = net_failed("Slack returned HTTP 500 (conversations.history)", true)
+    assert retry_notice(server) == "Couldn’t refresh. Messages will refresh automatically."
+    let limited = net_failed("rate limited by Slack (conversations.history); retry after 90s", true)
+    assert retry_notice(limited) == "Refresh limit reached. Messages will refresh automatically."
+    assert retry_notice(net_failed(NO_WRITE, true)).is_empty()
+
+    let t = net_failed(NET_OFFLINE, true)
+    t.context = "1"
+    assert retry_notice(t) == "You’re offline."
+    t.context = ""
+    t.expired = true
+    assert retry_notice(t).is_empty()
+    // A change that failed meanwhile is not a read.
+    t.expired = false
+    t.error = "network error (reactions.add): offline; reaction may have changed, check before retrying"
+    assert retry_notice(t).is_empty()
+}
+
+test "a cached and an empty conversation both explain the connection in a small window" {
+    for cached in [false, true] {
+        let b = nav_bench(net_failed(NET_OFFLINE, cached), 820.0, 520.0)
+        let main = pane_scope(b.s).child("main")
+        let id = if cached { main.child("retry") } else { main.child("timeline").child("reason") }
+        assert nav_text(b, id) == NET_AGAIN && nav_rect(b, id).w > 0.0
+        assert b.scene.rect_of(main.child("error")).is_none()
+        assert cached || nav_rect(b, main.child("timeline").child("Try again")).w > 0.0
+    }
+}
+
+test "a covering thread explains a failed read of its conversation and of its own replies" {
+    for own in [false, true] {
+        let s = delivery_live(true)
+        delivery_put(mut s, true, 0, 0, "unsent")
+        s.work = []
+        s.pending = ""
+        s.background_sync = false
+        if own {
+            s.threads.error = "network error (conversations.replies): offline"
+            s.error = s.threads.error.clone()
+        } else {
+            queue_do(mut s, .Sync(3))
+            queue_answer(mut s, "history", "C1", Reply { error: NET_OFFLINE.clone() })
+        }
+        s.panes.solo = true
+        let b = nav_bench(move s, 820.0, 520.0)
+        let thread = pane_scope(b.s).child("thread")
+        assert nav_text(b, thread.child("retry").child("text")) == NET_AGAIN
+        assert b.scene.rect_of(thread.child("error")).is_none() && delivery_text(b.s, true) == "unsent"
+        // A thread that nothing refreshes makes no promise.
+        if own {
+            b.s.paused = true
+            nav_frame(mut b)
+            assert b.scene.rect_of(thread.child("retry")).is_none()
+            assert nav_text(b, thread.child("error").child("text")) == "You’re offline."
+        }
+    }
+}
+
+test "launching without a connection offers another try instead of a new sign-in" {
+    for offline in [false, true] {
+        for draft in [false, true] {
+            let s = setup_fixture("slack")
+            if draft { s.prefill = "from the command line" }
+            let error = if offline { "network error (auth.test): offline" } else { "Slack returned HTTP 500 (auth.test)" }
+            queue_answer(mut s, "list", "", Reply { error: error.clone() })
+            assert s.setup.page == .Problem && !s.live && s.work.is_empty()
+            let (title, detail) = setup_heading(s)
+            assert detail.contains("connection to verify") == offline && detail.contains("discards this draft") == draft
+            assert !offline || (advice_setup(s) == "You’re offline." && !detail.contains("sign in"))
+            let b = nav_bench(move s, 820.0, 520.0)
+            let page = shortcut_page().child("onboarding").child(title)
+            let row = page.child("problem")
+            assert b.scene.rect_of(row.child("signin")).is_some() != offline
+            assert b.scene.rect_of(row.child("copy")).is_some() == draft
+            assert nav_rect(b, row.child("retry")).w > 0.0 && nav_rect(b, page.child("error")).w > 0.0
+            // Nothing is asked again until someone chooses to.
+            queue_do(mut b.s, .Sync(b.s.generation))
+            assert b.s.work.is_empty()
+            nav_input(mut b, .Activate { id: row.child("retry") })
+            capture_request(mut b.s)
+            assert waiting(b.s, "list", "") && b.s.prefill.is_empty() != draft
+        }
+    }
+}

@@ -2,6 +2,7 @@ import Foundation
 
 enum SyncLimit {
     static let newRooms = 10
+    static let tiePages = 4  // read at once after an empty page, or one that a single time fills
     static let unreadPages = 2
     static let unreadPageSize = 100  // Google's maximum
     static let snippetCharacters = 500
@@ -85,12 +86,27 @@ func sync(_ plan: SyncRequest, me: String, readState: Bool, client: Client, cach
     for room in changed.prefix(plan.take) {
         var page = SyncPage(room: room.id, active: active[room.id])
         do {
-            let found = try await shrinking(from: Limit.syncPageSize) { size in
-                try await conversationPage(room.id, after: room.after, token: "", size: size, client: client)
+            let found = try await oldestMessages(in: room.id, after: room.after, client: client)
+            let messages = render(found.messages, threads: [:], me: me, cache: &cache)
+            // Nearly always one page. The app takes no longer ones.
+            for start in stride(from: 0, to: max(messages.count, 1), by: Limit.syncPageSize) {
+                let end = min(start + Limit.syncPageSize, messages.count)
+                var part = page
+                part.messages = Array(messages[start..<end])
+                part.more = found.more || end < messages.count
+                if start > 0 { part.tied = true }
+                pages.append(part)
             }
-            let messages = found.messages
-            page.more = firstNonEmpty(found.nextPageToken) != nil || messages.count > Limit.syncPageSize
-            page.messages = render(messages.prefix(Limit.syncPageSize).reversed(), threads: [:], me: me, cache: &cache)
+            if found.cut {
+                // The cursor moves past what did arrive, but the pass must not look like it read everything.
+                // With nothing at all it stays, and the empty page gives the others a turn first.
+                output.fail(GoogleError.badResponse(method: "messages.list"))
+                break
+            }
+            guard found.reads > 1 || messages.count > Limit.syncPageSize else { continue }
+            // That took several requests or pages. The other conversations wait for the next pass, which comes soon.
+            if changed.count > 1 { output.hasMore = true }
+            break
         } catch GoogleError.api(_, let code, let reason) where reason == nil && isUnavailable(code) {
             page.gone = true
         } catch {
@@ -130,6 +146,55 @@ func sync(_ plan: SyncRequest, me: String, readState: Bool, client: Client, cach
         await findUnread(in: spaces, all: !truncated, me: me, readState: readState, client: client, cache: cache, output: &output)
     }
     return output
+}
+
+/// The first messages after a time, oldest first. The next pass goes on after the last of them.
+/// It cannot go on from an empty page, and after a page filled by one single time it would skip the rest of
+/// that time. So the following pages are then read at once, up to `SyncLimit.tiePages`. `cut` means that even
+/// those were not enough. If one of them fails, nothing is returned, and the next pass starts over from the
+/// same place. However much Google sends, this returns at most as many messages as those pages should have.
+private func oldestMessages(
+    in room: String, after: String, client: Client
+) async throws -> (messages: [RawMessage], more: Bool, cut: Bool, reads: Int) {
+    let most = Limit.syncPageSize * (1 + SyncLimit.tiePages)
+    var used = Limit.syncPageSize
+    let first = try await shrinking(from: Limit.syncPageSize) { size in
+        used = size
+        return try await conversationPage(room, after: after, token: "", size: size, client: client)
+    }
+    // One message above the limit is enough to know that there are more.
+    var all = Array(first.messages.prefix(most + 1))
+    var token = firstNonEmpty(first.nextPageToken)
+    var followed = Set<String>()
+    var reads = 1
+    while let next = token, reads <= SyncLimit.tiePages, all.count <= most, beforeTie(all[...]).isEmpty {
+        // The same token again would only bring the same page.
+        guard followed.insert(next).inserted else { break }
+        // Google wants every page to have the same size.
+        let page = try await conversationPage(room, after: after, token: next, size: used, client: client)
+        reads += 1
+        all = Array((all + page.messages).prefix(most + 1))
+        token = firstNonEmpty(page.nextPageToken)
+    }
+
+    if token == nil && all.count <= Limit.syncPageSize { return (all, false, false, reads) }
+    // One page is enough, unless a single time fills it.
+    let page = beforeTie(all.prefix(Limit.syncPageSize))
+    if !page.isEmpty { return (Array(page), true, false, reads) }
+    if token == nil && all.count <= most { return (all, false, false, reads) }
+    let kept = beforeTie(all.prefix(most))
+    return kept.isEmpty ? (Array(all.prefix(most)), true, true, reads) : (Array(kept), true, false, reads)
+}
+
+/// The next pass starts after a time, so messages of the very same time must not be split between two.
+/// Leaves out the last ones, which is everything when they all have that time.
+private func beforeTie(_ messages: ArraySlice<RawMessage>) -> ArraySlice<RawMessage> {
+    guard let last = messages.last?.createTime, isGoogleTime(last) else { return messages }
+    let end = precise(last)
+    return messages.prefix { message in
+        guard let time = message.createTime, isGoogleTime(time) else { return true }
+        return precise(time) != end
+    }
 }
 
 /// Asks Google which messages are unread. The read position of a conversation cannot say so for replies:

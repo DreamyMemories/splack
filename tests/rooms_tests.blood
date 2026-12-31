@@ -435,10 +435,8 @@ test "names, badges and threads stay inside the list in both widths" {
             let content = nav_row_id(id).child("pill").child("content")
             let name = nav_rect(b, content.child("name"))
             assert name.w > 40.0 && name.x >= pill.x + 38.0
-            for badge in ["draft", "unread"] {
-                if b.scene.rect_of(content.child(badge)) is .Some(r) {
-                    assert name.x + name.w <= r.x && r.x + r.w <= pill.x + pill.w
-                }
+            if b.scene.rect_of(content.child("draft")) is .Some(r) {
+                assert name.x + name.w <= r.x && r.x + r.w <= pill.x + pill.w
             }
             assert name.x + name.w <= pill.x + pill.w
         }
@@ -558,4 +556,127 @@ test "a single ordered room moves ahead of the server order" {
     assert nav_order(s, .Pinned) == "C1"
     assert nav_order(s, .Channels) == "C3 C0 C2"
     assert nav_order(s, .Hidden) == "C4"
+}
+
+/// Only channels, by name, with the first one open.
+priv fn nav_channels(n: u64) -> State {
+    let s = State { live: true, host: "slack", generation: 7 }
+    for i in 0..n { s.rooms.push(Room { id: "C$i", name: "channel-$i" }) }
+    move s
+}
+
+test "the only section has no heading, unless it is closed or another section joins it" {
+    let s = nav_channels(6)
+    s.nav.prefs.collapsed = ["hidden", "channels"]
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let head = nav_list_id().child("headchannels")
+    // Saved closed, it can still be opened. The keyboard then goes on from its first room.
+    assert nav_rect(b, head).h == NAV_HEAD && nav_seen(b, "C0") && !nav_drawn(b, "C1")
+    nav_input(mut b, .Focus { id: head })
+    nav_input(mut b, .Key { key: .Enter })
+    assert b.scene.rect_of(head).is_none() && nav_seen(b, "C5") && b.scene.focused() == nav_row_id("C0")
+    let inbox = nav_rect(b, nav_list_id().child("inbox"))
+    assert nav_rect(b, nav_row_id("C0")).y == inbox.y + inbox.h
+    nav_input(mut b, .Key { key: .Down })
+    assert b.scene.focused() == nav_row_id("C1")
+    room_chord(mut b, 'p')
+    assert nav_rect(b, head).h == NAV_HEAD && nav_rect(b, nav_list_id().child("headpinned")).h == NAV_HEAD
+    room_chord(mut b, 'p')
+    assert b.scene.rect_of(head).is_none() && nav_order(b.s, .Channels) == "C0 C1 C2 C3 C4 C5"
+}
+
+test "Hidden can be opened and closed again when every conversation is hidden" {
+    let s = nav_channels(2)
+    s.nav.prefs.hidden = ["C0", "C1"]
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let head = nav_list_id().child("headhidden")
+    assert !nav_drawn(b, "C1")
+    nav_input(mut b, .Focus { id: head })
+    nav_input(mut b, .Key { key: .Enter })
+    assert nav_seen(b, "C1") && b.scene.focused() == head
+    nav_input(mut b, .Key { key: .Enter })
+    assert !nav_drawn(b, "C1") && nav_seen(b, "C0") && b.s.nav.prefs.collapsed.contains("hidden")
+}
+
+test "without a heading, a room's menu sorts the section and returns to the room" {
+    let s = nav_channels(200)
+    for i in 0..200u64 { s.rooms[i].recent = i }
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let sort = nav_actions(b.s, b.s.nav, 3).find_index({ x => x == .Sort }) ?? 99
+    let several = nav_bench(nav_many(6), 1100.0, 760.0)
+    assert sort != 99 && !nav_actions(several.s, several.s.nav, 3).contains(.Sort)
+    for choose in [false, true] {
+        nav_input(mut b, .Focus { id: nav_row_id("C3") })
+        nav_input(mut b, .Key { key: .F { n: 10 }, mods: ui.Mods { shift: true } })
+        nav_input(mut b, .Activate { id: nav_item_id(sort) })
+        assert b.scene.rect_of(nav_item_id(3)).is_some() && b.scene.rect_of(nav_item_id(4)).is_none() && b.scene.focused() == nav_item_id(2)
+        if choose { nav_input(mut b, .Activate { id: nav_item_id(0) }) } else { nav_input(mut b, .Key { key: .Escape }) }
+        assert b.s.nav.menu.is_none() && b.scene.focused() == nav_row_id("C3") && nav_seen(b, "C3")
+        assert nav_sort(b.s.nav.prefs, .Channels) == (if choose { NavSort.Recent } else { NavSort.Name })
+    }
+    assert nav_order(b.s, .Channels).starts_with("C199 C198 ")
+}
+
+test "sorting from a room's menu works before the rows are built and after the list changes" {
+    let s = nav_channels(4)
+    for i in 0..4u64 { s.rooms[i].recent = i }
+    // Nothing has drawn or handled input yet.
+    assert s.nav.sections.is_empty() && nav_actions(s, s.nav, 1).contains(.Sort) && s.nav.built.is_none()
+    room_nav_update(mut s, .Menu { room: "C1", view: 600.0 })
+    room_nav_update(mut s, .SortMenu { section: .Channels, view: 600.0 })
+    room_nav_update(mut s, .Sort { section: .Channels, by: .Recent, view: 600.0 })
+    assert nav_order(s, .Channels) == "C3 C2 C1 C0" && s.nav.menu.is_none() && s.nav.focus == .Some(nav_row_id("C1"))
+    // A person joins, so the headings and their sort buttons are back. The old rows don't know that yet.
+    s.rooms.push(Room { id: "D0", name: "Maya", dm: true })
+    assert !nav_actions(s, s.nav, 1).contains(.Sort)
+    // Another account with only channels.
+    let other = nav_channels(2)
+    s.rooms = other.rooms.clone()
+    s.generation += 1
+    let actions = nav_actions(s, s.nav, 1)
+    assert actions.contains(.Sort) && actions.contains(.Up) && !actions.contains(.Down)
+    // A second section can arrive while the sort menu is open. Focus then goes to the new sort button.
+    room_nav_update(mut s, .Menu { room: "C1", view: 600.0 })
+    room_nav_update(mut s, .SortMenu { section: .Channels, view: 600.0 })
+    s.rooms.push(Room { id: "D0", name: "Maya", dm: true })
+    room_nav_update(mut s, .Sort { section: .Channels, by: .Name, view: 600.0 })
+    assert nav_order(s, .Channels) == "C0 C1" && s.nav.focus == .Some(nav_sort_id(.Channels))
+}
+
+test "a section without a heading drags, scrolls and stays put when headings come and go" {
+    let b = nav_bench(nav_channels(200), 1100.0, 760.0)
+    let landing = nav_rect(b, nav_row_id("C2"))
+    nav_drag(mut b, "C0", 70.0)
+    assert nav_rect(b, nav_list_id().child("gap")) == landing
+    let (x, y) = nav_middle(b, "C0")
+    nav_input(mut b, .Up { x, y })
+    assert nav_order(b.s, .Channels).starts_with("C1 C2 C0 C3 ")
+    nav_drag(mut b, "C0", -600.0)
+    nav_input(mut b, .Up { x: 80.0, y: 0.0 })
+    assert nav_order(b.s, .Channels).starts_with("C0 C1 C2 C3 ")
+    nav_input(mut b, .Wheel { x: 100.0, y: 300.0, dy: 2000.0, precise: true })
+    let before = nav_rect(b, nav_row_id("C70"))
+    for _ in 0..2u64 {
+        update(mut b.s, .Nav(.Pin("C150")))
+        nav_frame(mut b)
+        assert nav_rect(b, nav_row_id("C70")) == before
+    }
+    // With a heading at the top edge, the room below it holds the place once the heading is gone.
+    update(mut b.s, .Nav(.Pin("C0")))
+    b.s.nav.offset = b.s.nav.tops[b.s.nav.spots[1] - 1]
+    nav_frame(mut b)
+    let first = nav_rect(b, nav_row_id("C1"))
+    update(mut b.s, .Nav(.Pin("C0")))
+    nav_frame(mut b)
+    assert nav_rect(b, nav_row_id("C1")) == first
+}
+
+test "a row says that it is unread and drafted, but not who is online" {
+    let s = nav_many(1)
+    presence_store(mut s.art.presence, "U0", "active", 1)
+    assert presence_label(s.art, "U0") == "Active"
+    s.rooms[1].unread = true
+    s.drafts.insert("D0", "draft")
+    let b = nav_bench(move s, 1100.0, 760.0)
+    assert hint_label(b.scene, nav_row_id("D0")) == "Direct message: Maya Chen, unread, draft"
 }
