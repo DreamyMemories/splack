@@ -70,7 +70,7 @@ Use a Mac you trust. The private key is stored in that Mac’s login Keychain. I
 ## Sign each release
 
 1. Raise `CFBundleShortVersionString` and `CFBundleVersion` in `resources/Info.plist`. Set `version` in `resources/WhatsNew.json` to the same three-part version, such as `0.3.0`, and replace the highlights. Use 1–12 plain-text entries, each with a title of up to 60 UTF-8 bytes and a detail of up to 240 bytes. The build adds the build number. The signer takes the highlights from the packaged app.
-2. Build with `sh scripts/package-macos.sh`, or download the ZIP from the release workflow and check its commit and checksum.
+2. Merge `dev` into `main` to start the [release build](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml). Check the run’s commit, then download its ZIP, disk image and checksums. Verify both archives. To build locally instead, run `sh scripts/package-macos.sh`.
 3. Sign the final ZIP. Don’t rebuild or rename it afterwards:
 
    ```sh

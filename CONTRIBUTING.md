@@ -11,11 +11,11 @@ Keep credentials, personal details and screenshots of real conversations out of 
 `main` is for releases. Maintainers:
 
 1. Merge `dev` into `main` when it is ready. Keep the shared history; don’t squash or rebase.
-2. Run the [macOS workflow](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml) with **Use workflow from** set to `main`, or run `gh workflow run macos.yml --ref main`.
+2. The merge starts the [macOS workflow](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml). Check that the run built the merge commit and verify both checksums. To rebuild, choose **Run workflow** from `main` or run `gh workflow run macos.yml --ref main`.
 3. [Sign and publish the release](docs/UPDATES.md#sign-each-release) separately.
 4. Merge any release docs committed only to `main` back into `dev`.
 
-Pushing a commit or tag never builds or publishes a release.
+Only pushes to `main` trigger a build. Changes confined to `README.md` and `docs/PARITY.md` are skipped so updating the download links and verification notes won’t build the same app again. The workflow never publishes a release.
 
 ### Writing release notes
 
