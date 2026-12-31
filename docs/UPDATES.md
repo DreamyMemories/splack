@@ -2,7 +2,7 @@
 
 Splack updates itself from [GitHub Releases](https://github.com/DreamyMemories/splack/releases). Each update has a small file, `splack-update.json`, signed with a key that only the maintainer has. The public half of that key is compiled into Splack.
 
-**Coming from 0.1.0?** Install 0.2.0 by hand. It is the first version with the public key, so Splack can verify later updates. You don’t need a signing key or a GitHub account.
+**Coming from 0.1.0 or earlier?** Install the [latest release](https://github.com/DreamyMemories/splack/releases/latest) by hand. Splack 0.2.0 was the first version with the public key needed to verify updates. You don’t need a signing key or a GitHub account.
 
 If the latest GitHub release has no `splack-update.json`, **Settings → Version** will say “The latest release doesn’t include a signed update.” A build without a public key skips update checks entirely.
 

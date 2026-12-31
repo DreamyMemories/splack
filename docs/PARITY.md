@@ -1,6 +1,6 @@
-# What Splack supports
+# What Splack 0.2.1 supports
 
-This page describes the development branch. For the latest release, see [Splack 0.2.0](https://github.com/DreamyMemories/splack/blob/v0.2.0/docs/PARITY.md).
+For the previous version, see [Splack 0.2.0](https://github.com/DreamyMemories/splack/blob/v0.2.0/docs/PARITY.md).
 
 Splack connects up to eight accounts: any mix of Slack workspaces and Google Chat accounts. Switch from the workspace rail or **⌘K**, or view several side by side. Manage sign-ins under **Settings → Accounts**.
 
@@ -77,7 +77,7 @@ Type a person’s name to find their direct messages across accounts. Strong nam
 - While Splack runs, it also checks other conversations and followed threads of every connected account in the background: about every 20 seconds for the open account, every minute for the others, and less often when the window is in the background. It stops for an account that needs you to reconnect, and never asks by itself.
 - Open **Inbox** with **⇧⌘A**. Keys **1–5** select All, Unread, Mentions, Direct messages or Thread replies. Press **j** or **k** to move, **u** to mark an item read or unread and **Return** to open it. **⌘J** jumps to the first unread message in a conversation. Your read markers stay local.
 - Splack normally refreshes the active conversation every 20 seconds, the open thread about every minute and the conversation list about every five minutes. Provider limits and connection failures can extend those intervals. Splack checks periodically while running; quitting stops notifications and sync.
-- **Settings → Version** checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Install & Restart**. People using 0.1.0 need to install 0.2.0 by hand.
+- **Settings → Version** checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Install & Restart**. If you’re using 0.1.0 or earlier, install the latest release by hand.
 
 ## Verification
 
