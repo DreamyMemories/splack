@@ -33,6 +33,10 @@ priv struct Updates {
     restart_file: str = ""
     page: ReleasePage = .Hidden
     installed: ReleaseNotes = ReleaseNotes {}
+    history: Vec<ReleaseNotes> = []
+    /// Explicit choices survive a refresh. The newest notes start open.
+    notes_open: Map<u64, bool> = Map.new()
+    notes_goal: Option<NotesGoal> = .None
     prefs: UpdatePrefs = UpdatePrefs {}
     saved: UpdatePrefs = UpdatePrefs {}
     phase: UpdatePhase = .Idle
@@ -53,7 +57,10 @@ priv struct Updates {
 }
 
 @derive(Copy)
-priv enum UpdateMsg { Show, Version, Find, Check, CheckKey, Download, Install, Reveal, Toggle, Releases, Edit { serial: u64, act: KeptAct } }
+priv enum UpdateMsg {
+    Show, Version, Find, Check, CheckKey, Download, Install, Reveal, Toggle, Releases
+    Notes { row: u64, open: bool }, ReadNotes(NotesGoal), Edit { serial: u64, act: KeptAct }
+}
 
 priv struct UpdateTask { req: Request, cancelled: std.sync.Channel<bool>, window: u64, done: std.sync.Sink<bool> }
 priv struct UpdateWorker { verb: str, stop: std.sync.Sink<bool>, done: std.sync.Channel<bool>, job: std.sys.Thread<UpdateReply> }
@@ -63,7 +70,13 @@ priv fn update_closing(s: State) -> bool {
     match s.updates.phase { .Saving | .Preparing | .Leaving => true, _ => false }
 }
 
-priv fn update_ready(s: State) -> bool { s.updates.reply.ready && !s.updates.reply.version.is_empty() }
+/// The helper only offers a newer signed release. Its details can be available
+/// before the archive is downloaded, including after a failed download.
+priv fn update_available(u: Updates) -> bool {
+    u.reply.configured && release_number(u.reply.version).is_some()
+}
+
+priv fn update_ready(s: State) -> bool { s.updates.reply.ready && update_available(s.updates) }
 
 priv fn update_ask(mut u: Updates, verb: str, phase: UpdatePhase) {
     if u.helper.is_empty() || u.phase != .Idle || !u.reply.configured { return }
@@ -93,7 +106,12 @@ priv fn update_update(mut s: State, msg: UpdateMsg) {
             if s.updates.error.is_empty() { s.updates.phase = .Saving; s.updates.flush = true }
         }
         .Edit { serial, act } => kept_update(mut s, serial, act)
-        .Releases => s.url = if !release_version(s.updates.reply.version) { "https://github.com/DreamyMemories/splack/releases" }
+        .Notes { row, open } => {
+            s.updates.notes_open.insert(row, open)
+            s.updates.notes_goal = if open { .Some(.FirstChange(row)) } else { .None }
+        }
+        .ReadNotes(goal) => s.updates.notes_goal = .Some(goal)
+        .Releases => s.url = if !update_available(s.updates) { "https://github.com/DreamyMemories/splack/releases" }
             else { "https://github.com/DreamyMemories/splack/releases/tag/v${s.updates.reply.version}" }
     }
 }
@@ -107,6 +125,8 @@ priv fn update_show(mut s: State) {
     s.updates.page = .Version
     s.updates.discard = 0
     s.updates.goal = ui.Id.none()
+    // Opening the page from Update ready must show the buttons after reading a long history.
+    s.updates.notes_goal = .Some(.Top)
     s.switching = false
     s.search.open = false
     s.profile = .None
@@ -196,7 +216,12 @@ priv fn update_receive(mut s: State, verb: str, move reply: UpdateReply, now: u6
     let leaving = verb == "install" && reply.leaving && reply.error.is_empty() && reply.ready &&
         reply.restart.len() == 36 && !reply.current.is_empty() && !reply.sha256.is_empty() && reply.sha256 == s.updates.reply.sha256
     // A helper that could not run says nothing about this build or the downloaded update.
-    if !reply.current.is_empty() || !reply.configured { s.updates.reply = move reply }
+    if !reply.current.is_empty() || !reply.configured {
+        if reply.version != s.updates.reply.version || reply.build != s.updates.reply.build {
+            let _ = s.updates.notes_open.remove(0)
+        }
+        s.updates.reply = move reply
+    }
     if verb == "status" { s.updates.known = true }
     let u = s.updates.reply
     let looking = u.configured && s.updates.prefs.automatic
@@ -206,7 +231,7 @@ priv fn update_receive(mut s: State, verb: str, move reply: UpdateReply, now: u6
         if leaving { s.updates.phase = .Leaving }
         else if s.updates.error.is_empty() { s.updates.error = "The update couldn’t be prepared. Nothing changed." }
     }
-    if mine && verb == "check" && looking && s.updates.error.is_empty() && !u.version.is_empty() && !u.ready {
+    if mine && verb == "check" && looking && s.updates.error.is_empty() && update_available(s.updates) && !u.ready {
         update_ask(mut s.updates, "download", .Downloading)
     }
 }

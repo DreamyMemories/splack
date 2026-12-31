@@ -26,7 +26,7 @@ priv fn slot_add_account(mut s: State, host: str, client: str, move reply: Reply
     queue_do(mut s, .Setup(.Show))
     queue_do(mut s, .Setup(.Add(host.clone())))
     queue_answer(mut s, "list", "", Reply { error: "not signed in" })
-    if host == "slack" { queue_do(mut s, .Setup(.Client(client.clone()))) } else { s.setup.google_file = "/example/client.json" }
+    if host == "slack" { queue_do(mut s, .Setup(.Team(.Create))); queue_do(mut s, .Setup(.Client(client.clone()))) } else { s.setup.google_file = "/example/client.json" }
     queue_do(mut s, .Setup(.Authorize))
     receive(mut s, s.serial, Reply {})
     queue_answer(mut s, "list", "", move reply)
@@ -50,7 +50,7 @@ test "only exact slots are accepted, and the first ones keep their old names" {
     assert active_slot(s) == "slack" && request_slot(s).is_empty() && slot_label(s, "slack") == "Slack"
 }
 
-test "a single account sends exactly the old commands" {
+test "reads and reconnects name the original slot and account" {
     let s = queue_live()
     s.pending = "history"
     let r = request_for(s)
@@ -60,7 +60,7 @@ test "a single account sends exactly the old commands" {
     assert slot_list(helper_args(request_for(s))) == "--slot=slack:2 --account=${s.account} history C1"
     s.pending = "login"
     s.setup.client_id = "1.2"
-    assert slot_list(helper_args(request_for(s))) == "--slot=slack:2 login 1.2"
+    assert slot_list(helper_args(request_for(s))) == "--slot=slack:2 --reconnect=${s.account} login 1.2"
 }
 
 test "a second workspace keeps rooms with the same IDs, drafts, saves and requests apart" {
@@ -117,6 +117,7 @@ test "the same person twice drops the new session without touching the first" {
     queue_do(mut s, .Setup(.Add("slack")))
     assert active_slot(s) == "slack:3"
     queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    queue_do(mut s, .Setup(.Team(.Create)))
     queue_do(mut s, .Setup(.Client("77.88")))
     queue_do(mut s, .Setup(.Authorize))
     receive(mut s, s.serial, Reply {})
@@ -130,7 +131,7 @@ test "the same person twice drops the new session without touching the first" {
     assert slot_list(saved_slots(s)) == "slack slack:2"
 }
 
-test "signing in as another slot's account keeps this one's drafts and asks again" {
+test "a slot that changed after reconnecting cannot replace the draft or remove someone else's session" {
     let s = slot_pair()
     s.expired = true
     s.drafts.insert("C1", "Beta draft")
@@ -140,14 +141,53 @@ test "signing in as another slot's account keeps this one's drafts and asks agai
     // This workspace signed in with its own app, so its Client ID is used again.
     assert waiting(s, "login", "77.88")
     receive(mut s, s.serial, Reply {})
+    assert slot_list(helper_args(s.work[0])) == "--slot=slack:2 --account=$ACCOUNT_B list"
+    queue_answer(mut s, "list", "", Reply { error: "network error: offline" })
+    assert s.setup.page == .Problem
+    queue_do(mut s, .Setup(.Retry))
+    assert slot_list(helper_args(s.work[0])) == "--slot=slack:2 --account=$ACCOUNT_B list"
     queue_answer(mut s, "list", "", slot_reply(ACCOUNT_A, "Acme"))
-    queue_answer(mut s, "forget", "", Reply {})
-    assert s.live && s.expired && active_slot(s) == "slack:2" && s.account == ACCOUNT_B && s.setup.page == .Slack
-    assert s.drafts.lookup("C1") == .Some("Beta draft") && s.error.contains("Acme")
+    assert s.live && s.expired && active_slot(s) == "slack:2" && s.account == ACCOUNT_B && s.setup.page == .Problem
+    assert s.work.is_empty() && s.drafts.lookup("C1") == .Some("Beta draft") && s.error.contains("original account")
+    queue_do(mut s, .Setup(.SignIn))
     queue_do(mut s, .Setup(.Authorize))
     receive(mut s, s.serial, Reply {})
     queue_answer(mut s, "list", "", slot_reply(ACCOUNT_B, "Beta"))
     assert !s.expired && s.drafts.lookup("C1") == .Some("Beta draft")
+}
+
+test "a retry after a new sign-in still checks for a duplicate before opening the account" {
+    let s = slot_pair()
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Add("slack")))
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    queue_do(mut s, .Setup(.Team(.Create)))
+    queue_do(mut s, .Setup(.Client("1.2")))
+    queue_do(mut s, .Setup(.Authorize))
+    queue_answer(mut s, "login", "1.2", Reply {})
+    queue_answer(mut s, "list", "", Reply { error: "network error: offline" })
+    queue_do(mut s, .Setup(.Retry))
+    queue_answer(mut s, "list", "", slot_reply(ACCOUNT_A, "Acme"))
+    assert s.work.len() == 1 && slot_list(helper_args(s.work[0])) == "--slot=slack:3 forget"
+    queue_answer(mut s, "forget", "", Reply {})
+    assert s.live && s.account == ACCOUNT_B && s.book.items.len() == 2
+}
+
+test "a remembered account reconnects with its own identity before opening any rooms" {
+    for host in ["google", "slack"] {
+        let slot = "$host:2"
+        let s = State { helper: "/helpers/slack", google_client: "1234-test.apps.googleusercontent.com" }
+        s.book.items = [SavedAccount { slot: slot.clone(), account: ACCOUNT_B, client: if host == "slack" { "1.2" } else { "" } }]
+        queue_do(mut s, .Setup(.Show))
+        queue_do(mut s, .Setup(.Connect(slot.clone())))
+        queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+        let args = if host == "slack" { "1.2" } else { "--client-id-stdin" }
+        assert slot_list(helper_args(s.work[0])) == "--slot=$slot --reconnect=$ACCOUNT_B login $args"
+        queue_answer(mut s, "login", args, Reply {})
+        assert slot_list(helper_args(s.work[0])) == "--slot=$slot --account=$ACCOUNT_B list"
+        queue_answer(mut s, "list", "", slot_reply(ACCOUNT_B, "Beta"))
+        assert s.live && s.account == ACCOUNT_B && s.setup.page == .Ready
+    }
 }
 
 test "an account that opens from its own saved session is never dropped" {
@@ -198,7 +238,7 @@ test "an ended or unopened account can be reconnected or removed without loading
     queue_do(mut s, .Setup(.Confirm))
     assert s.work.len() == 1 && slot_list(helper_args(s.work[0])) == "--slot=slack:2 logout"
     queue_answer(mut s, "logout", "", Reply {})
-    assert slot_list(known_slots(s)) == "slack" && s.host == "demo" && s.setup.page == .Welcome
+    assert slot_list(known_slots(s)) == "slack" && s.host.is_empty() && s.rooms.is_empty() && s.setup.page == .Welcome
 }
 
 test "accounts can be reordered and renamed, and names stay distinct" {

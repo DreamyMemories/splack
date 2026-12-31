@@ -222,9 +222,11 @@ priv fn review_kept(mut s: State, text: str) -> bool {
 
 priv fn review_login(mut s: State, account: str) {
     s.setup.page = .Waiting
-    s.pending = "login"
+    // A different account can be found when opening a saved session replaced outside the app.
+    let reconnect = account == s.account
+    s.pending = if reconnect { "login" } else { "list" }
     capture_request(mut s)
-    queue_answer(mut s, "login", "", Reply {})
+    if reconnect { queue_answer(mut s, "login", "", Reply {}) }
     let rooms = s.rooms.clone()
     queue_answer(mut s, "list", "", Reply { account: account.clone(), rooms: move rooms })
 }
@@ -288,7 +290,7 @@ test "review: a reply that is too long or whose message was forgotten can be cop
     assert review_kept(mut s, "late")
 }
 
-test "review: signing in again keeps an earlier reply only for the same person" {
+test "review: only the same person inherits an earlier notification reply" {
     for same in [true, false] {
         let (s, id) = review_event()
         let before = s.account.clone()
@@ -297,7 +299,9 @@ test "review: signing in again keeps an earlier reply only for the same person" 
         assert s.expired && s.arrivals.failures.len() == 1 && !s.arrivals.failures[0].refused
         s.expired = false
         let late = review_announce(mut s, "13.000003")
-        s.expired = true
+        // An expired session reconnects to the same person. An ordinary unbound list can
+        // instead find a replacement session, which must never inherit the previous reply.
+        s.expired = same
         s.sync.slots.insert("slack", SyncSlot { account: before.clone(), epoch: "100.000000" })
         review_login(mut s, if same { before.clone() } else { ARRIVAL_ACCOUNT })
         assert s.live && !s.expired && s.arrivals.failures.len() == (if same { 1u64 } else { 0u64 })
@@ -307,6 +311,20 @@ test "review: signing in again keeps an earlier reply only for the same person" 
         assert !writes_pending(s)
         if same { assert review_kept(mut s, "typed under the old session") } else { assert s.arrivals.failures.is_empty() }
     }
+}
+
+test "review: the first reconnect list cannot transfer an unsent notification reply to a replacement session" {
+    let (s, id) = review_event()
+    let before = s.account.clone()
+    s.expired = true
+    notification_event(mut s, NOTIFY_REPLY, id, 0, "only for this account")
+    assert s.arrivals.failures.len() == 1
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Connect("slack")))
+    assert slot_list(helper_args(s.work[0])) == "--account=$before list"
+    queue_answer(mut s, "list", "", Reply { account: ARRIVAL_ACCOUNT, rooms: s.rooms.clone() })
+    assert s.setup.page == .Problem && s.expired && s.account == before && s.work.is_empty()
+    assert review_kept(mut s, "only for this account")
 }
 
 test "review: signing out leaves nothing that is hidden and blocks a restart" {

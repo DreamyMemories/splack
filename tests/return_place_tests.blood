@@ -1,0 +1,143 @@
+namespace splack
+
+priv struct ReturnPlace { room: str, reply: str, at: str, offset: f32, anchor: u64, caret: u64, focus: ui.Id }
+
+/// The reply at the top of the thread, and the selection in the focused composer, as drawn.
+priv fn place_seen(b: NavBench) -> ReturnPlace {
+    let out = ReturnPlace { room: drafted(b.s, false), reply: drafted(b.s, true), at: "", offset: 0.0, anchor: 0, caret: 0, focus: b.scene.focused() }
+    let list = vim_list(b.s, .Replies)
+    let view = nav_rect(b, list)
+    if b.s.threads.selected is .Some(i) {
+        for row in pane_rows(b.s, b.scene, .Replies, list) {
+            if row.rect.y + row.rect.h <= view.y + 1.0 { continue }
+            out.at = if row.at == 0 { "root" } else { b.s.threads.items[i].replies[row.at - 1].ts.clone() }
+            out.offset = row.rect.y - view.y
+            break
+        }
+    }
+    if field_selection(b.scene, b.scene.focused()) is .Some(sel) { out.anchor = sel.anchor; out.caret = sel.caret }
+    move out
+}
+
+priv fn place_near(a: f32, b: f32) -> bool { a - b < 1.5 && b - a < 1.5 }
+
+priv fn place_wait(mut b: NavBench) {
+    for _ in 0..4u64 { editor_input(mut b, .Tick { now_ns: b.now }); b.now += 16_000_000 }
+}
+
+priv fn place_bench(shape: str, count: u64, reply: bool) -> NavBench {
+    let s = return_pair(shape)
+    if s.threads.selected is .Some(i) {
+        s.threads.items[i].replies = [queue_post("${100 + k}", "reply $k ${"with enough words to wrap over several lines ".repeat(4 + k % 5)}") for k in 0..count]
+        s.threads.items[i].count = count
+        s.threads.items[i].root.replies = count
+    }
+    let b = nav_bench(move s, 1800.0, 900.0)
+    editor_input(mut b, .Resize { width: 1800.0, height: 900.0 })
+    nav_wait(mut b, 3)
+    editor_input(mut b, .Focus { id: if reply { thread_focus(b.s) } else { main_focus(b.s) } })
+    editor_input(mut b, .Commit { text: "one two three" })
+    for _ in 0..3u64 { editor_input(mut b, .Key { key: .Left }) }
+    for _ in 0..4u64 { editor_input(mut b, .Key { key: .Left, mods: ui.Mods { shift: true } }) }
+    let view = nav_rect(b, vim_list(b.s, .Replies))
+    editor_input(mut b, .Wheel { x: view.x + 40.0, y: view.y + 100.0, dy: -900.0, precise: true })
+    place_wait(mut b)
+    move b
+}
+
+test "leaving a parked sign-in form keeps the reply being read and the selected words" {
+    let ways: Vec<Vec<Msg>> = [[.Setup(.Back), .Setup(.Continue)], [.Close]]
+    for section in [SettingsSection.Appearance, .Notifications, .Shortcuts, .Links, .Version] {
+        ways.push([.SettingsStep(section), .Close])
+        ways.push([.SettingsStep(section), .SettingsStep(.Accounts), .Setup(.Continue)])
+    }
+    for (shape, count, reply) in [("plain", 12u64, true), ("plain", 60, true), ("plain", 60, false), ("split", 60, true), ("split", 60, false), ("threadtab", 60, true)] {
+        for way in ways {
+            let b = place_bench(shape, count, reply)
+            let before = place_seen(b)
+            assert !before.at.is_empty() && before.anchor == before.caret + 4
+            editor_action(mut b, .Setup(.Show))
+            editor_action(mut b, .Setup(.Again("google")))
+            for msg in way { editor_action(mut b, msg.clone()) }
+            place_wait(mut b)
+            let after = place_seen(b)
+            assert !setup_visible(b.s) && !b.s.settings && active_slot(b.s) == "google:2" && b.s.work.is_empty()
+            assert after.focus == before.focus && after.at == before.at && place_near(after.offset, before.offset)
+            assert after.anchor == before.anchor && after.caret == before.caret
+            assert after.room == before.room && after.reply == before.reply
+            // Typing replaces the selected words, and Undo still knows them.
+            let text = if reply { before.reply } else { before.room }
+            editor_input(mut b, .Commit { text: "X" })
+            assert drafted(b.s, reply) == "${text[0..before.caret]}X${text[before.anchor..text.len()]}"
+            compose_change(mut b.s, compose_key(b.s, reply), reply, ui.FieldChange { operation: .Undo, selection: b.s.composer.field.selection })
+            assert drafted(b.s, reply) == text
+        }
+    }
+}
+
+test "cancelling Add account or Reconnect preserves long threads and the draft selection" {
+    for start in ["add", "expired", "locked"] {
+        for reply in [true, false] {
+            let b = place_bench("split", 60, reply)
+            let before = place_seen(b)
+            let _ = b.s.accounts.modify("google", { mut a => a.expired = start == "expired"; a.locked = start == "locked" })
+            editor_action(mut b, .Setup(.Show))
+            editor_action(mut b, .Setup(if start == "add" { SetupMsg.Add("google") } else { .Connect("google") }))
+            assert setup_visiting(b.s) && place_parked(b.s) == 60
+            editor_action(mut b, .Setup(.Back))
+            editor_action(mut b, .Setup(.Continue))
+            place_wait(mut b)
+            let after = place_seen(b)
+            assert active_slot(b.s) == "google:2" && b.s.book.full_threads.is_empty()
+            assert after.focus == before.focus && after.at == before.at && place_near(after.offset, before.offset)
+            assert after.anchor == before.anchor && after.caret == before.caret
+            assert after.room == before.room && after.reply == before.reply
+        }
+    }
+}
+
+test "a draft that changed behind the sign-in form wins over the selection left in it" {
+    let b = place_bench("plain", 12, true)
+    let key = compose_key(b.s, true)
+    editor_action(mut b, .Setup(.Show))
+    editor_action(mut b, .Setup(.Again("google")))
+    assert b.s.accounts.modify("google:2", { mut a => a.threads.drafts.insert(key.clone(), "new") })
+    editor_action(mut b, .Close)
+    editor_input(mut b, .Commit { text: "X" })
+    assert drafted(b.s, true) == "newX"
+}
+
+priv fn place_parked(s: State) -> u64 {
+    let .Some(a) = s.accounts.get_view("google:2") else { return 0 }
+    let most: u64 = 0
+    for t in a.threads.items { most = std.num.max(most, t.replies.len()) }
+    most
+}
+
+test "a parked account keeps a whole thread only while the sign-in form can go back to it" {
+    for finish in ["login", "notification", "unlock", "list"] {
+        let s = place_bench("plain", 60, true).s
+        s.google_client = "123-abc.apps.googleusercontent.com"
+        queue_do(mut s, .Setup(.Show))
+        let _ = s.accounts.modify("google", { mut a => a.locked = finish == "unlock"; a.expired = finish == "list" })
+        queue_do(mut s, .Setup(.Again("google")))
+        assert place_parked(s) == 60
+        if finish == "login" {
+            queue_do(mut s, .Setup(.Authorize))
+            assert place_parked(s) == 60
+            queue_answer(mut s, "login", "--client-id-stdin", Reply {})
+        } else if finish == "unlock" {
+            queue_do(mut s, .Setup(.Unlock))
+            queue_answer(mut s, "unlock", "", Reply {})
+            assert !s.locked && !setup_visible(s)
+        } else if finish == "list" {
+            assert slot_list(helper_args(s.work[0])) == "--account=$ACCOUNT_A list"
+            queue_answer(mut s, "list", "", slot_reply(ACCOUNT_A, "harbor.example"))
+            queue_do(mut s, .Setup(.Continue))
+            assert !s.expired && !setup_visible(s)
+        } else {
+            notification_respond(mut s, NoticeAddress { slot: "google", account: ACCOUNT_A, room: "C2", post: "1", root: "" }, "")
+        }
+        assert active_slot(s) == "google" && place_parked(s) == REPLIES_RESTING && s.book.full_threads.is_empty()
+    }
+}

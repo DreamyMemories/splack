@@ -1,0 +1,309 @@
+namespace splack
+
+/// Two Google accounts with the same rooms. The second is open, with a draft, and Accounts is showing.
+priv fn check_pair() -> State {
+    let s = setup_fixture("google")
+    s.prefs = "/prefs/theme"
+    s.helper = "/helpers/slack"
+    receive(mut s, s.serial, slot_reply(ACCOUNT_A, "harbor.example"))
+    queue_do(mut s, .Setup(.Continue))
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "from Harbor")] })
+    queue_do(mut s, .Edit("Harbor draft"))
+    slot_add_account(mut s, "google", "", slot_reply(ACCOUNT_B, "northwind.example"))
+    queue_do(mut s, .Setup(.Continue))
+    queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("1", "from Northwind")] })
+    queue_do(mut s, .Edit("Northwind draft"))
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", "C2", Reply {})
+    queue_do(mut s, .Setup(.Show))
+    s.work = []
+    // The sign-in form's request for the keyboard, which a window would have taken by now.
+    s.keys.focus = .None
+    s.vim.focus = .None
+    move s
+}
+
+priv fn check_untouched(s: State) {
+    assert active_slot(s) == "google:2" && s.account == ACCOUNT_B && s.live && !s.locked && !s.expired && !s.paused
+    assert current(s) == "C2" && s.rooms.len() == 2 && s.drafts.lookup("C1") == .Some("Northwind draft")
+    assert s.setup.page == .Welcome && s.settings && s.pending.is_empty() && s.error.is_empty() && s.url.is_empty()
+    assert s.accounts.get_view("google") is .Some(first) && first.account == ACCOUNT_A && !first.locked && !first.expired &&
+        first.drafts.lookup("C1") == .Some("Harbor draft")
+    assert slot_list(saved_slots(s)) == "google google:2"
+}
+
+priv fn check_result(s: State, slot: str) -> str {
+    if s.book.checks.get_view(slot) is .Some(check) { check.result.clone() } else { "" }
+}
+
+test "a connection test uses the account of its row and changes nothing else" {
+    for (slot, account, args) in [("google", ACCOUNT_A, "--account=$ACCOUNT_A check"), ("google:2", ACCOUNT_B, "--slot=google:2 --account=$ACCOUNT_B check")] {
+        let s = check_pair()
+        queue_do(mut s, .Setup(.Check(slot.clone())))
+        assert s.work.len() == 1 && s.work[0].helper == "/helpers/google" && slot_list(helper_args(s.work[0])) == args
+        assert s.work[0].body.is_empty() && !s.work[0].background && google_check_line(s, slot) == "Checking…" && !changes_server("check")
+        check_untouched(s)
+        // A second click while it runs asks nothing more.
+        queue_do(mut s, .Setup(.Check(slot.clone())))
+        assert s.work.len() == 1
+        queue_answer(mut s, "check", "", Reply { account: account.clone(), check: "ok" })
+        assert s.work.is_empty() && google_check_line(s, slot) == "Connected. Splack can list your conversations. Sending hasn’t been tested."
+        let other = if slot == "google" { "google:2" } else { "google" }
+        assert !google_check_line(s, other).starts_with("Checking")
+        check_untouched(s)
+    }
+}
+
+test "both accounts can be tested at once and answer in any order" {
+    let s = check_pair()
+    queue_do(mut s, .Setup(.Check("google")))
+    let first = s.serial
+    queue_do(mut s, .Setup(.Check("google:2")))
+    receive(mut s, s.serial, Reply { account: ACCOUNT_B, check: "network", error: "x" })
+    assert google_checking(s, "google") && check_result(s, "google:2") == "network"
+    receive(mut s, first, Reply { account: ACCOUNT_A, check: "ok" })
+    assert check_result(s, "google") == "ok" && check_result(s, "google:2") == "network"
+    check_untouched(s)
+}
+
+test "a failed connection test never pauses, signs out or repeats what the helper said" {
+    let known = ["service_disabled", "client_refused", "client_user_mismatch", "admin_policy", "org_internal", "access_denied", "chat_not_found",
+        "bad_response", "signed_out", "missing_scope", "denied", "rate_limited", "unavailable", "network"]
+    let fallback = google_check_text("failed")
+    for slot in ["google", "google:2"] {
+        let account = if slot == "google" { ACCOUNT_A } else { ACCOUNT_B }
+        for reason in known {
+            let s = check_pair()
+            queue_do(mut s, .Setup(.Check(slot.clone())))
+            queue_answer(mut s, "check", "", Reply { account: account.clone(), check: reason.clone(), error: "invalid_grant UNAUTHENTICATED SECRET" })
+            let line = google_check_line(s, slot)
+            assert check_result(s, slot) == reason && line != fallback && !line.contains("SECRET") && !line.contains(reason)
+            check_untouched(s)
+        }
+        // Neither may an answer that Splack doesn't know, or one that contradicts itself.
+        for reply in [Reply { check: "SECRET", error: "SECRET" }, Reply { error: "The account helper didn’t respond." }, Reply {},
+                      Reply { check: "ok" }, Reply { check: "ok", account: ACCOUNT_C }, Reply { check: "ok", account: account.clone(), error: "SECRET" }] {
+            let s = check_pair()
+            queue_do(mut s, .Setup(.Check(slot.clone())))
+            queue_answer(mut s, "check", "", reply.clone())
+            assert google_check_line(s, slot) == fallback
+            check_untouched(s)
+        }
+        for (reply, result) in [(Reply { needsApproval: true, error: "x" }, "keychain"), (Reply { accountChanged: true, error: "x" }, "changed")] {
+            let s = check_pair()
+            queue_do(mut s, .Setup(.Check(slot.clone())))
+            queue_answer(mut s, "check", "", reply.clone())
+            assert check_result(s, slot) == result && google_check_line(s, slot) != fallback
+            check_untouched(s)
+        }
+    }
+}
+
+test "a cancelled or abandoned connection test cannot answer later" {
+    let away: Vec<Msg> = [.Setup(.CancelCheck("google:2")), .Close, .Settings, .Shortcuts(false), .SettingsStep(.Version), .Notify(.Show),
+        .Setup(.Continue), .Setup(.Find), .Setup(.Rename("google")), .Setup(.Disconnect("google")), .Setup(.Connect("google")), .Setup(.Add("google")), .Provider("google")]
+    for msg in away {
+        let s = check_pair()
+        queue_do(mut s, .Setup(.Check("google:2")))
+        let serial = s.serial
+        queue_do(mut s, msg.clone())
+        assert !google_checking(s, "google:2") && s.work.find_index(|r| r.serial == serial).is_none()
+        receive(mut s, serial, Reply { account: ACCOUNT_B, check: "network", error: "x" })
+        assert check_result(s, "google:2") != "network"
+    }
+    // Coming back shows no old result either.
+    let s = check_pair()
+    queue_do(mut s, .Setup(.Check("google:2")))
+    queue_answer(mut s, "check", "", Reply { account: ACCOUNT_B, check: "network", error: "x" })
+    queue_do(mut s, .Close)
+    queue_do(mut s, .Setup(.Show))
+    assert check_result(s, "google:2").is_empty()
+    check_untouched(s)
+}
+
+test "an answer for an account that ended or changed meanwhile is dropped" {
+    for way in 0..4u64 {
+        let s = check_pair()
+        queue_do(mut s, .Setup(.Check("google")))
+        let .Some(first) = s.accounts.remove("google") else { assert false; return }
+        if way == 0 { first.expired = true } else if way == 1 { first.locked = true } else if way == 2 { first.account = ACCOUNT_C }
+        if way < 3 { s.accounts.insert("google", move first) } else { account_drop(mut s, "google") }
+        receive(mut s, s.serial, Reply { account: ACCOUNT_A, check: "ok" })
+        assert check_result(s, "google").is_empty()
+        // Without a usable sign-in there is nothing to test.
+        if way != 2 { queue_do(mut s, .Setup(.Check("google"))); assert s.work.is_empty() }
+    }
+}
+
+test "leaving a second account's sign-in form returns to the original conversation without a read" {
+    for leave in [Msg.Setup(.Back), .Close, .Settings, .SettingsStep(.Version)] {
+        let s = check_pair()
+        queue_do(mut s, .Setup(.Check("google")))
+        queue_answer(mut s, "check", "", Reply { account: ACCOUNT_A, check: "missing_scope", error: "test failed" })
+        assert google_check_again(s, "google")
+        queue_do(mut s, .Setup(.Again("google")))
+        assert s.account == ACCOUNT_A && s.setup.page == .Google && s.work.is_empty()
+        queue_do(mut s, leave.clone())
+        assert s.account == ACCOUNT_B && current(s) == "C2" && s.work.is_empty()
+        assert s.drafts.lookup("C1") == .Some("Northwind draft")
+        assert s.accounts.get_view("google") is .Some(first) && first.drafts.lookup("C1") == .Some("Harbor draft")
+        if s.setup.page == .Welcome {
+            assert google_check_again(s, "google") && !google_check_again(s, "google:2")
+            let row = shortcut_page().child("onboarding").child("Your accounts").child("providers").child("google")
+            assert s.keys.focus == .Some(row.child("go"))
+        } else { assert check_result(s, "google").is_empty() }
+    }
+}
+
+test "a failed test can reopen a remembered Google sign-in without loading it first" {
+    let s = slot_pair()
+    queue_do(mut s, .Setup(.Show))
+    s.recent.insert("google", "C1")
+    s.book.items.push(SavedAccount { slot: "google", account: ACCOUNT_C })
+    queue_do(mut s, .Setup(.Check("google")))
+    queue_answer(mut s, "check", "", Reply { account: ACCOUNT_C, check: "signed_out", error: "test failed" })
+    assert google_check_again(s, "google")
+    queue_do(mut s, .Setup(.Again("google")))
+    assert !s.live && s.setup.page == .Google && s.work.is_empty()
+    queue_do(mut s, .Setup(.Back))
+    assert active_slot(s) == "slack:2" && s.account == ACCOUNT_B && s.work.is_empty()
+    assert google_check_again(s, "google")
+    queue_do(mut s, .Setup(.Check("google")))
+    queue_answer(mut s, "check", "", Reply { account: ACCOUNT_C, check: "ok" })
+    assert !google_check_again(s, "google") && !google_check_failed(s, "google")
+}
+
+test "the list after signing in counts as the first connection test" {
+    let s = setup_fixture("google")
+    s.helper = "/helpers/slack"
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    s.setup.google_file = "/example/client.json"
+    queue_do(mut s, .Setup(.Authorize))
+    receive(mut s, s.serial, Reply {})
+    queue_answer(mut s, "list", "", slot_reply(ACCOUNT_A, "harbor.example"))
+    assert s.setup.page == .Ready && check_result(s, "google") == "ok" && !waiting(s, "check", "")
+    queue_do(mut s, .Setup(.Continue))
+    s.work = []
+    queue_do(mut s, .Setup(.Show))
+    assert s.work.is_empty() && google_check_line(s, "google") == google_check_text("ok")
+    // A newer result replaces it.
+    queue_do(mut s, .Setup(.Check("google")))
+    queue_answer(mut s, "check", "", Reply { account: ACCOUNT_A, check: "denied", error: "x" })
+    queue_do(mut s, .Close)
+    queue_do(mut s, .Setup(.Show))
+    assert check_result(s, "google").is_empty()
+    // A partial list is not a clean result.
+    s.setup.signed_in = true
+    google_check_listed(mut s, Reply { account: ACCOUNT_A, error: "network error" })
+    assert check_result(s, "google").is_empty()
+    google_check_listed(mut s, Reply { account: ACCOUNT_A })
+    google_check_listed(mut s, Reply { error: "network error" })
+    assert check_result(s, "google").is_empty()
+}
+
+test "an empty Google list after signing in does not blame permissions" {
+    let s = setup_fixture("google")
+    receive(mut s, s.serial, Reply { account: ACCOUNT_A })
+    assert s.setup.page == .Problem && s.error.contains("no conversations yet") && !s.error.contains("permissions")
+}
+
+test "Slack, demo and unconfirmed accounts have no connection test" {
+    let s = slot_pair()
+    queue_do(mut s, .Setup(.Show))
+    s.work = []
+    s.recent.insert("google", "C1")
+    for slot in ["slack", "slack:2", "google", "google:2", "demo", ""] {
+        queue_do(mut s, .Setup(.Check(slot.clone())))
+        assert s.work.is_empty() && google_check_account(s, slot).is_empty()
+    }
+    // A remembered account is enough. It need not be open.
+    s.book.items.push(SavedAccount { slot: "google", account: ACCOUNT_C })
+    queue_do(mut s, .Setup(.Check("google")))
+    assert slot_list(helper_args(s.work[0])) == "--account=$ACCOUNT_C check" && active_slot(s) == "slack:2"
+}
+
+/// One Tab the way the window handles it, with scrolling.
+priv fn check_tab(mut b: NavBench, back: bool = false) {
+    map_key(mut b, ui.engine.HOST_KEY_TAB, if back { M_SHIFT } else { 0 })
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+}
+
+priv fn check_tab_to(mut b: NavBench, id: ui.Id, back: bool = false) {
+    for _ in 0..40u64 {
+        if b.scene.focused() == id { break }
+        check_tab(mut b, back)
+    }
+    assert b.scene.focused() == id
+}
+
+test "Tab reaches every account and button in both directions, however little fits" {
+    for (width, height) in [(820.0f32, 520.0f32), (546.6875, 346.6875), (1100.0, 760.0)] {
+        let b = nav_bench(check_pair(), width, height)
+        let page = shortcut_page().child("onboarding").child("Your accounts")
+        let rows = page.child("providers")
+        let order = [rows.child("slack"), rows.child("google"), rows.child("google").child("signout"), rows.child("google-check").child("Test connection")
+            rows.child("google:2"), rows.child("google:2").child("signout"), rows.child("google:2-check").child("Test connection"), page.child("add").child("google"), page.child("actions").child("return")]
+        for _ in 0..2u64 {
+            // In order: one lap of Tab passes them all.
+            let next: u64 = 0
+            for _ in 0..24u64 {
+                check_tab(mut b)
+                if next < order.len() && b.scene.focused() == order[next] { next += 1 }
+            }
+            assert next == order.len()
+            check_tab_to(mut b, settings_item_id(.Accounts))
+        }
+        check_tab_to(mut b, page.child("actions").child("return"))
+        for i in 0..order.len() { check_tab_to(mut b, order[order.len() - 1 - i], true) }
+        // Looking around with the wheel is left alone.
+        let list = rows
+        let view = nav_rect(b, list)
+        editor_input(mut b, .Wheel { x: view.x + 40.0, y: view.y + 40.0, dy: 60.0, precise: true })
+        let y = b.scene.scroll_of(list)
+        editor_input(mut b, .Tick { now_ns: b.now })
+        assert b.scene.scroll_of(list) == y && (height > 520.0 || y > 0.0)
+    }
+}
+
+test "the connection test fits, wraps and takes the keyboard, also at 150% zoom" {
+    for (width, height) in [(820.0f32, 520.0f32), (546.6875, 346.6875), (820.0, 620.0), (1100.0, 760.0)] {
+        for reason in ["", "ok", "service_disabled", "keychain"] {
+            let b = nav_bench(check_pair(), width, height)
+            let page = shortcut_page().child("onboarding").child("Your accounts")
+            let row = google_check_id(b.s, "google:2")
+            let start = row.child("Test connection")
+            assert row == page.child("providers").child("google:2-check")
+            check_tab_to(mut b, start)
+            assert hint_label(b.scene, start) == "Test connection for northwind.example, Google Chat"
+            map_key(mut b, ui.engine.HOST_KEY_ENTER)
+            assert google_checking(b.s, "google:2") && b.scene.focused() == start
+            // The key is still down.
+            map_key(mut b, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+            assert b.s.work.len() == 1
+            if reason != "service_disabled" { check_tab_to(mut b, row.child("Cancel"), true) }
+            if reason.is_empty() {
+                map_key(mut b, ui.engine.HOST_KEY_ENTER)
+                assert b.s.work.is_empty()
+            } else {
+                receive(mut b.s, b.s.serial, Reply { account: ACCOUNT_B, check: if reason == "keychain" { "" } else { reason.clone() }, needsApproval: reason == "keychain" })
+                assert check_result(b.s, "google:2") == reason
+                nav_frame(mut b)
+            }
+            for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+            // Cancel is gone, and did not take the keyboard with it.
+            assert b.scene.rect_of(row.child("Cancel")).is_none() && b.scene.focused() == start
+            let whole = nav_rect(b, row)
+            let text = nav_rect(b, row.child("result"))
+            let button = nav_rect(b, start)
+            let above = nav_rect(b, page.child("providers").child("google:2"))
+            let list = nav_rect(b, page.child("providers"))
+            assert text.w >= 150.0 && text.x + text.w <= button.x && button.x + button.w <= list.x + list.w && list.x + list.w <= width
+            assert whole.y >= above.y + above.h - 0.5 && text.y >= whole.y && text.y + text.h <= whole.y + whole.h
+            assert text.h <= 70.0 && whole.h >= 44.0
+            if height >= 520.0 {
+                let pane = nav_rect(b, page)
+                assert pane.y >= 44.0 && pane.y + pane.h <= height - 20.0
+            }
+        }
+    }
+}

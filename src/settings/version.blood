@@ -8,12 +8,32 @@ priv struct ReleaseChange { title: str, detail: str }
 @derive(Eq, std.Json)
 priv struct ReleaseNotes { version: str = "", build: u64 = 0, changes: Vec<ReleaseChange> = [] }
 
-priv fn release_version(version: str) -> bool {
-    let parts = version.split(".")
-    if parts.len() != 3 { return false }
-    for part in parts {
-        if part.is_empty() || part.len() > 4 || (part.len() > 1 && part.byte(0) == '0') { return false }
-        for c in part.chars() { if c < '0' || c > '9' { return false } }
+/// Three decimal fields of up to four digits, like Version in Release.swift.
+/// Compare bundled releases numerically, without allocating parts when drawing the gear.
+priv fn release_number(version: str) -> Option<u64> {
+    if version.len() < 5 || version.len() > 14 { return .None }
+    let number = 0u64
+    let start = 0u64
+    for field in 0..3u64 {
+        let end = start
+        let part = 0u64
+        while end < version.len() && std.text.is_ascii_digit(version.byte(end)) {
+            part = part * 10 + (version.byte(end) - '0').to_u64()
+            end += 1
+        }
+        if end == start || end - start > 4 || (end - start > 1 && version.byte(start) == '0') { return .None }
+        number = number * 10_000 + part
+        if field == 2 { return if end == version.len() { .Some(number) } else { .None } }
+        if end == version.len() || version.byte(end) != '.' { return .None }
+        start = end + 1
+    }
+    .None
+}
+
+priv fn version_valid(notes: ReleaseNotes) -> bool {
+    if notes.build == 0 || notes.build > 999999 || notes.changes.len() > 12 { return false }
+    for change in notes.changes {
+        if change.title.trim().is_empty() || change.title.len() > 60 || change.detail.trim().is_empty() || change.detail.len() > 240 { return false }
     }
     true
 }
@@ -22,55 +42,168 @@ priv fn version_load(path: str) -> ReleaseNotes needs { std.sys.Fs } {
     let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 8192)) else { return ReleaseNotes {} }
     let .Ok(text) = (try data.to_str()) else { return ReleaseNotes {} }
     let .Ok(notes) = (try std.json.decode<ReleaseNotes>(text)) else { return ReleaseNotes {} }
-    if !release_version(notes.version) || notes.build == 0 || notes.build > 999999 || notes.changes.len() > 12 { return ReleaseNotes {} }
-    for change in notes.changes {
-        if change.title.trim().is_empty() || change.title.len() > 60 || change.detail.trim().is_empty() || change.detail.len() > 240 {
-            return ReleaseNotes {}
-        }
-    }
+    if release_number(notes.version).is_none() || !version_valid(notes) { return ReleaseNotes {} }
     move notes
 }
 
-priv struct VersionSummary { installed: str, available: str, heading: str, newer: bool, remote: bool, local: bool }
+/// Older highlights ship separately. A missing or invalid history never hides this build's notes.
+priv fn version_history_load(path: str, installed: ReleaseNotes) -> Vec<ReleaseNotes> needs { std.sys.Fs } {
+    let .Some(previous) = release_number(installed.version) else { return [] }
+    let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 131072)) else { return [] }
+    let .Ok(text) = (try data.to_str()) else { return [] }
+    let .Ok(history) = (try std.json.decode<Vec<ReleaseNotes>>(text)) else { return [] }
+    if history.len() > 64 { return [] }
+    for notes in history {
+        let .Some(number) = release_number(notes.version) else { return [] }
+        if number >= previous || !version_valid(notes) || notes.changes.is_empty() { return [] }
+        previous = number
+    }
+    move history
+}
+
+priv struct VersionSummary { installed: str, available: str, newer: bool, remote: bool, local: bool }
 
 priv fn version_summary(u: Updates) -> VersionSummary {
     let current = if u.reply.current.is_empty() { u.installed.version.clone() } else { u.reply.current.clone() }
     let local = !current.is_empty() && current == u.installed.version
     let name = if local && u.installed.build > 0 { "$current (build ${u.installed.build})" } else { current.clone() }
-    let newer = release_version(u.reply.version)
+    let newer = update_available(u)
     let remote = newer && !u.reply.changes.is_empty()
     // The build only matters when it is all that changed.
     let available = if newer && current == u.reply.version && u.reply.build > 0 {
         "${u.reply.version} (build ${u.reply.build})"
     } else { u.reply.version.clone() }
-    let version = if remote { available.clone() } else if newer && current == u.reply.version { name.clone() } else { current.clone() }
-    let heading = if version.is_empty() { "What’s new" } else { "What’s new in $version" }
-    let installed = if current.is_empty() { "Version information is unavailable." } else { "Installed: Splack $name" }
-    VersionSummary { installed, available, heading, newer, remote, local }
+    let installed = if current.is_empty() { "Version unavailable" } else { "Splack $name" }
+    VersionSummary { installed, available, newer, remote, local }
 }
 
-/// The installed build and its highlights, or those of a newer signed release. The Version
-/// page scrolls as a whole, so this never needs a scroll area of its own.
-priv fn version_notes(u: Updates, mut v: ui.View<Msg>, p: Palette, link: bool) {
-    let summary = version_summary(u)
-    let small = type_style(mut v, 13.0, p.muted, false)
-    v.text_box("installed", summary.installed, .Fill, .Hug, small)
-    v.row("notes", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        v.text_box("title", summary.heading, .Fill, .Hug, type_style(mut v, 15.0, p.text, true))
-        v.describe_heading()
-        if link { control(mut v, p, if summary.newer { "Release notes" } else { "GitHub releases" }, false, .Updates(.Releases)) }
+/// Tab normally skips controls outside the viewport. Move between releases even when
+/// a long list of changes separates them. Opening a row reveals its first change.
+@derive(Copy)
+priv enum NotesGoal { Top, Header(u64), FirstChange(u64), Page { down: bool }, Keep { top: f32 } }
+
+/// A reply can insert a new release and change the height of the update controls.
+/// If someone has scrolled into the installed notes, keep the same text in view.
+priv fn notes_keep(mut u: Updates, scene: ui.Scene<Msg>) {
+    if u.page != .Version || u.notes_goal.is_some() { return }
+    let list = shortcut_page().child("updates")
+    if scene.scroll_of(list) < 0.5 { return }
+    let installed = list.child("changes").index(1)
+    let .Some(row) = scene.rect_of(installed) else { return }
+    let .Some(view) = scene.rect_of(list) else { return }
+    if row.y >= view.bottom() { return }
+    if !u.reply.changes.is_empty() && scene.rect_of(installed.child("items")).is_some() { u.notes_open.insert(1, true) }
+    u.notes_goal = .Some(.Keep { top: row.y })
+}
+
+priv fn notes_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    let .Some(goal) = s.updates.notes_goal else { return false }
+    let list = shortcut_page().child("updates")
+    let end = list.child("changes")
+    let target = match goal {
+        .Top => list.child("status")
+        .Header(row) => end.index(row).child("header")
+        .FirstChange(row) => end.index(row).child("items").index(0)
+        .Page { .. } | .Keep { .. } => {
+            s.updates.notes_goal = .None
+            let .Some(view) = scene.rect_of(list) else { return false }
+            let .Some(last) = scene.rect_of(end) else { return false }
+            let bottom = std.num.max(0.0f32, scene.eph.scroll_at(list, scene.now_ns).x + last.bottom() - view.bottom())
+            let dy = if goal is .Page { down } { view.h * (if down { 0.85 } else { -0.85 }) }
+                else if goal is .Keep { top } && scene.rect_of(end.index(1)) is .Some(row) { row.y - top }
+                else { return false }
+            if std.f32.abs(dy) < 0.5 || !scene.eph.scroll_by(list, dy, bottom, scene.now_ns) { return false }
+            scene.invalidate()
+            return true
+        }
     }
-    let changes = if summary.remote { u.reply.changes } else { u.installed.changes }
-    if (!summary.remote && !summary.local) || changes.is_empty() {
+    let last = if scene.rect_of(end).is_some() { end } else { list.child("empty") }
+    if pane_show(mut scene, list, target, last) { return true }
+    s.updates.notes_goal = .None
+    if !(goal is .Header(_)) || scene.focused() == target || scene.rect_of(target).is_none() { return false }
+    scene.input_with(mut s, .Focus { id: target }, draw, on)
+    scene.invalidate()
+    true
+}
+
+priv fn version_changes(mut v: ui.View<Msg>, p: Palette, changes: Vec<ReleaseChange>) {
+    // Line up the titles for scanning. Stack them above the detail at high zoom.
+    let wide = settings_width(v.width()) >= 720.0
+    let title = type_style(mut v, if wide { 14.0 } else { 15.0 }, p.text, true)
+    let detail = type_style(mut v, 14.0, p.text, false)
+    let bullet = type_style(mut v, 14.0, p.link, true)
+    let pad = ui.Insets { top: 12.0, left: 14.0, right: 12.0, bottom: 12.0 }
+    v.col("items", ui.Box { gap: if wide { 13.0 } else { 14.0 }, pad }) { mut v =>
+        for i in 0..changes.len() {
+            v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
+                v.text("bullet", "•", bullet)
+                v.decorative()
+                let words = if wide { v.open_row("words", ui.Box { gap: 16.0 }) } else { v.open_col("words", ui.Box { gap: 3.0 }) }
+                defer v.end(move words)
+                v.text_box("title", changes[i].title, if wide { .Fixed(210.0) } else { .Fill }, .Hug, title)
+                v.describe_heading()
+                v.text_box("detail", changes[i].detail, .Fill, .Hug, detail)
+            }
+        }
+    }
+}
+
+/// Keep row identities stable when a check adds an offer above the installed release:
+/// 0 is the signed offer, 1 the current build, and 2 onward the bundled history.
+priv fn version_notes(u: Updates, summary: VersionSummary, mut v: ui.View<Msg>, p: Palette, link: bool) {
+    let small = type_style(mut v, 13.0, p.text, false)
+    let first = if summary.remote { 0u64 } else { 1 }
+    let end = if summary.local && !u.installed.changes.is_empty() { u.history.len() + 2 } else { 1u64 }
+    v.row("notes", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text_box("title", "What’s new", .Fill, .Hug, type_style(mut v, 17.0, p.text, true))
+        v.describe_heading()
+        if link {
+            control(mut v, p, if summary.newer { "Release notes" } else { "GitHub releases" }, false, .Updates(.Releases))
+            if summary.newer { v.describe_label("Release notes for Splack ${summary.available} on GitHub") }
+            if first < end { v.on_key(.Tab, ui.Mods {}, .Updates(.ReadNotes(.Header(first)))) }
+        }
+    }
+    if first == end {
         v.text_box("empty", "Release notes are available on GitHub.", .Fill, .Hug, small)
         return
     }
-    v.col("changes", ui.Box { gap: 16.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
-        for i in 0..changes.len() {
-            v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
-                v.text_box("title", changes[i].title, .Fill, .Hug, type_style(mut v, 14.0, p.text, true))
-                v.describe_heading()
-                v.text_box("detail", changes[i].detail, .Fill, .Hug, small)
+    v.key(.PageDown, ui.Mods {}, .Updates(.ReadNotes(.Page { down: true })))
+    v.key(.PageUp, ui.Mods {}, .Updates(.ReadNotes(.Page { down: false })))
+    let style = v.style(ui.Style { bg: .Some(ink(p.sidebar)), hover_bg: .Some(ink(p.panel)), pressed_bg: .Some(ink(p.selected)),
+        radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.col("changes", ui.Box { gap: 6.0, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+        for row in first..end {
+            let open = u.notes_open.lookup(row) ?? (row == first)
+            let version = if row == 0 { summary.available.clone() }
+                else if row > 1 { u.history[row - 2].version.clone() }
+                else if summary.newer && u.reply.version == u.installed.version { "${u.installed.version} (build ${u.installed.build})" }
+                else { u.installed.version.clone() }
+            let label = if row == 0 { "Available" } else if row == 1 { "Installed" } else { "" }
+            let changes = if row == 0 { u.reply.changes } else if row == 1 { u.installed.changes } else { u.history[row - 2].changes }
+            let count = if changes.len() == 1 { "1 change" } else { "${changes.len()} changes" }
+            v.col_ix(row, ui.Box {}) { mut v =>
+                v.row("header", ui.Box { style, h: .Fixed(36.0), gap: 10.0, align: .Center }) { mut v =>
+                    v.on_click(.Updates(.Notes { row, open: !open }))
+                    v.describe_label("Version $version${if label.is_empty() { "" } else { ", $label" }}, $count${if open { "" } else { ", collapsed" }}")
+                    if open { v.describe(ui.EXPANDED, "") }
+                    v.describe_click_label(if open { "Collapse changes" } else { "Expand changes" })
+                    if row > first {
+                        v.on_key(.Up, ui.Mods {}, .Updates(.ReadNotes(.Header(row - 1))))
+                        v.on_key(.Tab, ui.Mods { shift: true }, .Updates(.ReadNotes(.Header(row - 1))))
+                    }
+                    if row + 1 < end {
+                        v.on_key(.Down, ui.Mods {}, .Updates(.ReadNotes(.Header(row + 1))))
+                        v.on_key(.Tab, ui.Mods {}, .Updates(.ReadNotes(.Header(row + 1))))
+                    }
+                    v.on_key(if open { .Left } else { .Right }, ui.Mods {}, .Updates(.Notes { row, open: !open }))
+                    v.icon("arrow", if open { "chevron.down" } else { "chevron.right" }, ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { weight: 2, tint: .Color(ink(p.text)) })
+                    v.text("version", version, type_style(mut v, 15.0, p.text, true))
+                    if !label.is_empty() { v.text("label", label, small) }
+                    v.space()
+                    v.text("count", count, small)
+                }
+                ignore_held(mut v)
+                if open { version_changes(mut v, p, changes) }
             }
         }
     }

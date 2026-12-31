@@ -61,7 +61,7 @@ priv enum InboxFilter { All, Unread, Mentions, Direct, Threads }
 priv struct InboxRow {
     slot: str, key: str, place: str, excerpt: str, day: str = ""
     author: str, user: str, when: str, at: u64
-    unread: bool, mention: bool, dm: bool, reply: bool
+    unread: bool, mention: bool, personal: bool, dm: bool, reply: bool
     /// Where its item is: a position in `Inbox.sources`, and in the items of that book.
     source: u64, item: u64
 }
@@ -110,6 +110,8 @@ priv struct Inbox {
     shown: Vec<u64> = []
     tops: Vec<f32> = [0.0]
     unread: u64 = 0
+    /// How many of the unread rows mention you by name.
+    personal: u64 = 0
     cursor: u64 = 0
     scroll: f32 = 0.0
     visit: InboxVisit = InboxVisit {}
@@ -213,7 +215,8 @@ priv fn inbox_post(post: Post, room: str) -> Post {
         author: post.author.clone(), user: post.user.clone(), time: post.time.clone(), date: post.date.clone()
         text: if post.ts.is_empty() { post.text.clone() } else { thread_cut(post.text, INBOX_TEXT) }
         ts: post.ts.clone(), thread: post.thread.clone(), created: post.created.clone(), createTime: post.createTime.clone()
-        mentioned: post.mentioned, reply: post.reply, room: room.clone(), files: move files
+        mentioned: post.mentioned, personal: post.personal, reply: post.reply, broadcast: post.broadcast
+        room: room.clone(), files: move files
     }
 }
 
@@ -254,6 +257,13 @@ priv fn inbox_fresh(book: InboxBook, host: str, room: str, root: str, post: Post
 priv fn inbox_news(book: InboxBook, host: str, room: str, root: str, post: Post, at: u64, key: str) -> bool {
     if !book.flags.is_empty() && book.flags.get_view(key) is .Some(flag) { return flag.unread }
     if post.mine || at == 0 { return false }
+    // A shared Slack reply has one Inbox row. Either view can be the first to
+    // load it, and reading it in either place is enough.
+    if post.broadcast && host == "slack" {
+        let channel = book.marks.get_cloned(room)
+        let thread = book.marks.get_cloned(inbox_thread_key(room, post.thread))
+        return (channel.is_some() || thread.is_some()) && at > std.num.max(channel ?? 0, thread ?? 0)
+    }
     if inbox_reached(book, host, room, root) is .Some(mark) { at > mark } else { false }
 }
 
@@ -265,6 +275,9 @@ priv fn inbox_unread(s: State, slot: str, room: str, root: str, post: Post) -> b
 
 /// Unread direct messages, mentions and replies in the workspaces the inbox shows.
 priv fn inbox_badge(s: State) -> u64 { s.inbox.unread }
+
+/// The unread ones that mention you by name, leaving out `@here` and the like.
+priv fn inbox_personal(s: State) -> u64 { s.inbox.personal }
 
 /// Take a book out to change it. One of another account is never reused.
 priv fn inbox_take(mut s: State, slot: str, account: str) -> InboxBook {
@@ -302,14 +315,39 @@ priv fn inbox_advance(mut book: InboxBook, key: str, at: u64) {
     if at > (book.marks.get_cloned(key) ?? 0) || !book.marks.contains(key) { book.marks.insert(key.clone(), at) }
 }
 
+/// The first page sets a starting position, even in the background. Keep any
+/// unread Slack replies already seen by sync in the other view. Moving the
+/// starting position back would make unrelated old messages look new.
+priv fn inbox_start(mut book: InboxBook, host: str, room: str, root: str, last: u64, shared: Set<str>) {
+    let key = if root.is_empty() { room.clone() } else { inbox_thread_key(room, root) }
+    if book.marks.contains(key) { return }
+    if host == "slack" {
+        for item in book.items {
+            if item.room != room || item.at > last || (!root.is_empty() && item.post.thread != root) { continue }
+            if !item.post.broadcast && !shared.contains(item.post.ts) { continue }
+            let id = inbox_item_key(item)
+            if !book.flags.contains(id) && inbox_news(book, host, room, item.root, item.post, item.at, id) {
+                book.flags.insert(id.clone(), InboxFlag { key: id, root: item.post.thread.clone(), at: item.at, unread: true })
+            }
+        }
+    }
+    book.marks.insert(move key, last)
+}
+
 /// Google replies share the conversation's read position unless they have a flag of their own.
 priv fn inbox_within(host: str, root: str, item: str) -> bool { root == item || (root.is_empty() && host == "google") }
 
-/// Read a conversation, or one thread of it, up to `at` and everything known to be in it.
-priv fn inbox_read(mut book: InboxBook, host: str, room: str, root: str, at: u64) {
+/// The other Slack view can already know about a shared reply beyond this
+/// page. Only an explicit Mark as read covers those replies too.
+priv fn inbox_read(mut book: InboxBook, host: str, room: str, root: str, at: u64, whole: bool = false) {
     let last = at
     for item in book.items {
-        if item.room != room || !inbox_within(host, root, item.root) || item.at <= last { continue }
+        if item.room != room { continue }
+        if host == "slack" && item.post.broadcast && (root.is_empty() || item.post.thread == root) {
+            if !whole && item.at > at { continue }
+            if !book.flags.is_empty() { let _ = book.flags.shift_remove(inbox_item_key(item)) }
+        } else if !inbox_within(host, root, item.root) { continue }
+        if item.at <= last { continue }
         // A reply that stays unread says nothing about how far its conversation was read.
         if item.root != root && !book.flags.is_empty() && book.flags.get_view(inbox_item_key(item)) is .Some(flag) && !flag.remote.is_empty() { continue }
         last = item.at
@@ -321,7 +359,12 @@ priv fn inbox_read(mut book: InboxBook, host: str, room: str, root: str, at: u64
     if last > 0 || root.is_empty() { inbox_advance(mut book, if root.is_empty() { room.clone() } else { inbox_thread_key(room, root) }, last) }
     let prefix = inbox_room_key(room)
     // Google keeps a thread unread after the conversation around it was read.
-    if !book.flags.is_empty() { book.flags.retain { key, flag => !key.starts_with(prefix) || !inbox_within(host, root, flag.root) || (!flag.remote.is_empty() && flag.root != root) } }
+    if !book.flags.is_empty() {
+        book.flags.retain { key, flag =>
+            !key.starts_with(prefix) || !inbox_within(host, root, flag.root) ||
+                (!flag.remote.is_empty() && flag.root != root) || (host == "slack" && !whole && flag.at > last)
+        }
+    }
 }
 
 // ---- collecting
@@ -344,8 +387,19 @@ priv fn inbox_edge(book: InboxBook) -> u64 {
 }
 
 /// Whether a message belongs in the inbox at all.
-priv fn inbox_wants(room: Room, post: Post, reply: bool, involved: bool) -> bool {
-    !post.mine && post.text != ACTIONS_GONE && (room.dm || room.group || post.mentioned || (reply && involved))
+priv fn inbox_wants(book: InboxBook, host: str, room: Room, post: Post, reply: bool, involved: bool, shared: bool = false) -> bool {
+    if post.mine || post.text == ACTIONS_GONE { return false }
+    if room.dm || room.group || post.mentioned || (reply && involved) { return true }
+    // A channel page may not know that we follow the reply's thread.
+    if host == "slack" && (post.broadcast || shared) {
+        return book.items.find_index(|item| item.room == room.id && item.post.ts == post.ts).is_some()
+    }
+    // Google can keep listing an unread message after an edit removes its mention.
+    // Refresh its existing row without adding unrelated space messages.
+    if host != "google" || book.flags.is_empty() { return false }
+    let key = search_key_in(room.id, post)
+    book.flags.get_view(key) is .Some(flag) && flag.unread && flag.remote == room.id &&
+        book.items.find_index(|item| inbox_named(item, key)).is_some()
 }
 
 priv fn inbox_item(room: Room, root: str, post: Post, at: u64) -> InboxItem {
@@ -353,9 +407,10 @@ priv fn inbox_item(room: Room, root: str, post: Post, at: u64) -> InboxItem {
 }
 
 /// Whether an item already says what this message would.
-priv fn inbox_same(item: InboxItem, room: Room, found: InboxFound, post: Post) -> bool {
+priv fn inbox_same(item: InboxItem, room: Room, found: InboxFound, post: Post, shared: Set<str>) -> bool {
     let old = item.post
-    if item.at != found.at || old.ts != post.ts || item.root != found.root || item.dm != (room.dm || room.group) || old.mentioned != post.mentioned { return false }
+    if item.at != found.at || old.ts != post.ts || item.root != found.root || item.dm != (room.dm || room.group) { return false }
+    if old.mentioned != post.mentioned || old.personal != post.personal || old.broadcast != (post.broadcast || shared.contains(post.ts)) { return false }
     if old.author != post.author || old.user != post.user || old.time != post.time || old.date != post.date { return false }
     if old.thread != post.thread || old.created != post.created || old.createTime != post.createTime { return false }
     if post.ts.is_empty() || post.text.len() <= INBOX_TEXT { if old.text != post.text { return false } }
@@ -366,15 +421,15 @@ priv fn inbox_same(item: InboxItem, room: Room, found: InboxFound, post: Post) -
 
 /// Replace the items between `first` and `last` with what a page has there, oldest first. A page
 /// of a conversation has no `thread`. Most pages bring nothing new, and then nothing is copied.
-priv fn inbox_replace(mut book: InboxBook, host: str, room: Room, thread: str, posts: Vec<Post>, found: Vec<InboxFound>, first: u64, last: u64) {
+priv fn inbox_replace(mut book: InboxBook, host: str, room: Room, thread: str, posts: Vec<Post>, found: Vec<InboxFound>, first: u64, last: u64, shared: Set<str>) {
     // A page can leave out replies, so it can't take away one that Google lists as unread.
     let kept: Set<str> = Set.new()
     for key in book.flags.keys_view() { if book.flags.get_view(key) is .Some(flag) && flag.remote == room.id { let _ = kept.insert(key.clone()) } }
     if !kept.is_empty() { for f in found { let _ = kept.remove(search_key_in(room.id, posts[f.post])) } }
     let left = found.len()
     let same = for item in book.items {
-        if !inbox_covers(item, host, room.id, thread, first, last) || (!kept.is_empty() && kept.contains(inbox_item_key(item))) { continue }
-        if left == 0 || !inbox_same(item, room, found[left - 1], posts[found[left - 1].post]) { break false }
+        if !inbox_covers(item, host, room.id, thread, first, last, shared) || (!kept.is_empty() && kept.contains(inbox_item_key(item))) { continue }
+        if left == 0 || !inbox_same(item, room, found[left - 1], posts[found[left - 1].post], shared) { break false }
         left -= 1
     } else { true }
     // Older ones than a full inbox keeps are missing on purpose.
@@ -382,14 +437,21 @@ priv fn inbox_replace(mut book: InboxBook, host: str, room: Room, thread: str, p
     if same { return }
     let timeless: Set<str> = Set.new()
     for f in found { if f.at == 0 { let _ = timeless.insert(search_key_in(room.id, posts[f.post])) } }
-    book.items.retain { item => (!inbox_covers(item, host, room.id, thread, first, last) || kept.contains(inbox_item_key(item))) && (item.at > 0 || !timeless.contains(inbox_item_key(item))) }
-    for f in found { book.items.push(inbox_item(room, f.root, posts[f.post], f.at)) }
+    book.items.retain { item => (!inbox_covers(item, host, room.id, thread, first, last, shared) || kept.contains(inbox_item_key(item))) && (item.at > 0 || !timeless.contains(inbox_item_key(item))) }
+    for f in found {
+        let item = inbox_item(room, f.root, posts[f.post], f.at)
+        if shared.contains(item.post.ts) { item.post.broadcast = true }
+        book.items.push(move item)
+    }
     inbox_trim(mut book)
     book.changed = true
 }
 
-priv fn inbox_covers(item: InboxItem, host: str, room: str, thread: str, first: u64, last: u64) -> bool {
-    item.at >= first && item.at <= last && item.room == room && (if thread.is_empty() { inbox_within(host, "", item.root) } else { item.root == thread })
+priv fn inbox_covers(item: InboxItem, host: str, room: str, thread: str, first: u64, last: u64, shared: Set<str>) -> bool {
+    if item.at < first || item.at > last || item.room != room { return false }
+    if thread.is_empty() { return inbox_within(host, "", item.root) || item.post.broadcast || shared.contains(item.post.ts) }
+    // The thread page can omit the broadcast subtype. The channel copy still knows its parent.
+    item.root == thread || (host == "slack" && item.root.is_empty() && item.post.thread == thread && item.post.ts != thread)
 }
 
 /// A thread can take the entire pane in a tab, a narrow split or a zoomed window.
@@ -440,7 +502,6 @@ priv fn inbox_scan(mut s: State, id: str) {
             if !line.is_empty() { s.inbox.visit.line = move line }
         }
         if watching {
-            inbox_read(mut book, slot_host(slot), id, "", 0)
             inbox_reach(s, mut book, id)
             unread = false
         } else if unread { s.inbox.visit.due = true }
@@ -454,11 +515,12 @@ priv fn inbox_scan(mut s: State, id: str) {
     inbox_index(mut s)
 }
 
-/// Move the mark to the newest message of the loaded page.
-priv fn inbox_reach(s: State, mut book: InboxBook, id: str) {
-    let last: u64 = 0
+/// Read through the newest message of the loaded page. A thread sync can
+/// already know about a shared reply that the channel hasn't loaded.
+priv fn inbox_reach(s: State, mut book: InboxBook, id: str, from: u64 = 0, whole: bool = false) {
+    let last = from
     if s.history.get_view(id) is .Some(posts) { for post in posts { last = std.num.max(last, inbox_at(post)) } }
-    if last > 0 { inbox_advance(mut book, id, last) }
+    inbox_read(mut book, s.host, id, "", last, whole)
 }
 
 /// Replace what the inbox knows of the page's span. Returns whether anything in it is unread.
@@ -476,15 +538,17 @@ priv fn inbox_collect(s: State, mut book: InboxBook, host: str, room: Room) -> b
     }
     let first = std.u64.MAX
     let last: u64 = 0
+    let shared: Set<str> = Set.new()
     for post in posts {
         let at = inbox_at(post)
         if at > 0 { first = std.num.min(first, at); last = std.num.max(last, at) }
+        if host == "slack" && post.broadcast { let _ = shared.insert(post.ts.clone()) }
     }
     if !book.marks.contains(room.id) {
         // The first page of a new conversation is not news, unless the provider says where
         // reading stopped.
         let mark = inbox_moment(room.read)
-        book.marks.insert(room.id.clone(), if mark > 0 { mark } else { last })
+        inbox_start(mut book, host, room.id, "", if mark > 0 { mark } else { last }, shared)
     }
     let found: Vec<InboxFound> = []
     let unread = false
@@ -492,15 +556,15 @@ priv fn inbox_collect(s: State, mut book: InboxBook, host: str, room: Room) -> b
         let post = posts[i]
         let at = inbox_at(post)
         let root = ""
-        if post.reply && !post.thread.is_empty() { root = post.thread.clone() }
+        if (post.reply || post.broadcast) && !post.thread.is_empty() { root = post.thread.clone() }
         else if host == "google" && !post.thread.is_empty() {
             if roots.get_view(post.thread) is .Some(parent) { if parent != post.ts { root = post.thread.clone() } }
             else { roots.insert(post.thread.clone(), post.ts.clone()) }
         }
         if inbox_fresh(book, host, room.id, root, post, at) { unread = true }
-        if inbox_wants(room, post, !root.is_empty(), involved.get_cloned(post.thread) ?? post.participating) { found.push(InboxFound { post: i, root: move root, at }) }
+        if inbox_wants(book, host, room, post, !root.is_empty(), involved.get_cloned(post.thread) ?? post.participating) { found.push(InboxFound { post: i, root: move root, at }) }
     }
-    inbox_replace(mut book, host, room, "", posts, found, first, last)
+    inbox_replace(mut book, host, room, "", posts, found, first, last, shared)
     unread
 }
 
@@ -519,6 +583,20 @@ priv fn inbox_scan_thread(mut s: State, i: u64, complete: bool = false) {
     if room_heard(mut s.rooms[at], recent_post(t.replies)) { s.moves.recent += 1 }
     let room = s.rooms[at]
     let involved = thread_involved(t)
+    // Slack's replies page can omit the subtype that the channel reported.
+    let shared: Set<str> = Set.new()
+    if host == "slack" {
+        for item in book.items {
+            if item.room == t.room && item.post.thread == t.id && (item.post.broadcast || (item.root.is_empty() && item.post.ts != t.id)) {
+                let _ = shared.insert(item.post.ts.clone())
+            }
+        }
+        // A non-mention can have been read in the channel before we knew
+        // the reader followed this thread. It won't have an Inbox row yet.
+        if s.history.get_view(t.room) is .Some(posts) {
+            for post in posts { if post.broadcast && post.thread == t.id { let _ = shared.insert(post.ts.clone()) } }
+        }
+    }
     let first = std.u64.MAX
     let last: u64 = 0
     let found: Vec<InboxFound> = []
@@ -526,12 +604,11 @@ priv fn inbox_scan_thread(mut s: State, i: u64, complete: bool = false) {
         let post = t.replies[j]
         let when = inbox_at(post)
         if when > 0 { first = std.num.min(first, when); last = std.num.max(last, when) }
-        if inbox_wants(room, post, true, involved) { found.push(InboxFound { post: j, root: t.id.clone(), at: when }) }
+        if inbox_wants(book, host, room, post, true, involved, shared.contains(post.ts)) { found.push(InboxFound { post: j, root: t.id.clone(), at: when }) }
     }
     if last > 0 {
-        let key = inbox_thread_key(t.room, t.id)
-        if host != "google" && !book.marks.contains(key) { book.marks.insert(key, last) }
-        inbox_replace(mut book, host, room, t.id, t.replies, found, first, last)
+        if host != "google" { inbox_start(mut book, host, t.room, t.id, last, shared) }
+        inbox_replace(mut book, host, room, t.id, t.replies, found, first, last, shared)
     }
     // An open thread is read even while the conversation beside it is scrolled away.
     if s.threads.selected == .Some(i) && inbox_thread_shown(s) {
@@ -561,22 +638,26 @@ priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: s
     let key = search_key_in(room.id, post)
     let reply = !root.is_empty()
     let google = reply && host == "google"
-    let mark = if reply { inbox_thread_key(room.id, root) } else { room.id.clone() }
+    let mark = if google { inbox_thread_key(room.id, root) } else { "" }
     // The first arrival is news. In Google a sync reply can precede the first unread search.
     // A mark just before it would hide older replies in that search.
     if google {
         if !post.mine && !post.notice && !book.flags.contains(key) && at > (book.marks.get_cloned(mark) ?? 0) {
             book.flags.insert(key.clone(), InboxFlag { key: key.clone(), root: root.clone(), at, unread: true, remote: room.id.clone() })
         }
-    } else if inbox_reached(book, host, room.id, root).is_none() { book.marks.insert(mark.clone(), if at > 0 { at - 1 } else { 0 }) }
+    } else { inbox_start(mut book, host, room.id, root, if at > 0 { at - 1 } else { 0 }, Set.new()) }
     let involved = post.participating
     if reply && !involved {
         if here { involved = inbox_involved(s.threads.items, room.id, root) }
         else if s.accounts.get_view(slot) is .Some(a) { involved = inbox_involved(a.threads.items, room.id, root) }
     }
-    if inbox_wants(room, post, reply, involved) {
-        book.items.retain { item => !inbox_named(item, key) }
-        book.items.push(inbox_item(room, root, post, at))
+    if inbox_wants(book, host, room, post, reply, involved) {
+        let item = inbox_item(room, root, post, at)
+        if book.items.find_index(|old| inbox_named(old, key)) is .Some(i) {
+            if book.items[i].post.broadcast { item.post.broadcast = true }
+            let _ = book.items.try_remove(i)
+        }
+        book.items.push(move item)
         inbox_trim(mut book)
         book.changed = true
     }
@@ -589,6 +670,10 @@ priv fn inbox_arrived(mut s: State, slot: str, account: str, room: Room, root: s
             } else if open && inbox_fresh(book, host, room.id, root, post, at) { s.inbox.visit.due = true }
         } else if reply {
             if open && !s.inbox.visit.held && inbox_thread_shown(s) { inbox_read(mut book, host, room.id, root, at) }
+            else if post.broadcast && s.history.get_view(room.id) is .Some(posts) && posts.find_index(|p| p.ts == post.ts).is_some() {
+                if inbox_watching(s) { inbox_read(mut book, host, room.id, "", at) }
+                else { s.inbox.visit.due = true }
+            }
         } else if inbox_watching(s) && google_reached(s, book, s.active) { inbox_read(mut book, host, room.id, root, at) }
         else if inbox_fresh(book, host, room.id, root, post, at) { s.inbox.visit.due = true }
     }
@@ -759,8 +844,7 @@ priv fn inbox_enter(mut s: State) {
     // Wait for the conversation behind a full-width thread or a missing Google page.
     if room_covered(s) || !google_opens(s, book, s.active) { s.inbox.visit.due = true }
     else if s.inbox.visit.from.is_some() || s.history.contains(id) {
-        inbox_read(mut book, slot_host(slot), id, "", s.inbox.visit.from ?? 0)
-        inbox_reach(s, mut book, id)
+        inbox_reach(s, mut book, id, s.inbox.visit.from ?? 0)
     }
     inbox_put(mut s, slot, move book)
     inbox_index(mut s)
@@ -780,7 +864,6 @@ priv fn inbox_watch(mut s: State, entering: bool = false) {
     }
     // Without a page or a mark there is no place to have read up to, only a dot set by hand.
     if s.history.contains(id) || book.marks.contains(id) {
-        inbox_read(mut book, slot_host(slot), id, "", 0)
         inbox_reach(s, mut book, id)
     } else { let _ = book.flags.shift_remove(inbox_room_key(id)) }
     inbox_put(mut s, slot, move book)
@@ -858,8 +941,7 @@ priv fn inbox_mark_room(mut s: State, id: str, unread: bool) {
     let book = inbox_take(mut s, slot, inbox_account(s))
     if unread { book.flags.insert(inbox_room_key(id), InboxFlag { key: inbox_room_key(id), unread }) }
     else {
-        inbox_read(mut book, slot_host(slot), id, "", inbox_moment(s.rooms[i].active))
-        inbox_reach(s, mut book, id)
+        inbox_reach(s, mut book, id, inbox_moment(s.rooms[i].active), true)
         for root in google_roots(book, id) {
             inbox_read(mut book, slot_host(slot), id, root, 0)
             google_quiet(mut s.threads, id, root)
@@ -966,6 +1048,7 @@ priv fn inbox_recount(mut s: State) {
             if unread == s.inbox.rows[i].unread { continue }
             s.inbox.rows[i].unread = unread
             if unread { s.inbox.unread += 1 } else { s.inbox.unread -= 1 }
+            if s.inbox.rows[i].personal { if unread { s.inbox.personal += 1 } else { s.inbox.personal -= 1 } }
             changed = true
         }
     }
@@ -984,6 +1067,7 @@ priv fn inbox_rebuild(mut s: State, slots: Vec<str>) {
     let rows: Vec<InboxRow> = []
     let sources: Vec<InboxSource> = []
     let count: u64 = 0
+    let personal: u64 = 0
     for slot in slots {
         let .Some(book) = s.inbox.books.get_view(slot) else { continue }
         let host = slot_host(slot)
@@ -1007,14 +1091,14 @@ priv fn inbox_rebuild(mut s: State, slots: Vec<str>) {
             if at == std.u64.MAX { continue }
             let key = inbox_item_key(item)
             let unread = inbox_news(book, host, item.room, item.root, item.post, item.at, key)
-            if unread { count += 1 }
+            if unread { count += 1; if item.post.personal { personal += 1 } }
             let reply = !item.root.is_empty()
             let place = inbox_place(rooms[at], host, reply)
             rows.push(InboxRow {
                 slot: slot.clone(), key: move key, excerpt: inbox_excerpt(item.post), day: item.post.date.clone()
                 place: if slots.len() > 1 { "${source.label} · $place" } else { place }
                 author: item.post.author.clone(), user: item.post.user.clone(), when: item.post.time.clone(), at: item.at
-                unread, mention: item.post.mentioned, dm: item.dm, reply, source: sources.len(), item: n
+                unread, mention: item.post.mentioned, personal: item.post.personal, dm: item.dm, reply, source: sources.len(), item: n
             })
         }
         sources.push(move source)
@@ -1024,6 +1108,7 @@ priv fn inbox_rebuild(mut s: State, slots: Vec<str>) {
     s.inbox.rows = move rows
     s.inbox.sources = move sources
     s.inbox.unread = count
+    s.inbox.personal = personal
     inbox_filter(mut s, chosen)
 }
 
@@ -1096,7 +1181,7 @@ priv fn inbox_restore(mut s: State, move saved: SavedInbox, allowed: Set<str>) {
     let have: Set<str> = Set.new()
     for item in book.items { let _ = have.insert(inbox_item_key(item)) }
     for item in move saved.items {
-        if !allowed.contains(item.room) || item.post.room != item.room || have.contains(inbox_item_key(item)) { continue }
+        if !allowed.contains(item.room) || item.post.room != item.room || !have.insert(inbox_item_key(item)) { continue }
         book.items.push(move item)
     }
     let legacy = !saved.thread_micros && slot_host(slot) == "google"

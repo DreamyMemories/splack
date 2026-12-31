@@ -1,0 +1,232 @@
+namespace splack
+
+priv const NO_WRITE: str = "Slack error (chat.postMessage): missing_scope; needs scope chat:write; run `slack login`, or replace SLACK_TOKEN if you set it"
+priv const NO_GOOGLE: str = "Google error (messages.list): PERMISSION_DENIED ACCESS_TOKEN_SCOPE_INSUFFICIENT; run `google login`"
+priv const NO_GRANT: str = "Google error (token): invalid_grant; run `google login`"
+priv const REVOKED: str = "Slack error (chat.postMessage): token_revoked; run `slack login`, or replace SLACK_TOKEN if you set it"
+
+priv fn advice_plain(text: str) -> bool {
+    !text.is_empty() && !text.contains("`") && !text.contains("SLACK_TOKEN") && !text.contains(" login") && !text.contains("run ")
+}
+
+priv fn advice_login(host: str, move reply: Reply) -> State {
+    let s = setup_fixture(host)
+    s.slack_client = "1.2"
+    s.google_client = "team.apps.googleusercontent.com"
+    receive(mut s, s.serial, Reply { error: "not signed in; run `$host login`", errorCode: "signed_out" })
+    capture_request(mut s)
+    assert waiting(s, "login", "")
+    receive(mut s, s.serial, move reply)
+    capture_request(mut s)
+    move s
+}
+
+test "a sign-in that ran out of time or was declined says what to do in the app and starts nothing" {
+    for host in ["slack", "google"] {
+        let s = advice_login(host, Reply { error: "sign-in timed out; run `$host login` to try again", errorCode: "sign_in_timeout" })
+        assert s.setup.page == setup_form(s) && s.work.is_empty() && s.pending.is_empty()
+        assert s.error.contains("run `$host login`")
+        let text = advice_setup(s)
+        assert advice_plain(text) && text.starts_with("Sign-in timed out.") && text.contains("admin") == (host == "slack")
+    }
+    let s = advice_login("slack", Reply { error: "sign-in cancelled in Slack", errorCode: "sign_in_denied" })
+    assert s.setup.page == .Slack && s.work.is_empty()
+    assert advice_setup(s) == "Slack sign-in didn’t finish. If you requested approval, try again after your admin approves the app."
+    // Closing Splack's own dialog is a choice.
+    let own = advice_login("slack", Reply { error: "sign-in cancelled" })
+    assert advice_setup(own).starts_with("Sign-in cancelled.")
+    let google = advice_login("google", Reply { error: NO_GRANT.clone(), errorCode: "signed_out" })
+    assert google.setup.page == .Google && advice_plain(advice_setup(google)) && advice_setup(google).contains("Continue in browser")
+    let partial = advice_login("google", Reply { error: "Google did not grant chat.messages; sign in again and allow every permission", errorCode: "permission_missing" })
+    assert advice_setup(partial).contains("Read state is optional") && partial.advice.lacking.is_empty()
+    // Policies, a refused client and older helpers keep their own words.
+    let admin = "your Google Workspace administrator does not allow this app; ask them to approve it, then sign in again"
+    assert advice_setup(advice_login("google", Reply { error: admin.clone() })) == admin
+    assert advice_login("google", Reply { error: "Choose the file", clientRefused: true }).setup.google_options
+}
+
+test "a missing permission keeps the account and its draft, and signing in again replaces nothing first" {
+    let s = setup_live("slack")
+    s.slack_client = "1.2"
+    let here = current(s)
+    update(mut s, .Edit("unsent"))
+    update(mut s, .Send)
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply { error: NO_WRITE.clone(), errorCode: "permission_missing" })
+    assert s.live && !s.expired && s.drafts.lookup(here) == .Some("unsent")
+    let .Some(key) = send_failure(s, here) else { assert false; return }
+    let .Some(failure) = s.failures.get_view(key) else { assert false; return }
+    assert failure.reason == NO_WRITE
+    let shown = advice_failure(s, failure.reason)
+    assert advice_plain(shown) && shown.starts_with("Not sent.") && shown.contains("chat:write") && shown.ends_with("then sign in again.")
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let main = ui.key("window").child("root").child("main")
+    let button = main.child("failure").child("Sign in again")
+    assert b.scene.rect_of(button).is_some()
+    nav_input(mut b, .Activate { id: button })
+    assert b.s.setup.page == .Slack && b.s.settings && b.s.live && !waiting(b.s, "login", "") && !waiting(b.s, "logout", "")
+    // Going back leaves everything as it was.
+    update(mut b.s, .Setup(.Back))
+    update(mut b.s, .Setup(.Continue))
+    assert b.s.live && current(b.s) == here && b.s.drafts.lookup(here) == .Some("unsent")
+    capture_request(mut b.s)
+    update(mut b.s, .Setup(.Again("slack")))
+    update(mut b.s, .Setup(.Authorize))
+    capture_request(mut b.s)
+    assert waiting(b.s, "login", "1.2")
+    queue_answer(mut b.s, "login", "1.2", Reply {})
+    capture_request(mut b.s)
+    queue_answer(mut b.s, "list", "", account_reply())
+    assert b.s.setup.page == .Ready && !setup_personalizing(b.s) && b.s.advice.lacking.is_empty()
+    assert b.s.drafts.lookup(here) == .Some("unsent") && !advice_signs_in(b.s, NO_WRITE)
+    assert advice_failure(b.s, NO_WRITE).contains("Try again now")
+}
+
+test "an unreadable conversation offers the right account's sign-in form" {
+    let s = setup_live("google")
+    s.google_client = "team.apps.googleusercontent.com"
+    let _ = s.history.shift_remove(current(s))
+    update(mut s, .Refresh)
+    capture_request(mut s)
+    receive(mut s, s.serial, Reply { error: NO_GOOGLE.clone(), errorCode: "permission_missing" })
+    assert !s.expired && s.history_error == NO_GOOGLE && s.error == NO_GOOGLE && room_status(s, current(s))
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let button = ui.key("window").child("root").child("main").child("timeline").child("Sign in again")
+    nav_input(mut b, .Activate { id: button })
+    assert b.s.setup.page == .Google && active_slot(b.s) == "google" && b.s.work.find_index(|r| r.verb == "login").is_none()
+}
+
+test "Settings signs in again to a parked account without opening a browser or losing the other one" {
+    let s = setup_live("slack")
+    s.slack_client = "3.4"
+    advice_note(mut s, Request { helper: "", verb: "send", id: "C1", body: "", account: s.account.clone() },
+        Reply { error: NO_WRITE.clone(), errorCode: "permission_missing" })
+    assert advice_signs_in(s, NO_WRITE)
+    update(mut s, .Setup(.Show))
+    update(mut s, .Setup(.Connect("google")))
+    capture_request(mut s)
+    let other = account_reply()
+    other.account = "99992222333344445555666677778888"
+    queue_answer(mut s, "list", "", move other)
+    assert s.live && active_slot(s) == "google" && s.accounts.contains("slack")
+    assert s.advice.lacking == ["slack"] && advice_code(s, NO_WRITE).is_empty()
+    update(mut s, .Setup(.Show))
+    if s.setup.page != .Welcome { update(mut s, .Setup(.Show)) }
+    capture_request(mut s)
+    s.work = []
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let rows = ui.key("window").child("root").child("settings").child("onboarding").child("Your accounts").child("providers")
+    nav_input(mut b, .Activate { id: rows.child("slack").child("go") })
+    assert active_slot(b.s) == "slack" && b.s.setup.page == .Slack && b.s.live && b.s.accounts.contains("google")
+    assert advice_signs_in(b.s, NO_WRITE)
+    assert !waiting(b.s, "login", "") && slack_client_choice(b.s) == "3.4"
+}
+
+test "signing in again waits for changes and leaves stopped accounts to Reconnect" {
+    let s = setup_live("slack")
+    update(mut s, .Edit("unsent"))
+    update(mut s, .Send)
+    capture_request(mut s)
+    update(mut s, .Setup(.Again("slack")))
+    assert !setup_visible(s) && writes_pending(s)
+    let t = setup_live("slack")
+    t.locked = true
+    update(mut t, .Setup(.Again("slack")))
+    assert t.setup.page == .Keychain && t.pending.is_empty()
+}
+
+test "an uncertain change never reads like a safe retry, whatever its code" {
+    let s = setup_live("slack")
+    s.advice.lacking = ["slack"]
+    let doubt = "$NO_WRITE; message may have been sent, check before retrying"
+    advice_note(mut s, Request { helper: "", verb: "send", id: "C1", body: "" }, Reply { error: doubt.clone(), errorCode: "permission_missing" })
+    let shown = advice_failure(s, doubt)
+    assert shown.contains("Check the conversation") && !shown.contains("Not sent") && !shown.contains("ign in again")
+    assert !advice_signs_in(s, doubt) && shot_doubtful(doubt)
+}
+
+test "an ended session shows no terminal advice, before or after reconnecting" {
+    let s = setup_live("slack")
+    queue_do(mut s, .Refresh)
+    let read = s.serial
+    update(mut s, .Edit("unsent"))
+    update(mut s, .Send)
+    capture_request(mut s)
+    receive(mut s, read, Reply { error: "token_revoked", errorCode: "signed_out" })
+    assert s.expired
+    receive(mut s, s.serial, Reply { error: REVOKED.clone(), errorCode: "signed_out" })
+    assert s.expired && s.drafts.lookup(current(s)) == .Some("unsent")
+    assert advice(s, REVOKED) == "Your sign-in expired. Reconnect in Settings → Accounts."
+    s.expired = false
+    assert advice_plain(advice_failure(s, REVOKED)) && advice_failure(s, REVOKED).contains("connected again")
+}
+
+test "a foreground emoji refusal offers sign-in until an expired session reconnects" {
+    let s = setup_live("slack")
+    s.pending = "emoji"
+    capture_request(mut s)
+    let error = "Slack error (emoji.list): missing_scope; needs scope emoji:read; run `slack login`"
+    queue_answer(mut s, "emoji", "", Reply { error: error.clone(), errorCode: "permission_missing" })
+    assert advice_signs_in(s, s.error) && advice(s, s.error).contains("emoji:read")
+    s.expired = true
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Connect("slack")))
+    queue_answer(mut s, "list", "", account_reply())
+    assert !s.expired && s.advice.lacking.is_empty() && !advice_signs_in(s, error)
+}
+
+test "authorization waits for a notification reply started while the form was open" {
+    let s = setup_live("slack")
+    s.slack_client = "1.2"
+    queue_do(mut s, .Setup(.Again("slack")))
+    s.work.push(Request { helper: "", slot: "slack", account: s.account.clone(), serial: 901, verb: "inline-send", id: "C2", body: "hi" })
+    queue_do(mut s, .Setup(.Authorize))
+    assert s.setup.page == .Slack && s.error.contains("wait") && !waiting(s, "login", "")
+}
+
+test "advice is bounded, needs a code and ignores optional background work" {
+    let s = setup_live("slack")
+    assert advice(s, NO_WRITE) == NO_WRITE && !advice_signs_in(s, NO_WRITE)
+    for verb in ["presence", "thumbnail", "art", "emoji", "sync"] {
+        advice_note(mut s, Request { helper: "", verb: verb.clone(), id: "", body: "", background: true }, Reply { error: NO_WRITE.clone(), errorCode: "permission_missing" })
+    }
+    assert s.advice.lacking.is_empty() && s.advice.notes.len() == 1
+    for i in 0..ADVICE_KEPT + 5 {
+        advice_note(mut s, Request { helper: "", verb: "search", id: "", body: "" }, Reply { error: "error $i", errorCode: "permission_missing" })
+    }
+    assert s.advice.notes.len() == ADVICE_KEPT && s.advice.lacking.len() == 1
+    let old = try std.json.decode<Reply>("{\"error\":\"rate limited\"}")
+    let new = try std.json.decode<Reply>("{\"error\":\"x\",\"errorCode\":\"signed_out\"}")
+    assert old is .Ok(a) && a.errorCode.is_empty()
+    assert new is .Ok(b) && b.errorCode == "signed_out"
+}
+
+test "search and image previews offer the same way back to sign-in" {
+    let s = queue_live()
+    let post = queue_post("1", "")
+    let file = FileInfo { id: "F1", name: "photo.png", width: 40, height: 40, image: true }
+    post.files = [move file]
+    s.history.insert("C1", [move post])
+    let b = nav_bench(move s, 820.0, 520.0)
+    nav_click(mut b, feed_content(0).child("file0").child("preview"))
+    queue_answer(mut b.s, "preview", "F1", Reply { error: NO_WRITE.clone(), errorCode: "permission_missing" })
+    nav_frame(mut b)
+    let note = ui.key("window").child("viewer").child("note")
+    assert viewer_open(b.s) && b.scene.rect_of(note.child("Retry")).is_none()
+    nav_input(mut b, .Activate { id: note.child("Sign in again") })
+    assert !viewer_open(b.s)
+    assert b.s.setup.page == .Slack
+    assert !changing_account(b.s)
+    update(mut b.s, .Setup(.Back))
+    update(mut b.s, .Setup(.Continue))
+    update(mut b.s, .Search(.Open))
+    b.s.search.error = NO_WRITE.clone()
+    nav_frame(mut b)
+    let panel = ui.key("window").child("message-search").child("center").child("panel")
+    let button = panel.child("notice").child("Sign in again")
+    let (box, at) = (nav_rect(b, panel), nav_rect(b, button))
+    assert at.x >= box.x && at.x + at.w <= box.x + box.w
+    assert b.s.search.error == NO_WRITE && advice_plain(advice(b.s, NO_WRITE)) && advice(b.s, NO_WRITE).ends_with("Settings → Accounts.")
+    nav_input(mut b, .Activate { id: button })
+    assert !b.s.search.open && b.s.setup.page == .Slack
+}

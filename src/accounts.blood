@@ -27,7 +27,11 @@ priv struct AccountBook { version: u64, active: str = "", items: Vec<SavedAccoun
 
 priv struct Accounts {
     items: Vec<SavedAccount> = []
+    /// What colleagues need to join these workspaces. Never saved.
+    shares: Vec<SlackShare> = []
     changed: bool = false
+    /// Removing a first slot also changes the legacy place file, even if it was never opened.
+    save_place: bool = false
     /// The slot to open next time, while nothing is open.
     last: str = ""
     /// What the file holds, and the place it was checked at.
@@ -35,6 +39,10 @@ priv struct Accounts {
     place: str = ""
     /// A newer version wrote the file, so leave it alone.
     newer: bool = false
+    /// The last connection check of each Google slot. Never saved.
+    checks: Map<str, GoogleCheck> = Map.new()
+    /// A sign-in form temporarily parked this slot without trimming the replies being read.
+    full_threads: str = ""
 }
 
 /// 1 for a provider's first slot, and 0 for anything that is not a slot. Only exact spellings count,
@@ -65,6 +73,16 @@ priv fn slot_option(slot: str) -> str { if slot_number(slot) > 1 { slot.clone() 
 priv fn request_slot(s: State) -> str { slot_option(active_slot(s)) }
 
 priv fn saved_account(s: State, slot: str) -> Option<u64> { s.book.items.find_index(|item| item.slot == slot) }
+
+/// Who owns the drafts in this slot, even while its session is stopped or not open yet.
+priv fn account_owner(s: State, slot: str) -> str {
+    if active_slot_is(s, slot) {
+        if s.live { return s.account.clone() }
+        if !s.prefill.is_empty() && !s.setup.draft_account.is_empty() { return s.setup.draft_account.clone() }
+    }
+    if s.accounts.get_view(slot) is .Some(a) { return a.account.clone() }
+    if saved_account(s, slot) is .Some(i) { s.book.items[i].account.clone() } else { "" }
+}
 
 /// Where a slot goes that has no place yet: after its provider's others, with Slack before Google.
 priv fn slot_spot(slots: Vec<str>, slot: str) -> u64 {
@@ -222,8 +240,14 @@ priv fn account_record(mut s: State, slot: str, account: str, name: str) {
 }
 
 priv fn account_drop(mut s: State, slot: str) {
+    if slot_number(slot) == 1 { s.book.save_place = true }
+    share_drop(mut s, slot)
     let _ = s.recent.remove(slot)
     let _ = s.rosters.remove(slot)
+    advice_forget(mut s, slot)
+    s.advice.notes.retain { note => note.slot != slot }
+    let _ = s.book.checks.remove(slot)
+    google_check_cancel(mut s, slot)
     let _ = s.arrivals.retry.remove(slot)
     notice_forget(mut s, slot)
     s.work.retain { r => !(r.slot == slot && (sync_work(r) || r.verb == "resume-slot")) }
@@ -236,9 +260,7 @@ priv fn account_twin(s: State, account: str) -> Option<str> {
     let here = active_slot(s)
     for slot in known_slots(s) {
         if slot == here || slot_host(slot) != s.host { continue }
-        let known = if s.accounts.get_view(slot) is .Some(open) { open.account.clone() }
-            else if saved_account(s, slot) is .Some(i) { s.book.items[i].account.clone() } else { "" }
-        if known == account { return .Some(slot.clone()) }
+        if account_owner(s, slot) == account { return .Some(slot.clone()) }
     }
     .None
 }
@@ -249,7 +271,15 @@ priv fn account_twin(s: State, account: str) -> Option<str> {
 priv fn account_repeats(mut s: State, reply: Reply) -> bool {
     if reply.rooms.is_empty() || !local_account(reply.account) { return false }
     let fresh = s.setup.signed_in || (s.slot > 1 && saved_account(s, active_slot(s)).is_none())
-    if fresh && account_twin(s, reply.account) is .Some(twin) {
+    if (fresh || (s.live && s.account != reply.account)) && account_twin(s, reply.account) is .Some(twin) {
+        if !fresh {
+            // A session from another window is not ours to remove.
+            s.setup.page = .Problem
+            s.error = "${slot_label(s, twin)} is already connected. Sign in to the original account here."
+            s.expired = true
+            s.paused = true
+            return true
+        }
         s.setup.twin = twin
         s.setup.page = .Waiting
         s.settings = true
@@ -257,6 +287,7 @@ priv fn account_repeats(mut s: State, reply: Reply) -> bool {
         return true
     }
     account_note(mut s, reply.account, reply.accountName)
+    share_note(mut s, SlackShare { slot: active_slot(s), account: reply.account.clone(), team: reply.slackTeam.clone(), client: reply.slackClient.clone() })
     false
 }
 
@@ -269,7 +300,7 @@ priv fn account_forgotten(mut s: State) {
         // The account that was here still has its drafts in memory.
         s.expired = true
         s.paused = true
-        s.setup.page = setup_form(s)
+        setup_show_form(mut s)
         s.error = "That’s $name, which is already connected. Sign in to the original account here."
         return
     }
@@ -345,7 +376,7 @@ priv fn accounts_book(s: State) -> AccountBook {
 
 /// Runs every turn of the event loop, so look for a change before encoding anything.
 priv fn accounts_sync(mut s: State) needs { std.sys.Fs } {
-    if s.prefs.is_empty() || s.book.newer { return }
+    if s.prefs.is_empty() || s.book.newer || setup_visiting(s) { return }
     let place = if s.live { "${active_slot(s)} ${current(s)}" } else { s.book.place.clone() }
     if !s.book.changed && place == s.book.place { return }
     s.book.changed = false

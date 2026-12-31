@@ -12,7 +12,7 @@ struct Output: Codable, Equatable {
     var build = 0
     var changes: [ReleaseChange] = []
     var ready = false
-    /// Identifies the exact download offered for Install & Restart.
+    /// Identifies the exact download offered for installation.
     var sha256 = ""
     /// The signed release was read and is not newer than this build.
     var latest = false
@@ -206,7 +206,7 @@ struct Updater: Sendable {
            let known = try? SignedManifest.open(envelope, keys: keys),
            var available = try? report(known, bundle, store, ready: ready) {
             // Older signed notes are still useful. Only a recent, successful
-            // check can show the green checkmark after a relaunch.
+            // check can show “Up to date” after a relaunch.
             if available.latest {
                 available.latest = state.checked.map { (0..<Self.checkInterval).contains(now().timeIntervalSince($0)) } ?? false
             }

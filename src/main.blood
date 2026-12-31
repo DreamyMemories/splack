@@ -33,6 +33,9 @@ priv struct Post {
     /// "receipt" waits for the provider's text, "flattens" or "blocked" warns of content loss.
     links: Vec<PostLink> = [], editing: str = "", edited: bool = false
     ts: str = "", thread: str = "", date: str = "", created: str = "", mine: bool = false, mentioned: bool = false
+    /// The mention names you, not just everyone in the conversation. Messages saved before this
+    /// existed don't say so until the provider sends them again.
+    personal: bool = false
     createTime: str = ""
     user: str = "", room: str = "", files: Vec<FileInfo> = [], participating: bool = false
     /// A Google Chat thread reply, and a line such as "joined the channel" that nobody wrote.
@@ -66,20 +69,31 @@ priv struct Reply {
     presence: Vec<Presence> = []
     thumbnail: str = ""
     account: str = "", accountName: str = ""
+    /// From Slack's `list`: the workspace and the public Client ID of this very account.
+    slackTeam: str = "", slackClient: str = ""
     people: Vec<Person> = []
     hasMore: bool = false
     needsApproval: bool = false
+    clientRefused: bool = false
+    /// What `error` means, when the app has its own advice for it. See `advice`.
+    errorCode: str = ""
     accountChanged: bool = false
     active: str = ""
     savedDrafts: str = "", savedHistory: str = ""
     draftsRevision: str = "", historyRevision: str = ""
     stateConflict: bool = false
     /// From `sync`: messages after each cursor, the time of the first pass, and whether search worked.
-    pages: Vec<SyncPage> = [], clock: str = "", hintsFailed: bool = false
+    pages: Vec<SyncPage> = [], clock: str = "", hintsFailed: bool = false, hintsRetryAfter: u64 = 0
     dmRecent: Vec<DMRecent> = []
+    /// Slack methods to leave alone, even if `error` is empty or names another problem.
+    limits: Vec<MethodLimit> = []
+    /// A list that worked, although the provider has more conversations. `error` says so too.
+    roomsTruncated: bool = false
     /// Only a complete list says that a message missing from it was read.
     googleUnread: Vec<GoogleUnread> = [], googleUnreadComplete: bool = false
     shots: Vec<Shot> = []
+    /// From Google's `check`: "ok" or a reason. See `google_check_text`.
+    check: str = ""
 }
 priv struct Request {
     helper: str, verb: str, id: str, body: str, argument: str = "", extra: str = ""
@@ -131,14 +145,18 @@ priv struct State {
     helper: str = ""
     /// A command-line preview may use the local image tools, never a saved sign-in.
     demo_only: bool = false
-    host: str = "demo"
+    /// The open account's provider. Empty while no account is open, and "demo" only in previews and tests.
+    host: str = ""
     /// Which of the provider's sign-ins is open. See `active_slot`.
     slot: u64 = 1
     book: Accounts = Accounts {}
     destination: str = ""
     prefill: str = ""
     setup: Setup = Setup {}
+    advice: Advice = Advice {}
     slack_client: str = ""
+    /// Public Desktop client ID supplied by the build. A local google.json takes precedence.
+    google_client: str = ""
     google_config: bool = false
     mark: ui.ImageId = ui.ImageId.none()
     url: str = ""
@@ -245,7 +263,7 @@ priv struct State {
 }
 
 priv fn demo() -> State {
-    let s = State { rooms: [
+    let s = State { host: "demo", rooms: [
         Room { id: "G", name: "general" }, Room { id: "B", name: "builds" },
         Room { id: "D", name: "design" }, Room { id: "R", name: "random" },
         Room { id: "M", name: "Maya Chen", dm: true }, Room { id: "J", name: "Jon Bell", dm: true }
@@ -306,7 +324,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         if !reply.error.is_empty() {
             s.error = reply.error.clone()
             if signed_out(reply.error) {
-                s.setup.page = setup_form(s)
+                setup_show_form(mut s)
                 s.error = ""
             } else { s.setup.page = .Keychain }
             return
@@ -315,6 +333,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.paused = false
         s.error = ""
         if s.live {
+            s.setup.again = false
             setup_leave(mut s)
             s.pending = "history"
         } else {
@@ -324,6 +343,18 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         return
     }
     if s.pending == "list" && !reply.rooms.is_empty() {
+        // A partial list can't say whether the room requested by --compose is accessible.
+        // Keep the text out of every composer until the destination is confirmed.
+        if !s.live && !s.prefill.is_empty() && !s.destination.is_empty() && !roster_complete(reply) &&
+           reply.rooms.find_index(|room| room.id == s.destination).is_none() {
+            s.pending = ""
+            s.background_sync = false
+            s.settings = true
+            s.setup.page = .Problem
+            s.error = if reply.roomsTruncated || reply.error.starts_with("room list truncated") { "The list is incomplete. Splack can check up to 1,000 conversations." }
+                else { "The conversation list is incomplete. Try again or copy your draft." }
+            return
+        }
         art_clear(mut s.art)
         s.prefetch = Prefetch { now: s.prefetch.now }
         s.work.retain { r => !r.prefetch }
@@ -331,6 +362,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
     art_queue(mut s.art, std.mem.take(mut reply.art))
     if s.pending == "art" { s.pending = ""; s.background_sync = false; return }
     if s.pending == "reply" || s.pending == "replies" {
+        if s.pending == "replies" { thread_keep_newer(s, mut reply) }
         thread_reply(mut s, reply)
         return
     }
@@ -358,7 +390,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
     }
     if s.error == "upload cancelled" || s.error == "download cancelled" { s.error = ""; return }
     if verb != "logout" && !s.error.is_empty() && reply.rooms.is_empty() && reply.messages.is_empty() {
-        setup_failure(mut s, verb, reply.error)
+        setup_failure(mut s, verb, reply)
         if verb == "react" || verb == "unreact" {
             s.threads.target = ""
             s.threads.target_room = ""
@@ -380,7 +412,14 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.locked = false
         s.setup.signed_in = true
         s.setup.google_file = ""
+        s.setup.google_id = ""
+        s.setup.google_options = false
         s.setup.client_id = ""
+        s.setup.team = TeamSetup {}
+        // Only the next list says what this sign-in belongs to.
+        let slot = active_slot(s)
+        share_drop(mut s, slot)
+        let _ = s.book.checks.remove(slot)
         // Reads that began with the old session say nothing about the new one.
         s.work.retain { r => changes_server(r.verb) || r.verb == "shots" }
         for i in 0..s.threads.items.len() { s.threads.items[i].asked = false }
@@ -394,6 +433,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.live = !reply.rooms.is_empty()
         s.locked = false
         s.expired = false
+        roster_answered(mut s, reply)
         s.account = move reply.account
         // Also without a replaced session, for example after a list that was empty.
         let slot = active_slot(s)
@@ -402,7 +442,6 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         s.history_error = ""
         s.roster = .None
         s.work.retain { r => r.verb != "roster" }
-        roster_wait(mut s, reply.error.is_empty())
         s.history = Map.new()
         s.drafts = Map.new()
         s.failures = Map.new()
@@ -433,7 +472,8 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
             }
         }
         if s.rooms.is_empty() {
-            s.error = "No conversations found. Check your account permissions."
+            // Google confirmed the sign-in and an empty list, so permissions are not the problem.
+            s.error = if s.host == "google" { "Google Chat has no conversations yet. Start one there, then try again." } else { "No conversations found. Check your account permissions." }
             if setup_visible(s) { s.setup.page = .Problem }
         } else if s.setup.page == .Waiting {
             s.setup.page = .Ready
@@ -540,6 +580,7 @@ priv fn update(mut s: State, move msg: Msg) {
         match msg {
             .Close | .Thread(.Back) => viewer_close(mut s)
             .Viewer(action) => viewer_update(mut s, action.clone())
+            .Setup(.Again(slot)) => setup_again(mut s, slot.clone())
             .Zoom(action) => viewer_update(mut s, .Zoom(action))
             _ => {}
         }
@@ -635,7 +676,8 @@ priv fn update(mut s: State, move msg: Msg) {
             thread_tick(mut s)
             roster_tick(mut s)
             roster_request(mut s, false)
-            if s.live && !s.locked && !s.expired && !setup_visible(s) && !s.settings && !s.switching && !s.paused && s.pending.is_empty() && !id.is_empty() && !waiting(s, "history", id) && !waiting(s, "earlier", id) {
+            if s.live && !s.locked && !s.expired && !setup_visible(s) && !s.settings && !s.switching && !s.paused && !google_waiting_to_read(s, s.sync.now) &&
+               s.pending.is_empty() && !id.is_empty() && !waiting(s, "history", id) && !waiting(s, "earlier", id) {
                 if s.context.is_empty() {
                     s.pending = "history"
                     s.background_sync = true
@@ -799,6 +841,9 @@ priv fn update(mut s: State, move msg: Msg) {
             }
         }
     }
+    setup_require(mut s)
+    google_check_settle(mut s)
+    accounts_rest(mut s)
     lane_settle(mut s)
     if s.inbox.visit.due { inbox_watch(mut s) }
     if switching && !s.switching { s.quick = SwitchResults {}; s.switch_field = ui.TextField {} }
@@ -814,7 +859,7 @@ priv fn update(mut s: State, move msg: Msg) {
 
 /// Whether something outside `interact`, such as a notification, moved the keyboard since `moves`.
 /// The window then sends `.Actions(.Focus)` before it takes more input.
-priv fn focus_due(s: State, moves: u64) -> bool { moves != s.actions.moves || s.vim.focus.is_some() }
+priv fn focus_due(s: State, moves: u64) -> bool { moves != s.actions.moves || s.vim.focus.is_some() || s.keys.focus.is_some() }
 
 /// Whether a temporary panel has the keyboard. A finished save or a moved editor must not take it.
 priv fn focus_layered(s: State) -> bool {
@@ -825,7 +870,8 @@ priv fn focus_layered(s: State) -> bool {
 priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     if viewer_open(s) {
         update(mut s, move msg)
-        if !viewer_open(s) { cmds.focus(editor_focus(s)) }
+        if setup_visible(s) { key_cmds(mut s, mut cmds) }
+        else if !viewer_open(s) { cmds.focus(editor_focus(s)) }
         return move cmds
     }
     // A press on the backdrop took the keyboard from the panel.
@@ -845,6 +891,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     } else { 0u64 }
     let previous_room = s.active
     let previous_generation = s.generation
+    let visiting = setup_visiting(s)
     let previous_thread = s.threads.selected
     let was_inbox = s.threads.inbox
     let was_unified = s.inbox.open
@@ -912,7 +959,7 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         cmds.focus(switch_focus())
     } else if !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !emoji_open(s) && !actions_modal(s) && s.profile.is_none() {
         // A pane brings back the editor it was left with.
-        if !moved && (changed || thread_changed || open) {
+        if !moved && !visiting && (changed || thread_changed || open) {
             s.editor = if s.threads.selected.is_some() && !s.layout.vim { .Reply } else { .Default }
         } else if !moved && editor is .Some(target) { s.editor = target; s.actions.typing = false }
         if moved || paned || changed || covered || thread_changed || open || was_picker || was_switching || searching || was_settings || was_profile || was_menu || was_shot || editor.is_some() || resized || (listing && s.inbox.open) {
@@ -1034,12 +1081,7 @@ priv fn rail(s: State, mut v: ui.View<Msg>, p: Palette) {
                 v.icon(HINT_MARK, "plus", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             }
         }
-        let gear = v.style(ui.Style { radius: 20.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.border)) })
-        v.col("settings", ui.Box { style: gear, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
-            v.on_click(.Settings)
-            v.describe_label("Settings")
-            v.icon(HINT_MARK, "gearshape", ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
-        }
+        settings_gear(s, mut v, p, "settings", 40.0)
     }
 }
 
@@ -1084,12 +1126,14 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
             // The chevron alone keeps enough padding to be easy to click.
             let pad = if name.is_empty() { std.num.clamp((left + 18.0) * 0.5, 3.0, 6.0) } else { std.num.clamp((left + 12.0 - size) * 0.5, 0.0, 6.0) }
-            let menu = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(pad, 5.0), hover_bg: .Some(ink(p.selected)) })
-            v.row("account", ui.Box { w: .Hug, align: .Center, style: menu, gap: 4.0 }) { mut v =>
+            // Signed-in windows without the workspace rail reach Settings through this menu.
+            let dot = s.live && !s.layout.expanded && update_available(s.updates)
+            let menu = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(pad, 0.0), hover_bg: .Some(ink(p.selected)) })
+            v.row("account", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: menu, gap: 4.0 }) { mut v =>
                 v.on_click(.AccountMenu)
-                v.describe_label("${slot_title(s, active_slot(s))} account menu")
+                v.describe_label("${slot_title(s, active_slot(s))} account menu${if dot { ", update available" } else { "" }}")
                 if !name.is_empty() { v.text("name", name, title) }
-                v.icon("menu", "chevron.down", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+                settings_icon(mut v, p, "chevron.down", p.muted, dot, true)
             }
             v.space()
             search_button(mut v, p)
@@ -1097,7 +1141,7 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
         room_nav(s, mut v, p)
         update_notice(s, mut v, p)
         if !s.layout.expanded && !s.live && s.pending.is_empty() && !changing_account(s) {
-            icon_action(mut v, p, IconAction { key: "Settings", label: "Settings", symbol: "gearshape", icon: 18.0, tint: p.muted, pressed: p.border }, .Settings)
+            settings_gear(s, mut v, p, "Settings", 28.0)
         }
     }
 }
@@ -1146,11 +1190,14 @@ priv fn account_menu(s: State, mut v: ui.View<Msg>, p: Palette) {
                 key_bind(s, mut v, .ClosePane, .AccountMenu)
                 for i in 0..items.len() {
                     let (label, msg) = items[i]
+                    // With the rail hidden, a signed-in window has no gear to carry the dot.
+                    let dot = msg is .Settings && !s.layout.expanded && update_available(s.updates)
                     let item = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(p.selected)), pressed_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(10.0, 0.0) })
                     v.row_ix(i, ui.Box { style: item, h: .Fixed(row), align: .Center }) { mut v =>
                         v.on_click(msg.clone())
-                        v.describe_label(label)
+                        v.describe_label(if dot { "Settings, update available" } else { label })
                         v.text("label", fit_line(mut v, label, 13.0, false, 180.0), type_style(mut v, 13.0, p.text, false))
+                        if dot { v.space(); update_dot(mut v, p) }
                     }
                     v.on_key(.Down, ui.Mods {}, .AccountStep { from: i, down: true })
                     v.on_key(.Up, ui.Mods {}, .AccountStep { from: i, down: false })
@@ -1270,7 +1317,7 @@ priv fn workspace(s: State, mut v: ui.View<Msg>) {
     } else if s.keys.edit.is_none() && !s.keys.asking {
         key_bind(s, mut v, .ClosePane, .Settings)
     }
-    let escape: Msg = if s.setup.page == .Customize { .Setup(.Back) }
+    let escape: Msg = if setup_visible(s) { setup_escape(s) }
         else if s.guide.page { .Guide(.Back) }
         else if s.keys.edit.is_some() || s.keys.asking { .Keys(.Cancel) }
         else if s.panel_drag.is_some() { .Panel(.Cancel) }
@@ -1374,13 +1421,19 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
             v.row("failure", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                 let what = if failure.file { if failure.reply { "Thread attachment" } else { "Attachment" } }
                     else if failure.reply { "Thread reply" } else { "Message" }
-                v.text_box("reason", "$what: ${thread_cut(failure.reason, 180)}", .Fill, .Hug, hint)
+                v.text_box("reason", "$what: ${advice_failure(s, failure.reason)}", .Fill, .Hug, hint)
+                advice_button(s, mut v, p, failure.reason)
                 control(mut v, p, "Dismiss", false, .DismissFailure(key.clone()))
             }
         } else if !status && s.paused && s.retry.failures > 0 && (s.error.is_empty() || s.error == s.history_error) {
             v.text("retry", if s.retry.limited { "Refresh limit reached. Splack will retry automatically." } else { "Couldn’t refresh. Splack will retry automatically." }, hint)
         } else if !s.error.is_empty() && (!status || s.error != s.history_error) {
-            v.text_box("error", s.error, .Fill, .Hug, hint)
+            if advice_signs_in(s, s.error) {
+                v.row("permission", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("error", advice(s, s.error, true), .Fill, .Hug, hint)
+                    advice_button(s, mut v, p, s.error)
+                }
+            } else { v.text_box("error", advice(s, s.error), .Fill, .Hug, hint) }
         } else if !status && s.paused && s.history_error == HISTORY_REPLIES && s.history.contains(id) {
             v.text_box("recent", ROOM_REPLIES, .Fill, .Hug, hint)
         }
@@ -1408,13 +1461,15 @@ pub fn main() -> u8 {
         }
         let preview = args.contains("--headless-render") || args.contains("--demo")
         let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return 2 }
-        let state = demo()
+        let resources = std.path.join(std.path.parent(std.path.parent(exe) ?? "") ?? "", "Resources")
+        let state = if preview { demo() } else { State {} }
         if !preview && std.sys.Env.var("HOME") is .Some(home) {
             state.prefs = std.path.join(home, "Library/Preferences/local.splack.theme")
             let local = std.path.join(home, "Library/Application Support/Splack")
             state.updates.restart_file = "$local/updates/.restart"
             state.slack_client = slack_client_load(state.prefs, "$local/slack-client-id")
             state.google_config = std.sys.Fs.exists("$local/google.json") ?? false
+            if !state.google_config { state.google_client = google_client_load("$resources/GoogleClientID") }
             state.layout = layout_load(state.prefs)
             key_load(mut state)
             let pref: Option<str> = try std.sys.Fs.read_text(state.prefs)
@@ -1463,7 +1518,7 @@ pub fn main() -> u8 {
             if args.contains("--notifications") { update(mut state, .Notify(.Show)) }
             if args.contains("--sounds") { update(mut state, .Notify(.Show)); update(mut state, .Notify(.Menu(.Mention))) }
             if args.contains("--shortcuts") { update(mut state, .Shortcuts(true)) }
-            if args.contains("--update-ready") { state.updates.reply = UpdateReply { version: "0.3.0", build: 6, ready: true } }
+            if args.contains("--update-ready") { state.updates.reply = UpdateReply { version: "0.3.0", build: 7, ready: true } }
             if args.contains("--updates") { update(mut state, .Updates(.Show)) }
             if args.contains("--version-page") { update(mut state, .Updates(.Version)) }
             if args.contains("--vim") { state.layout.vim = true }
@@ -1472,6 +1527,12 @@ pub fn main() -> u8 {
             if args.contains("--welcome") { state.setup.page = .Welcome }
             if args.contains("--customize") { state.setup.page = .Customize }
             if args.contains("--setup-slack") { state.setup.page = .Slack; state.host = "slack" }
+            if args.contains("--setup-paths") || args.contains("--setup-join") || args.contains("--setup-review") {
+                state.setup.page = .Paths
+                state.host = "slack"
+                if !args.contains("--setup-paths") { team_update(mut state, .Join) }
+                if args.contains("--setup-review") { team_pasted(mut state, invite_message(SlackInvite { team: "T0EXAMPLE1", client: "1234567890.1234567890" })) }
+            }
             if args.contains("--setup-google") { state.setup.page = .Google; state.host = "google"; state.google_config = false }
             if args.contains("--locked") { state.setup.page = .Keychain; state.host = "slack"; state.locked = true }
         } else {
@@ -1496,7 +1557,6 @@ pub fn main() -> u8 {
             }
             if state.pending == "list" { state.setup.page = .Restoring }
         }
-        let resources = std.path.join(std.path.parent(std.path.parent(exe) ?? "") ?? "", "Resources")
         (move state, resources)
     }
     provide { ui.WindowHost, WindowInbox, NotifySys, DropHost, MotionHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {

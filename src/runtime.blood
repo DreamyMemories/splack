@@ -73,7 +73,7 @@ priv fn posting_text(r: Request) -> str {
 priv fn helper_args(r: Request) -> Vec<str> {
     let args: Vec<str> = []
     if !r.slot.is_empty() && r.slot != "slack" && r.slot != "google" { args.push("--slot=${r.slot}") }
-    if !r.account.is_empty() { args.push("--account=${r.account}") }
+    if !r.account.is_empty() { args.push(if r.verb == "login" { "--reconnect=${r.account}" } else { "--account=${r.account}" }) }
     let sharing = (r.verb == "send" || r.verb == "reply") && !r.files.is_empty()
     args.push(if sharing { "share" } else { match r.verb {
         "earlier" | "around" => "history", "roster" | "resume-slot" | "sync-list" => "list"
@@ -133,6 +133,7 @@ priv fn fetch(req: Request, cancelled: std.sync.Channel<bool>) -> Reply needs { 
         Reply { error: if changes_server(req.verb) { "Couldn’t confirm the change. Check the conversation before retrying." }
             else if req.verb == "preview" { "Couldn’t load the larger image. Try again or download the file." }
             else if req.verb == "download" { "Couldn’t confirm the download. Check the destination before trying again." }
+            else if req.verb == "login" { "Sign-in didn’t finish. Try again." }
             else { "The account helper didn’t respond. Try refreshing." } }
     }
 }
@@ -274,8 +275,20 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     lane_settle(mut s)
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return false }
     let .Some(r) = s.work.try_remove(index) else { return false }
-    defer { if s.locked || s.expired { private_controls_clear(mut s) } }
+    defer {
+        accounts_rest(mut s)
+        if s.locked || s.expired { private_controls_clear(mut s) }
+    }
     let WorkerResult { reply, picture, restored, shots, hidden, art } = move result
+    // Older Slack helpers report a name lookup limit in the page's error. The messages
+    // themselves arrived, and a retry delay for names must not pause history or threads.
+    if !reply.messages.is_empty() && (r.verb == "history" || r.verb == "earlier" || r.verb == "around" || r.verb == "replies" || r.verb == "search") &&
+        (reply.error.starts_with("rate limited by Slack (users.info)") || reply.error.starts_with("rate limited by Slack (users.list)")) {
+        reply.error = ""
+    }
+    if r.verb == GOOGLE_CHECK { google_check_receive(mut s, r, reply); return true }
+    advice_note(mut s, r, reply)
+    google_read_delay(mut s, r, reply, now)
     if r.verb == "shots" { shot_receive(mut s, r, move reply, move shots); return true }
     if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, move hidden, now); return true }
     if inline_write(r.verb) { inline_received(mut s, move r, move reply); return true }
@@ -298,7 +311,10 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
 }
 
 priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64, move picture: Option<image.Image>, move restored: Option<Restored>, move art: Vec<ArtUpload>) {
-    if !r.account.is_empty() && r.account != s.account { return }
+    if !r.account.is_empty() && r.account != s.account {
+        // An expired account can still be in the account book at launch.
+        if s.live || (r.verb != "login" && r.verb != "list") || r.account != account_owner(s, active_slot(s)) { return }
+    }
     if !r.outread.is_empty() { reply.googleReplies.retain { post => !r.outread.contains(post.thread) } }
     if reply.needsApproval {
         if r.verb == "replies" && thread_find(s, r.id, r.thread) is .Some(i) {
@@ -308,10 +324,27 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
         apply_reply(mut s, move reply)
         return
     }
+    if r.verb == "list" && !r.account.is_empty() &&
+       (reply.accountChanged || ((!reply.rooms.is_empty() || !reply.account.is_empty()) && r.account != reply.account)) {
+        // A different window may have changed this slot since OAuth. Don't open or remove its session.
+        if s.live { s.expired = true; s.paused = true }
+        s.setup.page = .Problem
+        s.error = "Couldn’t confirm the original account. Sign in again with the same account."
+        return
+    }
+    if r.verb == "list" && !s.live && !s.prefill.is_empty() {
+        if reply.accountChanged || (!reply.rooms.is_empty() && !local_account(reply.account)) {
+            s.settings = true
+            s.setup.page = .Problem
+            s.error = "Couldn’t confirm the account. Try again or copy your draft before leaving."
+            return
+        }
+        if local_account(reply.account) { s.setup.draft_account = reply.account.clone() }
+    }
     if r.verb == "login" && s.host == "slack" && reply.error.is_empty() && slack_client_id(r.id) {
         // Another workspace can need another Slack app. It must not replace the first one's.
         if s.slot > 1 { s.setup.used_client = r.id.clone() }
-        if s.slot <= 1 || s.slack_client.is_empty() { s.slack_client = r.id.clone() }
+        else { s.slack_client = r.id.clone() }
     }
     if s.live && r.verb != "login" && r.verb != "logout" && r.verb != "setup" {
         if reply.accountChanged || signed_out(reply.error) { s.expired = true; s.paused = true }
@@ -369,11 +402,22 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
         }
     }
     // The quota applies across rooms, including partial pages and answers
-    // that arrived after the user moved to a different conversation.
-    if (r.verb == "history" || r.verb == "earlier" || r.verb == "around") && reply.error.starts_with("rate limited") {
-        s.retry = history_retry(reply.error, s.retry)
+    // that arrived after the user moved to a different conversation. A limit
+    // on names is not one on messages.
+    let limited_history = if r.verb == "history" || r.verb == "earlier" || r.verb == "around" { limit_error(s.host, reply, "conversations.history") } else { "" }
+    if !limited_history.is_empty() {
+        s.retry = history_retry(limited_history, s.retry)
         s.paused = true
-        s.prefetch.pace.resume = now + 5 * PREFETCH_MINUTE
+        s.prefetch.pace.resume = std.num.max(s.prefetch.pace.resume, now + 5 * PREFETCH_MINUTE)
+    }
+    if r.verb == "replies" && s.host == "slack" && !reply.accountChanged {
+        let wait = limit_error(s.host, reply, "conversations.replies")
+        if !wait.is_empty() {
+            let until = now + sync_retry(wait) * SYNC_SECOND
+            let _ = s.sync.slots.modify(active_slot(s), { mut rec =>
+                if rec.account == r.account { rec.threads = std.num.max(rec.threads, until) }
+            })
+        }
     }
     if r.prefetch { prefetch_receive(mut s, r.id, move reply, now); return }
     if r.verb == "earlier" || r.verb == "around" {
@@ -381,11 +425,15 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
         return
     }
     if r.verb == "roster" {
-        if reply.account == s.account && !reply.rooms.is_empty() { account_note(mut s, reply.account, reply.accountName) }
+        if reply.account == s.account && !reply.rooms.is_empty() {
+            account_note(mut s, reply.account, reply.accountName)
+            share_note(mut s, SlackShare { slot: active_slot(s), account: reply.account.clone(), team: reply.slackTeam.clone(), client: reply.slackClient.clone() })
+        }
         roster_receive(mut s, move reply)
         return
     }
     if r.verb == "list" && account_repeats(mut s, reply) { capture_request(mut s); return }
+    if r.verb == "list" { google_check_listed(mut s, reply) }
     // Google counts replies that the page may leave out.
     let loaded = r.verb == "history" && reply.error.is_empty()
     let only = r.verb == "history" && s.host == "google" && reply.error == HISTORY_REPLIES
@@ -462,8 +510,16 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     let restore = r.restore && r.verb == "list" && (!s.live || s.account != reply.account) && !reply.rooms.is_empty()
     let prefill = !s.prefill.is_empty()
     let limited = reply.error.starts_with("rate limited")
+    let list_wait = if r.verb == "list" && s.host == "google" && !reply.accountChanged && !reply.rooms.is_empty() && local_account(reply.account) {
+        retry_delay(reply.error) ?? 0u64
+    } else { 0u64 }
     if r.verb == "art" { art_ready(mut s.art, move art) }
     apply_reply(mut s, move reply)
+    if list_wait > 0 && s.live {
+        google_hold_reads(mut s, active_slot(s), s.account.clone(), now, list_wait)
+        // Restoring a workspace or refreshing a cached page isn't a manual refresh.
+        if s.pending == "history" && (s.background_sync || r.argument == LIST_RESUME) { s.pending = ""; s.background_sync = false }
+    }
     // Slack can acknowledge a share before it appears in conversations.replies.
     if r.verb == "reply" && !r.files.is_empty() && loaded_share(s, r) { s.threads.recheck = 1 }
     if r.verb == "list" && r.argument == LIST_RESUME && s.live { roster_owed(mut s, limited) }
@@ -511,7 +567,7 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
     if req.restore && !reply.accountChanged && !reply.needsApproval && !cancelled.is_closed() {
         let key = if (req.verb == "list" || req.verb == "resume-slot") && !reply.rooms.is_empty() { reply.account.clone() }
             else if req.verb == "history" { req.account.clone() } else { "" }
-        if local_account(key) {
+        if local_account(key) && (req.account.is_empty() || req.account == key) {
             let load = Request { helper: req.helper.clone(), slot: req.slot.clone(), verb: "state-load", account: key.clone(), id: "", body: "" }
             restored = .Some(local_decode(key, fetch(load, cancelled)))
             hidden = resume_hidden(req, reply)
@@ -612,6 +668,7 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, no
     while jobs.len() < MAX_WORKERS {
         let .Some(i) = next_work(s, jobs.len()) else { break }
         s.work[i].started = true
+        history_spend(mut s, s.work[i], now)
         if start_worker(mut s.work[i], host) is .Some(job) { enqueue(jobs, move job) }
         else {
             receive(mut s, s.work[i].serial, Reply { error: "Couldn’t start the account worker." }, now)
@@ -667,7 +724,9 @@ priv fn save_prefs(mut s: State, theme: u64, layout: Layout, connected: bool, ro
     if layout != s.layout {
         std.sys.Fs.write_atomic("${s.prefs}.layout", std.json.encode(s.layout)) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the layout and zoom." }
     }
-    if (s.live && (!connected || !active_slot_is(s, host) || !current_is(s, room))) || (connected && s.host == "demo") {
+    if setup_visiting(s) { return }
+    if s.book.save_place || (s.live && (!connected || !active_slot_is(s, host) || !current_is(s, room))) || (connected && s.host.is_empty()) {
+        s.book.save_place = false
         std.sys.Fs.write_atomic("${s.prefs}.place", std.json.encode(last_place(s))) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the last conversation." }
     }
 }
@@ -784,6 +843,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
     font_restore(mut window, mut s)
     cards_load(mut s)
     s.updates.installed = version_load("$resources/WhatsNew.json")
+    s.updates.history = version_history_load("$resources/ReleaseHistory.json", s.updates.installed)
     if (try std.sys.Fs.read_regular_bounded_nofollow("$resources/Mark.png", 131072)) is .Ok(bytes) {
         if (try image.decode(bytes.view_of(), image.Caps { max_pixels: 65536 })) is .Ok(mark) {
             s.mark = window.upload_image(mark.pixels.view_of(), mark.w.to_u64(), mark.h.to_u64())
@@ -850,6 +910,10 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         if notification_advance(mut s) { scene.invalidate() }
         let sync = sync_scan(mut s, now, std.sys.Clock.wall().ns, caret.window)
         if restoring && !setup_visible(s) && s.live { first = true }
+        if s.setup.team.paste {
+            if s.setup.page == .Join && invite_allowed(s) { team_pasted(mut s, window.clipboard_read() ?? ""); scene.invalidate() }
+            else { s.setup.team.paste = false }
+        }
         // New history can move the message being edited.
         actions_sync(mut s)
         if focus_due(s, moves) { ui.dispatch_with(mut scene, mut s, .Actions(.Focus), draw, on) }
@@ -865,7 +929,12 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         }
         if !s.clipboard.is_empty() {
             let body = std.mem.take(mut s.clipboard)
-            if !window.clipboard_write(body) { s.error = "Couldn’t copy the message."; scene.invalidate() }
+            if !window.clipboard_write(body) {
+                s.error = if s.setup.page == .Agent { "Couldn’t copy the configuration." } else { "Couldn’t copy the message." }
+                s.setup.team.copied = ""
+                s.setup.agent.copied = .None
+                scene.invalidate()
+            }
         }
         if !s.art.queue.is_empty() || !s.art.ready.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() || s.art.previews.full.is_some() {
             // A newly available emoji can change line wrapping.
@@ -879,7 +948,10 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         pane_save(mut s)
         if roster_apply(mut s) { scene.invalidate() }
         if local_advance(mut s, writer, window.host_handle(), now) { scene.invalidate() }
-        if update_advance(mut s, updater, window.host_handle(), now, writer.len() != 0) { scene.invalidate() }
+        if update_advance(mut s, updater, window.host_handle(), now, writer.len() != 0) {
+            notes_keep(mut s.updates, scene)
+            scene.invalidate()
+        }
         if s.updates.phase == .Leaving {
             let _ = notification_pump(mut s)
             if update_confirm(mut s, writer.len() != 0) { break }
@@ -894,9 +966,11 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         if s.slack_client != client { client = s.slack_client.clone() }
         theme = s.theme
         layout = s.layout
-        connected = s.live
-        if !active_slot_is(s, provider) { provider = active_slot(s) }
-        if !current_is(s, room) { room = current(s) }
+        if !setup_visiting(s) {
+            connected = s.live
+            if !active_slot_is(s, provider) { provider = active_slot(s) }
+            if !current_is(s, room) { room = current(s) }
+        }
         let kind = caret_step(mut caret, s, mut scene, mut window)
         if image_saved {
             scene.input_with(mut s, .Focus { id: editor_focus(s) }, draw, on)

@@ -201,6 +201,25 @@ test "a picture that cannot load keeps its box, says so, backs off and still ope
     assert viewer_open(b.s) && waiting(b.s, "preview", gi_id("a")) && !waiting(b.s, "download", "")
 }
 
+test "opening a Google image successfully lets its failed thumbnail recover when the viewer closes" {
+    let b = nav_bench(gi_live([gi_post("a", [gi_file("a")]), gi_post("b", [gi_file("b")])]), 1100.0, 900.0)
+    let tile = feed_content(0).child("file0").child("preview")
+    gi_scan(mut b, LOOK)
+    for id in [gi_id("a"), gi_id("b")] { look_answer(mut b.s, id, "network error", LOOK) }
+    nav_frame(mut b)
+    nav_click(mut b, tile)
+    queue_answer(mut b.s, "preview", gi_id("a"), Reply { error: "network error" })
+    assert preview_blocked(b.s.art.previews, "display:${gi_id("a")}", LOOK)
+    editor_action(mut b, .Viewer(.Retry))
+    receive(mut b.s, b.s.serial, Reply {}, LOOK, .Some(look_picture()))
+    assert b.s.art.previews.full.is_some()
+    editor_input(mut b, .Key { key: .Escape })
+    gi_scan(mut b, LOOK + 1_000_000_000)
+    assert look_asked(b.s) == "display:${gi_id("a")};"
+    assert b.scene.rect_of(tile.child("failed")).is_none()
+    assert preview_blocked(b.s.art.previews, "display:${gi_id("b")}", LOOK)
+}
+
 test "a Google image that needs a click never retries on its own and can still be opened" {
     let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
     gi_scan(mut b, LOOK)
@@ -209,9 +228,13 @@ test "a Google image that needs a click never retries on its own and can still b
     assert b.s.work.is_empty() && b.s.art.previews.retry.is_empty() && b.s.art.previews.manual.contains(gi_id("a"))
     nav_click(mut b, feed_content(0).child("file0").child("preview"))
     assert viewer_open(b.s) && waiting(b.s, "preview", gi_id("a")) && !waiting(b.s, "download", "")
+    receive(mut b.s, b.s.serial, Reply {}, LOOK_LATER * 2, .Some(look_picture()))
+    assert b.s.art.previews.full.is_some()
     viewer_close(mut b.s)
-    art_clear(mut b.s.art)
     gi_scan(mut b, LOOK_LATER * 3)
+    assert b.s.work.is_empty() && b.s.art.previews.manual.contains(gi_id("a"))
+    art_clear(mut b.s.art)
+    gi_scan(mut b, LOOK_LATER * 4)
     assert look_asked(b.s) == "display:${gi_id("a")};"
 }
 
@@ -233,6 +256,23 @@ test "one account's rate limit waits without holding back another, even after sw
     b.s.retry.limited = true
     gi_scan(mut b, LOOK_LATER)
     assert b.s.work.is_empty()
+}
+
+test "automatic Google pictures wait for the account or the image service and resume on their own" {
+    for account in [true, false] {
+        let b = nav_bench(gi_live([gi_post("a", [gi_file("a")])]), 1100.0, 760.0)
+        let until = LOOK + 3600 * SYNC_SECOND
+        if account {
+            b.s.sync.slots.insert(active_slot(b.s), SyncSlot { account: b.s.account.clone(), limited: until })
+        } else {
+            gi_scan(mut b, LOOK)
+            look_answer(mut b.s, gi_id("a"), "Google returned HTTP 503 (media.download); retry after 3600s", LOOK)
+        }
+        gi_scan(mut b, LOOK + 121 * SYNC_SECOND)
+        assert look_asked(b.s).is_empty() && b.s.art.wake == until
+        art_scan(mut b.s, b.scene, until, true)
+        assert waiting(b.s, "thumbnail", gi_id("a"))
+    }
 }
 
 test "locked, expired, covered and switched accounts neither load nor show Google pictures" {

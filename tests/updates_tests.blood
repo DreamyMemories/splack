@@ -60,7 +60,7 @@ test "a launch reports in first, then looks for updates only if that is on" {
     update_receive(mut t, "status", UpdateReply { configured: false, error: "Updates aren’t set up in this build." }, 0)
     update(mut t, .Updates(.Check))
     update(mut t, .Updates(.Download))
-    assert t.updates.error.is_empty() && update_summary(t).title == "This build can’t update itself"
+    assert t.updates.error.is_empty() && update_summary(t.updates, version_summary(t.updates)).title == "This build can’t update itself"
     assert t.updates.due == std.u64.MAX && t.updates.queued.is_empty() && t.updates.phase == .Idle
 }
 
@@ -74,7 +74,8 @@ test "a manual check downloads by itself only when automatic updates are on" {
         s.updates.queued = ""
         update_receive(mut s, "check", UpdateReply { current: "0.2.0", version: "0.3.0" }, 0)
         assert (s.updates.phase == .Downloading) == automatic && (s.updates.queued == "download") == automatic
-        assert update_summary(s).title == if automatic { "Downloading Splack 0.3.0…" } else { "Splack 0.3.0 is available" }
+        let summary = update_summary(s.updates, version_summary(s.updates))
+        assert summary.title == if automatic { "Downloading Splack 0.3.0…" } else { "Splack 0.3.0 is available" }
         update_receive(mut s, if automatic { "download" } else { "check" }, UpdateReply { current: "0.2.0", error: "offline" }, 0)
         assert s.updates.phase == .Idle && s.updates.error == "offline"
     }
@@ -89,6 +90,43 @@ test "offline release information never starts a download after a failed check" 
     assert s.updates.phase == .Idle && s.updates.queued.is_empty()
     update(mut s, .Updates(.Install))
     assert !update_closing(s) && s.updates.queued.is_empty()
+}
+
+test "Settings announces an available update before download and clears it after a current reply" {
+    for expanded in [false, true] {
+        let s = update_live()
+        s.layout.expanded = expanded
+        s.updates.reply = UpdateReply { current: "0.2.0" }
+        let b = nav_bench(move s, if expanded { 1100.0 } else { 546.6875 }, 520.0)
+        let root = ui.key("window").child("root")
+        let settings = if expanded { root.child("rail").child("settings") } else { root.child("side").child("brand").child("account") }
+        let version = settings_item_id(.Version)
+        assert !hint_label(b.scene, settings).contains("update available")
+        let offer = UpdateReply { current: "0.2.0", version: "0.3.0", build: 5 }
+        update_receive(mut b.s, "status", offer.clone(), 1)
+        nav_frame(mut b)
+        assert hint_label(b.scene, settings).ends_with(", update available") && !update_ready(b.s)
+        nav_click(mut b, settings)
+        if !expanded {
+            let index = account_options(b.s).find_index(|item| item.1 is .Settings) ?? 99
+            assert hint_label(b.scene, account_item_id(index)) == "Settings, update available"
+            nav_click(mut b, account_item_id(index))
+        }
+        assert b.s.settings && hint_label(b.scene, version) == "Version, update available"
+        nav_click(mut b, version)
+        nav_click(mut b, check_id("Download"))
+        check_answer(mut b, "download", UpdateReply { error: "offline" })
+        assert hint_label(b.scene, version) == "Version, update available" && !update_ready(b.s)
+        offer.ready = true
+        update_receive(mut b.s, "automatic", move offer, 2)
+        nav_frame(mut b)
+        assert hint_label(b.scene, version) == "Version, update available" && update_ready(b.s)
+        update_receive(mut b.s, "automatic", UpdateReply { current: "0.3.0", latest: true }, 3)
+        nav_frame(mut b)
+        assert hint_label(b.scene, version) == "Version" && !update_ready(b.s)
+        editor_action(mut b, .Close)
+        assert !hint_label(b.scene, settings).contains("update available")
+    }
 }
 
 test "nothing installs until the draft is on disk, and input waits from then on" {
@@ -245,37 +283,40 @@ test "the Version page works at the smallest window and says what each button do
         nav_click(mut b, settings_item_id(.Appearance))
         assert b.s.updates.page == .Hidden && b.scene.rect_of(update_id("status")).is_none()
         nav_click(mut b, settings_item_id(.Version))
-        nav_click(mut b, update_id("status").child("actions").child("Install & Restart"))
+        nav_click(mut b, check_id("Update now"))
         assert b.s.updates.phase == .Saving && b.scene.rect_of(update_id("status").child("actions")).is_none()
     }
     let b = nav_bench(update_live(), 820.0, 520.0)
     b.s.updates.reply.blocked = "This Mac account can’t replace Splack in its current folder."
     editor_action(mut b, .Updates(.Show))
     let actions = update_id("status").child("actions")
-    assert b.scene.rect_of(actions.child("Install & Restart")).is_none()
+    assert b.scene.rect_of(actions.child("Update now")).is_none()
     nav_click(mut b, actions.child("Show in Finder"))
     assert b.s.updates.queued == "reveal"
 }
 
 test "only a verified check without an error says up to date" {
     let b = nav_bench(update_live(), 820.0, 520.0)
-    let status = update_id("status")
-    let tick = status.child("summary").child("heading").child("current")
+    let summary = update_id("status").child("summary")
+    let status = summary.child("status")
+    b.s.updates.installed = ReleaseNotes { version: "0.2.0", build: 4 }
     b.s.updates.reply = UpdateReply { current: "0.2.0" }
     editor_action(mut b, .Updates(.Show))
-    assert !update_summary(b.s).current && b.scene.rect_of(tick).is_none()
+    assert nav_text(b, summary.child("installed")) == "Splack 0.2.0 (build 4)" && nav_text(b, status).is_empty()
     b.s.updates.reply.latest = true
     editor_action(mut b, .Updates(.Version))
-    assert update_summary(b.s).title == "Up to date" && b.scene.rect_of(tick).is_some()
+    assert nav_text(b, status) == "Up to date"
     b.s.updates.error = "offline"
     editor_action(mut b, .Updates(.Show))
-    assert update_summary(b.s).title == "Couldn’t check for updates" && b.scene.rect_of(tick).is_none()
-    nav_click(mut b, status.child("actions").child("Retry"))
+    assert nav_text(b, status) == "Couldn’t check for updates"
+    nav_click(mut b, check_id("Retry"))
     assert b.s.updates.phase == .Checking && b.s.updates.queued == "check" && b.s.updates.error.is_empty()
-    assert !update_summary(b.s).current && b.scene.rect_of(tick).is_none()
-    b.s.updates.phase = .Idle
-    b.s.updates.reply.version = "0.3.0"
-    assert !update_summary(b.s).current && update_summary(b.s).title == "Splack 0.3.0 is available"
+    assert nav_text(b, status) == "Checking for updates…"
+    b.s.updates.prefs.automatic = false
+    check_answer(mut b, "check", UpdateReply { current: "0.2.0", version: "0.3.0" })
+    assert nav_text(b, status) == "Splack 0.3.0 is available" && nav_text(b, summary.child("installed")) == "Splack 0.2.0 (build 4)"
+    nav_click(mut b, check_id("Download"))
+    assert b.s.updates.phase == .Downloading && b.s.updates.queued == "download"
 }
 
 test "the palette finds updates without disturbing a draft" {
@@ -322,6 +363,7 @@ priv fn check_id(name: str) -> ui.Id { update_id("status").child("actions").chil
 priv fn check_answer(mut b: NavBench, verb: str, move reply: UpdateReply) {
     assert std.mem.take(mut b.s.updates.queued) == verb
     update_receive(mut b.s, verb, move reply, 7)
+    notes_keep(mut b.s.updates, b.scene)
     nav_frame(mut b)
     for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
 }
@@ -339,7 +381,7 @@ test "a check from the keyboard returns it to Retry, then to Check for updates" 
                 for held in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] { map_key(mut b, held, ui.engine.MOD_REPEAT) }
                 assert b.s.updates.phase == .Idle && b.s.updates.queued.is_empty() && b.scene.focused() == check_id(name)
             }
-            assert b.s.updates.prefs.automatic && update_summary(b.s).current
+            assert b.s.updates.prefs.automatic && nav_text(b, update_id("status").child("summary").child("status")) == "Up to date"
         }
     }
 }
@@ -386,7 +428,7 @@ test "a check that finds an update never puts the keyboard on installing or down
     check_answer(mut b, "check", found.clone())
     assert b.s.updates.phase == .Downloading
     check_answer(mut b, "download", move ready)
-    assert b.scene.rect_of(check_id("Install & Restart")).is_some() && b.scene.focused().is_none()
+    assert b.scene.rect_of(check_id("Update now")).is_some() && b.scene.focused().is_none()
     map_key(mut b, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
     assert b.s.updates.phase == .Idle && b.s.updates.queued.is_empty()
     // The download that followed the check failed, so there is a button to check again.

@@ -92,7 +92,7 @@ test "a reply in a closed thread of the open Google chat is announced once, whic
     assert nd_told(s) == "answer" && s.notify.queue.len() == 1 && google_waiting(s, ND_ROOM, ND_THREAD)
 }
 
-test "the Dock badge counts unread Inbox items even when muted and excludes inaccessible rooms" {
+test "the Dock badge shows a dot for unread Inbox items even when muted and excludes inaccessible rooms" {
     let s = inbox_pair()
     assert !s.notify.prefs.enabled && notify_badge(s).is_empty()
     update(mut s, .Notify(.Mute("D1")))
@@ -100,22 +100,22 @@ test "the Dock badge counts unread Inbox items even when muted and excludes inac
     let google = Room { id: "spaces/A", name: "Bo", dm: true }
     activity_arrived(mut s, "slack", INBOX_SLACK, direct, "", inbox_post_at("1798588800.000100", "first"))
     activity_arrived(mut s, "google", INBOX_GOOGLE, google, "", inbox_google("second", "x", "2026-12-30T00:00:05.000000"))
-    assert notify_muted(s, INBOX_SLACK, "D1") && s.notify.queue.is_empty() && notify_badge(s) == "2"
+    assert notify_muted(s, INBOX_SLACK, "D1") && s.notify.queue.is_empty() && notify_badge(s) == NOTIFY_DOT
     update(mut s, .Notify(.Badge))
     assert notify_badge(s).is_empty() && inbox_badge(s) == 2
     update(mut s, .Notify(.Badge))
     s.rooms[3].gone = true
     s.drafts.insert("D1", "still here")
     inbox_index(mut s)
-    assert notify_badge(s) == "1" && s.inbox.rows[0].slot == "google" && s.drafts.contains("D1")
+    assert notify_badge(s) == NOTIFY_DOT && s.inbox.rows[0].slot == "google" && s.drafts.contains("D1")
     s.accounts.with_value_mut(0) { mut a => a.locked = true }
     inbox_index(mut s)
     assert notify_badge(s).is_empty()
     s.rooms[3].gone = false
     inbox_index(mut s)
-    assert notify_badge(s) == "1"
+    assert notify_badge(s) == NOTIFY_DOT
     for i in 1..102u64 { inbox_arrived(mut s, "slack", INBOX_SLACK, direct, "", inbox_post_at("1798588801.$i", "another")) }
-    assert inbox_badge(s) >= 100 && notify_badge(s) == "99+"
+    assert inbox_badge(s) >= 100 && notify_badge(s) == NOTIFY_DOT
 }
 
 test "opening a Google thread takes its notification back once the reply is there" {
@@ -232,10 +232,10 @@ test "a narrow thread or thread list leaves the hidden conversation unread and i
         let top = Post { thread: "$ND_ROOM/threads/new", ..nd_post("new", "10:02:00", false) }
         nd_pass(mut s, [top.clone()], [top.clone()])
         notification_retire(mut s)
-        assert nd_told(s) == "new" && notify_badge(s) == "1" && inbox_unread(s, "google", ND_ROOM, "", top)
+        assert nd_told(s) == "new" && notify_badge(s) == NOTIFY_DOT && inbox_unread(s, "google", ND_ROOM, "", top)
         if !list {
             nd_pass(mut s, [nd_post("seen", "10:03:00")])
-            assert nd_told(s) == "new" && notify_badge(s) == "1"
+            assert nd_told(s) == "new" && notify_badge(s) == NOTIFY_DOT
         }
         let b = nav_bench(move s, width, 650.0)
         if split { editor_action(mut b, .Thread(.Close)) }
@@ -275,15 +275,73 @@ test "a Slack reply that is also sent to the channel is seen there" {
     s.notify.access = .Allowed
     s.notify.front = true
     s.arrivals.window = .Active
-    let post = Post { mentioned: true, broadcast: true, ..sync_post("101.0", "for everyone", "90.0") }
+    let post = Post { mentioned: true, personal: true, broadcast: true, ..sync_post("101.0", "for everyone", "90.0") }
     queue_do(mut s, .Refresh)
     queue_answer(mut s, "history", "C1", Reply { messages: [post.clone()] })
-    assert nd_told(s).is_empty()
+    assert nd_told(s).is_empty() && notify_badge(s).is_empty()
     // One that only the thread has is not.
     let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_ME, slot: "slack", background: true }
     let reply = Post { mentioned: true, ..sync_post("102.0", "for the thread", "90.0") }
     let _ = sync_receive(mut s, r, Reply { account: SYNC_ME, pages: [SyncPage { room: "C1", thread: "90.0", messages: [reply] }] }, T0 + 90 * SYNC_SECOND)
     assert nd_told(s) == "102.0"
+}
+
+test "a shared Slack reply added by sync clears when the channel becomes visible" {
+    for away in [false, true] {
+        let s = sync_ready()
+        queue_do(mut s, .Open(0))
+        queue_answer(mut s, "history", "C1", Reply { messages: [sync_post("99.0", "before")] })
+        let _ = inbox_attend(mut s, away)
+        let post = Post { mentioned: true, personal: true, broadcast: true, ..sync_post("101.0", "shared", "90.0") }
+        let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_ME, slot: "slack", background: true }
+        let _ = sync_receive(mut s, r, Reply { account: SYNC_ME, pages: [SyncPage { room: "C1", messages: [post.clone()] }] }, T0 + 90 * SYNC_SECOND)
+        assert s.history.get_view("C1") is .Some(posts) && posts.len() == 2
+        assert notify_badge(s) == (if away { "1" } else { "" })
+        let _ = inbox_attend(mut s, false)
+        assert notify_badge(s).is_empty()
+    }
+}
+
+test "an older channel page cannot read a shared Slack mention that only sync has found" {
+    let s = sync_ready()
+    queue_do(mut s, .Open(0))
+    queue_answer(mut s, "history", "C1", Reply { messages: [sync_post("99.0", "before")] })
+    let post = Post { mentioned: true, personal: true, broadcast: true, ..sync_post("102.0", "shared", "90.0") }
+    let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_ME, slot: "slack", background: true }
+    let page = SyncPage { room: "C1", thread: post.thread.clone(), messages: [post.clone()] }
+    let _ = sync_receive(mut s, r, Reply { account: SYNC_ME, pages: [page] }, T0 + 90 * SYNC_SECOND)
+    assert notify_badge(s) == "1"
+    history_page(mut s, "C1", [sync_post("101.0", "still before")], false)
+    assert notify_badge(s) == "1"
+    history_page(mut s, "C1", [post], false)
+    assert notify_badge(s).is_empty()
+}
+
+test "a narrow thread waits for a shared mention found in the prefetched Slack channel" {
+    for answer in ["offline", "older", "current"] {
+        let s = sync_ready()
+        s.panes.window = ui.Size { w: 620.0, h: 650.0 }
+        let root = Post { replies: 1, participating: true, ..sync_post("90.0", "root") }
+        let early = sync_post("95.0", "earlier", root.ts)
+        history_page(mut s, "C2", [root.clone()], false)
+        let i = thread_add(mut s, Thread { id: root.ts.clone(), room: "C2", root: root.clone(), replies: [early.clone()], following: true, count: 1 })
+        inbox_scan_thread(mut s, i)
+        // The old channel page was evicted. Hovering loads its replacement before thread sync.
+        let _ = s.history.shift_remove("C2")
+        let shared = Post { mentioned: true, personal: true, broadcast: true, ..sync_post("102.0", "shared", root.ts) }
+        prefetch_receive(mut s, "C2", Reply { messages: [root.clone(), shared.clone()] }, s.prefetch.now)
+        rj_jump(mut s, "C2", root.ts)
+        assert main_covered(s) && waiting(s, "replies", "C2") && notify_badge(s) == "1"
+        let page = Reply { messages: [root.clone(), early.clone()] }
+        if answer == "offline" { page = Reply { error: "offline" } }
+        if answer == "current" { page.messages.push(Post { broadcast: false, ..shared.clone() }) }
+        queue_answer(mut s, "replies", "C2", move page)
+        assert notify_badge(s) == (if answer == "current" { "" } else { "1" })
+        queue_do(mut s, .Open(0))
+        let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_ME, slot: "slack", background: true }
+        let _ = sync_receive(mut s, r, Reply { account: SYNC_ME, pages: [SyncPage { room: "C2", messages: [shared] }] }, T0 + 90 * SYNC_SECOND)
+        assert notify_badge(s) == (if answer == "current" { "" } else { "1" })
+    }
 }
 
 test "a narrow Slack thread sees its own replies but not a broadcast in the hidden channel" {

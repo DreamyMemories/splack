@@ -1,0 +1,361 @@
+namespace splack
+
+// One person sets up a Slack app for a workspace. Everyone else signs in to the same app with its
+// public Client ID, which travels in a setup message. Anyone can write such a message, so nothing in
+// it is trusted: both IDs are shown before the browser opens, and it never replaces an account.
+
+/// What a setup message says. `team` is empty when only a Client ID was given.
+@derive(Eq)
+priv struct SlackInvite { team: str = "", client: str }
+
+priv enum InviteRead { Ready(SlackInvite), Refused(str) }
+
+/// A sign-in that is being prepared for one slot. Leaving the form forgets all of it.
+priv struct TeamSetup {
+    /// This person is creating the Slack app.
+    creating: bool = false
+    /// The text in the field for a setup message.
+    text: str = ""
+    /// Read from `text` and shown for review.
+    invite: Option<SlackInvite> = .None
+    /// The user chose Paste. Nothing else reads the clipboard.
+    paste: bool = false
+    /// The slot whose setup message was copied last.
+    copied: str = ""
+}
+
+priv enum TeamMsg { Join, Create, Text(str), Paste, Review, Copy(str) }
+
+/// The workspace and Client ID that the helper confirmed for the account in a slot. In memory only:
+/// every list confirms them again.
+priv struct SlackShare { slot: str, account: str, team: str, client: str }
+
+priv const INVITE_MOST: u64 = 2048
+priv const INVITE_MARK: str = "[splack-setup;"
+priv const INVITE_DOWNLOAD: str = "https://github.com/DreamyMemories/splack/releases/latest"
+
+/// A workspace ID as Slack writes it. They have about 9 to 11 characters today.
+priv fn slack_team_id(text: str) -> bool {
+    if text.len() < 2 || text.len() > 64 || text.byte(0) != 'T' { return false }
+    for i in 1..text.len() {
+        if !std.text.is_ascii_upper(text.byte(i)) && !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// The line that is read back. It has no spaces, so folded line breaks can't change it.
+priv fn invite_code(invite: SlackInvite) -> str { "${INVITE_MARK}v=1;workspace=${invite.team};client=${invite.client}]" }
+
+/// Version 1 is this exact text. Changing a word of it needs a new version.
+priv fn invite_message(invite: SlackInvite) -> str {
+    "Our team uses Splack for Slack on the Mac.\nDownload it: $INVITE_DOWNLOAD\nIn Splack, connect Slack, choose My team uses Splack and paste this whole message.\nBefore you approve, check that Slack shows our workspace and your own account.\n${invite_code(invite)}"
+}
+
+/// A single-line field, a chat or an email can fold or drop line breaks.
+priv fn invite_squash(text: str) -> str {
+    text.replace("\r", "").replace("\n", "").replace("\t", "").replace("\u{a0}", "").replace(" ", "")
+}
+
+/// Whether the text could hold a Slack token or an app's secret. Neither belongs in Splack's fields.
+priv fn invite_secret(text: str) -> bool {
+    // Chat and email can fold a long token across lines.
+    let joined = invite_squash(text)
+    let lower = std.text.ascii_lower_str(joined)
+    // A public workspace ID can contain XOX. Only tokens have a separator after the prefix.
+    for mark in ["xoxp-", "xoxb-", "xoxs-", "xoxa-", "xoxc-", "xoxd-", "xoxe-", "xoxe.", "xoxr-", "xapp-", "client_secret", "clientsecret"] {
+        if lower.contains(mark) { return true }
+    }
+    // An app's secret is 32 hexadecimal digits. A Client ID only has decimal ones.
+    let run: u64 = 0
+    let letter = false
+    let workspace = false
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if joined.byte(i) == 'T' && joined[0..i].ends_with("workspace=") { workspace = true }
+        if workspace {
+            if std.text.is_ascii_upper(joined.byte(i)) || std.text.is_ascii_digit(c) { continue }
+            workspace = false
+        }
+        if !std.text.is_ascii_hexdigit(c) { run = 0; letter = false; continue }
+        run += 1
+        if !std.text.is_ascii_digit(c) { letter = true }
+        if run >= 32 && letter { return true }
+    }
+    false
+}
+
+priv const INVITE_SECRET: str = "That looks like a token or secret, so Splack removed it. Only the Client ID is needed."
+priv const INVITE_LONG: str = "That’s too long. Paste only the setup message or the Client ID."
+
+/// Accept a setup message, its last line or a bare Client ID, and nothing around them. Links in the
+/// text are compared, never opened.
+priv fn invite_read(text: str) -> InviteRead {
+    if text.len() > INVITE_MOST { return .Refused(INVITE_LONG.clone()) }
+    if invite_secret(text) { return .Refused(INVITE_SECRET.clone()) }
+    let body = text.trim()
+    if body.is_empty() { return .Refused("Paste a setup message or a Client ID first.") }
+    if slack_client_id(body) { return .Ready(SlackInvite { client: body }) }
+    let from = body.find(INVITE_MARK) ?? body.len()
+    if from == body.len() { return .Refused("Paste the whole setup message, or only the numeric Client ID.") }
+    let rest = body[from..body.len()].clone()
+    if rest[INVITE_MARK.len()..rest.len()].contains(INVITE_MARK) { return .Refused("There’s more than one setup message here. Paste only one.") }
+    let end = rest.find("]") ?? rest.len()
+    let line = rest[0..end].clone()
+    let parts = line.split(";")
+    if parts.len() > 1 && parts[1].starts_with("v=") && parts[1] != "v=1" { return .Refused("This Splack can’t read that setup message. Update Splack or ask for the Client ID.") }
+    let damaged = "This setup message is damaged. Ask for a new one or use the Client ID."
+    if end == rest.len() || parts.len() != 4 || !parts[2].starts_with("workspace=") || !parts[3].starts_with("client=") { return .Refused(move damaged) }
+    let invite = SlackInvite { team: parts[2][10..parts[2].len()].clone(), client: parts[3][7..parts[3].len()].clone() }
+    if !slack_team_id(invite.team) || !slack_client_id(invite.client) || invite.client != invite.client.trim() ||
+        rest[0..end + 1] != invite_code(invite) { return .Refused(move damaged) }
+    let whole = invite_squash(body)
+    if whole != invite_code(invite) && whole != invite_squash(invite_message(invite)) {
+        return .Refused("There’s other text around the setup message. Paste only its last line, in brackets.")
+    }
+    .Ready(move invite)
+}
+
+/// Text on its way into a field for public IDs. Refused text is not kept, not even on screen.
+priv fn invite_typed(mut s: State, move text: str) -> str {
+    s.error = if text.len() > INVITE_MOST { INVITE_LONG.clone() } else if invite_secret(text) { INVITE_SECRET.clone() } else { "" }
+    if s.error.is_empty() { move text } else { "" }
+}
+
+/// Whether the open slot is free. An invitation can only fill a slot that never had an account.
+priv fn invite_allowed(s: State) -> bool {
+    s.host == "slack" && !s.live && s.setup.draft_account.is_empty() && !known_slots(s).contains(active_slot(s))
+}
+
+/// Ask how to start only when nothing says which Slack app to use.
+priv fn team_form(s: State) -> SetupPage {
+    if !invite_allowed(s) || s.setup.team.creating { return .Slack }
+    if s.setup.team.invite.is_some() { return .Review }
+    if slack_client_own(s).is_empty() { .Paths } else { .Slack }
+}
+
+priv fn team_id(s: State) -> ui.Id { shortcut_page().child("onboarding").child(setup_heading(s).0) }
+
+/// Put the keyboard on the new page, never on the button that opens the browser.
+priv fn team_focus(mut s: State, create: bool = false) {
+    let page = team_id(s)
+    s.keys.focus = match s.setup.page {
+        .Paths => .Some(page.child("paths").child(if create { "create" } else { "join" }))
+        .Join => .Some(page.child("invite").child("text"))
+        .Review => .Some(page.child("options").child("change"))
+        .Slack => .Some(page.child("options").child("create"))
+        _ => return
+    }
+}
+
+/// One step back within the form. Returns false when Back should leave it.
+priv fn team_back(mut s: State) -> bool {
+    let create = s.setup.page == .Slack && s.setup.team.creating
+    if s.setup.page == .Review {
+        s.setup.team.invite = .None
+        s.setup.page = .Join
+    } else if s.setup.page == .Join || create {
+        s.setup.team = TeamSetup {}
+        s.setup.client_id = ""
+        s.setup.page = .Paths
+    } else { return false }
+    s.error = ""
+    team_focus(mut s, create)
+    true
+}
+
+priv fn team_review(mut s: State) {
+    match invite_read(s.setup.team.text) {
+        .Refused(reason) => s.error = reason.clone()
+        .Ready(invite) => {
+            s.setup.team.invite = .Some(invite.clone())
+            s.setup.page = .Review
+            s.error = ""
+            team_focus(mut s)
+        }
+    }
+}
+
+/// A setup message can also end up in the field for a Client ID.
+priv fn team_redirect(mut s: State) -> bool {
+    if !s.setup.client_id.contains(INVITE_MARK) { return false }
+    if !invite_allowed(s) {
+        s.error = "A setup message can’t change this account. Choose Add Slack workspace instead."
+        return true
+    }
+    let text = std.mem.take(mut s.setup.client_id)
+    s.setup.team = TeamSetup { text: move text }
+    s.setup.page = .Join
+    team_focus(mut s)
+    team_review(mut s)
+    true
+}
+
+priv fn team_update(mut s: State, move msg: TeamMsg) {
+    let page = s.setup.page
+    match move msg {
+        .Join => if page == .Paths && invite_allowed(s) {
+            s.setup.team = TeamSetup {}
+            s.setup.page = .Join
+            s.error = ""
+            team_focus(mut s)
+        }
+        .Create => if page == .Paths && invite_allowed(s) {
+            s.setup.team = TeamSetup { creating: true }
+            s.setup.page = .Slack
+            s.error = ""
+            team_focus(mut s)
+        }
+        .Text(text) => if page == .Join {
+            // A field that was just emptied can report that again. Keep the reason on screen.
+            if s.setup.team.text.is_empty() && text.is_empty() { return }
+            s.setup.team.text = invite_typed(mut s, move text)
+        }
+        .Paste => if page == .Join { s.setup.team.paste = true }
+        .Review => if page == .Join && invite_allowed(s) { team_review(mut s) }
+        .Copy(slot) => if (page == .Welcome || page == .Ready) && share_invite(s, slot) is .Some(invite) {
+            s.clipboard = invite_message(invite)
+            s.setup.team.copied = move slot
+            s.error = ""
+        }
+    }
+}
+
+/// The clipboard, read by the window because the user chose Paste. The page may be gone by now.
+priv fn team_pasted(mut s: State, move text: str) {
+    s.setup.team.paste = false
+    if s.setup.page != .Join || !invite_allowed(s) { return }
+    if text.trim().is_empty() { s.error = "There’s no text to paste."; return }
+    s.setup.team.text = invite_typed(mut s, move text)
+    if s.error.is_empty() { team_review(mut s) }
+}
+
+/// An invitation can only fill an empty slot, even if someone else signs in while the browser is open.
+priv fn team_argument(s: State) -> str {
+    let .Some(invite) = s.setup.team.invite else { return "" }
+    if invite.team.is_empty() { "--new" } else { "--team=${invite.team}" }
+}
+
+/// Remember what the helper confirmed together with this account. An answer without it, for example
+/// from an older helper, keeps what is known about the same account.
+priv fn share_note(mut s: State, move share: SlackShare) {
+    if slot_host(share.slot) != "slack" || !local_account(share.account) { return }
+    let named = !share.team.is_empty() || !share.client.is_empty()
+    s.book.shares.retain { old => old.slot != share.slot || (!named && old.account == share.account) }
+    if !slack_team_id(share.team) || !slack_client_id(share.client) || share.client != share.client.trim() { return }
+    let .Some(at) = saved_account(s, share.slot) else { return }
+    if s.book.items[at].account != share.account { return }
+    // The first list can fail after OAuth succeeds. Use the confirmed ID even on a later launch.
+    if share.slot == "slack" { s.slack_client = share.client.clone() }
+    else if s.book.items[at].client != share.client {
+        s.book.items[at].client = share.client.clone()
+        s.book.changed = true
+    }
+    s.book.shares.push(move share)
+}
+
+priv fn share_drop(mut s: State, slot: str) { s.book.shares.retain { old => old.slot != slot } }
+
+/// What a colleague needs to join, for an account that is signed in now.
+priv fn share_invite(s: State, slot: str) -> Option<SlackInvite> {
+    let (locked, expired) = account_stopped(s, slot)
+    if locked || expired || !setup_connected(s, slot) { return .None }
+    let account = if active_slot(s) == slot { s.account.clone() }
+        else if s.accounts.get_view(slot) is .Some(open) { open.account.clone() } else { "" }
+    for share in s.book.shares {
+        if share.slot == slot && share.account == account { return .Some(SlackInvite { team: share.team.clone(), client: share.client.clone() }) }
+    }
+    .None
+}
+
+priv fn share_button(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let slot = active_slot(s)
+    if share_invite(s, slot).is_none() { return }
+    setup_button(mut v, p, "share", if s.setup.team.copied == slot { "Copied" } else { "Copy setup message" }, false, .Team(.Copy(slot.clone())))
+}
+
+/// The same action in a row of Settings → Accounts. Its key stays, so it keeps the keyboard.
+priv fn share_icon(s: State, mut v: ui.View<Msg>, p: Palette, slot: str) {
+    let copied = s.setup.team.copied == slot
+    let label = if copied { "Setup message copied" } else { "Copy setup message for ${slot_title(s, slot)}" }
+    icon_action(mut v, p, IconAction { key: "share", label, symbol: if copied { "checkmark" } else { "doc.on.doc" }, size: 24.0, tint: p.muted, pressed: p.border }, .Setup(.Team(.Copy(slot.clone()))))
+}
+
+priv fn team_shell(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ink(p.sidebar)), border_w: 1.0, border: .Some(ink(p.border)), radius: 15.0, pad: ui.Insets.all(4.0) })
+}
+
+priv fn team_path(mut v: ui.View<Msg>, p: Palette, create: bool) {
+    let (key, symbol) = if create { ("create", "plus.square.on.square") } else { ("join", "person.2") }
+    let (title, detail) = if create { ("Set up Splack for my team", "Create a Slack app once, then share it.") }
+        else { ("My team uses Splack", "Paste the setup message from a teammate.") }
+    let style = v.style(ui.Style { hover_bg: .Some(ink(p.selected).with_alpha(0.3)), radius: 11.0, pad: ui.Insets.xy(16.0, 0.0) })
+    v.row(key, ui.Box { style, align: .Center, h: .Fixed(66.0), gap: 14.0 }) { mut v =>
+        v.on_click(.Setup(.Team(if create { .Create } else { .Join })))
+        v.describe_label("$title. $detail")
+        v.icon("icon", symbol, ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.link)) })
+        v.col("details", ui.Box { gap: 3.0 }) { mut v =>
+            v.text_box("title", title, .Fill, .Hug, type_style(mut v, 15.0, p.text, true))
+            v.text_box("detail", detail, .Fill, .Hug, type_style(mut v, 13.0, p.muted, false))
+        }
+        v.icon("go", "chevron.right", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
+    }
+    ignore_held(mut v)
+}
+
+priv fn team_paths(mut v: ui.View<Msg>, p: Palette) {
+    v.col("paths", ui.Box { style: team_shell(mut v, p) }) { mut v =>
+        team_path(mut v, p, false)
+        v.row("divider", ui.Box { pad: ui.Insets.xy(16.0, 0.0) }) { mut v => thread_rule(mut v, "line", p) }
+        team_path(mut v, p, true)
+    }
+}
+
+priv fn team_join(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let field = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 10.0, border: .Some(ink(p.border)), border_w: 1.0, pad: ui.Insets.xy(12.0, 9.0), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)) })
+    v.col("invite", ui.Box { gap: 9.0 }) { mut v =>
+        v.text("label", "Setup message or Client ID", type_style(mut v, 12.0, p.muted, true))
+        v.field("text", "Paste it here", s.setup.team.text, ui.FieldSpec { h: .Fixed(42.0), style: field }, |move text| .Setup(.Team(.Text(move text))))
+        v.describe_label("Setup message or Client ID")
+        // Return still held from the previous page must not go further.
+        v.on_input_masked(ui.InputMask.of(.Key)) { move e =>
+            if e.kind is .Key { key, repeat } && e.mods == (ui.Mods {}) {
+                if repeat && (key is .Enter || key is .Space) { return .Take }
+                if key is .Enter { return .Send(.Setup(.Team(.Review))) }
+            }
+            .Pass
+        }
+        v.text_box("hint", "You’ll see what it contains before your browser opens.", .Fill, .Hug, type_style(mut v, 13.0, p.muted, false))
+    }
+    v.row("options", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+        setup_button(mut v, p, "paste", "Paste", false, .Team(.Paste))
+        ignore_held(mut v)
+        setup_button(mut v, p, "review", "Review", true, .Team(.Review))
+        ignore_held(mut v)
+    }
+}
+
+priv fn team_check(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let .Some(invite) = s.setup.team.invite else { return }
+    let named = !invite.team.is_empty()
+    let short = v.height() < 520.0
+    let shell = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border_w: 1.0, border: .Some(ink(p.border)), radius: 12.0, pad: ui.Insets.xy(16.0, if short { 6.0 } else { 12.0 }) })
+    v.col("facts", ui.Box { style: shell, gap: if short { 6.0 } else { 10.0 } }) { mut v =>
+        for (key, label, value) in [("team", "Workspace ID", if named { invite.team.clone() } else { "Not included" }), ("client", "Client ID", invite.client.clone())] {
+            v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+                v.text("label", label, type_style(mut v, 12.0, p.muted, true))
+                v.text_box("value", value, .Fill, .Hug, type_style(mut v, 15.0, p.text, false))
+            }
+        }
+    }
+    let note = if named { "Splack stops if Slack signs you in to a different workspace." }
+        else { "Before you approve, check the workspace name that Slack shows." }
+    if s.error.is_empty() || !short {
+        v.text_box("note", note, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.muted)) }))
+    }
+    v.row("options", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+        setup_button(mut v, p, "change", "Change", false, .Back)
+        ignore_held(mut v)
+        setup_button(mut v, p, "authorize", "Continue in browser", true, .Authorize)
+        ignore_held(mut v)
+    }
+}

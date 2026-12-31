@@ -2,6 +2,21 @@
 set -eu
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH"
+# Only a public Desktop client ID belongs in a distributable app. Reject
+# pasted configuration files, secrets and multi-line values before building.
+google_id=${SPLACK_GOOGLE_CLIENT_ID:-}
+unset SPLACK_GOOGLE_CLIENT_ID
+if [ -n "$google_id" ]; then
+    prefix=${google_id%.apps.googleusercontent.com}
+    case "$prefix" in
+        ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-]*) valid=no ;;
+        *) valid=yes ;;
+    esac
+    if [ "$valid" != yes ] || [ "$prefix" = "$google_id" ] || [ "${#prefix}" -gt 200 ]; then
+        echo "SPLACK_GOOGLE_CLIENT_ID must be a Desktop client ID ending in .apps.googleusercontent.com." >&2
+        exit 2
+    fi
+fi
 blood check
 blood lint
 blood test
@@ -33,7 +48,10 @@ for binary in Splack slack google links updater; do
     strip "$app/MacOS/$binary" 2>/dev/null
 done
 cp resources/Info.plist "$app/Info.plist"
-cp resources/Splack.icns resources/Mark.png resources/BloodDrop.wav "$app/Resources/"
+cp resources/Splack.icns resources/Mark.png resources/BloodDrop.wav resources/ReleaseHistory.json "$app/Resources/"
+if [ -n "$google_id" ]; then
+    printf '%s' "$google_id" > "$app/Resources/GoogleClientID"
+fi
 plutil -insert build -integer "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" \
     -o "$app/Resources/WhatsNew.json" resources/WhatsNew.json
 mkdir -p "$app/Resources/notices/blood" "$app/Resources/docs"
@@ -45,7 +63,7 @@ for helper in slack google links updater; do
     codesign --force --options runtime --sign "$identity" --identifier "local.splack.desktop.$helper" "$app/MacOS/$helper"
 done
 codesign --force --options runtime --sign "$identity" "$stage/Splack.app"
-sh scripts/verify-app.sh "$stage/Splack.app"
+SPLACK_GOOGLE_CLIENT_ID="$google_id" sh scripts/verify-app.sh "$stage/Splack.app"
 if [ -e Splack.app ]; then mv Splack.app "$stage/old.app"; fi
 if ! mv "$stage/Splack.app" Splack.app; then
     if [ -d "$stage/old.app" ]; then mv "$stage/old.app" Splack.app; fi

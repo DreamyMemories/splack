@@ -1,0 +1,365 @@
+namespace splack
+
+priv const INVITE_TEAM: str = "T0EXAMPLE1"
+priv const INVITE_ID: str = "1234567890.9876543210"
+
+priv fn invite_sample() -> SlackInvite { SlackInvite { team: INVITE_TEAM.clone(), client: INVITE_ID.clone() } }
+
+/// The reason, or nothing when the text was accepted.
+priv fn invite_refusal(text: str) -> str {
+    match invite_read(text) { .Ready(_) => "", .Refused(reason) => reason.clone() }
+}
+
+priv fn invite_accepts(text: str, team: str) -> bool {
+    match invite_read(text) { .Ready(found) => found.team == team && found.client == INVITE_ID, .Refused(_) => false }
+}
+
+/// Slack chosen on a Mac without a Client ID, after the Keychain had no session.
+priv fn invite_fresh() -> State {
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, Reply { error: "not signed in" })
+    move s
+}
+
+priv fn invite_list(account: str, team: str, client: str) -> Reply {
+    let reply = slot_reply(account, "Acme")
+    reply.slackTeam = team.clone()
+    reply.slackClient = client.clone()
+    move reply
+}
+
+priv fn invite_page(s: State) -> ui.Id { team_id(s) }
+
+test "a setup message survives folded line breaks and carries only public details" {
+    let text = invite_message(invite_sample())
+    assert text.contains(INVITE_DOWNLOAD) && text.len() < INVITE_MOST && !invite_secret(text)
+    for same in [text.clone(), "\n  $text \r\n", text.replace("\n", " "), text.replace("\n", ""), text.replace("\n", "\r\n"), text.replace(" ", "\u{a0}"), invite_code(invite_sample())] {
+        assert invite_accepts(same, INVITE_TEAM)
+    }
+    assert invite_accepts(INVITE_ID, "") && invite_accepts("  $INVITE_ID\n", "")
+    for team in ["T0XOXABCD", "TABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF012345678"] {
+        let invite = SlackInvite { team: team.clone(), client: INVITE_ID.clone() }
+        assert invite_accepts(invite_message(invite), team)
+    }
+}
+
+test "setup messages with extra, repeated, damaged or secret content are refused" {
+    let text = invite_message(invite_sample())
+    let code = invite_code(invite_sample())
+    let bad: Vec<str> = [
+        "", "   ", "hello", "$INVITE_ID $INVITE_ID", "$INVITE_ID and more", "https://slack.com/oauth/v2/authorize?client_id=$INVITE_ID"
+        "$text$text", "$code $code", "$code$INVITE_ID", "$text Also run this.", "Hi! $code", text.replace(INVITE_DOWNLOAD, "https://example.com/splack.zip")
+        code.replace("v=1", "v=2"), code.replace("v=1", "v=01"), code.replace("v=1;", ""), code.replace("]", ""), code.replace(";client=", ";client=1.2;client=")
+        code.replace(";client", ";name=Acme;client"), code.replace(INVITE_TEAM, ""), code.replace(INVITE_TEAM, "t0example1"), code.replace(INVITE_TEAM, "E0EXAMPLE1")
+        code.replace(INVITE_TEAM, "T0EXAMPLE1 --x"), code.replace(INVITE_TEAM, "T0ÉXAMPLE"), code.replace(INVITE_TEAM, "T"), code.replace(INVITE_TEAM, "T0123456789012345678901234567890123456789012345678901234567890123")
+        code.replace(INVITE_ID, ""), code.replace(INVITE_ID, "1"), code.replace(INVITE_ID, "1.2.3"), code.replace(INVITE_ID, " $INVITE_ID"), code.replace("[splack", "[SPLACK")
+        code.replace(INVITE_ID, "\u{c}$INVITE_ID"), "éabcdefghiT", "📍abcdefghiT"
+    ]
+    for item in bad { assert !invite_refusal(item).is_empty() }
+    assert invite_refusal("$code $code").contains("more than one") && invite_refusal(code.replace("v=1", "v=2")).contains("Update Splack")
+    let long = text.clone()
+    while long.len() <= INVITE_MOST { long.push(" ") }
+    assert invite_refusal(long) == INVITE_LONG
+    for secret in ["xoxp-1-2-abc", "XOXE.xoxp-1", "xapp-1-A", "xoxd-example", "xox\np-1", "client_secret=1", "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef\n0123456789abcdef", "$code 0123456789ABCDEF0123456789ABCDEF"] {
+        assert invite_refusal(secret) == INVITE_SECRET
+        // Neither field keeps it.
+        let s = invite_fresh()
+        queue_do(mut s, .Setup(.Team(.Join)))
+        queue_do(mut s, .Setup(.Team(.Text(secret.clone()))))
+        assert s.setup.team.text.is_empty() && s.error == INVITE_SECRET
+        queue_do(mut s, .Setup(.Team(.Text(""))))
+        assert s.error == INVITE_SECRET
+        queue_do(mut s, .Setup(.Back))
+        queue_do(mut s, .Setup(.Team(.Create)))
+        queue_do(mut s, .Setup(.Client(secret.clone())))
+        assert s.setup.client_id.is_empty() && s.error == INVITE_SECRET && s.work.is_empty()
+    }
+    // Digits alone can be a long but valid Client ID.
+    assert !invite_secret("12345678901234567890123456789012.1")
+}
+
+test "a teammate reviews both IDs before the browser opens, and the helper gets the expected workspace" {
+    let s = invite_fresh()
+    assert s.setup.page == .Paths && s.work.is_empty()
+    queue_do(mut s, .Setup(.Authorize))
+    queue_do(mut s, .Setup(.Team(.Review)))
+    assert s.setup.page == .Paths && s.work.is_empty()
+    queue_do(mut s, .Setup(.Team(.Join)))
+    assert !s.setup.team.paste
+    queue_do(mut s, .Setup(.Team(.Text(invite_message(invite_sample())))))
+    assert s.setup.page == .Join && s.work.is_empty()
+    queue_do(mut s, .Setup(.Team(.Review)))
+    assert s.setup.page == .Review && s.setup.team.invite == .Some(invite_sample()) && s.work.is_empty() && s.url.is_empty()
+    queue_do(mut s, .Setup(.Authorize))
+    assert s.work.len() == 1 && slot_list(helper_args(s.work[0])) == "login $INVITE_ID --team=$INVITE_TEAM"
+    // A different workspace keeps the reviewed message for another try.
+    queue_answer(mut s, "login", INVITE_ID, Reply { error: "Slack signed in to a different workspace." })
+    assert s.setup.page == .Review && s.error.contains("different workspace") && s.slack_client.is_empty() && s.work.is_empty()
+    queue_do(mut s, .Setup(.Authorize))
+    queue_do(mut s, .Setup(.SignIn))
+    assert s.setup.page == .Review && s.work.is_empty()
+    queue_do(mut s, .Setup(.Authorize))
+    queue_answer(mut s, "login", INVITE_ID, Reply {})
+    assert s.setup.team.invite.is_none() && s.setup.team.text.is_empty() && s.slack_client == INVITE_ID
+    queue_answer(mut s, "list", "", invite_list(ACCOUNT_A, INVITE_TEAM, INVITE_ID))
+    assert s.live && s.setup.page == .Ready
+}
+
+test "a bare Client ID names no workspace, and other sign-ins never send one" {
+    let s = invite_fresh()
+    queue_do(mut s, .Setup(.Team(.Join)))
+    team_pasted(mut s, INVITE_ID.clone())
+    assert s.setup.page == .Review
+    queue_do(mut s, .Setup(.Authorize))
+    assert slot_list(helper_args(s.work[0])) == "login $INVITE_ID --new"
+    let t = invite_fresh()
+    queue_do(mut t, .Setup(.Team(.Create)))
+    queue_do(mut t, .Setup(.CreateSlack))
+    assert waiting(t, "setup", "")
+    queue_answer(mut t, "setup", "", Reply {})
+    queue_do(mut t, .Setup(.Client(INVITE_ID.clone())))
+    queue_do(mut t, .Setup(.Authorize))
+    assert slot_list(helper_args(t.work[0])) == "login $INVITE_ID"
+    queue_answer(mut t, "login", INVITE_ID, Reply { error: "access_denied" })
+    assert t.setup.page == .Slack && t.setup.client_id == INVITE_ID
+}
+
+test "the clipboard is asked for only by Paste, and a late answer changes nothing" {
+    let s = invite_fresh()
+    queue_do(mut s, .Setup(.Team(.Paste)))
+    assert !s.setup.team.paste
+    queue_do(mut s, .Setup(.Team(.Join)))
+    assert !s.setup.team.paste
+    queue_do(mut s, .Setup(.Team(.Paste)))
+    assert s.setup.team.paste
+    team_pasted(mut s, "  ")
+    assert !s.setup.team.paste && s.setup.page == .Join && !s.error.is_empty()
+    team_pasted(mut s, "something else")
+    assert s.setup.page == .Join && s.setup.team.text == "something else" && !s.error.is_empty()
+    queue_do(mut s, .Setup(.Team(.Paste)))
+    queue_do(mut s, .Setup(.Back))
+    assert s.setup.page == .Paths && !s.setup.team.paste
+    team_pasted(mut s, INVITE_ID.clone())
+    assert s.setup.page == .Paths && s.setup.team.text.is_empty()
+    queue_do(mut s, .Setup(.Back))
+    assert s.setup.page == .Welcome && s.host.is_empty()
+}
+
+test "an unfinished invitation or Client ID stays with the slot it was meant for" {
+    let s = slot_pair()
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Add("slack")))
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    assert active_slot(s) == "slack:3" && s.setup.page == .Paths
+    queue_do(mut s, .Setup(.Team(.Create)))
+    queue_do(mut s, .Setup(.Authorize))
+    assert s.setup.page == .Slack && !s.error.is_empty() && !waiting(s, "login", "")
+    queue_do(mut s, .Setup(.Back))
+    queue_do(mut s, .Setup(.Team(.Join)))
+    team_pasted(mut s, invite_message(invite_sample()))
+    queue_do(mut s, .Setup(.Authorize))
+    assert slot_list(helper_args(s.work[0])) == "--slot=slack:3 login $INVITE_ID --team=$INVITE_TEAM"
+    let old = s.serial
+    queue_do(mut s, .Setup(.Back))
+    receive(mut s, old, Reply {})
+    assert active_slot(s) == "slack:2" && s.live && s.setup.team.invite.is_none() && s.setup.client_id.is_empty()
+    assert s.book.items.len() == 2 && s.book.items[1].client == "77.88"
+    // Reconnecting an account ignores invitations.
+    s.expired = true
+    queue_do(mut s, .Setup(.Connect("slack:2")))
+    queue_answer(mut s, "list", "", Reply { error: "token_revoked" })
+    assert waiting(s, "login", "77.88")
+    for r in s.work { if r.verb == "login" { assert slot_list(helper_args(r)) == "--slot=slack:2 --reconnect=$ACCOUNT_B login 77.88" } }
+    queue_do(mut s, .Setup(.SignIn))
+    assert s.setup.page == .Slack
+    queue_do(mut s, .Setup(.Team(.Join)))
+    assert s.setup.page == .Slack
+    queue_do(mut s, .Setup(.Client(invite_message(invite_sample()))))
+    queue_do(mut s, .Setup(.Authorize))
+    assert s.setup.page == .Slack && !waiting(s, "login", "") && s.error.contains("Add Slack workspace") && s.setup.team.invite.is_none()
+}
+
+test "a workspace keeps its own confirmed Client ID even if the first list failed after joining" {
+    let s = slot_pair()
+    assert s.slack_client.is_empty()
+    share_note(mut s, SlackShare { slot: "slack", account: ACCOUNT_A, team: "TFIRST", client: "1.2" })
+    assert s.slack_client == "1.2" && slack_client_own(s) == "77.88"
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Add("slack")))
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    queue_do(mut s, .Setup(.Team(.Join)))
+    team_pasted(mut s, invite_message(invite_sample()))
+    queue_do(mut s, .Setup(.Authorize))
+    receive(mut s, s.serial, Reply {})
+    queue_answer(mut s, "list", "", Reply { error: "network error (users.conversations)" })
+    queue_do(mut s, .Setup(.Back))
+    queue_do(mut s, .Setup(.Add("slack")))
+    queue_answer(mut s, "list", "", invite_list(ACCOUNT_C, INVITE_TEAM, INVITE_ID))
+    assert active_slot(s) == "slack:3" && slack_client_own(s) == INVITE_ID && s.slack_client == "1.2"
+    s.expired = true
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Connect("slack:3")))
+    queue_answer(mut s, "list", "", Reply { error: "token_revoked" })
+    assert waiting(s, "login", INVITE_ID)
+}
+
+test "a setup message pasted into the creator's field goes to review instead of the browser" {
+    let s = invite_fresh()
+    queue_do(mut s, .Setup(.Team(.Create)))
+    queue_do(mut s, .Setup(.Client(invite_message(invite_sample()))))
+    queue_do(mut s, .Setup(.Authorize))
+    assert s.setup.page == .Review && s.setup.team.invite == .Some(invite_sample()) && s.setup.client_id.is_empty() && s.work.is_empty()
+}
+
+test "a saved Client ID still goes straight to the browser" {
+    let s = setup_fixture("slack")
+    s.slack_client = "1.2"
+    receive(mut s, s.serial, Reply { error: "not signed in" })
+    assert s.setup.page == .Waiting && slot_list(helper_args(s.work[0])) == "login 1.2"
+    queue_do(mut s, .Setup(.SignIn))
+    assert s.setup.page == .Slack && !s.setup.team.creating
+}
+
+test "only a workspace and Client ID confirmed for the open account can be copied" {
+    for (team, client, shown) in [(INVITE_TEAM.clone(), INVITE_ID.clone(), true), ("", INVITE_ID.clone(), false), (INVITE_TEAM.clone(), "", false), ("t1", INVITE_ID.clone(), false), (INVITE_TEAM.clone(), "xoxp-1", false), (INVITE_TEAM.clone(), " 1.2", false)] {
+        let s = setup_fixture("slack")
+        receive(mut s, s.serial, invite_list(ACCOUNT_A, team, client))
+        assert share_invite(s, "slack").is_some() == shown
+        queue_do(mut s, .Setup(.Team(.Copy("slack"))))
+        assert s.clipboard == (if shown { invite_message(invite_sample()) } else { "" })
+        for private in ["Acme", ACCOUNT_A, "general"] { assert !s.clipboard.contains(private) }
+    }
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, invite_list(ACCOUNT_A, INVITE_TEAM, INVITE_ID))
+    // An older helper says nothing. Another account's answer never reuses these IDs.
+    let share = SlackShare { slot: "slack", account: ACCOUNT_A.clone(), team: "", client: "" }
+    share_note(mut s, share.clone())
+    assert share_invite(s, "slack") == .Some(invite_sample())
+    s.expired = true
+    assert share_invite(s, "slack").is_none()
+    s.expired = false
+    share.account = ACCOUNT_B.clone()
+    share_note(mut s, move share)
+    assert share_invite(s, "slack").is_none() && s.book.shares.is_empty()
+}
+
+test "each workspace copies its own details, also while parked, and signing out forgets them" {
+    let s = slot_pair()
+    assert share_invite(s, "slack").is_none() && share_invite(s, "slack:2").is_none()
+    for (slot, account, client) in [("slack", ACCOUNT_A, "1.2"), ("slack:2", ACCOUNT_B, "77.88")] {
+        share_note(mut s, SlackShare { slot: slot.clone(), account: account.clone(), team: INVITE_TEAM.clone(), client: client.clone() })
+    }
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Team(.Copy("slack"))))
+    assert s.clipboard.contains("client=1.2]") && s.setup.team.copied == "slack"
+    queue_do(mut s, .Setup(.Team(.Copy("slack:2"))))
+    assert s.clipboard.contains("client=77.88]")
+    assert !std.json.encode(accounts_book(s)).contains(INVITE_TEAM)
+    queue_do(mut s, .Setup(.Disconnect("slack:2")))
+    queue_do(mut s, .Setup(.Confirm))
+    queue_answer(mut s, "logout", "", Reply {})
+    assert s.book.shares.len() == 1 && s.book.shares[0].slot == "slack"
+}
+
+test "the keyboard goes through both paths and back, and a held key never opens the browser" {
+    for (width, height) in [(1100.0f32, 760.0f32), (820.0, 520.0), (546.6875, 346.6875)] {
+        let b = nav_bench(setup_fixture("slack"), width, height)
+        let moves = b.s.actions.moves
+        queue_answer(mut b.s, "list", "", Reply { error: "not signed in" })
+        assert focus_due(b.s, moves)
+        editor_action(mut b, .Actions(.Focus))
+        let paths = invite_page(b.s).child("paths")
+        assert b.scene.focused() == paths.child("join")
+        map_key(mut b, ui.engine.HOST_KEY_ENTER)
+        assert b.s.setup.page == .Join && b.scene.focused() == invite_page(b.s).child("invite").child("text")
+        for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] { map_key(mut b, key, ui.engine.MOD_REPEAT) }
+        assert b.s.setup.page == .Join && b.s.error.is_empty() && b.s.setup.team.text.is_empty()
+        // The field folds the line breaks of the real message.
+        editor_input(mut b, .Commit { text: invite_message(invite_sample()) })
+        map_key(mut b, ui.engine.HOST_KEY_ENTER)
+        assert b.s.setup.page == .Review && b.s.setup.team.invite == .Some(invite_sample())
+        let page = invite_page(b.s)
+        assert nav_text(b, page.child("facts").child("team").child("value")) == INVITE_TEAM
+        assert nav_text(b, page.child("facts").child("client").child("value")) == INVITE_ID
+        assert b.scene.focused() == page.child("options").child("change")
+        map_key(mut b, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+        assert b.s.setup.page == .Review && b.s.pending.is_empty()
+        tab_to(mut b, page.child("options").child("authorize"))
+        map_key(mut b, ui.engine.HOST_KEY_ENTER)
+        assert b.s.pending == "login" || waiting(b.s, "login", INVITE_ID)
+        capture_request(mut b.s)
+        queue_answer(mut b.s, "login", INVITE_ID, Reply { error: "sign-in cancelled" })
+        nav_frame(mut b)
+        for expected in [SetupPage.Join, .Paths] {
+            map_key(mut b, ui.engine.HOST_KEY_ESCAPE)
+            assert b.s.setup.page == expected && b.s.settings
+        }
+        assert b.scene.focused() == paths.child("join")
+        tab_to(mut b, paths.child("create"))
+        map_key(mut b, ui.engine.HOST_KEY_SPACE)
+        assert b.s.setup.page == .Slack && b.scene.focused() == invite_page(b.s).child("options").child("create")
+        map_key(mut b, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+        assert b.s.pending.is_empty() && b.s.work.is_empty()
+        map_key(mut b, ui.engine.HOST_KEY_ESCAPE)
+        assert b.s.setup.page == .Paths && b.scene.focused() == paths.child("create")
+        map_key(mut b, ui.engine.HOST_KEY_ESCAPE)
+        assert b.s.setup.page == .Welcome && b.s.host.is_empty()
+    }
+}
+
+test "every step fits the smallest window without scrolling its buttons away" {
+    for (width, height) in [(1100.0f32, 760.0f32), (820.0, 520.0)] {
+        let b = nav_bench(invite_fresh(), width, height)
+        let form = shortcut_page().child("onboarding")
+        let last: Vec<ui.Id> = [invite_page(b.s).child("paths").child("create")]
+        for step in 0..4u64 {
+            if step == 1 { editor_action(mut b, .Setup(.Team(.Create))) }
+            if step == 2 { editor_action(mut b, .Setup(.Back)); editor_action(mut b, .Setup(.Team(.Join))) }
+            if step == 3 { editor_action(mut b, .Setup(.Team(.Text(invite_code(invite_sample()))))); editor_action(mut b, .Setup(.Team(.Review)))
+                // The helper's advice is at the end of a long message.
+                b.s.error = "You signed in to a different Slack workspace from the one in the setup message, so Splack didn’t save this sign-in. Try again and choose the other workspace, or ask the person who sent the setup message to check it."
+                nav_frame(mut b)
+                assert nav_text(b, invite_page(b.s).child("error")) == b.s.error
+            }
+            if step > 0 { last = [invite_page(b.s).child("options")] }
+            let view = nav_rect(b, form)
+            let row = nav_rect(b, last[0])
+            assert row.y >= view.y && row.y + row.h <= view.y + view.h && row.x >= view.x && row.x + row.w <= view.x + view.w
+        }
+    }
+}
+
+test "the copy action fits beside each account and keeps the keyboard" {
+    for count in [1u64, 2] {
+        let s = if count == 1 { setup_live("slack") } else { slot_pair() }
+        if count == 2 { queue_do(mut s, .Setup(.Continue)) }
+        let slot = active_slot(s)
+        share_note(mut s, SlackShare { slot: slot.clone(), account: s.account.clone(), team: INVITE_TEAM.clone(), client: INVITE_ID.clone() })
+        queue_do(mut s, .Setup(.Show))
+        let b = nav_bench(move s, 820.0, 520.0)
+        // As the window does after the answers that `slot_pair` applied.
+        if focus_due(b.s, b.s.actions.moves) { editor_action(mut b, .Actions(.Focus)) }
+        let row = invite_page(b.s).child("providers").child(slot)
+        let share = row.child("share")
+        let (outer, icon, go, details) = (nav_rect(b, row), nav_rect(b, share), nav_rect(b, row.child("go")), nav_rect(b, row.child("details")))
+        assert details.x + details.w <= icon.x && icon.x + icon.w <= go.x && go.x + go.w <= outer.x + outer.w
+        tab_to(mut b, share)
+        map_key(mut b, ui.engine.HOST_KEY_ENTER)
+        assert b.s.clipboard == invite_message(invite_sample())
+        assert b.s.setup.page == .Welcome
+        assert b.scene.focused() == share
+    }
+}
+
+test "copying is offered right after the first sign-in" {
+    let s = setup_fixture("slack")
+    receive(mut s, s.serial, invite_list(ACCOUNT_A, INVITE_TEAM, INVITE_ID))
+    assert setup_personalizing(s)
+    let b = nav_bench(move s, 1100.0, 760.0)
+    editor_input(mut b, .Tick { now_ns: b.now })
+    let ready = shortcut_page().child("onboarding").child("ready")
+    assert nav_rect(b, ready.child("open")).x + nav_rect(b, ready.child("open")).w <= nav_rect(b, ready).x + nav_rect(b, ready).w
+    nav_click(mut b, ready.child("share"))
+    assert b.s.clipboard == invite_message(invite_sample()) && b.s.setup.page == .Ready && b.s.live
+}

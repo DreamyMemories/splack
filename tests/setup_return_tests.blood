@@ -1,0 +1,129 @@
+namespace splack
+
+/// One Google account is parked. The other has a room draft and a reply in the active pane.
+priv fn return_pair(shape: str) -> State {
+    let s = check_pair()
+    queue_do(mut s, .Setup(.Continue))
+    s.work = []
+    s.panes.window = ui.Size { w: 2200.0, h: 1200.0 }
+    let root = queue_post("5", "parent")
+    root.replies = 2
+    s.history.insert("C1", [queue_post("1", "first"), root.clone(), queue_post("9", "later")])
+    s.history.insert("C2", [queue_post("2", "two"), queue_post("3", "three")])
+    if shape == "split" || shape == "zoom" { pane_open(mut s, false, "C2"); s.pending = ""; s.work = [] }
+    if shape == "tabs" { queue_do(mut s, .Nav(.Tab("C1"))); s.pending = ""; s.work = [] }
+    open_room(mut s, 0)
+    s.pending = ""
+    s.work = []
+    queue_do(mut s, .Timeline(.Scroll { at: 1, lift: 7.0, head: .None, view: 400.0, hover: .None }))
+    queue_do(mut s, .Thread(.Open(1)))
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root, queue_post("6", "reply a"), queue_post("7", "reply b")] })
+    queue_do(mut s, .Thread(.Edit("unsent reply")))
+    if shape == "threadtab" { queue_do(mut s, .Pane(.ThreadTab)); s.pending = ""; s.work = []; queue_do(mut s, .Thread(.Edit("second reply"))) }
+    if shape == "zoom" { queue_do(mut s, .Pane(.Zoom)) }
+    if shape == "list" { queue_do(mut s, .Pane(.ThreadList)) }
+    s.work = []
+    s.pending = ""
+    s.advice.lacking = ["google"]
+    move s
+}
+
+test "cancelling another account's sign-in returns to the same thread, layout and composer" {
+    for shape in ["plain", "split", "zoom", "tabs", "threadtab", "list"] {
+        for add in [false, true] {
+            for direct in [false, true] {
+                let b = nav_bench(return_pair(shape), 1800.0, 900.0)
+                if shape != "list" { b.s.editor = .Reply }
+                let layout = pane_encode(b.s)
+                let solo = b.s.panes.solo
+                let (place, lift) = (b.s.timeline.ts.clone(), b.s.timeline.lift)
+                let (room, reply) = (drafted(b.s, false), drafted(b.s, true))
+                editor_action(mut b, .Setup(.Show))
+                editor_action(mut b, .Setup(if add { SetupMsg.Add("google") } else { .Again("google") }))
+                if direct && !add { editor_action(mut b, .Close) }
+                else { editor_action(mut b, .Setup(.Back)); editor_action(mut b, .Setup(.Continue)) }
+                assert active_slot(b.s) == "google:2" && b.s.panes.solo == solo && pane_encode(b.s) == layout
+                assert b.s.timeline.ts == place && b.s.timeline.lift == lift
+                assert drafted(b.s, true) == reply && drafted(b.s, false) == room
+                if shape == "list" { assert b.s.threads.inbox; continue }
+                assert b.scene.focused() == thread_focus(b.s) && thread_arg(b.s) == "5"
+                editor_input(mut b, .Commit { text: "X" })
+                assert drafted(b.s, true) == "${reply}X" && drafted(b.s, false) == room
+            }
+        }
+    }
+}
+
+test "cancelling a sign-in also keeps the main editor when a thread is open" {
+    let b = nav_bench(return_pair("plain"), 1800.0, 900.0)
+    editor_input(mut b, .Focus { id: main_focus(b.s) })
+    let reply = drafted(b.s, true)
+    editor_action(mut b, .Setup(.Show))
+    editor_action(mut b, .Setup(.Again("google")))
+    editor_action(mut b, .Close)
+    assert b.scene.focused() == main_focus(b.s) && thread_arg(b.s) == "5"
+    editor_input(mut b, .Commit { text: "X" })
+    assert drafted(b.s, true) == reply && drafted(b.s, false).contains("X")
+}
+
+test "looking at a parked account's sign-in form does not change what the next launch opens" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        for shape in ["split", "threadtab"] {
+            let s = return_pair(shape)
+            s.panes.ready = true
+            pane_save(mut s)
+            accounts_sync(mut s)
+            save_prefs(mut s, s.theme, s.layout, false, "", "")
+            let files = ["/prefs/theme.panes", "/prefs/theme.accounts", "/prefs/theme.place"]
+            let before = [std.sys.Fs.read_text(f)? for f in files]
+            queue_do(mut s, .Setup(.Show))
+            queue_do(mut s, .Setup(.Again("google")))
+            pane_save(mut s)
+            accounts_sync(mut s)
+            save_prefs(mut s, s.theme, s.layout, true, "C1", "google:2")
+            assert [std.sys.Fs.read_text(f)? for f in files] == before
+        }
+    }
+}
+
+test "leaving a sign-in form waits for a notification reply and then returns to the original account" {
+    for unopened in [false, true] {
+        for leave in [Msg.Setup(.Back), .Close, .Settings, .SettingsStep(.Version)] {
+            let s = return_pair("split")
+            let slot = if unopened { "google:3" } else { "google" }
+            s.recent.insert("google:3", "C9")
+            s.book.items.push(SavedAccount { slot: "google:3", account: ACCOUNT_C })
+            s.book.checks.insert("google:3", GoogleCheck { account: ACCOUNT_C, result: "signed_out" })
+            queue_do(mut s, .Setup(.Show))
+            queue_do(mut s, .Setup(.Again(slot)))
+            s.work.push(Request { helper: "", slot: "google:2", account: ACCOUNT_B, serial: 901, verb: "inline-send", id: "C2", body: "hi" })
+            queue_do(mut s, leave.clone())
+            assert s.setup.page == .Google && s.settings && s.error.contains("wait") && s.work.len() == 1
+            s.work = []
+            queue_do(mut s, leave.clone())
+            assert s.live && active_slot(s) == "google:2" && current(s) == "C1" && thread_arg(s) == "5"
+        }
+    }
+}
+
+test "a notification opened over a sign-in form stays with its account even when room IDs match" {
+    let s = return_pair("plain")
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Again("google")))
+    let address = NoticeAddress { slot: "google", account: ACCOUNT_A, room: "C2", post: "1", root: "" }
+    notification_respond(mut s, address, "")
+    assert !setup_visible(s) && s.live && s.account == ACCOUNT_A && active_slot(s) == "google" && current(s) == "C2"
+}
+
+test "an incomplete list lets the person recover the command-line draft before leaving" {
+    let s = compose_fixture("C2")
+    let partial = roster_reply(["C1"])
+    partial.roomsTruncated = true
+    queue_answer(mut s, "list", "", move partial)
+    assert s.error.contains("1,000") && s.clipboard.is_empty()
+    queue_do(mut s, .Setup(.CopyDraft))
+    assert s.clipboard == "from the command line" && s.prefill == s.clipboard && s.drafts.is_empty()
+    queue_do(mut s, .Setup(.Back))
+    assert s.setup.page == .Welcome && s.prefill.is_empty() && s.error.contains("wasn’t opened")
+}

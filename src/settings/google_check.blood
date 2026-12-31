@@ -1,0 +1,216 @@
+namespace splack
+
+/// "Test connection" for the Google accounts in Settings → Accounts. The helper refreshes that one
+/// sign-in and lists at most one conversation. A result only affects that row: it never opens,
+/// pauses or signs out an account, whatever Google says.
+priv struct GoogleCheck {
+    /// The account that was tested. Another one in the same slot does not inherit the result.
+    account: str
+    /// "ok", or one of the helper's reasons.
+    result: str
+    /// Chosen by the user, so it goes when they leave Accounts. The list after a sign-in counts as a
+    /// first check and stays until there is something newer.
+    asked: bool = false
+}
+
+priv const GOOGLE_CHECK: str = "check"
+priv const GOOGLE_CHECK_LINE: f32 = 44.0
+
+/// The account to test in a slot, or nothing while it is signed out, paused or not a Google account.
+priv fn google_check_account(s: State, slot: str) -> str {
+    if s.demo_only || slot_host(slot) != "google" || !setup_available(s, slot) { return "" }
+    let (locked, expired) = account_stopped(s, slot)
+    if locked || expired { return "" }
+    let account = account_owner(s, slot)
+    if local_account(account) { move account } else { "" }
+}
+
+priv fn google_checking(s: State, slot: str) -> bool {
+    s.work.find_index(|r| r.verb == GOOGLE_CHECK && r.slot == slot).is_some()
+}
+
+priv fn google_check_start(mut s: State, slot: str) {
+    let account = google_check_account(s, slot)
+    if s.setup.page != .Welcome || account.is_empty() || google_checking(s, slot) || changing_account(s) { return }
+    if s.work.len() >= 12 { s.book.checks.insert(slot.clone(), GoogleCheck { account, result: "busy", asked: true }); return }
+    let _ = s.book.checks.remove(slot)
+    s.serial += 1
+    // The slot and account are those of the row, not of the account that is open.
+    s.work.push(Request { helper: workspace_helper(s, slot), slot: slot.clone(), account, verb: GOOGLE_CHECK, id: "", body: "", serial: s.serial })
+}
+
+/// Dropping the request stops its helper, and a late answer has nowhere to go.
+priv fn google_check_cancel(mut s: State, slot: str) {
+    s.work.retain { r => r.verb != GOOGLE_CHECK || r.slot != slot }
+}
+
+priv fn google_check_id(s: State, slot: str) -> ui.Id {
+    shortcut_page().child("onboarding").child(setup_heading(s).0).child("providers").child("$slot-check")
+}
+
+/// Runs after every action, so that no way out of Accounts has to remember it.
+priv fn google_check_settle(mut s: State) {
+    if s.setup.page == .Welcome { return }
+    s.work.retain { r => r.verb != GOOGLE_CHECK }
+    let done: Vec<str> = []
+    for slot in s.book.checks.keys_view() {
+        // Back from the sign-in form must still explain why we offered to sign in again.
+        if s.setup.again && !s.setup.signed_in && slot == active_slot(s) && google_check_again(s, slot) { continue }
+        if s.book.checks.get_view(slot) is .Some(check) && check.asked { done.push(slot.clone()) }
+    }
+    for slot in done { let _ = s.book.checks.remove(slot) }
+}
+
+priv fn google_check_receive(mut s: State, r: Request, reply: Reply) {
+    if s.setup.page != .Welcome || google_check_account(s, r.slot) != r.account { return }
+    let result = if reply.accountChanged { "changed" }
+        else if reply.needsApproval { "keychain" }
+        else if reply.account != r.account { "failed" }
+        else if reply.check == "ok" { if reply.error.is_empty() { "ok" } else { "failed" } }
+        else if reply.check.is_empty() { "failed" } else { reply.check.clone() }
+    s.book.checks.insert(r.slot.clone(), GoogleCheck { account: r.account.clone(), result, asked: true })
+}
+
+/// Signing in already lists the conversations, so there is nothing left to ask Google.
+priv fn google_check_listed(mut s: State, reply: Reply) {
+    if s.host != "google" || !s.setup.signed_in { return }
+    let slot = active_slot(s)
+    if reply.error.is_empty() && local_account(reply.account) { s.book.checks.insert(slot, GoogleCheck { account: reply.account.clone(), result: "ok" }) }
+    else { let _ = s.book.checks.remove(slot) }
+}
+
+/// Only Splack's own words. Advice is specific where Google gives a reason that has one fix.
+priv fn google_check_text(result: str) -> str {
+    match result {
+        "ok" => "Connected. Splack can list your conversations. Sending hasn’t been tested."
+        "service_disabled" => "Ask the project owner to enable the Google Chat API in Google Cloud."
+        "client_refused" => "Google refused this client. Ask its owner to check it in Google Cloud."
+        "client_user_mismatch" => "This OAuth client only works for the Google account that created it."
+        "admin_policy" => "Your Google Workspace admin blocks this app. Ask them to allow it."
+        "org_internal" => "This Google client only accepts accounts in its own organization."
+        "access_denied" => "Google refused access. Sign in again or ask your admin for help."
+        "chat_not_found" => "Check that your account has Chat and the project has the Chat API."
+        "bad_response" => "Unexpected response. Check your connection, then test again."
+        "signed_out" => "Google no longer accepts this sign-in. Sign in again."
+        "missing_scope" => "Sign in again and allow Splack to list your conversations."
+        "denied" => "Ask your admin whether Google Chat and this app are allowed."
+        "rate_limited" => "Google is limiting requests. Test again later."
+        "unavailable" => "Google Chat isn’t responding. Test again later."
+        "network" => "Couldn’t reach Google. Check your internet connection, then test again."
+        "keychain" => "macOS didn’t let Splack read the saved sign-in. Check Keychain access."
+        "changed" => "The saved sign-in is for a different account. Reopen Splack, then test again."
+        "busy" => "Several requests are still running. Test again in a moment."
+        _ => "Couldn’t finish the test. Try again."
+    }
+}
+
+priv fn google_check_line(s: State, slot: str) -> str {
+    if google_checking(s, slot) { return "Checking…" }
+    if s.book.checks.get_view(slot) is .Some(check) && check.account == google_check_account(s, slot) { return google_check_text(check.result) }
+    "Check that Splack can list your conversations."
+}
+
+/// Line up with the names above it, unless the window is too narrow to give up the room.
+priv fn google_check_inset(width: f32) -> f32 { if width < 510.0 { 10.0 } else if width < 520.0 { 16.0 } else { 58.0 } }
+
+priv fn google_check_failed(s: State, slot: str) -> bool {
+    if s.book.checks.get_view(slot) is .Some(check) {
+        return check.result != "ok" && check.result != "busy" && check.account == google_check_account(s, slot)
+    }
+    false
+}
+
+priv fn google_check_again(s: State, slot: str) -> bool {
+    if s.book.checks.get_view(slot) is .Some(check) && (check.result == "missing_scope" || check.result == "signed_out" || check.result == "access_denied") {
+        return !check.account.is_empty() && google_check_account(s, slot) == check.account
+    }
+    false
+}
+
+/// Reserve two lines for feedback before the test starts.
+priv fn google_check_height(s: State, slots: Vec<str>) -> f32 {
+    let all: f32 = 0.0
+    for slot in slots {
+        if !google_check_account(s, slot).is_empty() { all += GOOGLE_CHECK_LINE }
+    }
+    all
+}
+
+priv fn google_check_row(s: State, mut v: ui.View<Msg>, p: Palette, slot: str) {
+    if google_check_account(s, slot).is_empty() { return }
+    let title = slot_title(s, slot)
+    let checking = google_checking(s, slot)
+    let width = setup_width(s, v.width())
+    let right: f32 = if width < 510.0 { 10.0 } else { 16.0 }
+    v.row("$slot-check", ui.Box { align: .Center, min_h: GOOGLE_CHECK_LINE, gap: 8.0, pad: ui.Insets { left: google_check_inset(width), right, bottom: 8.0 } }) { mut v =>
+        let result = google_check_line(s, slot)
+        v.text_box("result", result, .Fill, .Hug, type_style(mut v, 13.0, p.muted, false))
+        v.describe_label("$title: $result")
+        v.describe_live_polite()
+        if checking {
+            control(mut v, p, "Cancel", false, .Setup(.CancelCheck(slot.clone())))
+            v.describe_label("Cancel the connection test for $title")
+        }
+        // It stays in place while a test runs, so it keeps the keyboard and a second click does nothing.
+        control(mut v, p, "Test connection", false, .Setup(.Check(slot.clone())))
+        v.describe_label(if checking { "Connection test in progress for $title" } else { "Test connection for $title" })
+        ignore_held(mut v)
+    }
+}
+
+/// Tab passes over anything that is scrolled out of view, so keep some of what comes before and after
+/// the keyboard's control on screen. Only a change of focus scrolls: the wheel is never undone.
+priv const ACCOUNTS_MARGIN: f32 = 62.0
+
+priv fn accounts_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if s.setup.page != .Welcome { return false }
+    let focus = scene.focused()
+    let before = std.mem.replace(mut s.setup.focus, focus)
+    if before == focus { return false }
+    if focus.is_none() {
+        // Cancel goes away when a test ends. Leave the keyboard on the button beside it.
+        for slot in known_slots(s) {
+            let row = google_check_id(s, slot)
+            if before != row.child("Cancel") || scene.rect_of(row).is_none() { continue }
+            scene.input_with(mut s, .Focus { id: row.child("Test connection") }, draw, on)
+            scene.invalidate()
+            return true
+        }
+        return false
+    }
+    if !scene.focus_visible() { return false }
+    let form = shortcut_page().child("onboarding")
+    let page = form.child(setup_heading(s).0)
+    let list = page.child("providers")
+    let rows = account_rows(s)
+    let row = rows[rows.len() - 1]
+    let last = if google_check_account(s, row).is_empty() { list.child(row) } else { list.child("$row-check") }
+    let .Some(view) = scene.rect_of(list) else { return false }
+    let .Some(end) = scene.rect_of(last) else { return false }
+    let .Some(at) = scene.rect_of(focus) else { return false }
+    let y = scene.eph.scroll_at(list, scene.now_ns).x
+    let most = std.num.max(0.0f32, y + end.y + end.h - view.y - view.h)
+    if most < 1.0 { return false }
+    let by = if ui_inside(scene, focus, list) {
+        let above = at.y - ACCOUNTS_MARGIN - view.y
+        let below = at.y + at.h + ACCOUNTS_MARGIN - view.y - view.h
+        if above < 0.0 { above } else if below > 0.0 { std.num.min(below, above) } else { 0.0 }
+    // Coming from below the list, or from above it.
+    } else if ui_inside(scene, focus, form) { most - y } else { -y }
+    if std.f32.abs(by) < 1.0 || !scene.eph.scroll_by(list, by, most, scene.now_ns) { return false }
+    scene.invalidate()
+    true
+}
+
+priv fn ui_inside(scene: ui.Scene<Msg>, id: ui.Id, container: ui.Id) -> bool {
+    let d = scene.slab.v.decl
+    let .Some(node) = d.find(id) else { return false }
+    let i = node.to_u64()
+    for _ in 0..32u64 {
+        let up = d.parent[i].to_u64()
+        if up >= d.len() || up == i { return false }
+        if d.id[up] == container { return true }
+        i = up
+    }
+    false
+}

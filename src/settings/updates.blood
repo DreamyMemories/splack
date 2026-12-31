@@ -1,14 +1,15 @@
 namespace splack
 
-/// `current` is only set after a check verified the signed release and found nothing newer.
-priv struct UpdateSummary { title: str, detail: str = "", current: bool = false }
+/// The same labels determine the space available for the timestamp and the controls to draw.
+priv struct UpdateButton { label: str, action: UpdateMsg, primary: bool = true }
+
+priv struct UpdateSummary { title: str, detail: str = "", buttons: Vec<UpdateButton> = [] }
 
 /// The last check failed. Failing to save the switch below is a different problem.
 priv fn update_failed(u: Updates) -> bool { !u.error.is_empty() && u.error != UPDATE_UNSAVED }
 
-priv fn update_summary(s: State) -> UpdateSummary {
-    let u = s.updates
-    let version = "Splack ${version_summary(u).available}"
+priv fn update_summary(u: Updates, versions: VersionSummary) -> UpdateSummary {
+    let version = "Splack ${versions.available}"
     match u.phase {
         .Checking => return UpdateSummary { title: "Checking for updates…" }
         .Downloading => return UpdateSummary { title: "Downloading $version…", detail: "You can keep using Splack." }
@@ -16,18 +17,33 @@ priv fn update_summary(s: State) -> UpdateSummary {
         .Preparing | .Leaving => return UpdateSummary { title: "Getting $version ready…", detail: "Splack will restart in a moment." }
         .Idle => {}
     }
-    if update_ready(s) {
+    if versions.newer && u.reply.ready {
+        let blocked = !u.reply.blocked.is_empty()
+        let buttons: Vec<UpdateButton> = []
+        if !blocked { buttons.push(UpdateButton { label: "Update now", action: .Install }) }
+        buttons.push(UpdateButton { label: "Show in Finder", action: .Reveal, primary: blocked })
         return UpdateSummary {
-            title: "$version is ready to install"
-            detail: if u.reply.blocked.is_empty() { "Splack saves your drafts, closes and opens again. macOS may ask about Keychain access." } else { u.reply.blocked.clone() }
+            title: if blocked { "$version downloaded" } else { "$version is ready to install" }
+            detail: if blocked { u.reply.blocked.clone() } else { "Splack will save drafts and restart. macOS may ask for Keychain access." }
+            buttons: move buttons
         }
     }
-    if u.helper.is_empty() { return UpdateSummary { title: "Updates are off in the demo" } }
-    if !u.reply.configured { return UpdateSummary { title: "This build can’t update itself", detail: "Download new versions from GitHub." } }
-    if !u.reply.version.is_empty() { return UpdateSummary { title: "$version is available" } }
-    if update_failed(u) { return UpdateSummary { title: "Couldn’t check for updates" } }
-    if u.reply.latest && u.error.is_empty() { return UpdateSummary { title: "Up to date", current: true } }
-    UpdateSummary { title: if u.reply.current.is_empty() { "Splack updates" } else { "Splack ${u.reply.current}" } }
+    if u.helper.is_empty() || !u.reply.configured {
+        return UpdateSummary {
+            title: if u.helper.is_empty() { "Updates are off in the demo" } else { "This build can’t update itself" }
+            detail: if u.helper.is_empty() { "" } else { "Download new versions from GitHub." }
+            buttons: [UpdateButton { label: "Open GitHub releases", action: .Releases, primary: false }]
+        }
+    }
+    if versions.newer {
+        let buttons: Vec<UpdateButton> = [UpdateButton { label: "Download", action: .Download }]
+        if update_failed(u) { buttons.push(UpdateButton { label: "Check again", action: .Check, primary: false }) }
+        return UpdateSummary { title: "$version is available", buttons: move buttons }
+    }
+    if update_failed(u) { return UpdateSummary { title: "Couldn’t check for updates", buttons: [UpdateButton { label: "Retry", action: .Check }] } }
+    // Only a verified check can say that this build is current.
+    let current = u.reply.latest && u.error.is_empty()
+    UpdateSummary { title: if current { "Up to date" } else { "" }, buttons: [UpdateButton { label: "Check for updates", action: .Check, primary: !current }] }
 }
 
 /// A button that looks for updates. It disappears while the check runs, so a press from the
@@ -49,7 +65,7 @@ priv fn check_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     if s.updates.page != .Version || !scene.focused().is_none() { s.updates.resume = false; return false }
     if s.updates.phase != .Idle { return false }
     s.updates.resume = false
-    let actions = ui.key("window").child("root").child("settings").child("updates").child("status").child("actions")
+    let actions = shortcut_page().child("updates").child("status").child("actions")
     for label in ["Check for updates", "Retry", "Check again"] {
         let id = actions.child(label)
         if scene.rect_of(id).is_none() { continue }
@@ -60,58 +76,63 @@ priv fn check_settle(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
     false
 }
 
+priv fn update_actions(mut v: ui.View<Msg>, p: Palette, buttons: Vec<UpdateButton>) {
+    if buttons.is_empty() { return }
+    v.row("actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        for button in buttons {
+            if button.action is .Check { check_control(mut v, p, button.label, button.primary) }
+            else {
+                control(mut v, p, button.label, button.primary, .Updates(button.action))
+                if button.action is .Install { v.describe_label("Update now and restart Splack") }
+            }
+        }
+    }
+}
+
+/// Keep the timestamp on one line beside the actions, even at high zoom.
+priv fn update_status(mut v: ui.View<Msg>, summary: UpdateSummary, time: str) -> str {
+    if time.is_empty() || summary.buttons.is_empty() { return summary.title.clone() }
+    let checked = "Last checked: $time"
+    if summary.title.is_empty() { return move checked }
+    // The status row's gap, the space between buttons and control()'s horizontal padding.
+    let reserve = 12.0f32 + 8.0 * (summary.buttons.len() - 1).to_f32()
+    let font = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    for button in summary.buttons { reserve += 24.0 + v.measure_text(button.label, font) }
+    let line = "${summary.title} · $checked"
+    if v.measure_text(line, ui.Font.sized(13.0, ui.FACE_REGULAR)) + reserve <= settings_width(v.width()) { move line }
+    else { "${summary.title}\n$checked" }
+}
+
 priv fn update_page(s: State, mut v: ui.View<Msg>, p: Palette) {
     let u = s.updates
-    let summary = update_summary(s)
+    let versions = version_summary(u)
+    let summary = update_summary(u, versions)
     let problem = kept_problem(s)
     let small = type_style(mut v, 13.0, p.muted, false)
-    let card = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 12.0, pad: ui.Insets.all(18.0) })
-    let idle = u.phase == .Idle
-    let external = !update_ready(s) && (u.helper.is_empty() || !u.reply.configured)
+    let external = !summary.buttons.is_empty() && summary.buttons[0].action is .Releases
     v.scroll("updates", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-        v.col("status", ui.Box { style: card, gap: 14.0 }) { mut v =>
-            v.col("summary", ui.Box { gap: 5.0 }) { mut v =>
-                v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    if summary.current { v.icon("current", "checkmark.circle", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { tint: .Color(ink(p.green)) }) }
-                    v.text_box("title", summary.title, .Fill, .Hug, type_style(mut v, 17.0, p.text, true))
-                    v.describe_heading()
-                }
-                if !summary.detail.is_empty() { v.text_box("detail", summary.detail, .Fill, .Hug, small) }
-                if !problem.is_empty() { v.text_box("problem", problem, .Fill, .Hug, type_style(mut v, 13.0, p.link, true)) }
-                else if idle && !u.reply.outcome.is_empty() { v.text_box("outcome", u.reply.outcome, .Fill, .Hug, small) }
-            }
-            if idle {
-                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    if update_ready(s) {
-                        if u.reply.blocked.is_empty() { control(mut v, p, "Install & Restart", true, .Updates(.Install)) }
-                        control(mut v, p, "Show in Finder", !u.reply.blocked.is_empty(), .Updates(.Reveal))
-                    } else if external {
-                        control(mut v, p, "Open GitHub releases", false, .Updates(.Releases))
-                    } else if !u.reply.version.is_empty() {
-                        control(mut v, p, "Download", true, .Updates(.Download))
-                        if update_failed(u) { check_control(mut v, p, "Check again", false) }
-                    } else if update_failed(u) { check_control(mut v, p, "Retry", true) }
-                    else { check_control(mut v, p, "Check for updates", !summary.current) }
+        v.row("status", ui.Box { min_h: 44.0, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("summary", ui.Box { gap: 4.0 }) { mut v =>
+                v.text_box("installed", versions.installed, .Fill, .Hug, type_style(mut v, 16.0, p.text, true))
+                v.describe_heading()
+                let status = update_status(mut v, summary, if external { "" } else { u.reply.checked })
+                if !status.is_empty() {
+                    v.text_box("status", status, .Fill, .Hug, small)
+                    v.describe_live_polite()
                 }
             }
+            update_actions(mut v, p, summary.buttons)
         }
+        if !summary.detail.is_empty() { v.text_box("detail", summary.detail, .Fill, .Hug, small) }
+        if !problem.is_empty() {
+            v.text_box("problem", problem, .Fill, .Hug, type_style(mut v, 13.0, p.link, true))
+            v.describe_live_polite()
+        } else if u.phase == .Idle && !u.reply.outcome.is_empty() { v.text_box("outcome", u.reply.outcome, .Fill, .Hug, small) }
         kept_view(s, mut v, p)
-        if (!u.helper.is_empty() || update_ready(s)) && u.reply.configured {
-            v.row("automatic", ui.Box { align: .Center, gap: 12.0, h: .Fixed(44.0), pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-                v.on_click(.Updates(.Toggle))
-                v.describe_label("Download updates automatically")
-                v.describe_switch(u.prefs.automatic)
-                v.text("name", "Download updates automatically", type_style(mut v, 14.0, p.text, false))
-                v.text("hint", "Checks GitHub once a day", small)
-                v.space()
-                let track = v.style(ui.Style { radius: 11.0, bg: .Some(ink(if u.prefs.automatic { p.accent } else { p.border })), pad: ui.Insets.all(3.0) })
-                v.row("switch", ui.Box { style: track, w: .Fixed(38.0), h: .Fixed(22.0), align: .Center, justify: if u.prefs.automatic { .End } else { .Start } }) { mut v =>
-                    v.rect("thumb", ui.Box { style: v.style(ui.Style { radius: 8.0, bg: .Some(ink(if u.prefs.automatic { p.bg } else { p.text })) }), w: .Fixed(16.0), h: .Fixed(16.0) })
-                }
-            }
-            if !u.reply.checked.is_empty() { v.text_box("checked", "Last checked: ${u.reply.checked}", .Fill, .Hug, small) }
+        if !external {
+            shortcut_toggle(mut v, p, "automatic", "Download updates automatically", "Checks GitHub once a day", u.prefs.automatic, .Updates(.Toggle))
         }
-        version_notes(u, mut v, p, !external)
+        version_notes(u, versions, mut v, p, !external)
     }
 }
 

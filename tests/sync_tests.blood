@@ -457,3 +457,223 @@ test "a list for an account behind the open one adds and renames but never remov
     let .Some(a) = s.accounts.get_view("slack") else { assert false; return }
     assert a.rooms.len() == 4 && a.rooms[0].name == "new C1" && a.rooms[1].name == "two" && a.rooms[3].id == "C7"
 }
+
+test "a server that is down for a while is left alone, but nothing goes slower afterwards" {
+    let s = sync_ready()
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, error: "Google error (spaces.list): UNAVAILABLE; retry after 120s" })
+    assert !s.paused && !s.retry.limited && s.error.is_empty()
+    for after in [20u64, 60, 100, 119] { assert sync_look(mut s, now + after * SYNC_SECOND) > now + after * SYNC_SECOND && sync_count(s) == 0 }
+    let _ = sync_look(mut s, now + 110 * SYNC_SECOND, .Inactive)
+    let _ = sync_look(mut s, now + 111 * SYNC_SECOND, .Active)
+    assert sync_count(s) == 0
+    let _ = sync_look(mut s, now + 120 * SYNC_SECOND)
+    assert sync_count(s) == 1
+    // The open conversation was told to wait as well. A pass that works does not end that.
+    s.retry = history_retry("Google returned HTTP 503 (messages.list); retry after 200s", HistoryRetry {})
+    let _ = sync_answer(mut s, "slack", now + 120 * SYNC_SECOND, Reply { account: SYNC_ME })
+    assert s.retry.skip == 10
+    assert if s.sync.slots.get_view("slack") is .Some(rec) { rec.penalty == 0 && rec.failures == 0 } else { false }
+}
+
+priv fn sync_rec(s: State, slot: str = "slack") -> SyncSlot { s.sync.slots.get_cloned(slot) ?? SyncSlot { account: "" } }
+
+test "a limit on names never holds up messages, whichever read meets it" {
+    let names: Vec<MethodLimit> = [MethodLimit { method: "users.info", retryAfter: 90 }]
+    for verb in ["history", "earlier", "around", "prefetch", "sync"] {
+        let s = sync_ready()
+        let now = T0 + 30 * SYNC_SECOND
+        // Older helpers put the limit on names into the error.
+        for error in ["", "rate limited by Slack (users.info); retry after 90s", "rate limited by Slack (users.list); retry after 90s"] {
+            let reply = Reply { account: SYNC_ME, error: error.clone(), limits: names.clone(), messages: [sync_post("101.0", "kept")] }
+            if verb == "sync" {
+                let _ = sync_look(mut s, now)
+                let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, error: error.clone(), limits: names.clone(), pages: [SyncPage { room: "C2", messages: [sync_post("101.0", "kept")] }] })
+                assert s.rooms[1].unread && sync_rec(s).limited == 0 && sync_rec(s).penalty == 0 && sync_rec(s).threads == 0
+                now += SYNC_INTERVAL
+            } else {
+                s.serial += 1
+                s.work.push(Request { helper: "", slot: request_slot(s), account: SYNC_ME, verb: if verb == "prefetch" { "history" } else { verb.clone() }, id: "C1", body: "", serial: s.serial, prefetch: verb == "prefetch" })
+                receive(mut s, s.serial, move reply, now)
+            }
+            assert !s.retry.limited && !s.paused && s.prefetch.pace.resume == 0
+            s.work = []
+        }
+    }
+    // The page itself is shown, with IDs for names, and the next read is not held back.
+    let s = queue_live()
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { limits: names.clone(), messages: [queue_post("2", "new")] })
+    assert queue_text(s, "C1") == "new;" && s.error.is_empty() && s.history_error.is_empty()
+    queue_do(mut s, .Sync(3))
+    assert waiting(s, "history", "C1")
+}
+
+test "a limit on Slack identity leaves the messages that arrived usable" {
+    let s = queue_live()
+    let reason = "rate limited by Slack (auth.test); retry after 90s"
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { error: reason.clone(), messages: [queue_post("2", "new")] })
+    assert !s.retry.limited && !s.paused && queue_text(s, "C1") == "new;"
+    queue_do(mut s, .Thread(.Open(0)))
+    let before = s.threads.recheck
+    queue_answer(mut s, "replies", "C1", Reply { error: reason, messages: [queue_post("2", "new"), queue_post("3", "reply")] })
+    assert !s.paused && s.threads.recheck == before && s.threads.limited == 0
+}
+
+test "a limit on names leaves an open thread alone, and one on replies leaves conversations alone" {
+    for (method, held) in [("users.info", false), ("conversations.replies", true)] {
+        let s = queue_live()
+        let root = queue_post("1", "root")
+        root.replies = 1
+        s.history.insert("C1", [root.clone()])
+        queue_do(mut s, .Thread(.Open(0)))
+        queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), queue_post("2", "reply")], limits: [MethodLimit { method: method.clone(), retryAfter: 65 }] })
+        assert (s.threads.limited > 0) == held && s.threads.items[0].replies.len() == 1 && !s.paused && !s.retry.limited
+    }
+    let s = queue_live()
+    let root = queue_post("1", "root")
+    root.replies = 1
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    let before = s.threads.recheck
+    queue_answer(mut s, "replies", "C1", Reply { error: "rate limited by Slack (users.info); retry after 90s", messages: [root.clone(), queue_post("2", "reply")] })
+    assert s.threads.recheck == before && s.threads.limited == 0 && s.threads.error.is_empty() && s.threads.items[0].replies.len() == 1
+}
+
+test "every limit of a pass counts, each for its own method" {
+    let s = sync_ready()
+    s.threads.items.push(Thread { id: "1.0", room: "C2", root: queue_post("1.0", "root"), joined: true })
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    // Replies are limited for longer than any of the passes below.
+    let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, error: "rate limited by Slack (users.conversations); retry after 90s"
+        limits: [MethodLimit { method: "conversations.replies", retryAfter: 70 }, MethodLimit { method: "users.conversations", retryAfter: 90 }] })
+    assert ask.takeThreads == 1 && !ask.skipThreads && ask.discover
+    let rec = sync_rec(s)
+    assert rec.limited == 0 && rec.penalty == 0 && rec.failures == 0 && rec.threads == now + 70 * SYNC_SECOND && rec.discover == now + 90 * SYNC_SECOND
+    assert s.threads.limited > 0 && !s.paused
+    for (after, threads, discover) in [(20u64, 0u64, false), (60, 0, false), (80, 1, false), (100, 1, true)] {
+        let _ = sync_look(mut s, now + after * SYNC_SECOND)
+        let next = sync_answer(mut s, "slack", now + after * SYNC_SECOND, Reply { account: SYNC_ME })
+        // Conversations are read at full speed all along, and the cursors of threads are still sent.
+        assert next.take == 2 && next.takeThreads == threads && next.skipThreads == (threads == 0) && next.threads.len() == 1 && next.discover == discover
+    }
+    // A limit on messages counts even when the error names another one.
+    let last = now + 120 * SYNC_SECOND
+    let _ = sync_look(mut s, last)
+    let _ = sync_answer(mut s, "slack", last, Reply { account: SYNC_ME, error: "rate limited by Slack (users.conversations); retry after 10s"
+        limits: [MethodLimit { method: "conversations.history", retryAfter: 50 }, MethodLimit { method: "users.conversations", retryAfter: 10 }] })
+    assert sync_rec(s).limited == last + 50 * SYNC_SECOND && sync_rec(s).penalty == 1 && s.retry.limited && s.paused
+}
+
+test "a Slack thread limit in the foreground pauses even search hints for replies" {
+    let s = sync_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    s.history.insert("C1", [queue_post("1.0", "root")])
+    queue_do(mut s, .Thread(.Open(0)))
+    receive(mut s, queue_serial(s, "replies", "C1"), Reply { error: "rate limited by Slack (conversations.replies); retry after 90s" }, now)
+    let _ = sync_look(mut s, now + 20 * SYNC_SECOND)
+    let ask = sync_answer(mut s, "slack", now + 20 * SYNC_SECOND, Reply { account: SYNC_ME })
+    assert ask.skipThreads && ask.takeThreads == 0 && ask.hints && ask.take > 0
+    let _ = sync_look(mut s, now + 91 * SYNC_SECOND)
+    let next = sync_answer(mut s, "slack", now + 91 * SYNC_SECOND, Reply { account: SYNC_ME })
+    assert !next.skipThreads && next.hints
+}
+
+test "a parked Slack list retries an interrupted page on the provider's schedule" {
+    for (reason, wait) in [("rate limited by Slack (users.conversations); retry after 90s", 90u64 * SYNC_SECOND),
+                           ("rate limited by Slack (users.conversations); retry after 3600s", 3600 * SYNC_SECOND),
+                           ("rate limited by Slack (users.list); retry after 90s", SYNC_LIST),
+                           ("network error: offline", SYNC_BACKOFF)] {
+        let s = sync_two()
+        let now = T0 + 80 * SYNC_SECOND
+        let _ = s.sync.slots.modify("slack", { mut rec => rec.list = 0; rec.due = 0 })
+        let _ = sync_look(mut s, now)
+        let answer = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, error: reason.clone(), rooms: [Room { id: "C4", name: "New" }] })
+        assert answer.epoch == "list" && sync_rec(s).list == now + wait && sync_rec(s).limited == 0
+        assert s.accounts.get_view("slack") is .Some(a) && a.rooms.len() == 4
+    }
+}
+
+test "the limits of one account stay its own" {
+    let s = sync_two()
+    let now = T0 + 80 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, error: "rate limited by Slack (conversations.history); retry after 90s", limits: [MethodLimit { method: "conversations.history", retryAfter: 90 }] })
+    assert sync_rec(s).limited == now + 90 * SYNC_SECOND && sync_rec(s, "google").limited == 0 && !s.paused && !s.retry.limited && s.threads.limited == 0
+}
+
+test "all history reads share a budget that leaves room for clicks" {
+    let s = sync_ready()
+    for i in 0..40u64 { s.rooms.push(Room { id: "X$i", name: "x" }) }
+    let now = T0 + 90 * SYNC_SECOND
+    let read = Request { helper: "", slot: request_slot(s), account: SYNC_ME, verb: "history", id: "C1", body: "" }
+    // An ordinary minute: two passes, the open conversation and a few guesses.
+    let pages: Vec<SyncPage> = []
+    for i in 0..8u64 { pages.push(SyncPage { room: "X$i" }) }
+    pages.push(SyncPage { room: "C2", thread: "1.0" })
+    for back in [40u64, 20] {
+        let _ = sync_look(mut s, now - back * SYNC_SECOND)
+        let _ = sync_answer(mut s, "slack", now - back * SYNC_SECOND, Reply { account: SYNC_ME, pages: pages.clone() })
+    }
+    for _ in 0..9u64 { history_spend(mut s, read, now - SYNC_SECOND) }
+    assert history_spent(s, "slack", now) == 25
+    let _ = sync_look(mut s, now)
+    let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME })
+    assert ask.take == SYNC_ROOMS && ask.historyReads == SYNC_ROOMS
+    // Many clicks leave the pass less, but never nothing.
+    for (clicks, share) in [(10u64, 5u64), (30, SYNC_ROOMS_BUSY)] {
+        now += SYNC_INTERVAL
+        for _ in 0..clicks { history_spend(mut s, read, now - SYNC_SECOND) }
+        let _ = sync_look(mut s, now)
+        let busy = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME })
+        assert busy.take >= SYNC_ROOMS_BUSY && busy.take <= SYNC_ROOMS && busy.historyReads == busy.take
+        assert clicks == 10 || busy.take == share
+    }
+    // A minute later nothing is left of it, and other kinds of requests never counted.
+    let other = read.clone()
+    other.verb = "replies"
+    history_spend(mut s, other, now + 60 * SYNC_SECOND)
+    assert history_spent(s, "slack", now + 60 * SYNC_SECOND) == 0
+    other.verb = "around"
+    history_spend(mut s, other, now + 60 * SYNC_SECOND)
+    assert history_spent(s, "slack", now + 60 * SYNC_SECOND) == 2 && sync_rec(s).reads.len() == 2
+}
+
+test "a busy account still gives every conversation a turn" {
+    let s = sync_ready()
+    for i in 0..18u64 { s.rooms.push(Room { id: "X$i", name: "x" }) }
+    let read = Request { helper: "", slot: request_slot(s), account: SYNC_ME, verb: "history", id: "C1", body: "" }
+    let polled: Map<str, bool> = Map.new()
+    let now = T0 + 30 * SYNC_SECOND
+    for _ in 0..12u64 {
+        for _ in 0..20u64 { history_spend(mut s, read, now) }
+        let _ = sync_look(mut s, now)
+        let .Some(job) = s.work.find_index(|r| r.verb == "sync") else { assert false; return }
+        let ask = std.json.decode<SyncAsk>(s.work[job].body) catch { std.json.Bad { .. } => { assert false; return } }
+        let pages: Vec<SyncPage> = []
+        for i in 0..ask.take { polled.insert(ask.rooms[i].id.clone(), true); pages.push(SyncPage { room: ask.rooms[i].id.clone() }) }
+        let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, pages: move pages })
+        now += SYNC_INTERVAL
+    }
+    assert polled.len() == 20
+}
+
+test "a full list looks for no new conversations and loses none" {
+    let s = sync_ready()
+    while s.rooms.len() < SYNC_LISTED - 1 { s.rooms.push(Room { id: "X${s.rooms.len()}", name: "x" }) }
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let ask = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, rooms: [Room { id: "D8", name: "Bea", dm: true }, Room { id: "D9", name: "Cy", dm: true }] })
+    assert ask.discover && s.rooms.len() == SYNC_LISTED && nav_find(s, "D8").is_some() && nav_find(s, "D9").is_none()
+    now += SYNC_DISCOVER
+    let _ = sync_look(mut s, now)
+    assert !sync_answer(mut s, "slack", now, Reply { account: SYNC_ME }).discover
+    // As soon as there is space, the next pass looks.
+    let _ = s.rooms.try_remove(500)
+    now += SYNC_INTERVAL
+    let _ = sync_look(mut s, now)
+    assert sync_answer(mut s, "slack", now, Reply { account: SYNC_ME }).discover
+}

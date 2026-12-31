@@ -531,12 +531,12 @@ test "sidebar preferences need a confirmed account" {
 
 test "the worker receives the account selected at the time of the request" {
     let s = queue_live()
-    for verb in ["history", "send", "reply", "replies", "edit", "delete", "upload", "react", "search"] {
+    for verb in ["history", "send", "reply", "replies", "edit", "delete", "upload", "react", "search", "login"] {
         s.pending = verb.clone()
         let r = request_for(s)
         assert r.account == "11112222333344445555666677778888"
     }
-    for verb in ["login", "logout", "unlock", "list", "setup"] {
+    for verb in ["logout", "unlock", "list", "setup"] {
         s.pending = verb.clone()
         assert request_for(s).account.is_empty()
     }
@@ -688,4 +688,101 @@ test "parking a very large account trims cached pages and replies without losing
     s.pending = ""
     thread_load(mut s)
     assert s.pending == "replies" && s.threads.target == "1"
+}
+
+test "a server's request to wait holds background history without becoming a rate limit" {
+    for partial in [false, true] {
+        let s = queue_live()
+        queue_do(mut s, .Refresh)
+        queue_answer(mut s, "history", "C1", Reply {
+            error: "Google error (messages.list): UNAVAILABLE; retry after 61s", messages: if partial { [queue_post("5", "part")] } else { [] }
+        })
+        assert s.paused && !s.retry.limited && s.retry.skip == 4
+        for _ in 0..4u64 { queue_do(mut s, .Sync(3)) }
+        assert s.work.is_empty()
+        queue_do(mut s, .Sync(3))
+        assert waiting(s, "history", "C1")
+        queue_answer(mut s, "history", "C1", Reply { messages: [queue_post("6", "new")] })
+        assert !s.paused && s.retry.failures == 0
+    }
+    // A person can still try sooner.
+    let s = queue_live()
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { error: "Google returned HTTP 503 (messages.list); retry after 600s" })
+    queue_do(mut s, .Refresh)
+    assert waiting(s, "history", "C1")
+}
+
+test "waits are read from any error and stay within a day" {
+    assert retry_delay("rate limited by Google (spaces.list); retry after 62s") == .Some(62)
+    assert retry_delay("Google error (messages.list): UNAVAILABLE; retry after 0s") == .Some(0)
+    assert retry_delay("retry after 99999999s") == .Some(86_400)
+    for error in ["", "Google returned HTTP 503 (messages.list)", "retry after a while", "retry after 5"] { assert retry_delay(error).is_none() }
+    assert history_retry("Google error (messages.list): PERMISSION_DENIED", HistoryRetry {}).failures == 0
+}
+
+test "an interrupted Slack thread refresh keeps the newest replies until a complete answer" {
+    for overlaps in [false, true] {
+        let s = queue_live()
+        let root = Post { replies: 250, ..queue_post("1.0", "root") }
+        s.history.insert("C1", [root.clone()])
+        queue_do(mut s, .Thread(.Open(0)))
+        let current_page: Vec<Post> = [root.clone()]
+        for i in 51..250u64 { current_page.push(sync_post("${1000 + i}.0", "r$i", "1.0")) }
+        queue_answer(mut s, "replies", "C1", Reply { messages: move current_page })
+        queue_do(mut s, .Thread(.Edit("unfinished reply")))
+        thread_request(mut s, 0, "replies")
+        s.background_sync = true
+        capture_request(mut s)
+        let partial: Vec<Post> = [root.clone()]
+        let end = if overlaps { 200u64 } else { 50u64 }
+        for i in 1..end { partial.push(sync_post("${1000 + i}.0", "changed $i", "1.0")) }
+        queue_answer(mut s, "replies", "C1", Reply { messages: move partial, error: "rate limited by Slack (conversations.replies); retry after 65s" })
+        let replies = s.threads.items[0].replies
+        assert replies.len() <= REPLIES_KEPT && replies[replies.len() - 1].text == "r249"
+        assert (replies.find_index(|post| post.text == "changed 199").is_some()) == overlaps
+        assert s.threads.drafts.lookup("C1/1.0") == .Some("unfinished reply")
+        s.threads.limited = 0
+        thread_request(mut s, 0, "replies")
+        capture_request(mut s)
+        queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone(), sync_post("1052.0", "left", "1.0")] })
+        assert s.threads.items[0].replies.len() == 1 && s.threads.items[0].replies[0].text == "left"
+    }
+}
+
+test "a reply acknowledged during a read limit never demotes the next send" {
+    let s = queue_live()
+    s.history.insert("C1", [queue_post("1", "root")])
+    s.threads.items.push(Thread { id: "1", room: "C1", root: queue_post("1", "root"), loaded: true })
+    s.threads.limited = 5
+    s.work.push(Request { helper: "", account: s.account.clone(), verb: "reply", id: "C1", thread: "1", body: "earlier", serial: 99 })
+    receive(mut s, 99, Reply {})
+    assert s.work.is_empty() && s.pending.is_empty() && !s.background_sync
+    queue_do(mut s, .Edit("next message"))
+    queue_do(mut s, .Send)
+    assert s.work.len() == 1 && s.work[0].verb == "send" && !s.work[0].background
+}
+
+test "a thread's quiet checks wait as long as the server asked" {
+    let s = queue_live()
+    let root = queue_post("1", "root")
+    root.replies = 1
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", "C1", Reply { error: "Google error (messages.list): UNAVAILABLE; retry after 100s", messages: [root.clone()] })
+    assert s.threads.limited == 0 && s.threads.recheck == 6
+}
+
+test "a partial Google history with a wait does not start an automatic thread read" {
+    let s = queue_live()
+    s.host = "google"
+    let root = queue_post("1", "root")
+    root.replies = 1
+    s.history.insert("C1", [root.clone()])
+    queue_do(mut s, .Thread(.Open(0)))
+    queue_answer(mut s, "replies", "C1", Reply { messages: [root.clone()] })
+    s.threads.recheck = 0
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "history", "C1", Reply { error: "Google returned HTTP 503 (messages.list); retry after 600s", messages: [root.clone()] })
+    assert s.paused && !waiting(s, "replies", "C1")
 }
