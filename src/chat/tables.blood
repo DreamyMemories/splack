@@ -620,7 +620,7 @@ priv struct TablePart {
 priv struct TableReader { run: u64 = 0, at: u64 = 0, join: TableJoin = .Space }
 
 /// The next part of a line of a cell.
-priv fn table_part(s: State, mut v: ui.View<Msg>, runs: Vec<RichRun>, mut r: TableReader, size: f32) -> Option<TablePart> {
+priv fn table_part(s: State, mut v: ui.View<Msg>, runs: Vec<RichRun>, mut r: TableReader, size: f32, reader: Reader) -> Option<TablePart> {
     let gaps: u64 = 0
     while r.run < runs.len() {
         let text: view str = runs[r.run].text
@@ -651,7 +651,7 @@ priv fn table_part(s: State, mut v: ui.View<Msg>, runs: Vec<RichRun>, mut r: Tab
             run: r.run, from, to: end, gaps
             // Spaces before code are not as wide as those in it.
             gap: if gaps == 0 { 0.0 } else { std.num.min(gaps, 16u64).to_f32() * v.measure_text(" ", if r.at == 0 { message_font(s, size, false) } else { font }) }
-            width: if kind == .Image { rich_image_width(s, runs[r.run].target, size + 4.0) } else { v.measure_text(text[from..end], font) }
+            width: if kind == .Image { rich_image_width(reader_art(s, reader), runs[r.run].target, size + 4.0) } else { v.measure_text(text[from..end], font) }
             pad: if code || kind == .Mention { 6.0 } else { 0.0 }
             join: if gaps > 0 { .Space } else { r.join }
         }
@@ -677,7 +677,7 @@ priv fn table_count(mut tally: Vec<u64>, width: f32, worth: u64) {
 
 /// Measure a cell, and add to `tally` what each width is worth: a word that is not broken at all,
 /// and more for a part that is not broken where nobody would.
-priv fn table_measure(s: State, mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, size: f32, mut tally: Vec<u64>, worth: u64) -> TableNeed {
+priv fn table_measure(s: State, mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, size: f32, mut tally: Vec<u64>, worth: u64, reader: Reader) -> TableNeed {
     let need = TableNeed {}
     let bytes: u64 = 0
     for runs in lines {
@@ -685,7 +685,7 @@ priv fn table_measure(s: State, mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, s
         let now = TableNeed {}
         let run = std.u64.MAX
         while bytes < TABLE_MEASURE {
-            let .Some(p) = table_part(s, mut v, runs, mut r, size) else { break }
+            let .Some(p) = table_part(s, mut v, runs, mut r, size, reader) else { break }
             let more = p.width + (if p.run == run { 0.0 } else { p.pad })
             now.line += more + p.gap
             if p.join != .Glued { table_count(mut tally, now.part, worth * 4) }
@@ -791,7 +791,7 @@ priv fn table_word(s: State, mut v: ui.View<Msg>, mut w: TableWrap, runs: Vec<Ri
 }
 
 /// Wrap a cell to `width`. Stops soon after `most` lines.
-priv fn table_wrap(s: State, mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, size: f32, width: f32, most: u64) -> Vec<Vec<RichRun>> {
+priv fn table_wrap(s: State, mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, size: f32, width: f32, most: u64, reader: Reader = .Active) -> Vec<Vec<RichRun>> {
     let w = TableWrap {}
     for runs in lines {
         if w.lines.len() > most { break }
@@ -799,7 +799,7 @@ priv fn table_wrap(s: State, mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, size
         let r = TableReader {}
         let word: Vec<TablePart> = []
         while w.lines.len() <= most {
-            let .Some(p) = table_part(s, mut v, runs, mut r, size) else { break }
+            let .Some(p) = table_part(s, mut v, runs, mut r, size, reader) else { break }
             if p.join is .Space | .Free {
                 table_word(s, mut v, mut w, runs, word, size, width, most)
                 word.clear()
@@ -886,7 +886,7 @@ priv fn table_text_size(size: f32, step: u64) -> f32 { std.num.max(std.num.min(s
 /// Find the roomiest way to show the columns side by side. Space beside the cells goes first, then
 /// up to two points of text size, then names and dates are broken at a hyphen or the like.
 /// `.None` if the columns are too narrow to read.
-priv fn table_plan(s: State, mut v: ui.View<Msg>, sample: Vec<Vec<Vec<Vec<RichRun>>>>, n: u64, size: f32, width: f32) -> Option<TablePlan> {
+priv fn table_plan(s: State, mut v: ui.View<Msg>, sample: Vec<Vec<Vec<Vec<RichRun>>>>, n: u64, size: f32, width: f32, reader: Reader) -> Option<TablePlan> {
     let needs: Vec<TableNeed> = []
     let tallies: Vec<Vec<u64>> = []
     let measured = std.u64.MAX
@@ -906,7 +906,7 @@ priv fn table_plan(s: State, mut v: ui.View<Msg>, sample: Vec<Vec<Vec<Vec<RichRu
             for i in 0..sample.len() {
                 for c in 0..n {
                     // The header is on its own, and is read first.
-                    let need = table_measure(s, mut v, sample[i][c], small, mut tallies[c], if i == 0 { 3 } else { 1 })
+                    let need = table_measure(s, mut v, sample[i][c], small, mut tallies[c], if i == 0 { 3 } else { 1 }, reader)
                     needs[c].line = std.num.max(needs[c].line, need.line)
                     needs[c].word = std.num.max(needs[c].word, need.word)
                     needs[c].part = std.num.max(needs[c].part, need.part)
@@ -982,15 +982,16 @@ priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lin
         for cell in t.rows[i] { row.push(table_runs(s, mut names, cell, i == 0)) }
         sample.push(move row)
     }
-    if table_plan(s, mut v, sample, n, size, width) is .Some(plan) {
+    let reader = names.reader
+    if table_plan(s, mut v, sample, n, size, width, reader) is .Some(plan) {
         let small = table_text_size(size, plan.step)
         for i in 0..t.rows.len() {
             if lines.len() > most { return }
             let left = if most == std.u64.MAX { most } else { most - lines.len() }
             let cells: Vec<Vec<Vec<RichRun>>> = []
             for c in 0..n {
-                if i < sample.len() { cells.push(table_wrap(s, mut v, sample[i][c], small, plan.widths[c], left)) }
-                else { cells.push(table_wrap(s, mut v, table_runs(s, mut names, t.rows[i][c], false), small, plan.widths[c], left)) }
+                if i < sample.len() { cells.push(table_wrap(s, mut v, sample[i][c], small, plan.widths[c], left, reader)) }
+                else { cells.push(table_wrap(s, mut v, table_runs(s, mut names, t.rows[i][c], false), small, plan.widths[c], left, reader)) }
             }
             table_row(mut lines, cells, Vec.filled(n, if i == 0 { RichKind.TableHeader } else { RichKind.Table }), plan, t.aligns, TableRow { first: i == 0 }, most)
         }
@@ -1000,7 +1001,7 @@ priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lin
     let word: f32 = 0.0
     let tally: Vec<u64> = []
     for c in 0..n {
-        let need = table_measure(s, mut v, sample[0][c], size, mut tally, 0)
+        let need = table_measure(s, mut v, sample[0][c], size, mut tally, 0, reader)
         title = std.num.max(title, need.line)
         word = std.num.max(word, need.word)
     }
@@ -1017,9 +1018,9 @@ priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lin
             if lines.len() > most { return }
             let left = if most == std.u64.MAX { most } else { most - lines.len() }
             let value: Vec<Vec<RichRun>> = if i == 0 { [] }
-                else if i < sample.len() { table_wrap(s, mut v, sample[i][c], size, plan.widths[1], left) }
-                else { table_wrap(s, mut v, table_runs(s, mut names, t.rows[i][c], false), size, plan.widths[1], left) }
-            let cells: Vec<Vec<Vec<RichRun>>> = [table_wrap(s, mut v, sample[0][c], size, title, left), move value]
+                else if i < sample.len() { table_wrap(s, mut v, sample[i][c], size, plan.widths[1], left, reader) }
+                else { table_wrap(s, mut v, table_runs(s, mut names, t.rows[i][c], false), size, plan.widths[1], left, reader) }
+            let cells: Vec<Vec<Vec<RichRun>>> = [table_wrap(s, mut v, sample[0][c], size, title, left, reader), move value]
             table_row(mut lines, cells, [RichKind.TableHeader, RichKind.Table], plan, aligns, TableRow { first: i == start && c == 0, above: c == 0, below: c + 1 == n }, most)
         }
     }
@@ -1065,7 +1066,7 @@ priv fn table_height(line: Vec<RichRun>, size: f32) -> f32 {
 }
 
 /// Draw one line of a table, `table_height` high. The lines of the grid meet those of the next.
-priv fn table_draw(s: State, mut v: ui.View<Msg>, i: u64, line: Vec<RichRun>, size: f32, rgb: u32, p: Palette) {
+priv fn table_draw(s: State, mut v: ui.View<Msg>, i: u64, line: Vec<RichRun>, size: f32, rgb: u32, p: Palette, reader: Reader) {
     let mark: str = line[0].target.clone()
     let small = table_text_size(size, (mark.byte(1) - '0').to_u64())
     let pad = (mark.byte(2) - 'a').to_f32()
@@ -1091,7 +1092,7 @@ priv fn table_draw(s: State, mut v: ui.View<Msg>, i: u64, line: Vec<RichRun>, si
                 let head = cell.kind == .TableHeader
                 let justify: ui.Justify = if cell.target.starts_with("r") { .End } else if cell.target.starts_with("c") { .Center } else { .Start }
                 v.row("cell$at", ui.Box { w: .Fixed(cell.space), h: .Fill, align: .Center, justify, pad: inside, style: clip }) { mut v =>
-                    for j in at + 1..end { rich_piece(s, mut v, j - at - 1, line[j], small, if head { p.heading } else { rgb }, if head { strong } else { plain }, p) }
+                    for j in at + 1..end { rich_piece(s, mut v, j - at - 1, line[j], small, if head { p.heading } else { rgb }, if head { strong } else { plain }, p, reader) }
                 }
                 v.rect("edge$at", ui.Box { w: .Fixed(1.0), h: .Fill, style: grid })
                 at = end

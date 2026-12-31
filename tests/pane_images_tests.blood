@@ -1,0 +1,194 @@
+namespace splack
+
+priv fn pane_picture_row(id: u64) -> ui.Id {
+    pane_body(id).child("main").child("timeline").child("feed").child("rows").index(0).child("post").child("message")
+}
+
+priv fn pane_picture_post() -> Post {
+    Post { author: "Ana", user: "U1", time: "09:00", ts: "1.000001", thread: "1.000001",
+        text: ":harbor:", files: [FileInfo { id: "F1", name: "map.png", width: 160, height: 80 }],
+        reactions: [Reaction { name: "harbor", count: 1 }] }
+}
+
+priv fn pane_pictures(mut s: State, start: u32, portrait: bool = false) {
+    s.art.images.insert("user:U1", ArtImage { id: ui.ImageId { raw: start }, path: "/face.png", w: 40.0, h: 40.0 })
+    s.art.images.insert("emoji:harbor", ArtImage { id: ui.ImageId { raw: start + 1 }, path: "/icon.png",
+        w: if portrait { 20.0 } else { 80.0 }, h: 40.0 })
+    s.art.previews.images.insert("F1", Preview { id: ui.ImageId { raw: start + 2 },
+        w: if portrait { 40.0 } else { 160.0 }, h: 80.0, sharp: true })
+}
+
+test "clicking between Slack and Google panes keeps their pictures and account labels without opening a viewer or fetching again" {
+    let s = pane_live()
+    s.history.insert("A", [pane_picture_post()])
+    pane_open(mut s, false, "A")
+    s.panes.items[0].slot = "google"
+    s.panes.items[0].account = "google-key"
+    s.panes.items[0].room = "B"
+    let _ = s.accounts.modify("google", { mut a => a.history.insert("B", [gi_post("a", [gi_file("a")])]) })
+    pane_pictures(mut s, 11)
+    let b = nav_bench(move s, 1440.0, 900.0)
+    let slack = pane_picture_row(2)
+    let file = slack.child("content").child("file0").child("preview")
+    let google = pane_picture_row(1).child("content").child("file0").child("preview")
+    let left = pane_body(1).child("main").child("top").child("grip").child("detail")
+    let right = pane_body(2).child("main").child("top").child("grip").child("detail")
+    assert nav_text(b, left) == "Google Chat" && nav_text(b, right) == "Slack"
+    nav_click(mut b, google)
+    assert b.s.host == "google" && !viewer_open(b.s)
+    capture_request(mut b.s)
+    let picture = ui.ImageId { raw: 22 }
+    b.s.art.previews.images.insert(gi_id("a"), Preview { id: picture, w: 180.0, h: 90.0, sharp: true })
+    let now = LOOK
+    for id in [2u64, 1, 2, 1] {
+        gi_scan(mut b, now)
+        now += SYNC_SECOND
+        assert nav_text(b, left) == "Google Chat" && nav_text(b, right) == "Slack"
+        assert nav_rect(b, file.child("picture")).w > 0.0 && nav_rect(b, google.child("picture")).w > 0.0
+        assert b.scene.rect_of(slack.child("gutter").child("person").child("avatar").child("initial")).is_none()
+        assert nav_rect(b, slack.child("content").child("body").index(0).child("emoji0")).w > 0.0
+        assert nav_rect(b, slack.child("content").child("reactions0").index(0).child("art")).w > 0.0
+        assert look_asked(b.s).is_empty() && !waiting(b.s, "art", "") && b.s.art.stale.is_empty()
+        nav_click(mut b, if id == 2 { file } else { google })
+        capture_request(mut b.s)
+        assert b.s.panes.active == id && !viewer_open(b.s) && pane_writes(b.s).is_empty()
+        if id == 1 {
+            assert b.s.art.previews.images.get_view(gi_id("a")) is .Some(item) && item.id == picture
+        } else {
+            assert b.s.art.previews.images.get_view("F1") is .Some(item) && item.id.raw == 13
+        }
+    }
+}
+
+test "two workspaces with identical room, user, file and emoji IDs draw only their own images" {
+    let s = queue_live()
+    s.history.insert("C1", [pane_picture_post()])
+    let other = queue_live()
+    other.slot = 2
+    other.account = ACCOUNT_B.clone()
+    other.history.insert("C1", [pane_picture_post()])
+    s.accounts.insert("slack:2", park_account(mut other))
+    pane_open(mut s, false, "C1")
+    s.panes.items[0].slot = "slack:2"
+    s.panes.items[0].account = ACCOUNT_B.clone()
+    pane_pictures(mut s, 31)
+    preview_scan(mut s, [look_need("F2", true)], LOOK)
+    let late = queue_serial(s, "thumbnail", "F2")
+    assert late != 0
+    let b = nav_bench(move s, 1440.0, 900.0)
+    let first = pane_picture_row(1).child("content")
+    let second = pane_picture_row(2).child("content")
+    let photo = first.child("file0").child("preview").child("picture")
+    let icon = first.child("body").index(0).child("emoji0")
+    assert b.scene.rect_of(photo).is_none() && b.scene.rect_of(icon).is_none()
+    assert nav_rect(b, pane_picture_row(1).child("gutter").child("person").child("avatar").child("initial")).h > 0.0
+    editor_action(mut b, .Pane(.Focus { id: 1, editor: .Default }))
+    capture_request(mut b.s)
+    assert b.s.account == ACCOUNT_B && b.s.art.images.is_empty()
+    receive(mut b.s, late, Reply {}, LOOK_LATER, .Some(look_picture()))
+    assert b.s.art.previews.queue.is_empty()
+    pane_pictures(mut b.s, 41, true)
+    for id in [2u64, 1, 2] {
+        editor_action(mut b, .Pane(.Focus { id, editor: .Default }))
+        capture_request(mut b.s)
+        assert b.s.panes.active == id
+        assert nav_rect(b, photo).w == 40.0 && nav_rect(b, second.child("file0").child("preview").child("picture")).w == 160.0
+        assert nav_rect(b, icon).w * 2.0 == nav_rect(b, second.child("body").index(0).child("emoji0")).w
+        assert b.s.art.images.get_view("user:U1") is .Some(face) && face.id.raw == (if id == 1 { 41u32 } else { 31u32 })
+    }
+    // Reusing a slot cannot expose its previous owner's pictures.
+    let _ = b.s.accounts.modify("slack:2", { mut a => a.account = ACCOUNT_C.clone() })
+    nav_frame(mut b)
+    assert b.scene.rect_of(photo).is_none() && b.scene.rect_of(icon).is_none()
+    assert !pane_focus(mut b.s, 1) && b.s.account == ACCOUNT_A
+    pane_sync(mut b.s)
+    assert !pane_split(b.s) && b.s.art.stale.len() == 3
+}
+
+test "an unfocused thread keeps its own reply images and clicking the picture only focuses the thread" {
+    let s = pane_live()
+    let reply = pane_picture_post()
+    reply.thread = "7"
+    reply.reply = true
+    let parent = queue_post("7", "Map for the team")
+    parent.replies = 1
+    s.history.insert("A", [parent.clone()])
+    let i = thread_add(mut s, Thread { id: "7", room: "A", root: move parent, count: 1, loaded: true, replies: [move reply] })
+    s.threads.selected = .Some(i)
+    pane_open(mut s, false, "A")
+    pane_pictures(mut s, 61)
+    queue_do(mut s, .Provider("google"))
+    let b = nav_bench(move s, 1100.0, 760.0)
+    let thread = pane_body(1).child("thread")
+    let content = thread.child("feedA/7").index(1).child("content")
+    let tile = content.child("file0").child("preview")
+    assert nav_text(b, thread.child("header").child("grip").child("detail")).contains("Slack")
+    assert nav_rect(b, tile.child("picture")).w > 0.0
+    assert nav_rect(b, content.child("body").index(0).child("emoji0")).w > 0.0
+    assert nav_rect(b, content.child("reactions").index(0).index(0).child("emoji")).w > 0.0
+    nav_click(mut b, tile)
+    assert b.s.panes.active == 1 && b.s.host == "slack" && thread_open(b.s) && !viewer_open(b.s)
+    assert nav_text(b, thread.child("header").child("account")) == "Slack"
+    assert nav_rect(b, tile.child("picture")).w > 0.0 && look_asked(b.s).is_empty()
+}
+
+test "a parked picture is released once when access ends or the last pane closes" {
+    for reason in ["locked", "expired", "closed", "removed", "save", "notification"] {
+        let s = pane_live()
+        s.account = ACCOUNT_A.clone()
+        pane_open(mut s, false, "A")
+        pane_pictures(mut s, 51)
+        s.art.previews.queue.push(PreviewUpload { file: "F2", image: look_picture(), sharp: true })
+        s.art.previews.limited.insert(ACCOUNT_A.clone(), LOOK_LATER)
+        queue_do(mut s, .Provider("google"))
+        assert s.host == "google" && s.art.stale.is_empty() && s.art.previews.limited.lookup(ACCOUNT_A) == .Some(LOOK_LATER)
+        assert s.accounts.get_view("slack") is .Some(a) && a.art.previews.queue.is_empty() && a.art.images.len() == 2
+        if reason == "closed" { pane_close(mut s, 1) }
+        else if reason == "removed" {
+            let _ = s.accounts.modify("slack", { mut a => a.rooms[0].gone = true })
+            pane_release_art(mut s, "slack")
+        } else if reason == "save" {
+            local_complete(mut s, LocalResult { host: "slack", account: ACCOUNT_A.clone(), previous: "", drafts: true, locked: true }, LOOK)
+        } else if reason == "notification" {
+            inline_received(mut s, Request { slot: "slack", account: ACCOUNT_A.clone(), helper: "", verb: "inline-send", id: "A", body: "" }, Reply { accountChanged: true })
+        } else { sync_stop(mut s, "slack", reason == "locked") }
+        assert s.art.stale.len() == 3
+        pane_release_art(mut s, "slack")
+        assert s.art.stale.len() == 3
+        for raw in [51u32, 52, 53] { assert s.art.stale.contains(ui.ImageId { raw }) }
+        assert s.accounts.get_view("slack") is .Some(a) && a.art.images.is_empty() && a.art.previews.images.is_empty()
+    }
+}
+
+test "inactive workspaces share a bounded image cache and retain visible textures" {
+    let s = pane_live()
+    pane_open(mut s, false, "A")
+    let other = queue_live()
+    other.slot = 2
+    other.account = ACCOUNT_B.clone()
+    s.accounts.insert("slack:2", park_account(mut other))
+    for i in 0..s.accounts.len() {
+        s.accounts.with_value_mut(i) { mut a =>
+            for n in 0..ART_MAX {
+                a.art.images.insert("user:U$n", ArtImage { id: ui.ImageId.none(), path: "/$n.png", w: 40.0, h: 40.0 })
+            }
+            // The first picture loaded is still on screen. The next one isn't.
+            let needs = ArtNeeds {}
+            art_need(a.art, mut needs, true, "U0", LOOK)
+            art_touch(mut a.art, needs, true)
+            for n in 0..PREVIEW_TINY_MAX {
+                a.art.previews.images.insert("F$n", Preview { id: ui.ImageId.none(), w: 4.0, h: 4.0, sharp: n >= PREVIEW_TINY_MAX - PREVIEW_MAX })
+            }
+        }
+    }
+    pane_limit_art(mut s)
+    pane_limit_art(mut s)
+    assert s.art.stale.len() == ART_MAX + PREVIEW_TINY_MAX
+    for a in s.accounts.values_view() {
+        assert a.art.images.len() == ART_MAX / 2 && a.art.images.contains("user:U0") && !a.art.images.contains("user:U1")
+        assert a.art.previews.images.len() == PREVIEW_TINY_MAX / 2 && a.art.previews.images.contains("F${PREVIEW_TINY_MAX - 1}")
+        let n: u64 = 0
+        for picture in a.art.previews.images.values_view() { if picture.sharp { n += 1 } }
+        assert n == PREVIEW_MAX / 2
+    }
+}

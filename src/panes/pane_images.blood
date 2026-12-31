@@ -1,0 +1,94 @@
+namespace splack
+
+/// The slot and owner have been checked by pane_room. No lookup by a bare
+/// file ID, user ID or emoji name may fall through to another workspace.
+priv fn reader_art(s: State, reader: Reader) -> view ArtCache from { s } {
+    if reader is .Foreign(i) {
+        let accounts: [Account] = s.accounts.values_view()
+        return accounts[i].art
+    }
+    s.art
+}
+
+priv fn pane_keeps_art(panes: Panes, slot: str, account: str, rooms: Vec<Room>) -> bool {
+    if account.is_empty() { return false }
+    for pane in panes.items {
+        if pane.id != panes.active && pane.slot == slot && pane.account == account &&
+            rooms.find_index(|room| room.id == pane.room && !room.gone).is_some() { return true }
+    }
+    false
+}
+
+/// Move texture ownership, never pixels or outstanding requests. The viewer,
+/// release queue and per-account rate limits stay with the window.
+priv fn pane_move_art(mut to: ArtCache, mut source: ArtCache) {
+    to.images = std.mem.take(mut source.images)
+    to.aliases = std.mem.take(mut source.aliases)
+    to.previews.images = std.mem.take(mut source.previews.images)
+    to.previews.manual = std.mem.take(mut source.previews.manual)
+    to.previews.retry = std.mem.take(mut source.previews.retry)
+}
+
+priv fn pane_free_art(mut c: ArtCache, mut stale: Vec<ui.ImageId>) {
+    art_clear(mut c)
+    stale.append_move(std.mem.take(mut c.stale))
+}
+
+/// The last pane closed or a background reply changed access.
+priv fn pane_release_art(mut s: State, slot: str) {
+    let .Some(a) = s.accounts.get_view(slot) else { return }
+    if !a.locked && !a.expired && pane_keeps_art(s.panes, slot, a.account, a.rooms) { return }
+    let stale: Vec<ui.ImageId> = []
+    let _ = s.accounts.modify(slot, { mut saved => pane_free_art(mut saved.art, mut stale) })
+    s.art.stale.append_move(move stale)
+}
+
+/// Share one extra cache across all parked panes. Small workspaces give
+/// their unused capacity to larger ones. Rebalance only on account changes.
+priv fn pane_art_share(move counts: Vec<u64>, limit: u64) -> u64 {
+    counts.sort()
+    let left = limit
+    for i in 0..counts.len() {
+        let share = left / (counts.len() - i)
+        if counts[i] > share { return share }
+        left -= counts[i]
+    }
+    limit
+}
+
+priv fn pane_limit_art(mut s: State) {
+    if !pane_split(s) || s.accounts.len() < 2 { return }
+    let icons: Vec<u64> = []
+    let files: Vec<u64> = []
+    let sharp: Vec<u64> = []
+    for a in s.accounts.values_view() {
+        icons.push(a.art.images.len())
+        files.push(a.art.previews.images.len())
+        let n: u64 = 0
+        for image in a.art.previews.images.values_view() { if image.sharp { n += 1 } }
+        sharp.push(n)
+    }
+    let faces = pane_art_share(move icons, ART_MAX)
+    let total = pane_art_share(move files, PREVIEW_TINY_MAX)
+    let full = pane_art_share(sharp.clone(), PREVIEW_MAX)
+    if faces == ART_MAX && total == PREVIEW_TINY_MAX && full == PREVIEW_MAX { return }
+    let stale: Vec<ui.ImageId> = []
+    for i in 0..s.accounts.len() {
+        s.accounts.with_value_mut(i) { mut a =>
+            while a.art.images.len() > faces {
+                let key = a.art.images.keys_view()[0].clone()
+                if a.art.images.shift_remove(key) is .Some(old) { stale.push(old.id) }
+            }
+            let n = sharp[i]
+            while n > full || a.art.previews.images.len() > total {
+                let at = if n > full { a.art.previews.images.values_view().find_index(|p| p.sharp) ?? 0 } else { 0u64 }
+                let key = a.art.previews.images.keys_view()[at].clone()
+                if a.art.previews.images.shift_remove(key) is .Some(old) {
+                    if old.sharp { n -= 1 }
+                    stale.push(old.id)
+                }
+            }
+        }
+    }
+    s.art.stale.append_move(move stale)
+}
