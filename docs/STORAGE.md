@@ -12,9 +12,11 @@ Splack saves drafts for connected accounts on this Mac. You can quit with a half
 
 **Unfinished edits to sent messages don’t come back after you quit.** **Esc** closes the editor and keeps your changes in memory, up to 20 edits per account. They stay when you switch conversations or accounts, but quitting or signing out clears them. Save them first, or copy their text from [**Settings → Version**](UPDATES.md#unsaved-message-edits). They are separate from the encrypted drafts described below.
 
-If a conversation is missing from the list at launch, Splack keeps its draft out of view. A later refresh can bring it back. Opening a draft with `--compose` also checks access. If a saved draft already exists, that draft takes precedence.
+If a conversation is missing from the list at launch, Splack keeps its saved draft out of view. A later refresh can bring it back.
 
-The demo uses fictional conversations. Launching with `--demo` or `--headless-render` skips saved accounts and preferences and disables sign-in. Open Splack normally to connect an account.
+Opening a draft with `--compose` checks the account and conversation before putting the text in the composer. A saved draft takes precedence. If the list is incomplete, choose **Try again** or **Copy draft**. A retry checks the same account. Leaving setup discards the text from the command line. You can run the command again to bring it back.
+
+With no connected account, Splack shows the welcome screen. Developer previews (`--demo` and `--headless-render`) use fictional conversations, skip saved accounts and preferences, and disable sign-in.
 
 ## What is encrypted
 
@@ -30,7 +32,7 @@ The helpers use Apple CryptoKit’s AES-256-GCM with a random key stored in that
 
 Each account has 2 MiB for drafts and 8 MiB for history, including encoded metadata. If history gets too large, Splack drops inactive replies and conversations first, then the messages listed in Inbox. Read markers stay. An oversized draft collection causes a save warning. A history eviction cannot remove a saved draft.
 
-**Signing out removes the local key and clears saved drafts and history for that account.** Other accounts keep theirs, and switching between accounts keeps them all. Reconnect to the same account to keep its drafts. Replacing it with another account discards its key. Copy important drafts before signing out, replacing a sign-in or reverting to a build that predates encrypted storage.
+**Signing out removes the local key and clears saved drafts and history for that account.** Other accounts keep theirs, and switching between accounts keeps them all. Use **Reconnect** or **Sign in again** to keep your drafts. When Splack knows which account you’re reconnecting, it checks the identity before saving the new sign-in. Use **Add Slack workspace** or **Add Google account** for a different account. Replacing a session from the command line can discard its key. Copy important drafts before signing out, replacing a sign-in or reverting to a build that predates encrypted storage.
 
 ## What is stored separately
 
@@ -44,10 +46,10 @@ Each account has 2 MiB for drafts and 8 MiB for history, including encoded metad
 | `~/Library/Preferences/local.splack.theme.notify` | [Notification settings](NOTIFICATIONS.md), names of imported sounds, and the account and conversation IDs you muted |
 | `~/Library/Sounds/Splack-*` | Copies of the sounds you chose for notifications |
 | `~/Library/Preferences/local.splack.theme.accounts` | Account order, display names, last conversation IDs, an opaque account key for each and the public Client ID of additional Slack workspaces. |
-| `~/Library/Caches/splack.slack-cli/` | Slack user and workspace IDs, names, avatars and workspace emoji. Additional workspaces use `splack.slack-cli-2/` and so on. |
+| `~/Library/Caches/splack.slack-cli/` | Slack user and workspace IDs, names, avatars, workspace emoji and when rate-limited API calls can resume. Additional workspaces use `splack.slack-cli-2/` and so on. |
 | `~/Library/Caches/Splack/google-cache.json` | Google Chat names, member lists used for mentions, read times and reaction ownership. Additional accounts use `google-cache-2.json` and so on. |
 
-These preferences and caches are outside the encrypted message files. The original Google OAuth client JSON stays where you put it. Keep it private. Files you download and content you copy to the clipboard are outside Splack’s storage.
+These preferences and caches are outside the encrypted message files. If you choose a Google OAuth client file, it stays where you put it. Keep it private. A [preconfigured build](GOOGLE.md#build-with-google-sign-in-configured) includes only a public Google client ID. Files you download and content you copy to the clipboard are outside Splack’s storage.
 
 Images and files waiting in a draft are copied to a private temporary folder until you send or remove them, or quit. See [images and files](ATTACHMENTS.md#how-it-works).
 

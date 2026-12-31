@@ -4,19 +4,40 @@ The Mac app includes a helper for the official Google Chat API. Live Google Work
 
 ## Setup
 
-Use a Google Workspace account with Chat enabled. You may need help from a Workspace administrator. If your team already has a desktop OAuth client, go straight to step 6.
+Open **Settings → Accounts** and choose **Connect** next to **Google Chat**. If Splack opens your browser, choose a Google Workspace account with Chat enabled and approve access. Your administrator may need to allow Splack.
+
+If Splack asks for a **Google Desktop client ID**, paste your team's ID and choose **Continue in browser**. If your team gave you a Google Cloud JSON file instead, select **Choose client file…**. Keep the file private. In a preconfigured build, choose **Sign-in options** to use your own client.
+
+Allow the requested permissions on Google's consent screen. Read state is optional. Without it, Splack tracks activity locally and can’t check what Google marks unread. If you clear any other permission, sign-in fails and names it.
+
+### Test a connection
+
+In **Settings → Accounts**, choose **Test connection** under the Google account you want to check. You can test one account while another is open. Splack refreshes the saved sign-in with its original client, then asks Google for the type of at most one conversation. An empty list counts as success. The test never reads or sends a message.
+
+The result appears under that account. A missing permission or expired grant can offer **Sign in again**. Check with your administrator if access is blocked. **Cancel** or leave Accounts to stop waiting. A token that Google already refreshed stays refreshed.
+
+### Configure a client for your team
+
+One person can set up a client for everyone in a Workspace organization. If your team already has a Desktop app client for Splack, start at step 6.
 
 1. In [Google Cloud](https://console.cloud.google.com/projectcreate), create a project in your organization.
 2. [Enable the Google Chat API](https://console.cloud.google.com/flows/enableapi?apiid=chat.googleapis.com) for it.
 3. Set up the [consent screen](https://console.developers.google.com/auth/branding). For **Audience**, choose **Internal**.
 4. On the [Chat API Configuration page](https://console.developers.google.com/apis/api/chat.googleapis.com/hangouts-chat), enter an app name, avatar URL and description, set **Markup syntax** to **Chat**, turn **Interactive features** off, and save. Use a dedicated project: Google may ask you to make an irreversible choice about Workspace add-ons. Check with the project owner before accepting terms or changing that setting.
-5. Under [Clients](https://console.developers.google.com/auth/clients), create a client of type **Desktop app** and download its JSON file.
-6. In Splack, open **Settings → Accounts**, choose **Connect** next to Google Chat, then **Choose JSON file**. Pick the downloaded file and complete sign-in in your browser. Keep the file private.
+5. Under [Clients](https://console.developers.google.com/auth/clients), create a **Desktop app** client. Save the downloaded JSON privately. A web application or service account won't work.
+6. Give teammates the public client ID ending in `.apps.googleusercontent.com`, or supply it when building Splack. Test sign-in and refresh with your client first. If Google requires the client secret, distribute the original Desktop app JSON through your organization’s secure file or secret manager. Use **Choose client file…** on each Mac. Keep it out of chat, email and Git.
 
-Allow every permission on the consent screen. The read state permission is optional. Without it, Splack tracks activity locally and can’t check what Google marks unread. If you clear any other permission, sign-in fails and names it.
+### Build with Google sign-in configured
 
-### Internal or External
+Set `SPLACK_GOOGLE_CLIENT_ID` to the public Desktop client ID in the environment for `sh build.sh` or `sh scripts/package-macos.sh`. The macOS release workflow takes it from a GitHub Actions **repository variable** of the same name. Leaving it unset builds Splack with the manual options above. A malformed value stops the build.
 
+The build writes only the ID to `Contents/Resources/GoogleClientID` before signing. Anyone with the app can read it. Keep real credentials out of Git. Never put a secret, token or JSON file in the variable. Use a client registered for your distribution of Splack. For a public release, follow [Google’s verification requirements](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification).
+
+Splack first checks for an existing session. For new sign-ins, a local `~/Library/Application Support/Splack/google.json` takes precedence over the bundled ID. An explicit ID or file chosen in **Sign-in options** overrides either for that sign-in. Each account refreshes with the client it originally used.
+
+### Choose an audience
+
+- **Personal** is for the account that creates the client. If Google offers [Personal quick setup](https://support.google.com/cloud/answer/15544987#personal-mode-onboarding), it can create the project and Desktop client together. This choice is permanent. You still need to enable and configure Chat and check that your Workspace account can grant the required permissions. We haven’t verified this path with a live client.
 - **Internal** is for accounts in your own Workspace organization. An administrator may still need to allow the app.
 - **External, in testing** works only for the test users you add, and Google ends the sign-in after 7 days.
 - **External, published** needs Google's verification. `chat.messages` is a restricted scope, which has the strictest review.
@@ -51,13 +72,13 @@ The command prints nothing and waits. Within five minutes, open <http://127.0.0.
 
 ### Another Google account
 
-Choose **Settings → Accounts → Add Google account**, then pick the other account in your browser. The same desktop client works for accounts that it allows. Splack names accounts after their organization, or the person if Google doesn’t say. You can rename and reorder accounts on the same page.
+Choose **Settings → Accounts → Add Google account**, then pick the other account in your browser. The same desktop client works for accounts that it allows. Splack names accounts after their organization, or the person if Google doesn’t say. You can rename and reorder accounts on the same page. **Reconnect** and **Sign in again** check that you chose the original account before replacing a known sign-in.
 
 ### What is stored
 
-- **Keychain**, service `splack.google-cli`: the tokens, your user ID, and a copy of the client ID and secret. The helper refreshes the access token itself. If macOS needs permission after a rebuild, sync pauses. Choose **Settings → Accounts → Reconnect → Review Keychain access**. Only grant ongoing access if you trust the build.
-- **Desktop OAuth JSON**: Splack reads the file you select at sign-in. The standalone `google login` command looks for `~/Library/Application Support/Splack/google.json` by default.
-- **`~/Library/Caches/Splack/google-cache.json`**: names, member lists of rooms where you used a mention, read times, and which reactions are yours. It is readable only by you and holds no message text or tokens. You can delete it at any time.
+- **Keychain**, service `splack.google-cli`: the tokens, your user ID, and the client ID and any secret supplied by a client file. The helper refreshes the access token itself. If macOS needs permission after a rebuild, sync pauses. Choose **Settings → Accounts → Reconnect → Review Keychain access**. Only grant ongoing access if you trust the build.
+- **Optional Desktop OAuth JSON**: the helper reads the file you select at sign-in. The standalone `google login` command looks for `~/Library/Application Support/Splack/google.json` by default. `google login --client-id-stdin` reads one public Desktop client ID from standard input, with no trailing newline.
+- **`~/Library/Caches/Splack/google-cache.json`**: names, member lists of rooms where you used a mention, read times, which reactions are yours and when Google will allow another reaction lookup. It is readable only by you and holds no message text or tokens. You can delete it at any time.
 - **[Encrypted local storage](STORAGE.md)**: drafts and recent history have a random key in your Keychain session. Reconnecting to the same account keeps the key. Signing out or replacing the account removes it. Save important drafts before doing either.
 
 ## Commands
@@ -70,6 +91,7 @@ For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These e
 ./google logout
 ./google list
 ./google list --resume
+./google --account=KEY check
 printf '{"epoch":"2026-01-02T09:00:00Z","rooms":[{"id":"spaces/AAAA","after":"2026-01-02T09:30:00Z","active":""}],"take":8}' | ./google sync
 ./google history spaces/AAAA
 ./google history spaces/AAAA --before=2026-01-02T09:30:00.123456Z,spaces/AAAA/messages/BBBB.CCCC
@@ -95,13 +117,14 @@ Every command takes a leading `--slot=google:N`, with N from 2 to 8, for a furth
 
 `ROOM` is an `id` from `list`. `THREAD` and `TS` are the `thread` and `ts` of a message in that room.
 
-- **`login`** signs you in, replacing any saved session.
+- **`login`** signs you in, replacing any saved session. Use **`--reconnect=KEY login`** to accept only the original Google account, with the `account` key from `list`.
+- **`--account=KEY check`** refreshes one saved sign-in and calls `spaces.list` with `pageSize=1`. It requires the account key from `list`. A success returns `check: "ok"` and the account key. A failed check reports a short reason without including Google’s response body. A changed account or Keychain approval requirement is reported separately.
 - **`unlock`** explicitly requests Keychain access. Background commands return `needsApproval: true` if you need to reconnect.
 - **`logout`** revokes access and removes the session and cache. If Google cannot be reached, the local copy is still removed and `error` says so. `google.json` stays. Revocation can sign your Google account out of other clients in the same Cloud project. Colleagues who signed in with their own Google accounts keep their access.
 - **`list`** returns named spaces first, with `dm` false, then group chats and direct messages, with `dm` true. Google leaves most direct messages unnamed, so they are named after their members.
 - **`list --resume`** gets a fresh list of conversations, looking up missing names and reusing remembered unread states. Splack checks unread activity in the background after the conversation loads. **`list --refresh`** checks up to 30 rooms during routine refreshes. Subsequent commands can be bound to the original account with a leading `--account=KEY` from `list`.
 - **`sync`** is the app’s background refresh. It reads a plan from stdin, lists the conversations once and returns `pages`: messages and replies after each cursor in up to `take` conversations with new activity. With an empty `epoch` it returns a starting time as `clock` and skips history. It never asks for access.
-- With **`hints`** and read state permission, even the first `sync` can check Google’s [unread messages](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/search). `googleUnread` contains `{room, post}` entries, newest first. The text is an excerpt. `googleUnreadComplete` says whether the search finished. An incomplete search can add unread items. Only a complete one can clear them. If the search fails, `hintsFailed` tells the app to wait before trying again.
+- With **`hints`** and read state permission, even the first `sync` can check Google’s [unread messages](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/search). `googleUnread` contains `{room, post}` entries, newest first. The text is an excerpt. `googleUnreadComplete` says whether the search finished. An incomplete search can add unread items. Only a complete one can clear them. If the search fails, `hintsFailed` tells the app to wait before trying again. `hintsRetryAfter` gives the delay in seconds when Google specifies one.
 - **`history`** returns up to 40 top-level messages, oldest first. Times are local and 24-hour. If `hasMore` is true, **Load earlier** uses `--before=CREATE_TIME,MESSAGE` with the exact `createTime` and `ts` of the oldest loaded post. Preserve the fractional seconds and resource name. The helper scans from newest to oldest so later replies still count toward earlier messages.
 - Without `--before`, `history` can include `googleReplies`: up to four recent replies per thread, 24 in total, within 64 KiB. Splack shows these replies from memory while it loads the thread. They come from the same history request.
 - **`replies`** returns the latest 200 distinct messages in a thread, oldest first. The first message can be missing if the thread is longer or Google no longer returns it.
@@ -180,6 +203,7 @@ Messages:
 - **`files`** lists files that `download` can fetch. `size` is always 0, meaning unknown, because Google does not report it. `image: true` means Splack can try to preview the upload. The helper checks the actual file before displaying it.
 - **`mine`** is true for messages you sent.
 - **`mentioned`** is true when someone else mentions you or everyone in this message.
+- **`personal`** is present and true when someone else explicitly mentions your user ID. An `@all` mention alone doesn't add to the number on the [Dock badge](NOTIFICATIONS.md#dock-badge).
 - **`participating`** is true on a thread's first message when you wrote it, replied, or were mentioned by name anywhere in the thread. `@all` does not count. It is false on replies. For a list of your threads, take messages with `participating` true and `replies` above 0.
 - **`replies`** is the number of thread replies. It is 0 on the replies themselves.
 - **`reactions`** have a `name`, which is the shortcode where Splack knows one, the emoji itself otherwise, or the name of a custom emoji. `glyph` is the emoji, or empty for a custom one. `mine` is true when you added it.
@@ -200,9 +224,9 @@ Messages:
 - **My threads** includes unread replies Google returns, even in threads you haven’t joined. Splack marks a reply read when it loads in the visible thread. Opening the conversation, seeing a temporary preview or trying to open a thread that fails to load leaves the reply unread. If the first message was deleted or falls outside the latest 200 messages, you can still read the available replies.
 - **Editing** starts from plain text, so formatting and custom link text from the original are lost. `@Full Name` becomes a mention again, unless you pass `--mentions=`.
 - **History off:** Google does not return messages from rooms where history is turned off.
-- **Failed sends:** a dropped connection is retried once with the same request ID, so Google posts the message only once. If the retry fails too, `error` says the message may have been sent.
-- **Rate limits** are reported, not retried. The app's background refresh waits, then reads less for a while.
-- **Background refresh** reads the newest 100 messages per conversation and pass. If more arrive between two passes, the older ones are not announced.
+- **Failed sends:** after a dropped connection, Splack retries once with the same request ID. If the retry fails, or Google returns a 503 with a positive retry delay, the message may have been sent. Check the conversation before sending again.
+- **Rate limits:** Splack recognizes 429 and specific quota errors on 403. Background refresh waits, then reads less for a while. A 503 with a `Retry-After` header delays automatic reads without reducing the later refresh rate. Google can specify a number of seconds or an HTTP date.
+- **Background refresh** reads up to 200 messages per conversation and pass. A separate unread check can examine up to 1,000 recent messages in one space. For these reads and threads, a first page larger than 8 MiB gets one more attempt at 100 messages. Older messages outside the page can be missed.
 - **Busy threads:** each history request scans at most six pages of 100 messages, including replies, and can return fewer than 40 top-level posts. Splack keeps up to 200 top-level posts in the open conversation. A deleted cursor message or a very active room can put the requested page out of reach.
 - **Names:** Google may leave out names of people who have left or whom you don't share a conversation with. Their user ID is shown instead. Direct message names refresh after a week, and at most 200 new ones are looked up per run. Member lists used for mentions refresh after a day, when a name is not found, or when `--mentions` lists someone.
 - **Links:** supported Markdown links keep their targets in the display copy. Google can omit a target from the underlying plain text.
@@ -223,9 +247,11 @@ Every command is a new process, so each one opens a new connection to Google.
 
 - **`SERVICE_DISABLED`:** enable the Chat API (step 2), then wait a few minutes.
 - **Reading works but sending returns `NOT_FOUND` or `PERMISSION_DENIED`:** complete step 4. The space may also allow only managers to post.
-- **`ACCESS_TOKEN_SCOPE_INSUFFICIENT`:** you signed in before a permission was added. Run `./google login`.
+- **`ACCESS_TOKEN_SCOPE_INSUFFICIENT`:** choose **Sign in again** in Accounts and allow the missing permission.
+- **`client_user_mismatch`:** the client only allows the account that created it. Ask for a Desktop client your team can use.
 - **`127.0.0.1:47825 is in use`:** another manual sign-in is still waiting. Finish it, or wait five minutes.
-- **`invalid_grant`:** the sign-in expired or was revoked. Run `./google login`.
+- **`invalid_grant`:** the sign-in expired or was revoked. Use **Reconnect** or **Sign in again** with the same account.
+- **Google refuses the client ID:** check that it belongs to a Desktop app and is still active. If Google needs the secret, choose **Sign-in options → Choose client file…** and select the original Desktop app JSON.
 - **Google says access is blocked:** the account is outside your organization, or an administrator must allow the app.
 
 ## Tests

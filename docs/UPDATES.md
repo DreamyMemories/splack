@@ -8,9 +8,12 @@ If the latest GitHub release has no `splack-update.json`, **Settings → Version
 
 ## Using it
 
-- **Settings → Version** shows a green tick and **Up to date** once a check confirms that you have the latest signed release. Otherwise it offers the update, or **Retry** if the check failed. The installed version, build number and What’s new list are underneath and work offline. When Splack finds a newer signed release, its highlights replace the installed ones. Splack keeps the signed details from the last check so you can read them again before downloading. If the release has no highlights, the list stays labelled with the installed version.
-- Splack checks once a day and downloads a newer version. Turn this off on the same page. **Check for updates** still works.
-- When a download is ready, **Update ready** appears under your conversations. Nothing is installed until you choose **Install & Restart**.
+- **Settings → Version** shows your installed version and build on the left. Choose **Check for updates** on the right. Splack says **Up to date** after it verifies that you have the latest signed release. If a check fails, choose **Retry**.
+- A red dot on the Settings gear and beside **Version** means a newer signed release is available. If you’ve hidden the workspace rail, look for the dot on your account menu.
+- Under **What’s new**, click a version to expand or collapse its list of changes. The newest highlights open first. You can read a signed update’s highlights before downloading and browse earlier releases offline. If the update has no highlights, the list starts with your installed version.
+- Use **↑** and **↓** to move between versions, **→** to expand and **←** to collapse. Use **Page Up** and **Page Down** to read a long list.
+- Splack checks once a day and downloads updates automatically by default. If you turn this off, use **Check for updates** and then **Download**.
+- Once the download is verified, **Update ready** appears under your conversations. Choose **Update now** to install and restart (**Install & Restart** in 0.2.0 and 0.2.1).
 - Splack first saves your drafts and confirms that they are on disk. It waits for pending work and refuses to restart if a draft can’t be saved. Send or remove any attachments, save or [discard unsaved message edits](#unsaved-message-edits) and resolve unconfirmed notification replies before restarting.
 - If Splack can’t replace itself, **Show in Finder** reveals the checked ZIP. Quit Splack, unzip the file and drag the new version to Applications.
 
@@ -37,7 +40,7 @@ The updater is a separate helper with no access to accounts, messages or the Key
 4. **Archive.** The exact size and SHA-256 from the signed file, **before unpacking**. Then every entry has to be a plain file or folder inside `Splack.app`, with limits on number and size.
 5. **App.** The property list has to match the signed file. The code signature has to be intact, with the expected identifiers and the hardened runtime.
 
-Steps 2 to 5 run again at installation, on a fresh copy in a private folder. A check can’t replace a verified download with an older version or build. If the download changes after you choose **Install & Restart**, Splack asks you to review it again.
+Steps 2 to 5 run again at installation, on a fresh copy in a private folder. A check can’t replace a verified download with an older version or build. If the download changes after you choose **Update now**, Splack asks you to review it again.
 
 After unpacking, the installer needs one final confirmation from the running app. Splack checks for unsaved work again, including any late notification replies. Only then does it write a one-time confirmation and quit. The new app replaces the old one in a single step, so there is always a complete app in place. If the new version exits before it reports that it started, the previous one is put back and opened.
 
@@ -69,7 +72,9 @@ Use a Mac you trust. The private key is stored in that Mac’s login Keychain. I
 
 ## Sign each release
 
-1. Raise `CFBundleShortVersionString` and `CFBundleVersion` in `resources/Info.plist`. Set `version` in `resources/WhatsNew.json` to the same three-part version, such as `0.3.0`, and replace the highlights. Use 1–12 plain-text entries, each with a title of up to 60 UTF-8 bytes and a detail of up to 240 bytes. The build adds the build number. The signer takes the highlights from the packaged app.
+1. Prepare the release notes and version numbers:
+   - Before changing versions, copy the outgoing `resources/WhatsNew.json` entry to the front of `resources/ReleaseHistory.json` and add its numeric `build` from `CFBundleVersion`. Keep one entry per previous version, newest first (up to 64 entries and 128 KiB). For a new build of the same version, leave the history alone.
+   - Raise `CFBundleShortVersionString` and `CFBundleVersion` in `resources/Info.plist`. Set `version` in `resources/WhatsNew.json` to the same three-part version, such as `0.3.0`, and replace the highlights. Use 1–12 plain-text entries, each with a title of up to 60 UTF-8 bytes and a detail of up to 240 bytes. The build adds the build number. The signer takes only the current highlights from the packaged app.
 2. Merge `dev` into `main` to start the [release build](https://github.com/DreamyMemories/splack/actions/workflows/macos.yml). Check the run’s commit, then download its ZIP, disk image and checksums. Verify both archives. To build locally instead, run `sh scripts/package-macos.sh`.
 3. Sign the final ZIP. Don’t rebuild or rename it afterwards:
 

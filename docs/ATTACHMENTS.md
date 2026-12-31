@@ -10,7 +10,7 @@ Previews stay in memory. They show the first frame of an image, up to 2,560 pixe
 
 In Google Chat, Splack loads pictures from visible messages in the active account. Google gives no dimensions, so each picture fits inside a fixed space and the messages below it stay put. Some large images and less common formats need a click to open. Google Drive files open separately.
 
-Splack can draw simple, static SVGs uploaded to Chat. It skips files that need scripts, external resources or unsupported features such as text, filters and masks. Use **Download** for the original.
+Splack can draw simple, static SVGs uploaded to Chat, including older Illustrator exports that use the standard SVG and XLink namespace aliases. It skips files that need scripts, external resources or unsupported features such as text, filters and masks. Use **Download** for the original.
 
 ## Attach a file
 
