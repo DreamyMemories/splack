@@ -545,11 +545,12 @@ func space(_ id: String, _ time: String, type: String = "SPACE") -> String {
 }
 func syncPlan(_ json: String) -> SyncRequest { try! JSONDecoder().decode(SyncRequest.self, from: Data(json.utf8)) }
 func validPlan(_ plan: SyncRequest) -> Bool {
-    plan.isValid(room: isSpace, thread: { isChild($1, "threads", of: $0) }, time: isGoogleTime)
+    plan.isValid(room: isSpace, thread: { isChild($1, "threads", of: $0) }, time: isGoogleTime, gap: { _, _ in false })
 }
 check((try? Command(["sync"])) != nil && (try? Command(["sync", "x"])) == nil, "sync takes no arguments")
 check(!KeychainPolicy.interactive(["sync"]), "sync never asks for access")
 for (bad, why) in [(#"{"epoch":"2026-01-02"}"#, "time"), (#"{"take":21}"#, "budget"),
+                   (#"{"rooms":[{"id":"spaces/A","after":"2026-01-02T00:00:00Z","active":"","before":"2026-01-03T00:00:00Z"}]}"#, "gap, which only Slack has"),
                    (#"{"rooms":[{"id":"spaces/A","after":"2026-01-02T00:00:00Z\" OR x","active":""}]}"#, "injected filter")] {
     check(!validPlan(syncPlan(bad)), "refuses a bad \(why)")
 }
@@ -564,7 +565,7 @@ Stub.answer { call in
     case "/v1/spaces/F/messages": return (403, #"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#)
     case let path where path.hasSuffix("/messages"):
         let id = path.split(separator: "/")[2]
-        return (200, #"{"messages":[\#((message("M2", "T", reply: true) + "," + message("M1", "T")).replacingOccurrences(of: "spaces/A/", with: "spaces/\(id)/"))]}"#)
+        return (200, #"{"messages":[\#((message("M1", "T") + "," + message("M2", "T", reply: true)).replacingOccurrences(of: "spaces/A/", with: "spaces/\(id)/"))]}"#)
     default: return (404, "{}")
     }
 }
@@ -579,7 +580,7 @@ Stub.answer { call in
     case "/v1/spaces/F/messages": return (403, #"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#)
     case let path where path.hasSuffix("/messages"):
         let id = path.split(separator: "/")[2]
-        return (200, #"{"messages":[\#((message("M2", "T", reply: true) + "," + message("M1", "T")).replacingOccurrences(of: "spaces/A/", with: "spaces/\(id)/"))]}"#)
+        return (200, #"{"messages":[\#((message("M1", "T") + "," + message("M2", "T", reply: true)).replacingOccurrences(of: "spaces/A/", with: "spaces/\(id)/"))]}"#)
     default: return (404, "{}")
     }
 }
@@ -1458,22 +1459,108 @@ do {
     check(try await unread { _ in #"{"messages":[\#(crowd)]}"# } && sizes() == ["1000"], "found behind 150 replies: \(sizes())")
     check(try await unread { $0 == 1_000 ? huge : #"{"messages":[\#(message("1", "T"))]}"# } && sizes() == ["1000", "100"], "still checked when too large: \(sizes())")
 
-    // Sync: never more than the app accepts, and the newest of them
+    // Sync: never more than the app accepts, and the oldest of them, so that the next pass goes on from there
     let plan = syncPlan(#"{"epoch":"2026-01-02T08:30:00Z","take":1,"rooms":[{"id":"spaces/A","after":"2026-01-02T08:30:00Z","active":""}]}"#)
-    for (count, next, more) in [(200, false, false), (200, true, true), (201, false, true)] {
+    // All of these have the same time, which no later pass could go on from. So they are read at once.
+    for (count, lost, parts) in [(200, false, [200]), (201, false, [200, 1]), (650, false, [200, 200, 200, 50]), (650, true, []), (1_001, false, [200, 200, 200, 200, 200])] {
         Stub.answer { call in
-            call.url.path == "/v1/spaces" ? (200, #"{"spaces":[\#(space("A", "09:00:00"))]}"#)
-                : (200, #"{"messages":[\#(rows((1...count).reversed()))]\#(next ? #","nextPageToken":"n""# : "")}"#)
+            if call.url.path == "/v1/spaces" { return (200, #"{"spaces":[\#(space("A", "09:00:00"))]}"#) }
+            let start = call.query("pageToken").flatMap { Int($0) } ?? 1
+            if lost && start > 1 { return (429, "{}") }
+            let end = min(start + 199, count)
+            return (200, #"{"messages":[\#(rows(start...end))]\#(end < count ? #","nextPageToken":"\#(end + 1)""# : "")}"#)
         }
-        let page = await sync(plan, me: me, readState: true, client: api, cache: &local).pages?.first
-        check(sizes() == ["200"] && page?.messages.count == 200 && page?.more == more && page?.messages.last?.ts == "spaces/A/messages/\(count)", "\(count) messages, next \(next)")
+        let output = await sync(plan, me: me, readState: true, client: api, cache: &local)
+        let pages = output.pages ?? []
+        check(pages.map(\.messages.count) == parts && sizes().count <= 1 + SyncLimit.tiePages, "\(count) at one time: \(pages.map(\.messages.count))")
+        check(pages.flatMap(\.messages).map(\.ts) == (0..<parts.reduce(0, +)).map { "spaces/A/messages/\($0 + 1)" }, "in order, none twice")
+        check(pages.dropFirst().allSatisfy { $0.tied == true } && pages.first?.tied == nil && pages.dropLast().allSatisfy(\.more), "each goes on from the one before")
+        // Too many, or a failure on the way, is never reported as everything.
+        check(pages.last?.more != (count <= 1_000) && output.error.isEmpty == (count <= 1_000 && !lost), "\(count) messages, lost \(lost): \(output.error)")
     }
+    // A server that ignores the size, with different times.
+    let later = message("201", "T").replacingOccurrences(of: "09:05:06", with: "09:05:07")
+    let last = message("200", "T").replacingOccurrences(of: "09:05:06", with: "09:05:07")
+    Stub.answer { call in
+        call.url.path == "/v1/spaces" ? (200, #"{"spaces":[\#(space("A", "09:00:00"))]}"#) : (200, #"{"messages":[\#([rows(1...199), last, later].joined(separator: ","))]}"#)
+    }
+    let long = await sync(plan, me: me, readState: true, client: api, cache: &local)
+    check(long.pages?.map(\.messages.count) == [199] && long.pages?.first?.more == true && long.error.isEmpty, "the last time is left for the next pass")
+
+    // An empty page can still have a next one. The cursor cannot move on from it, so that one is read at once.
+    func listing(_ messages: String = "", next: String? = nil) -> Stub.Answer {
+        (200, #"{"messages":[\#(messages)]\#(next.map { #","nextPageToken":"\#($0)""# } ?? "")}"#)
+    }
+    /// `answer` gets the number of the page: 1, and then whatever the page before it named as the next.
+    func follow(_ plan: SyncRequest, _ answer: @escaping (Int) -> Stub.Answer) async -> Output {
+        var cache = Cache(account: me)
+        Stub.answer { call in
+            if call.url.path == "/v1/spaces" { return (200, #"{"spaces":[\#(space("A", "09:00:00")),\#(space("B", "09:00:00"))]}"#) }
+            return answer(call.query("pageToken").flatMap { Int($0) } ?? 1)
+        }
+        return await sync(plan, me: me, readState: true, client: api, cache: &cache)
+    }
+    let alone = syncPlan(#"{"epoch":"2026-01-02T08:30:00Z","take":1,"rooms":[{"id":"spaces/A","after":"2026-01-02T08:30:00Z","active":""},{"id":"spaces/B","after":"2026-01-02T09:00:00Z","active":""}]}"#)
+    let crowded = rows(1...1_200)
+    let mixed = [rows(1...199), last, later].joined(separator: ",")
+    let cases: [(what: String, parts: [Int], more: Bool, fails: Bool, reads: Int, answer: (Int) -> Stub.Answer)] = [
+        ("messages on the last page allowed", [2], false, false, 5, { $0 < 5 ? listing(next: "\($0 + 1)") : listing(rows(1...2)) }),
+        ("a full page after an empty one", [199], true, false, 2, { $0 == 1 ? listing(next: "2") : listing([rows(1...199), last].joined(separator: ","), next: "3") }),
+        ("nothing after all", [0], false, false, 3, { listing(next: $0 < 3 ? "\($0 + 1)" : nil) }),
+        ("no end of empty pages", [0], true, true, 5, { listing(next: "\($0 + 1)") }),
+        ("the same token again", [0], true, true, 2, { _ in listing(next: "2") }),
+        ("a limit on the way", [], false, true, 2, { $0 == 1 ? listing(next: "2") : (429, "{}") }),
+        ("a broken page on the way", [0], true, true, 2, { $0 == 1 ? listing(next: "2") : (200, "{") }),
+        // Longer answers than asked for never become more pages than the requests allowed would have.
+        ("too many at one time", [200, 200, 200, 200, 200], true, true, 1, { _ in listing(crowded) }),
+        ("too many after an empty page", [200, 200, 200, 200, 200], true, true, 2, { $0 == 1 ? listing(next: "2") : listing(crowded, next: "3") }),
+        ("too many, at different times", [199], true, false, 2, { $0 == 1 ? listing(next: "2") : listing(mixed) }),
+    ]
+    for item in cases {
+        let output = await follow(alone, item.answer)
+        let pages = output.pages ?? []
+        check(pages.map(\.messages.count) == item.parts && sizes() == Array(repeating: "200", count: item.reads), "\(item.what): \(pages.map(\.messages.count)), \(sizes().count) reads")
+        check((pages.last?.more ?? false) == item.more && output.error.isEmpty != item.fails, "\(item.what): \(output.error)")
+        check(pages.flatMap(\.messages).map(\.ts) == (0..<item.parts.reduce(0, +)).map { "spaces/A/messages/\($0 + 1)" }, "\(item.what): in order, none twice")
+    }
+    // Only one conversation a pass takes several requests. The other one waits for the next pass.
+    let pair = syncPlan(#"{"epoch":"2026-01-02T08:30:00Z","take":2,"rooms":[{"id":"spaces/A","after":"2026-01-02T08:30:00Z","active":""},{"id":"spaces/B","after":"2026-01-02T08:30:00Z","active":""}]}"#)
+    let turn = await follow(pair) { $0 == 1 ? listing(next: "2") : listing(message("1", "T")) }
+    check(turn.pages?.map(\.room) == ["spaces/A"] && turn.hasMore == true && turn.error.isEmpty && sizes().count == 2, "the other conversation waits: \(turn.error)")
+
     Stub.answer { call in
         if call.url.path == "/v1/spaces" { return (200, #"{"spaces":[\#(space("A", "09:00:00"))]}"#) }
-        return (200, call.query("pageSize") == "200" ? huge : #"{"messages":[\#(message("1", "T"))],"nextPageToken":"n"}"#)
+        let two = message("1", "T") + "," + message("2", "T").replacingOccurrences(of: "09:05:06", with: "09:05:07")
+        return (200, call.query("pageSize") == "200" ? huge : #"{"messages":[\#(two)],"nextPageToken":"n"}"#)
     }
     let synced = await sync(plan, me: me, readState: true, client: api, cache: &local)
     check(sizes() == ["200", "100"] && synced.error.isEmpty && synced.pages?.first?.messages.count == 1 && synced.pages?.first?.more == true, "sync reads less when too large: \(synced.error)")
+
+    // A long gap takes several passes, and messages of the same time stay together.
+    let times = (1...450).map { "2026-01-02T08:\(String(format: "%02d:%02d", 40 + $0 / 60, $0 % 60))Z" }
+    let stamps = times.enumerated().map { $0.offset == 200 ? times[199] : $0.element }
+    Stub.answer { call in
+        if call.url.path == "/v1/spaces" { return (200, #"{"spaces":[\#(space("A", "09:00:00"))]}"#) }
+        let after = call.query("filter")?.split(separator: "\"").last.map(String.init) ?? ""
+        let left = stamps.indices.filter { stamps[$0] > after }
+        let size = Int(call.query("pageSize") ?? "") ?? 0
+        let found = left.prefix(size).map { message("\($0 + 1)", "T").replacingOccurrences(of: "2026-01-02T09:05:06.123456Z", with: stamps[$0]) }
+        return (200, #"{"messages":[\#(found.joined(separator: ","))]\#(left.count > size ? #","nextPageToken":"n""# : "")}"#)
+    }
+    var cursor = "2026-01-02T08:30:00Z"
+    var caught: [String] = []
+    var lengths: [Int] = []
+    for _ in 0..<3 {
+        let next = syncPlan(#"{"epoch":"2026-01-02T08:30:00Z","take":1,"rooms":[{"id":"spaces/A","after":"\#(cursor)","active":"","before":""}]}"#)
+        check(validPlan(next), "an empty end is none")
+        let page = await sync(next, me: me, readState: true, client: api, cache: &local).pages?.first
+        lengths.append(page?.messages.count ?? 0)
+        caught += page?.messages.map(\.ts) ?? []
+        cursor = page?.messages.last?.createTime ?? cursor
+        check(page?.more == (lengths.count < 3) && sizes() == Array(repeating: "200", count: lengths.count), "one page a pass, \(lengths)")
+    }
+    check(Stub.calls.last?.query("orderBy") == "createTime ASC" && lengths == [199, 199, 52], "oldest first: \(lengths)")
+    check(caught == (1...450).map { "spaces/A/messages/\($0)" }, "every message once, in order")
 }
 
 // OAuth
@@ -1892,6 +1979,211 @@ do {
     TestHooks.keychains[2] = unknown
     output = try await attempt((200, tokens(publicID)))
     check(try output.error.isEmpty && savedSession(2)?.me == "users/77", "an unnamed session is recovered: \(output.error)")
+}
+
+// Google can refuse a token that should still be good. A read then refreshes it once and repeats only what was refused.
+do {
+    let slot = "--slot=google:2"
+    let mine = "--account=" + accountKey("users/77")!
+    let read = [slot, mine, "history", "spaces/A"]
+    let messages = "/v1/spaces/A/messages"
+    let denied: Stub.Answer = (401, #"{"error":{"status":"UNAUTHENTICATED","message":"private-detail"}}"#)
+    let page: Stub.Answer = (200, #"{"messages":[\#(message("1", "T"))]}"#)
+    var start = Session(
+        client: Installed(client_id: publicID, client_secret: nil), me: "users/77", accessToken: "a1", refreshToken: "r1",
+        expiresAt: Date(timeIntervalSinceNow: 3_600), readState: true, domain: "acme.example")
+    start.state = SavedState.Key(account: start.account!)
+    let saved = try JSONEncoder().encode(start)
+    func changed(_ edit: (inout Session) -> Void) throws -> Data {
+        var copy = start
+        edit(&copy)
+        return try JSONEncoder().encode(copy)
+    }
+    func renewal(sub: String = "77", audience: String = publicID, token: String = "a2", extra: String = "") -> Stub.Answer {
+        let claims = OAuth.base64URL(Data(#"{"sub":"\#(sub)","aud":"\#(audience)"}"#.utf8))
+        return (200, #"{"access_token":"\#(token)","expires_in":3600,"id_token":"h.\#(claims).s"\#(extra)}"#)
+    }
+    /// `chat` answers what has the new token. The old one is refused, unless `accepts` says otherwise.
+    func serve(
+        _ token: Stub.Answer?, accepts: @escaping (Stub.Call) -> Bool = { _ in false }, chat: @escaping (Stub.Call) -> Stub.Answer?
+    ) {
+        TestHooks.keychains = [1: older, 2: saved]
+        Stub.answer { call in
+            if call.url.host == "oauth2.googleapis.com" { return token }
+            return call.authorization == "Bearer a2" || accepts(call) ? chat(call) : denied
+        }
+    }
+    func paths() -> [String] { Stub.calls.map(\.url.path) }
+    func refreshes() -> Int { paths().filter { $0 == "/token" }.count }
+
+    // One conversation
+    for extra in ["", #","scope":"\#((OAuth.scopes + [OAuth.readStateScope]).joined(separator: " "))""#] {
+        serve(renewal(extra: extra)) { _ in page }
+        let output = await run(read)
+        let calls = Stub.calls
+        check(output.error.isEmpty && output.errorCode == nil && output.messages.count == 1, "recovers: \(output.error)")
+        check(paths() == [messages, "/token", messages] && calls.first?.url == calls.last?.url && calls.last?.method == "GET"
+            && calls.last?.authorization == "Bearer a2", "the same request again: \(paths())")
+        check(form(calls[1])["refresh_token"] == "r1" && form(calls[1])["client_id"] == publicID && calls[1].authorization == nil, "its own grant")
+        let now = try savedSession(2)
+        check(now?.accessToken == "a2" && now?.isSameSignIn(as: start) == true, "only the token is new")
+        check(now?.domain == start.domain && now?.state?.secret == start.state?.secret, "the organization and the key to the drafts stay")
+        check(TestHooks.keychains[1] == older, "the other slot is untouched")
+    }
+    serve(renewal(extra: #","refresh_token":"r9""#)) { _ in page }
+    _ = await run(read)
+    check(try savedSession(2)?.refreshToken == "r9", "a new refresh token is kept")
+
+    // The first page is not read again
+    serve(renewal(), accepts: { $0.query("pageToken") == nil }) { call in
+        call.query("pageToken") == nil ? (200, #"{"messages":[\#(message("2", "T"))],"nextPageToken":"n"}"#) : page
+    }
+    var output = await run(read)
+    check(output.error.isEmpty && output.messages.map(\.ts) == ["spaces/A/messages/1", "spaces/A/messages/2"], "both pages: \(output.error)")
+    check(Stub.calls.map { $0.query("pageToken") ?? "" } == ["", "n", "", "n"], "only the second page is repeated: \(paths())")
+    serve(renewal()) { _ in page }
+    output = await run([slot, mine, "replies", "spaces/A", "spaces/A/threads/T"])
+    check(output.error.isEmpty && output.messages.count == 1 && paths() == [messages, "/token", messages], "a thread: \(output.error)")
+
+    // Lookups that are refused together share one refresh
+    let rooms = (1...6).map { #"{"name":"spaces/Z\#($0)","spaceType":"DIRECT_MESSAGE","lastActiveTime":"2026-01-02T09:00:00Z"}"# }
+    serve(renewal(), accepts: { $0.url.path == "/v1/spaces" }) { call in
+        if call.url.path == "/v1/spaces" { return (200, #"{"spaces":[\#(rooms.joined(separator: ","))]}"#) }
+        return (200, call.url.path.hasSuffix("spaceReadState") ? #"{"lastReadTime":"2026-01-02T10:00:00Z"}"# : "{}")
+    }
+    output = await run([slot, "list"])
+    let lookups = Dictionary(grouping: Stub.calls.filter { !["/v1/spaces", "/token"].contains($0.url.path) }, by: \.url.path)
+    check(output.error.isEmpty && output.signInSeen == nil && output.rooms.count == 6, "the list recovers: \(output.error)")
+    check(refreshes() == 1 && paths().filter { $0 == "/v1/spaces" }.count == 1, "one refresh, and one list")
+    check(lookups.count == 12 && lookups.values.allSatisfy { calls in
+        calls.count <= 2 && calls.filter { $0.authorization == "Bearer a2" }.count == 1
+    }, "every lookup is answered once: \(lookups.mapValues(\.count))")
+
+    // Sync goes on with the new token. Its search is a POST, which is never repeated and never starts a refresh.
+    let plan = Data(#"{"hints":true}"#.utf8)
+    serve(renewal()) { $0.method == "GET" ? (200, #"{"spaces":[]}"#) : (200, #"{"results":[]}"#) }
+    output = try await command([slot, mine, "sync"], stdin: plan)
+    check(output.error.isEmpty && output.hintsFailed == nil && output.googleUnreadComplete == true
+        && paths() == ["/v1/spaces", "/token", "/v1/spaces", "/v1/spaces/-/messages:search"], "sync: \(output.error) \(paths())")
+    serve(renewal(), accepts: { $0.method == "GET" }) { _ in (200, #"{"spaces":[]}"#) }
+    output = try await command([slot, mine, "sync"], stdin: plan)
+    check(output.error.isEmpty && output.hintsFailed == true && Stub.calls.count == 2 && refreshes() == 0
+        && TestHooks.keychains[2] == saved, "a refused search is left alone: \(paths())")
+
+    // A picture, whose message was already found
+    serve(renewal(), accepts: { !$0.url.path.hasPrefix("/v1/media/") }, chat: downloadServer(200, previewPNG, photoFile))
+    output = await run([slot, mine, "preview", fileID])
+    check(output.error.isEmpty && output.thumbnail != nil && Stub.calls.count == 4 && refreshes() == 1
+        && paths().filter { $0.hasPrefix("/v1/media/") }.count == 2, "a picture: \(output.error)")
+
+    // Still refused: once is enough, also when more lookups follow
+    serve(renewal()) { _ in denied }
+    output = await run(read)
+    check(output.error == "Google error (messages.list): UNAUTHENTICATED; run `google login`" && output.errorCode == .signedOut
+        && paths() == [messages, "/token", messages], "one attempt: \(output.error)")
+    check(try savedSession(2)?.accessToken == "a2", "the refreshed session stays")
+    serve(renewal()) { _ in denied }
+    output = await run([slot, "list"])
+    check(output.errorCode == .signedOut && Stub.calls.count == 3
+        && output.signInSeen.flatMap { SeenSession(text: $0) }?.matches(TestHooks.keychains[2]!) == true, "names the session it saved")
+    serve(renewal(), accepts: { $0.url.path == "/v1/spaces" }) { call in
+        call.url.path == "/v1/spaces" ? (200, #"{"spaces":[\#(rooms.joined(separator: ",").replacingOccurrences(of: "/Z", with: "/Y"))]}"#) : denied
+    }
+    output = await run([slot, mine, "list"])
+    check(output.errorCode == .signedOut && output.rooms.count == 6 && refreshes() == 1, "one refresh for a whole command")
+    // What the repeated request says is about the good token
+    serve(renewal()) { _ in (429, "{}") }
+    output = await run(read)
+    check(output.error.hasPrefix("rate limited by Google (messages.list)") && output.errorCode == nil && Stub.calls.count == 3, "a later limit: \(output.error)")
+
+    // The refresh fails, or does not say that it is for the same person and permissions
+    let narrow = #","scope":"\#(OAuth.scopes.joined(separator: " "))""#
+    let refusals: [(String, Stub.Answer?)] = [
+        ("dropped", nil), ("revoked", (400, #"{"error":"invalid_grant","error_description":"private-detail"}"#)), ("limited", (429, "{}")),
+        ("down", (503, "")), ("redirected", (302, "")), ("no token", (200, "{}")), ("no identity", (200, #"{"access_token":"a2","expires_in":3600}"#)),
+        ("someone else", renewal(sub: "88")), ("another client", renewal(audience: "other" + suffix)), ("nobody", renewal(sub: "me")),
+        ("fewer permissions", renewal(extra: narrow)), ("no permissions", renewal(extra: #","scope":"openid""#)),
+    ]
+    for (name, answer) in refusals {
+        serve(answer) { _ in page }
+        output = await run(read)
+        check(output.error == "Google error (messages.list): UNAUTHENTICATED; run `google login`" && output.errorCode == .signedOut, "\(name): \(output.error)")
+        check(paths() == [messages, "/token"] && TestHooks.keychains == [1: older, 2: saved], "\(name): not repeated or saved")
+    }
+    serve(renewal(token: "a1")) { _ in page }
+    _ = await run(read)
+    check(paths() == [messages, "/token"], "the refused token is not tried again")
+
+    // Another window changed the session while Google was answering
+    let changes: [(String, Data?, Bool)] = [
+        ("refreshed", try changed { $0.accessToken = "a2" }, true), ("signed out", nil, false), ("damaged", Data("junk".utf8), false),
+        ("other account", try changed { $0.me = "users/88"; $0.accessToken = "a2" }, false),
+        ("other sign-in", try changed { $0.refreshToken = "r8"; $0.accessToken = "a2" }, false),
+        ("other client", try changed { $0.client.client_id = "other" + suffix; $0.accessToken = "a2" }, false),
+        ("other permissions", try changed { $0.readState = false; $0.accessToken = "a2" }, false),
+    ]
+    for (name, now, works) in changes {
+        TestHooks.keychains = [1: older, 2: saved]
+        Stub.answer { call in
+            guard call.authorization != "Bearer a2" else { return page }
+            TestHooks.keychains[2] = now
+            return denied
+        }
+        output = await run(read)
+        check(output.error.isEmpty == works && output.errorCode == (works ? nil : .signedOut), "\(name): \(output.error)")
+        check(paths() == (works ? [messages, messages] : [messages]) && TestHooks.keychains == [1: older, 2: now].compactMapValues(\.self),
+              "\(name): no refresh, and nothing overwritten: \(paths())")
+    }
+    // Another process is still refreshing it: wait for the lock, then use that token
+    let newer = try changed { $0.accessToken = "a2" }
+    let lock = try AccountSlot.$number.withValue(2) { try lockSession() }
+    TestHooks.keychains = [1: older, 2: saved]
+    Stub.answer { call in
+        guard call.authorization != "Bearer a2" else { return page }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            TestHooks.keychains[2] = newer
+            close(lock)
+        }
+        return denied
+    }
+    output = await run(read)
+    check(output.error.isEmpty && paths() == [messages, messages] && TestHooks.keychains[2] == newer, "a competing refresh is shared: \(output.error)")
+    // A session that does not say whose it is
+    let unnamed = try changed { $0.me = "users/x" }
+    TestHooks.keychains = [2: unnamed]
+    Stub.answer { _ in denied }
+    output = await run([slot, "history", "spaces/A"])
+    check(output.errorCode == .signedOut && Stub.calls.count == 1 && TestHooks.keychains[2] == unnamed, "nobody to confirm")
+
+    // Only a 401 counts
+    for status in [302, 400, 403, 404, 429, 500, 503] {
+        serve(renewal(), accepts: { _ in true }) { _ in (status, #"{"error":{"status":"OTHER"}}"#) }
+        output = await run(read)
+        check(!output.error.isEmpty && Stub.calls.count == 1 && TestHooks.keychains[2] == saved, "HTTP \(status) is not repeated: \(output.error)")
+    }
+    serve(renewal(), accepts: { _ in true }) { _ in nil }
+    output = await run(read)
+    check(output.error.contains("network error") && Stub.calls.count == 1, "a dropped connection is not repeated")
+
+    // Commands that change something stop at the first refusal, including the lookups they begin with
+    for arguments in [["send", "spaces/A"], ["send", "spaces/A", "--mentions=users/2"], ["reply", "spaces/A", "spaces/A/threads/T"],
+                      ["edit", "spaces/A", target], ["delete", "spaces/A", target], ["react", "spaces/A", target, "👍"],
+                      ["react", "spaces/A", target, ":our-own:"], ["unreact", "spaces/A", target, "👍"], ["download", fileID]] {
+        serve(renewal()) { _ in (200, "{}") }
+        let text = arguments.last?.hasPrefix("--mentions=") == true ? "hi <users/2>" : "hi"
+        output = try await command([slot, mine] + arguments, stdin: Data(text.utf8))
+        check(output.errorCode == .signedOut && Stub.calls.count == 1 && refreshes() == 0 && TestHooks.keychains[2] == saved,
+              "\(arguments[0]) is not repeated: \(output.error) \(paths())")
+    }
+    // The same for a file, once the transfer itself is refused
+    TestHooks.keychains = [2: saved]
+    Stub.answer { _ in denied }
+    do {
+        _ = try await upload(file, room: "spaces/A", thread: nil, client: { Client(token: "a1") })
+        check(false, "a refused upload")
+    } catch {
+        check(errorCodeOf(error) == .signedOut && Stub.calls.count == 1 && TestHooks.keychains[2] == saved, "an upload is not repeated")
+    }
 }
 TestHooks.keychains = [:]
 AccountSlot.$number.withValue(2) { Cache.delete() }

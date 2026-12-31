@@ -9,12 +9,14 @@ final class Stub: URLProtocol {
     nonisolated(unsafe) static var tokens: [String] = []
     nonisolated(unsafe) static var paths: [String] = []
     nonisolated(unsafe) static var json = "{}"
+    nonisolated(unsafe) static var meanwhile: () -> Void = {}  // what another window does before the answer
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
         Self.tokens.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
         Self.paths.append(request.url!.path)
+        Self.meanwhile()
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(Self.json.utf8))
@@ -247,6 +249,186 @@ check(other.error.isEmpty, "the slot can be used again")
 _ = await run(["logout"])
 check(session(1) == nil && names(provider).isEmpty, "the first signs out")
 check(await load([second], "2").savedDrafts == #"{"d":"again"}"#, "the second keeps its drafts")
+
+// A saved session that does not work and does not say whose it is. The sign-in after a failed list may only
+// replace the session that list used, even if another window changed it before this helper started.
+do {
+    #if SLACK_TESTS
+    let login = [second, "login", "1.2"], input = ""
+    var unowned = signIn("5", token: "unowned", expired: true)
+    unowned.account = nil
+    #else
+    setenv("SPLACK_MANUAL_OAUTH", "1", 1)  // never opens a browser, even if a check below fails
+    let login = [second, "login", "--client-id-stdin"], input = "123-abc.apps.googleusercontent.com"
+    let unowned = signIn("x", token: "unowned", expired: true)
+    #endif
+    check(unowned.account == nil, "nobody's")
+    let rejected = try JSONEncoder().encode(unowned)
+    let damaged = Data(#"{"accessToken":7}"#.utf8)
+    let theirs = try JSONEncoder().encode(signIn("6", token: "theirs"))
+    func slot(_ seen: String?) throws -> SignInSlot {
+        try AccountSlot.$number.withValue(2) {
+            try SignInSlot(reconnect: nil, newSlot: false, seen: seen.flatMap { SeenSession(text: $0) })
+        }
+    }
+    func finish(_ slot: SignInSlot) throws {
+        try AccountSlot.$number.withValue(2) { try SavedState.saveSignIn(signIn("7", token: "mine"), in: slot) }
+    }
+    func refused(_ seen: String, _ name: String) async {
+        let now = TestHooks.keychains
+        Stub.reset("{}")
+        let output = await helper(login + ["--seen=" + seen], input: input)
+        check(output.error.contains("Nothing was replaced") && output.signInSeen == nil, "\(name): \(output.error)")
+        check(TestHooks.keychains == now && Stub.paths.isEmpty, "\(name): no browser, request or change")
+    }
+
+    for (name, broken) in [("damaged", damaged), ("rejected", rejected)] {
+        TestHooks.keychains[2] = broken
+        Stub.reset(#"{"ok":false,"error":"invalid_auth"}"#)
+        let failed = await run([second, "list"])
+        let seen = failed.signInSeen ?? ""
+        check(!failed.error.isEmpty && !seen.isEmpty && TestHooks.keychains[2] == broken, "\(name): the failed list says what it used")
+        let again = await run([second, "list"]).signInSeen
+        check(again != nil && again != seen, "\(name): a different text every time")
+        check(SeenSession(text: seen)?.matches(broken) == true && SeenSession(text: seen)?.matches(theirs) == false, "\(name): of that session")
+
+        // Replaced, repaired or removed after the list and before the helper starts
+        for (change, now) in [("replaced", theirs), ("rewritten", broken + Data(" ".utf8)), ("removed", nil)] as [(String, Data?)] {
+            TestHooks.keychains[2] = now
+            await refused(seen, "\(name), then \(change)")
+        }
+        // Replaced while the browser is open
+        TestHooks.keychains[2] = broken
+        let late = try slot(seen)
+        TestHooks.keychains[2] = theirs
+        check((try? finish(late)) == nil && TestHooks.keychains[2] == theirs, "\(name): a late change is kept")
+        // Unchanged
+        TestHooks.keychains[2] = broken
+        try finish(slot(seen))
+        check(session(2)?.accessToken == signIn("7", token: "mine").accessToken, "\(name): the session it saw is replaced")
+    }
+
+    // Another window signs in while the list is failing. The list did not use that session.
+    TestHooks.keychains[2] = rejected
+    Stub.reset(#"{"ok":false,"error":"invalid_auth"}"#)
+    Stub.meanwhile = { TestHooks.keychains[2] = theirs }
+    let overtaken = await run([second, "list"])
+    Stub.meanwhile = {}
+    check(!Stub.paths.isEmpty && !overtaken.error.isEmpty && TestHooks.keychains[2] == theirs, "overtaken: \(overtaken.error)")
+    check(overtaken.signInSeen.flatMap { SeenSession(text: $0) }?.matches(rejected) == true, "names the session it used")
+    await refused(overtaken.signInSeen ?? "", "overtaken")
+
+    // The first session loaded counts, until the command itself saves one.
+    let kept = await SignInSlot.watching(["list"]) {
+        SignInSlot.loaded(damaged)
+        SignInSlot.loaded(theirs)
+        return Output(error: "failed")
+    }
+    check(kept.signInSeen.flatMap { SeenSession(text: $0) }?.matches(damaged) == true, "a later session is someone else's")
+    let renewed = await AccountSlot.$number.withValue(2) {
+        await SignInSlot.watching(["list"]) {
+            _ = try? Keychain.load()
+            try? Keychain.save(unowned)
+            return Output(error: "failed")
+        }
+    }
+    check(renewed.signInSeen.flatMap { SeenSession(text: $0) }?.matches(TestHooks.keychains[2]!) == true, "a refreshed session is its own")
+
+    // Only a failed list or unlock without an account says anything.
+    TestHooks.keychains[2] = damaged
+    check(await run([second, "unlock"]).signInSeen != nil, "unlock")
+    for arguments in [["--account=" + key("5"), "list"], ["history", room], ["--account=" + key("5"), "state-load"]] {
+        let output = await run([second] + arguments)
+        check(!output.error.isEmpty && output.signInSeen == nil, "silent: \(arguments)")
+    }
+    let worked = await SignInSlot.watching(["unlock"]) { SignInSlot.loaded(damaged); return Output() }
+    check(worked.signInSeen == nil, "nothing after a success")
+    // A list that worked but is empty also leads to a new sign-in.
+    try put(2, signIn("1", token: "none"))
+    Stub.reset(provider == "slack" ? empty : #"{"spaces":[]}"#)
+    let bare = await run([second, "list"])
+    check(bare.error.isEmpty && bare.rooms.isEmpty && bare.account == key("1"), "an empty list: \(bare.error)")
+    check(bare.signInSeen.flatMap { SeenSession(text: $0) }?.matches(TestHooks.keychains[2]!) == true, "says what it used")
+    try finish(slot(bare.signInSeen))
+    check(session(2)?.accessToken == signIn("7", token: "mine").accessToken, "and another account may replace it")
+    TestHooks.keychains[2] = nil
+    let none = await run([second, "list"])
+    check(none.error.contains("not signed in") && none.signInSeen == nil, "nothing for an empty slot")
+
+    // Unreadable or contradictory options are refused, not treated as a plain login.
+    TestHooks.keychains[2] = damaged
+    let good = SeenSession(damaged).text
+    for bad in ["", "x", String(good.dropLast(4)), good + "AAAA", good + " "] { await refused(bad, "unreadable option") }
+    let option = "--seen=" + good
+    let reconnecting: [String] = [second, again] + Array(login.dropFirst()) + [option]
+    let contradictory: [[String]] = [login + ["--new", option], login + [option, "--new"], reconnecting, [second, "list", option]]
+    for bad in contradictory {
+        Stub.reset("{}")
+        let output = await helper(bad, input: input)
+        check(!output.error.isEmpty && Stub.paths.isEmpty && TestHooks.keychains[2] == damaged, "contradictory: \(output.error)")
+    }
+    // A plain command-line login still replaces whatever it started with.
+    try finish(slot(nil))
+    check(session(2)?.accessToken == signIn("7", token: "mine").accessToken, "a plain login may replace")
+
+    // A damaged session can still hold the key to someone's drafts. Only that account may replace it.
+    try put(2, signIn("8", token: "old"))
+    let written = await save([second], "8", #"{"d":"eight"}"#)
+    let state = session(2)?.state
+    check(written.error.isEmpty && state?.account == key("8"), "drafts to protect: \(written.error)")
+    let secret = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+    let locked = Data(#"{"accessToken":7,"state":\#(secret)}"#.utf8)
+    func saveAs(_ new: Session, _ slot: SignInSlot) -> String {
+        do {
+            try AccountSlot.$number.withValue(2) { try SavedState.saveSignIn(new, in: slot) }
+            return ""
+        } catch { return (error as? SavedState.Failure)?.text ?? "another error" }
+    }
+    TestHooks.keychains[2] = locked
+    let opened = await run([second, "list"])
+    let guarded = try slot(opened.signInSeen)
+    check(opened.signInSeen != nil && guarded.owner == key("8"), "the key says whose drafts they are")
+    var nameless = signIn("8", token: "new")
+    #if SLACK_TESTS
+    nameless.account = nil
+    #else
+    nameless.me = "users/x"
+    #endif
+    for (new, advice) in [(signIn("9", token: "new"), "different account"), (nameless, "couldn’t confirm")] {
+        check(saveAs(new, guarded).contains(advice), "refused: \(advice)")
+        check(TestHooks.keychains[2] == locked && names("\(provider)-2") == ["drafts"], "the key and drafts stay: \(advice)")
+    }
+    // The right account does not excuse a change in another window.
+    TestHooks.keychains[2] = locked + Data(" ".utf8)
+    check(saveAs(signIn("8", token: "new"), guarded).contains("Nothing was replaced"), "still the exact session")
+    TestHooks.keychains[2] = locked
+    check(saveAs(signIn("8", token: "new"), guarded).isEmpty && session(2)?.state?.secret == state?.secret, "the same account")
+    check(await load([second], "8").savedDrafts == #"{"d":"eight"}"#, "and its drafts open")
+
+    // A key that cannot open anything protects nothing.
+    let short = String(decoding: try JSONEncoder().encode(SavedState.Key(account: key("8"), secret: Data([1]))), as: UTF8.self)
+    let useless = Data(#"{"accessToken":7,"state":\#(short)}"#.utf8)
+    TestHooks.keychains[2] = useless
+    check(try slot(SeenSession(useless).text).owner == nil, "a damaged key")
+
+    // An explicit command-line login still replaces another account, key and all.
+    TestHooks.keychains[2] = locked
+    let plain = try slot(nil)
+    check(plain.owner == nil && saveAs(signIn("9", token: "new"), plain).isEmpty, "a plain login")
+    check(session(2)?.account == key("9") && session(2)?.state == nil && names("\(provider)-2").isEmpty, "drops the old drafts")
+
+    #if SLACK_TESTS
+    // Slack's grant does not say whose it is, so `login` asks with the new token whenever the slot has an owner.
+    for user in ["8", "9"] {
+        Stub.reset(#"{"ok":true,"team_id":"T\#(user)","user_id":"U\#(user)"}"#)
+        check(await owner(of: signIn(user, token: "new")) == key(user), "Slack names \(user)")
+        check(Stub.paths == ["/api/auth.test"] && Stub.tokens == [bearer("new")], "with the new token")
+    }
+    Stub.reset(#"{"ok":false,"error":"invalid_auth"}"#)
+    check(await owner(of: signIn("8", token: "new")) == nil, "or nobody")
+    #endif
+    TestHooks.keychains[2] = nil
+}
 
 for path in [support.path, support.path + ".lock"] + (2...3).map({ "\(support.path)-\($0).lock" }) { try? files.removeItem(atPath: path) }
 #if SLACK_TESTS

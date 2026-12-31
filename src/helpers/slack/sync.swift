@@ -35,9 +35,9 @@ private struct Reads {
         return true
     }
 
-    /// Whether its turn was coming anyway. Then it keeps its place.
+    /// Whether its turn was coming anyway. Then it keeps its place. A gap does not reach the newest messages.
     mutating func keep(_ id: String) -> Bool {
-        guard rooms.contains(where: { $0.id == id }) else { return false }
+        guard rooms.contains(where: { $0.id == id && $0.gapEnd == nil }) else { return false }
         kept.insert(id)
         return true
     }
@@ -60,7 +60,7 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
     var cache = cache
     var reads = Reads(plan)
     var threads = plan.skipThreads ? [] : Array(plan.threads.prefix(plan.takeThreads))
-    var after = Dictionary(plan.rooms.map { ($0.id, $0.after) }) { first, _ in first }
+    var after = Dictionary(plan.rooms.lazy.filter { $0.gapEnd == nil }.map { ($0.id, $0.after) }) { first, _ in first }
 
     // The app cannot add conversations to a full list, so what they say would be thrown away.
     let space = Limit.rooms - after.count
@@ -122,6 +122,12 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
         var query: KeyValuePairs = [
             "channel": page.room, "oldest": after, "limit": String(SyncLimit.messages),
         ]
+        if let before = page.before {
+            // The newest of the gap come first, so the next page ends where this one starts.
+            query = [
+                "channel": page.room, "oldest": after, "latest": before, "inclusive": "false", "limit": String(SyncLimit.messages),
+            ]
+        }
         if !page.thread.isEmpty {
             query = ["channel": page.room, "ts": page.thread, "oldest": after, "limit": String(SyncLimit.messages)]
         }
@@ -131,6 +137,7 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
             // Slack always includes the first message of a thread. It is not news, but its reply count is.
             let messages = found.messages.filter { message in
                 guard let ts = message.ts, isTimestamp(ts) else { return false }
+                if let before = page.before, !isEarlier(ts, before) { return false }
                 return isEarlier(after, ts) || !page.thread.isEmpty && ts == page.thread
             }.sorted { isEarlier($0.ts ?? "", $1.ts ?? "") }
             page.more = found.isPartial
@@ -154,7 +161,9 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
         }
         return true
     }
-    for room in reads.rooms { guard await read("conversations.history", SyncPage(room: room.id), after: room.after) else { break } }
+    for room in reads.rooms {
+        guard await read("conversations.history", SyncPage(room: room.id, before: room.gapEnd), after: room.after) else { break }
+    }
     // The quotas are separate, but being offline or signed out is not.
     if output.error.isEmpty || output.error.hasPrefix("rate limited") {
         for thread in threads {
