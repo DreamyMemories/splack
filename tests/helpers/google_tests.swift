@@ -1740,7 +1740,7 @@ for (slot, client, secret) in [(2, publicID, nil), (1, installed.client_id, "x")
 let byFile = ["--slot=google:3", "login", "--config-stdin"]
 Stub.answer { _ in (200, tokens(installed.client_id)) }
 async let fileApproval = approve()
-let fileSignIn = try await command(byFile, stdin: Data(file.path.utf8))
+let fileSignIn = try await command(byFile + ["--new"], stdin: Data(file.path.utf8))
 _ = try await fileApproval
 check(fileSignIn.error.isEmpty && Stub.calls.count == 1 && form(Stub.calls[0])["client_secret"] == "x", "sign-in by file: \(fileSignIn.error)")
 check(try savedSession(3)?.client == installed, "the session keeps the file's client")
@@ -1832,6 +1832,29 @@ do {
         check(TestHooks.keychains == keychains && files() == saved, "session, key, cache and drafts stay after \(expected)")
     }
     check(try await reopened() == #"{"d":1}"#, "the drafts still open")
+
+    // A new sign-in must leave the session and drafts another window saved while
+    // the form or browser was open. A plain CLI login also checks for a late arrival.
+    for option in [["--new"], []] {
+        TestHooks.keychains[2] = nil
+        Stub.answer { _ in
+            TestHooks.keychains[2] = keychains[2]
+            return (200, tokens(publicID, sub: "88"))
+        }
+        async let visit = approve()
+        let result = try await command([slot] + byID + option, stdin: Data(publicID.utf8))
+        _ = try await visit
+        check(try result.error.contains("Another sign-in") && quiet(result), "a concurrent sign-in is protected")
+        check(Stub.calls.count == 1 && TestHooks.keychains == keychains && files() == saved, "no change or revocation")
+        check(try await reopened() == #"{"d":1}"#, "the other window can still read its draft")
+    }
+    // Saved before the browser opens: no browser and no request
+    for (arguments, input) in [(byID, publicID), (["login", "--config-stdin"], file.path)] {
+        Stub.answer { _ in nil }
+        let result = try await command([slot] + arguments + ["--new"], stdin: Data(input.utf8))
+        check(try result.error.contains("Add Google account") && quiet(result), "an occupied slot is refused: \(result.error)")
+        check(Stub.calls.isEmpty && TestHooks.keychains == keychains && files() == saved, "nothing is sent or changed")
+    }
 
     var output = try await attempt((200, tokens(publicID)))
     check(try output.error.isEmpty && savedSession(2)?.refreshToken == "r2" && savedSession(2)?.state?.secret == first.state?.secret, "the same account: \(output.error)")

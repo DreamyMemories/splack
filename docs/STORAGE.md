@@ -34,6 +34,8 @@ Each account has 2 MiB for drafts and 8 MiB for history, including encoded metad
 
 **Signing out removes the local key and clears saved drafts and history for that account.** Other accounts keep theirs, and switching between accounts keeps them all. Use **Reconnect** or **Sign in again** to keep your drafts. When Splack knows which account you’re reconnecting, it checks the identity before saving the new sign-in. Use **Add Slack workspace** or **Add Google account** for a different account. Replacing a session from the command line can discard its key. Copy important drafts before signing out, replacing a sign-in or reverting to a build that predates encrypted storage.
 
+If you start adding accounts in two windows at once, the first sign-in to finish keeps its place. Reopen Splack and add the other account in a separate slot.
+
 ## What is stored separately
 
 | Location | Contents |

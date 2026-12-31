@@ -128,11 +128,14 @@ enum SavedState {
 
     /// Call with the session locked. The key survives signing in to the same account again, and is dropped
     /// for a different one. Until the new session has an account, nothing can use the key.
-    static func saveSignIn(_ new: Session) throws {
+    static func saveSignIn(_ new: Session, in slot: SignInSlot) throws {
+        try slot.check(granted: new.account)
         var session = new
         // Propagate actual Keychain failures, including a denied approval. A
         // successful OAuth flow can replace malformed session data, though.
-        if let data = try Keychain.read(),
+        let data = try Keychain.read()
+        try slot.checkSlot(data)
+        if let data,
            let key = (try? savedDecoder.decode(Previous.self, from: data))?.state,
            key.secret.count == 32, session.account == nil || session.account == key.account {
             session.state = key

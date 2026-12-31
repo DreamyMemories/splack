@@ -1255,7 +1255,8 @@ private func fetchNames(_ missing: inout Set<String>, client: Client, cache: ino
                 cache.remember(id, user.map { clean($0.label, limit: Limit.nameCharacters) } ?? "", photo: user?.profile?.image_72 ?? "")
                 if failure == nil { startNext() }
             case .failure(let error):
-                if failure == nil { failure = error }
+                // Lookups run side by side, so a limit can arrive just before the news that the sign-in ended.
+                if failure == nil || (error.isSignedOut && failure?.isSignedOut != true) { failure = error }
             }
         }
     }
@@ -1274,6 +1275,14 @@ func lookUp(_ id: String, client: Client) async -> Result<User?, SlackError> {
 }
 
 // MARK: - Commands
+
+private extension Output {
+    /// Keeps the first problem, except that an ended sign-in replaces any other: nothing else can be fixed before it.
+    mutating func report(_ problem: SlackError?) {
+        guard let problem, error.isEmpty || (problem.isSignedOut && errorCode != .signedOut) else { return }
+        fail(problem)
+    }
+}
 
 /// Identifies one person in one workspace, and stays the same across sign-ins. It is made only from
 /// Slack's IDs, never from a token. Neither ID can contain the separator.
@@ -1321,8 +1330,10 @@ func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Outpu
     let people = Set(conversations.filter { $0.is_im == true }.compactMap(\.user))
     let names = await resolveNames(
         people, client: client, cache: &cache, maxAge: mode == .full ? Cache.day : 7 * Cache.day, refresh: mode == .refresh)
-    // The rooms are complete without an account key, so failing to get one is not reported.
-    if case .success(let me) = await identity, let key = accountKey(me) {
+    // The rooms are complete without an account key, so failing to get one is reported only if the sign-in ended.
+    let found = await identity
+    if case .failure(let error) = found, error.isSignedOut { output.report(error) }
+    if case .success(let me) = found, let key = accountKey(me) {
         output.account = key
         output.accountName = firstNonEmpty(me.team)
         output.slackTeam = me.team_id.flatMap { OAuth.isTeamID($0) ? $0 : nil }
@@ -1330,7 +1341,9 @@ func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Outpu
     }
     cache.save()
     // A plain list promises names: someone may confirm where a message goes by them.
-    if output.error.isEmpty, let error = mode == .full ? names.error : names.problem { output.fail(error) }
+    output.report(mode == .full ? names.error : names.problem)
+    // Callers take a truncated list for one that worked.
+    if output.errorCode == .signedOut { output.roomsTruncated = nil }
 
     output.rooms = conversations.map { conversation in
         let isGroup = conversation.is_mpim == true
@@ -1576,7 +1589,7 @@ func present(
         me = identity.user_id
         if cache.people.identity?.user_id != me { cache.remember(identity) }
     case .failure(let error):
-        if output.error.isEmpty { output.fail(error) }
+        output.report(error)
     }
 
     var people = Set<String>()
@@ -1586,7 +1599,7 @@ func present(
     }
     let names = await resolveNames(people, client: client, cache: &cache, maxAge: 7 * Cache.day)
     cache.save()
-    if output.error.isEmpty, let error = names.problem { output.fail(error) }
+    output.report(names.problem)
     // Blocks and forwarded messages name more people. They get names already saved, but cost no requests.
     let known = cache.people.names.compactMapValues { firstNonEmpty($0.text) }
 
@@ -2436,7 +2449,7 @@ struct TokenReply: Decodable {
 /// With a `team`, saves only a sign-in to that workspace, and with an account to `reconnect`, only one to that
 /// account. Anything else leaves this Mac as it was.
 func login(clientID given: String?, team: String? = nil, newSlot: Bool = false, reconnect account: String? = nil) async throws {
-    let reconnect = try account.map(Reconnect.init)
+    let slot = try SignInSlot(reconnect: account, newSlot: newSlot || team != nil)
     let clientID: String
     if let given {
         clientID = given
@@ -2473,21 +2486,14 @@ func login(clientID given: String?, team: String? = nil, newSlot: Bool = false, 
     if let team { try reply.check(team: team) }
     var session = try reply.session(clientID: clientID)
     session.cacheID = try OAuth.randomToken()
-    if let reconnect {
+    if case .reconnect = slot {
         // Ask with the new token alone. Without an `Access`, the client reads and writes no cache.
         let me = try? await identify(client: Client(token: session.accessToken), cached: nil).get()
         session.account = me.flatMap(accountKey)
-        try reconnect.check(granted: session.account)
     }
     let lock = try lockSession()
     defer { close(lock) }
-    // Another window can finish signing in while the invitation is open in the browser.
-    // Only the normal reconnect flow may replace a saved session.
-    if team != nil || newSlot, try Keychain.read() != nil {
-        throw SlackError.usage("This account is already in use. Reopen Splack and choose Add Slack workspace to use the setup message.")
-    }
-    try reconnect?.checkSlot()
-    try SavedState.saveSignIn(session)
+    try SavedState.saveSignIn(session, in: slot)
     Cache.removeAll()
 }
 

@@ -259,22 +259,45 @@ try await refreshNow()
 check(Stub.calls == 1 && secret() == firstSecret, "the key survives a token refresh")
 check(await helper("1", "state-load").savedDrafts == #"{"d":1}"#, "load after a token refresh")
 
-try SavedState.saveSignIn(signIn("1"))
+func replaceSignIn(_ session: Session) throws {
+    try SavedState.saveSignIn(session, in: SignInSlot(reconnect: nil, newSlot: false))
+}
+
+// Even a plain login may only replace the sign-in it saw before opening the browser.
+let unchanged = TestHooks.keychain
+check((try? SignInSlot(reconnect: nil, newSlot: true)) == nil, "an occupied slot is refused before the browser")
+TestHooks.keychain = nil
+let empty = try SignInSlot(reconnect: nil, newSlot: true)
+let startedEmpty = try SignInSlot(reconnect: nil, newSlot: false)
+try Keychain.save(signIn("2"))
+let startedElsewhere = try SignInSlot(reconnect: nil, newSlot: false)
+TestHooks.keychain = unchanged
+for (slot, advice) in [(empty, "Another sign-in"), (startedEmpty, "Another sign-in"), (startedElsewhere, "Nothing was replaced")] {
+    do {
+        try SavedState.saveSignIn(signIn("2"), in: slot)
+        check(false, "a late sign-in replaced another session")
+    } catch let failure as SavedState.Failure {
+        check(failure.text.contains(advice) && TestHooks.keychain == unchanged, "the first session stays")
+    }
+    check(await helper("1", "state-load").savedDrafts == #"{"d":1}"#, "the first window's draft still opens")
+}
+
+try replaceSignIn(signIn("1"))
 check(await helper("1", "state-load").savedDrafts == #"{"d":1}"#, "signing in to the same account keeps drafts")
 TestHooks.keychain = try JSONEncoder().encode(["state": first.state!])
-try SavedState.saveSignIn(signIn("1"))
+try replaceSignIn(signIn("1"))
 check(await helper("1", "state-load").savedDrafts == #"{"d":1}"#, "a valid key survives a damaged token and reconnect")
 
 #if SLACK_TESTS
 let uncached = signIn("1")
-try SavedState.saveSignIn(uncached)
+try replaceSignIn(uncached)
 Stub.json = #"{"ok":false,"error":"invalid_auth"}"#
 output = await run(["list"])
 check(output.error.contains("invalid_auth") && output.accountChanged == nil, "auth failure with an empty identity cache: \(output.error)")
 // Right after signing in, or after an update, the session does not say whose it is. The cache is not
 // trusted for that. `list` asks Slack once and keeps the answer in the Keychain.
 var fresh = signIn("1", known: false)
-try SavedState.saveSignIn(fresh)
+try replaceSignIn(fresh)
 var cached = Access(fresh).cache
 cached.remember(Identity(team_id: "T1", user_id: "U1"))
 cached.save()
@@ -295,7 +318,7 @@ check(Stub.calls == 1, "it is asked only once: \(Stub.calls)")
 
 // A forged cache, for a session that belongs to someone else
 fresh = signIn("2", known: false)
-try SavedState.saveSignIn(fresh)
+try replaceSignIn(fresh)
 cached = Access(fresh).cache
 cached.remember(Identity(team_id: "T1", user_id: "U1"))
 cached.save()
@@ -343,7 +366,7 @@ for stale in [["history", "spaces/A"], ["replies", "spaces/A", "spaces/A/threads
 try Keychain.save(first)
 check(await helper("1", "state-clear").error.isEmpty, "start again")
 check(await save("1", "drafts", #"{"d":3}"#).isEmpty, "save before switching")
-try SavedState.saveSignIn(signIn("2"))
+try replaceSignIn(signIn("2"))
 check(names().isEmpty && secret() == nil, "switching accounts removes everything")
 check(isEmpty(await helper("2", "state-load")), "the new account starts empty")
 
@@ -364,7 +387,7 @@ try left.write(to: draftsFile)
 check(isEmpty(await helper("2", "state-load")), "a file from before signing out stays closed")
 check(await save("2", "history", "{}").isEmpty && names() == ["history"], "and goes away with the next save")
 TestHooks.keychain = Data("junk".utf8)
-try SavedState.saveSignIn(signIn("2"))
+try replaceSignIn(signIn("2"))
 check(try Keychain.load()?.account == key("2") && names().isEmpty, "reconnect replaces an undecodable session")
 
 try? files.removeItem(at: support)

@@ -10,7 +10,7 @@ namespace splack_mcp
 @derive(std.Json) priv struct RoomInfo { id: str = "", name: str = "", dm: bool = false }
 /// `error` has no default, so output that isn't a helper's reply is never read as success.
 @derive(std.Json) priv struct Reply {
-    error: str, account: str = "", accountChanged: bool = false, readRoom: str = ""
+    error: str, errorCode: str = "", account: str = "", accountChanged: bool = false, readRoom: str = ""
     messages: Vec<Message> = [], rooms: Vec<RoomInfo> = [], roomsTruncated: bool = false
 }
 @derive(std.Json, Eq, Show) priv struct Reviewed { error: str, sent: bool, cancelled: bool }
@@ -36,11 +36,17 @@ priv struct Job {
 
 priv struct Task { job: Job, cancelled: std.sync.Channel<bool> }
 
-priv fn classify(error: str) -> str {
+priv fn classify(error: str, code: str = "") -> str {
+    if code == "signed_out" { return "signed_out" }
+    if code == "permission_missing" { return "permission" }
     if error.is_empty() { return "" }
     let e = std.text.ascii_lower_str(error)
     if e.contains("rate limited") { return "rate_limited" }
-    if e.contains("not signed in") || e.contains("invalid_auth") || e.contains("token_revoked") || e.contains("token_expired") || e.contains("invalid_grant") || e.contains("session is unreadable") { return "signed_out" }
+    // Older helpers only report the provider's text.
+    for reason in ["not signed in", "session is unreadable", "invalid_auth", "not_authed", "token_expired", "token_revoked",
+                   "account_inactive", "invalid_refresh_token", "unauthenticated", "invalid_grant", "invalid_token"] {
+        if e.contains(reason) { return "signed_out" }
+    }
     if e.contains("keychain") || e.contains("cannot lock") { return "keychain" }
     if e.contains("not_found") || e.contains("not_in_channel") { return "not_found" }
     if e.contains("scope") || e.contains("permission") || e.contains("access") || e.contains("disabled") { return "permission" }
@@ -106,7 +112,7 @@ priv fn ask(job: Job, provider: str, args: Vec<str>, cancelled: std.sync.Channel
     let raw = exchange(job, provider, args, "", cancelled) catch { std.sys.IoError { .. } => return ("helper_missing", 0, Reply { error: "" }) }
     let .Some(text) = raw else { return ("no_response", 0, Reply { error: "" }) }
     let reply = std.json.decode<Reply>(text) catch { std.json.Bad { .. } => return ("bad_response", 0, Reply { error: "" }) }
-    (classify(reply.error), retry_after(reply.error), move reply)
+    (classify(reply.error, reply.errorCode), retry_after(reply.error), move reply)
 }
 
 /// The slot comes first and the account second, as the helper expects. The first slot is never named.
@@ -122,7 +128,7 @@ priv fn helper_args(bound: Bound, rest: Vec<str>) -> Vec<str> {
 /// session it uses; this catches one that reports a change, or answers something else.
 priv fn mismatch(job: Job, reply: Reply) -> str {
     if job.bound.account.is_empty() { return "" }
-    if reply.accountChanged || (!reply.account.is_empty() && reply.account != job.bound.account) { return "account_changed" }
+    if another_account(job, reply) { return "account_changed" }
     if job.verb == "status" {
         // Only a complete list can confirm the room. Preserve the reason if the helper gave one.
         if reply.roomsTruncated && reply.error.is_empty() { return "bad_response" }
@@ -144,10 +150,15 @@ priv fn mismatch(job: Job, reply: Reply) -> str {
     ""
 }
 
-/// `ask`, but for a bound job nothing from an unconfirmed or unrelated reply gets through.
-priv fn ask_bound(job: Job, provider: str, args: Vec<str>, cancelled: std.sync.Channel<bool>) -> (str, u64, Reply) needs { std.sys.Process } {
-    let (failure, retry, reply) = ask(job, provider, helper_args(job.bound, args), cancelled)
-    if job.bound.account.is_empty() || failure == "helper_missing" || failure == "no_response" || failure == "bad_response" { return (failure, retry, move reply) }
+/// Whether the reply itself says it came from some other account.
+priv fn another_account(job: Job, reply: Reply) -> bool { reply.accountChanged || (!reply.account.is_empty() && reply.account != job.bound.account) }
+
+/// What a job may use of a reply. For a bound job nothing from an unconfirmed or unrelated one gets through.
+priv fn admit(job: Job, failure: str, retry: u64, move reply: Reply) -> (str, u64, Reply) {
+    if job.bound.account.is_empty() || failure == "helper_missing" || failure == "no_response" || failure == "bad_response" { return (failure.clone(), retry, move reply) }
+    // Without a usable sign-in there is no access, so data from before it ended is dropped too. Such a reply
+    // often can't name its account or room, and the sign-in is what the person has to fix.
+    if (failure == "signed_out" || failure == "keychain") && !another_account(job, reply) { return (failure.clone(), 0, Reply { error: "" }) }
     let wrong = mismatch(job, reply)
     if !wrong.is_empty() { return (wrong, 0, Reply { error: "" }) }
     if job.verb == "status" {
@@ -155,7 +166,12 @@ priv fn ask_bound(job: Job, provider: str, args: Vec<str>, cancelled: std.sync.C
         reply.rooms.retain { r => r.id == job.room }
         if reply.rooms.len() > 1 { return ("bad_response", 0, Reply { error: "" }) }
     }
-    (failure, retry, move reply)
+    (failure.clone(), retry, move reply)
+}
+
+priv fn ask_bound(job: Job, provider: str, args: Vec<str>, cancelled: std.sync.Channel<bool>) -> (str, u64, Reply) needs { std.sys.Process } {
+    let (failure, retry, reply) = ask(job, provider, helper_args(job.bound, args), cancelled)
+    admit(job, failure, retry, move reply)
 }
 
 /// Also returns why nothing was sent, as one of the words `explain` knows.

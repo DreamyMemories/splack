@@ -292,6 +292,75 @@ test "expired access tokens do not disable encrypted drafts, but a locked Keycha
     assert s.saves.len() == 1 && s.saves[0].account == s.account && !writes_pending(s)
 }
 
+test "a first list cut short by an ended sign-in still restores encrypted work, then stops the account" {
+    let first = storage_live()
+    history_page(mut first, "C1", [queue_post("1", "Saved")], false)
+    queue_do(mut first, .Edit("unsent"))
+    first.drafts.insert("C2", "Unlisted")
+    let files = storage_read(mut first)
+    for (error, ended) in [("token_revoked", true), ("offline", false)] {
+        let s = demo()
+        s.prefs = "/prefs/theme"
+        s.helper = first.helper.clone()
+        start_account(mut s, Place { host: "slack", room: "C1" }, "")
+        s.setup.page = .Restoring
+        capture_request(mut s)
+        let reply = Reply { account: first.account.clone(), rooms: [Room { id: "C1", name: "one" }], error: error.clone() }
+        receive(mut s, s.serial, move reply, 0, .None, .Some(local_decode(first.account, files.clone())))
+        assert s.live && s.account == first.account && s.expired == ended && s.paused == ended
+        assert s.drafts.lookup("C1") == .Some("unsent") && queue_text(s, "C1") == "Saved;"
+        assert s.storage.drafts.revision == TEST_REVISION && s.storage.deferred.len() == 1
+        assert waiting(s, "history", "C1") != ended && s.pending.is_empty()
+        if !ended { continue }
+        assert !setup_visible(s) && s.error == error
+        queue_do(mut s, .Refresh)
+        assert s.work.is_empty() && s.expired && s.paused
+    }
+}
+
+test "a new sign-in that ends during its list returns to the form with the open drafts" {
+    let s = storage_live()
+    s.slack_client = "1.2"
+    queue_do(mut s, .Edit("unsent"))
+    s.expired = true
+    s.paused = true
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Connect("slack")))
+    queue_answer(mut s, "list", "", Reply { error: "token_revoked" })
+    assert waiting(s, "login", "")
+    receive(mut s, s.serial, Reply {})
+    let account = s.account.clone()
+    let rooms = s.rooms.clone()
+    queue_answer(mut s, "list", "", Reply { account: account.clone(), rooms: rooms.clone(), error: "token_revoked" })
+    assert s.live && s.expired && s.paused && s.account == account && s.work.is_empty()
+    assert s.setup.page == setup_form(s) && s.setup.page != .Ready && s.error.contains("didn’t accept the new sign-in")
+    assert s.drafts.lookup("C1") == .Some("unsent")
+    // The same form can still finish the job.
+    queue_do(mut s, .Setup(.Authorize))
+    receive(mut s, s.serial, Reply {})
+    queue_answer(mut s, "list", "", Reply { account, rooms: move rooms })
+    assert !s.expired && !s.paused && s.setup.page == .Ready && s.drafts.lookup("C1") == .Some("unsent")
+}
+
+test "a list that ends early stops only its own account, and none if it was not adopted" {
+    let s = storage_live()
+    queue_do(mut s, .Edit("Slack draft"))
+    switch_provider(mut s, "google")
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account: "88887777666655554444333322221111", rooms: [Room { id: "spaces/A", name: "a" }], error: "Google error (token): invalid_grant" })
+    assert s.expired && s.paused && account_stopped(s, "google") == (false, true) && account_stopped(s, "slack") == (false, false)
+    queue_do(mut s, .Provider("slack"))
+    assert !s.expired && !s.paused && s.drafts.lookup("C1") == .Some("Slack draft") && account_stopped(s, "google") == (false, true)
+    // The destination of a command-line draft was not in the part that arrived.
+    let cold = demo()
+    cold.prefs = "/prefs/theme"
+    start_account(mut cold, Place { host: "slack", room: "C9" }, "hello")
+    cold.setup.page = .Restoring
+    capture_request(mut cold)
+    queue_answer(mut cold, "list", "", Reply { account: s.account.clone(), rooms: s.rooms.clone(), error: "token_revoked" })
+    assert !cold.live && !cold.expired && cold.setup.page == .Problem && cold.prefill == "hello"
+}
+
 test "two windows merge changes in different conversations without resurrecting a sent draft" {
     let first = SavedDraft { room: "C1", text: "before" }
     let second = SavedDraft { room: "C2", text: "elsewhere" }

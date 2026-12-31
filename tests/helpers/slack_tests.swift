@@ -973,6 +973,115 @@ do {
     setenv("SLACK_TOKEN", "xoxp-test", 1)
 }
 
+// An ended sign-in is reported over any earlier problem in the same read. Other problems keep their order.
+do {
+    let posts = #""messages":[{"user":"UX1","text":"m","ts":"\#(ts)"}]"#
+    let limited: Stub.Answer = (429, "{}", ["Retry-After": "20"])
+    /// The second page of history is limited, a thread never ends, and `info` and `me` answer for names and identity.
+    func cutShort(info: Stub.Answer?, me: Stub.Answer? = nil) -> (Stub.Call) -> Stub.Answer? {
+        { call in
+            switch call.method {
+            case "conversations.history" where call.fields["cursor"] == "2": return limited
+            case "conversations.history", "conversations.replies":
+                return ok(#"{"ok":true,\#(posts),"response_metadata":{"next_cursor":"2"}}"#)
+            case "users.info": return info
+            case "auth.test": return me ?? workspace(call)
+            default: return workspace(call)
+            }
+        }
+    }
+    setenv("SLACK_TOKEN", "xoxp-ended-history", 1)
+    Stub.answer(cutShort(info: refused("token_revoked")))
+    output = await slack("--account=" + expectedKey, "history", "C1")
+    check(output.errorCode == .signedOut && output.error.contains("(users.info): token_revoked"), "over a limited page: \(output.error)")
+    check(output.limits == [MethodLimit(method: "conversations.history", retryAfter: 20)], "the limit is still noted: \(output.limits ?? [])")
+    check(output.account == expectedKey && output.readRoom == "C1" && output.messages.count == 1, "the rest of the answer is unchanged")
+    check(Stub.methods == ["auth.test", "conversations.history", "conversations.history", "users.info"], "no more requests: \(Stub.methods)")
+
+    Stub.answer(cutShort(info: refused("account_inactive")))
+    output = await slack("replies", "C1", ts)
+    check(output.errorCode == .signedOut && output.error.contains("account_inactive"), "over a long thread: \(output.error)")
+
+    // With a valid sign-in, the first problem and what was read both stay.
+    for info in [refused("missing_scope"), limited, (500, "", [:])] as [Stub.Answer] {
+        Stub.answer(cutShort(info: info))
+        output = await slack("history", "C1")
+        check(output.error.hasPrefix("rate limited by Slack (conversations.history)") && output.errorCode == nil, "history first: \(output.error)")
+        check(output.messages.count == 1 && output.limits?.contains { $0.method == "conversations.history" } == true, "a partial history")
+        Stub.answer(cutShort(info: info))
+        output = await slack("replies", "C1", ts)
+        check(output.error.hasPrefix("thread is too long") && output.errorCode == nil && output.messages.count == 1, "a partial thread: \(output.error)")
+    }
+
+    setenv("SLACK_TOKEN", "xoxp-ended-identity", 1)
+    Stub.answer(cutShort(info: limited, me: refused("invalid_auth")))
+    output = await slack("history", "C1")
+    check(output.errorCode == .signedOut && output.error.contains("(auth.test): invalid_auth"), "from the identity: \(output.error)")
+    check(output.limits?.map(\.method) == ["conversations.history", "users.info"], "both limits: \(output.limits ?? [])")
+
+    // Lookups that were already running still count, whichever answers first.
+    setenv("SLACK_TOKEN", "xoxp-ended-crowd", 1)
+    let crowd = (10..<40).map { #"{"user":"UX\#($0)","text":"m","ts":"\#(ts)"}"# }.joined(separator: ",")
+    for first in ["UX10", "UX11"] {
+        Stub.latency = { $0.method != "users.info" ? 0 : $0.fields["user"] == first ? 0.1 : 0.3 }
+        Stub.answer { call in
+            switch (call.method, call.fields["user"]) {
+            case ("conversations.history", _): return ok(#"{"ok":true,"messages":[\#(crowd)]}"#)
+            case ("users.info", "UX10"): return refused("ratelimited")
+            case ("users.info", "UX11"): return refused("token_revoked")
+            case ("users.info", _): return refused("user_not_found")
+            default: return workspace(call)
+            }
+        }
+        output = await slack("history", "C1")
+        check(output.errorCode == .signedOut && output.messages.count == 30, "\(first) first: \(output.error)")
+        check(output.limits == [MethodLimit(method: "users.info", retryAfter: nil)], "the limit is still noted: \(output.limits ?? [])")
+        check(Stub.calls.filter { $0.method == "users.info" }.count == Limit.concurrentLookups, "nothing starts after \(first)")
+        // The people who were not found are saved as nameless, so start over.
+        setenv("SLACK_TOKEN", "xoxp-ended-crowd-2", 1)
+    }
+    Stub.latency = { _ in 0 }
+
+    // Lists: too long, cut off by a limit, or complete.
+    func rooms(stopAt last: String?, info: Stub.Answer?, me: Stub.Answer? = nil) -> (Stub.Call) -> Stub.Answer? {
+        { call in
+            switch call.method {
+            case "users.info": return info
+            case "auth.test": return me ?? workspace(call)
+            case "users.conversations":
+                let cursor = call.fields["cursor"] ?? ""
+                if !cursor.isEmpty, cursor == last { return limited }
+                let page = Int(cursor) ?? 0
+                let direct = page == 0 ? [#"{"id":"D1","user":"UX1","is_im":true}"#] : []
+                let channels = (direct.count..<200).map { #"{"id":"C\#(page * 200 + $0)","name":"room"}"# }
+                return ok(#"{"ok":true,"channels":[\#((direct + channels).joined(separator: ","))],"response_metadata":{"next_cursor":"\#(page + 1)"}}"#)
+            default: return workspace(call)
+            }
+        }
+    }
+    setenv("SLACK_TOKEN", "xoxp-ended-list", 1)
+    for arguments in [["list"], ["list", "--refresh"], ["list", "--resume"]] {
+        Stub.answer(rooms(stopAt: nil, info: refused("token_revoked")))
+        output = await run(arguments)
+        check(output.errorCode == .signedOut && output.roomsTruncated == nil, "\(arguments), too long: \(output.error)")
+        Stub.answer(rooms(stopAt: "1", info: refused("token_revoked")))
+        output = await run(arguments)
+        check(output.errorCode == .signedOut && output.limits == [MethodLimit(method: "users.conversations", retryAfter: 20)], "\(arguments), cut off: \(output.error)")
+        Stub.answer(rooms(stopAt: nil, info: limited))
+        output = await run(arguments)
+        check(output.roomsTruncated == true && output.error == "room list truncated at 1000" && output.errorCode == nil, "\(arguments), still signed in: \(output.error)")
+        check(output.rooms.count == Limit.rooms && output.limits?.map(\.method) == ["users.info"], "\(arguments), rooms and the limit stay")
+    }
+    setenv("SLACK_TOKEN", "xoxp-ended-list-identity", 1)
+    Stub.answer(rooms(stopAt: nil, info: limited, me: refused("invalid_auth")))
+    output = await slack("list")
+    check(output.errorCode == .signedOut && output.roomsTruncated == nil && output.account == nil, "a long list, from the identity: \(output.error)")
+    Stub.answer { $0.method == "auth.test" ? refused("invalid_auth") : workspace($0) }
+    output = await slack("list")
+    check(output.errorCode == .signedOut && output.rooms.count == 5, "even when every room arrived: \(output.error)")
+    setenv("SLACK_TOKEN", "xoxp-test", 1)
+}
+
 // Older messages and context. The stub pages like Slack: newest first, and partial pages carry a cursor.
 let base = 1_712_345_000
 func stamp(_ index: Int) -> String { "\(base + index * 60).000100" }
@@ -1819,6 +1928,7 @@ do {
     if !portIsFree {
         print("SKIPPED setup message sign-in: another sign-in is using localhost:\(OAuth.port)")
     } else {
+        // In a free slot, because an occupied one is refused before the browser
         for (team, advice) in [
             (#"{"id":"TTWO2","name":"Other"}"#, "different Slack workspace"), (#"{"id":"TONE12"}"#, "different Slack workspace"),
             ("null", "didn’t say which"), ("{}", "didn’t say which"), (#""TONE1""#, "didn’t say which"), (#"{"id":7}"#, "didn’t say which"),
@@ -1826,47 +1936,67 @@ do {
             (#"{"id":"TONE1\n"}"#, "didn’t say which"),
         ] {
             Stub.answer { _ in signedIn(team) }
-            output = await slack("login", "12.34", "--team=TONE1")
+            output = await slack("--slot=slack:3", "login", "12.34", "--team=TONE1")
             check(output.error.contains(advice) && output.error.contains("Try again"), "advice for \(team): \(output.error)")
             check(Stub.methods == ["oauth.v2.access"] && unchanged(), "nothing saved, cleared or revoked for \(team)")
             check(!["xox", "TTWO2", "Other", "TONE1", "UPRIVATE"].contains { output.error.contains($0) }, "no details from the reply: \(output.error)")
         }
         Stub.answer { _ in ok(#"{"ok":true,"authed_user":{"access_token":"xoxp-invited"}}"#) }
-        output = await slack("login", "12.34", "--team=TONE1")
+        output = await slack("--slot=slack:3", "login", "12.34", "--team=TONE1")
         check(output.error.contains("didn’t say which") && unchanged(), "no team at all: \(output.error)")
         Stub.answer { _ in signedIn(#"{"id":"TONE1"}"#, token: "xoxb-bot") }
-        output = await slack("login", "12.34", "--team=TONE1")
+        output = await slack("--slot=slack:3", "login", "12.34", "--team=TONE1")
         check(output.error.contains("user token") && unchanged(), "the right workspace still needs a user token")
 
         TestHooks.open = { browse($0, [(nil, "error=access_denied")]); return true }
         Stub.answer { _ in ok() }
-        output = await slack("login", "12.34", "--team=TONE1")
+        output = await slack("--slot=slack:3", "login", "12.34", "--team=TONE1")
         check(!output.error.isEmpty && Stub.calls.isEmpty && unchanged(), "declining an invite changes nothing: \(output.error)")
 
         // A second workspace, in its own slot.
         opened = []
         TestHooks.open = { opened.append($0); browse($0, [(nil, "code=good")]); return true }
-        for attempt in 0..<2 {
-            let before = TestHooks.keychains
-            Stub.answer { _ in signedIn(#"{"id":"TTWO2","name":"Other"}"#, token: "xoxp-two") }
-            output = await slack("--slot=slack:2", "login", "33.44", "--team=TTWO2")
-            check(Stub.methods == ["oauth.v2.access"] && Stub.calls.first?.fields["client_id"] == "33.44", "the invited client")
-            if attempt == 0 {
-                check(output.error.isEmpty, "invited: \(output.error)")
-            } else {
-                check(output.error.contains("Add Slack workspace") && before == TestHooks.keychains, "an invitation cannot overwrite an occupied slot")
-            }
+        Stub.answer { _ in signedIn(#"{"id":"TTWO2","name":"Other"}"#, token: "xoxp-two") }
+        output = await slack("--slot=slack:2", "login", "33.44", "--team=TTWO2")
+        check(Stub.methods == ["oauth.v2.access"] && Stub.calls.first?.fields["client_id"] == "33.44", "the invited client")
+        check(output.error.isEmpty, "invited: \(output.error)")
+        let occupied = TestHooks.keychains
+        // The other window finishes while this browser is open.
+        TestHooks.keychains[2] = nil
+        Stub.answer { _ in
+            TestHooks.keychains[2] = occupied[2]
+            return signedIn(#"{"id":"TTWO2","name":"Other"}"#)
         }
+        output = await slack("--slot=slack:2", "login", "33.44", "--team=TTWO2")
+        check(output.error.contains("Add Slack workspace") && TestHooks.keychains == occupied, "an invitation cannot overwrite a late sign-in: \(output.error)")
+        check(Stub.methods == ["oauth.v2.access"], "the refused grant isn't revoked")
         let links = opened.map { url in
             Dictionary(uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
         }
         check(links.count == 2 && links.allSatisfy { $0["team"] == "TTWO2" && $0["client_id"] == "33.44" && $0["code_challenge_method"] == "S256" }, "the hint reaches Slack")
         check(Set(links.map { $0["code_challenge"] }).count == 2 && Set(links.map { $0["state"] }).count == 2, "every attempt is fresh")
         check(TestHooks.keychains[1] == keychain[1] && contents(TestHooks.cache) == cache && contents(TestHooks.support) == support, "the first account is untouched")
-        let occupied = TestHooks.keychains
-        Stub.answer { _ in signedIn(#"{"id":"TTHREE3"}"#) }
-        output = await slack("--slot=slack:2", "login", "55.66", "--new")
-        check(output.error.contains("Add Slack workspace") && occupied == TestHooks.keychains, "a bare invite cannot overwrite a saved sign-in")
+        // Saved before the browser opens: no browser and no request
+        opened = []
+        Stub.answer { _ in nil }
+        for option in ["--team=TTWO2", "--new"] {
+            output = await slack("--slot=slack:2", "login", "55.66", option)
+            check(output.error.contains("Add Slack workspace") && opened.isEmpty && Stub.calls.isEmpty, "an occupied slot is refused: \(output.error)")
+            check(TestHooks.keychains == occupied && !revealing(output), "and keeps its sign-in")
+        }
+
+        // A late sign-in is also safe from an invitation without a workspace, and from a plain login.
+        for fresh in [false, true] {
+            TestHooks.keychains[2] = nil
+            Stub.answer { _ in
+                TestHooks.keychains[2] = occupied[2]
+                return signedIn(#"{"id":"TTHREE3"}"#)
+            }
+            if fresh { output = await slack("--slot=slack:2", "login", "55.66", "--new") }
+            else { output = await slack("--slot=slack:2", "login", "55.66") }
+            check(output.error.contains("Another sign-in") && TestHooks.keychains == occupied && !revealing(output), "the other window's session stays")
+            check(Stub.methods == ["oauth.v2.access"], "the refused grant isn't revoked")
+        }
 
         Stub.answer(roster("TTWO2", "UTWO", name: "Other"))
         output = await slack("--slot=slack:2", "list")
