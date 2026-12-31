@@ -27,7 +27,14 @@ final class Stub: URLProtocol, @unchecked Sendable {
     static var calls: [Call] { lock.withLock { recorded } }
     static var methods: [String] { calls.map(\.method).sorted() }
     /// Returning nil simulates a dropped connection.
-    static func answer(_ new: @escaping (Call) -> Answer?) { lock.withLock { recorded = []; most = 0; handler = new } }
+    /// Each scenario starts without the pauses that an earlier one left on disk, unless it is about them.
+    static func answer(keepingPauses: Bool = false, _ new: @escaping (Call) -> Answer?) {
+        if !keepingPauses {
+            let files = (try? FileManager.default.contentsOfDirectory(at: TestHooks.folder, includingPropertiesForKeys: nil)) ?? []
+            for file in files where file.lastPathComponent.hasSuffix(".pause.json") { try? FileManager.default.removeItem(at: file) }
+        }
+        lock.withLock { recorded = []; most = 0; handler = new }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -147,9 +154,23 @@ for arguments in [
     ["reply", "C1", ts, "--mentions=U1", "--other"], ["reply", "C1", ts, "--broadcast=true"],
     ["edit", "C1", ts, "--mentions=U1"], ["delete", "C1", "١٧١٢٣٤٥٦٧٨.٠٠٠١٠٠"], ["react", "C1", ts], ["react", "C1", ts, ""],
     ["react", "C1", ts, "a b"], ["react", "C1", ts, "::"], ["react", "C1", ts, "tada::skin-tone-9"], ["react", "C1", ts, "<b>"],
-    ["login", "abc"], ["login", "1.2.3"], ["login", "1.2", "x"], ["logout", "x"], ["setup", "x"], ["huddle"], ["huddle", "x"],
+    ["login", "abc"], ["login", "1.2.3"], ["login", "1.2", "x"], ["logout", "x"],
+    ["login", "--team=T1"], ["login", "--team=T1", "1.2"], ["login", "1.2", "T1"], ["login", "1.2", "--team"], ["login", "1.2", "--team="],
+    ["login", "1.2", "--team=T"], ["login", "1.2", "--team=E1"], ["login", "1.2", "--team=t1"], ["login", "1.2", "--team=T1a"],
+    ["login", "1.2", "--team= T1"], ["login", "1.2", "--team=T1\n"], ["login", "1.2", "--team=T1&scope=x"], ["login", "1.2", "--team=TÉ1"],
+    ["login", "1.2", "--team=T١"], ["login", "1.2", "--team=T-1"], ["login", "1.2", "--team=T1,T2"], ["login", "1.2", "--Team=T1"],
+    ["login", "1.2", "--team=T" + String(repeating: "1", count: 64)], ["login", "1.2", "--team=T1", "--team=T1"], ["login", "x", "--team=T1"],
+    ["list", "--team=T1"], ["setup", "--team=T1"], ["setup", "x"], ["huddle"], ["huddle", "x"],
 ] {
     check(message { _ = try Command(arguments) } != nil, "accepted \(arguments)")
+}
+for team in ["T1", "TEXAMPLE1", "T0123456789", "T" + String(repeating: "Z", count: 63)] {
+    guard case .login("1.2", team: team, newSlot: true)? = try? Command(["login", "1.2", "--team=" + team]) else { check(false, "refused \(team)"); continue }
+}
+if case .login(nil, team: nil, newSlot: false)? = try? Command(["login"]),
+   case .login("1.2", team: nil, newSlot: false)? = try? Command(["login", "1.2"]),
+   case .login("1.2", team: nil, newSlot: true)? = try? Command(["login", "1.2", "--new"]) {} else {
+    check(false, "a plain login expects no workspace")
 }
 check(!isRefused("history", "C0123456789") && !isRefused("history", "D1") && !isRefused("history", "G1"), "room kinds")
 check(isTimestamp(ts) && !isTimestamp(ts + "\n") && !isTimestamp("." + "000100") && !isTimestamp(ts + ".1"), "timestamps")
@@ -501,6 +522,8 @@ for (answer, expected, ambiguous) in failuresAndTexts {
     check(output.error.contains("may have been sent") == ambiguous, "certainty: \(output.error)")
     check(!output.error.contains("private words") && !output.error.contains("xoxp-"), "nothing private in errors")
     check(Stub.calls.count == 1, "never retried or redirected")
+    let code: ErrorCode? = expected.contains("needs scope") ? .permissionMissing : expected.contains("slack login") ? .signedOut : nil
+    check(output.errorCode == code, "code for \(output.error)")
 }
 Stub.answer { _ in (200, #"{"ok":true,"x":""# + String(repeating: "a", count: Limit.responseBytes) + #""}"#, [:]) }
 output = await slack("send", "C1", text: "x")
@@ -603,6 +626,8 @@ Stub.answer { call in
 }
 output = await slack("history", "C1")
 check(output.messages.map(\.mentioned) == [false, false, false, false, true, true, true, true], "mentions in message blocks")
+check(output.messages.map(\.personal) == [nil, nil, nil, nil, nil, true, nil, true], "a broadcast in a block is not personal")
+check((object(output)["messages"] as? [[String: Any]])?.last?["personal"] as? Bool == true, "the app is told")
 check(Stub.methods == ["conversations.history"], "block mentions require no lookups")
 
 Stub.answer(workspace)
@@ -695,8 +720,8 @@ do {
     try? FileManager.default.createDirectory(at: TestHooks.folder, withIntermediateDirectories: true)
     try! JSONEncoder().encode(Cache.People()).write(to: file)
     let before = try! FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as! Date
-    Thread.sleep(forTimeInterval: 0.05)
-    var cache = Cache(key: key)
+    try await Task.sleep(for: .milliseconds(50))
+    let cache = Cache(key: key)
     cache.save()
     let after = try! FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as! Date
     check(before == after, "an unchanged cache does not rewrite its file")
@@ -753,7 +778,7 @@ for (index, answer) in ([
 setenv("SLACK_TOKEN", "xoxp-test", 1)
 Stub.answer(workspace)
 output = await slack("history", "C1")
-check(output.account == nil, "only list has an account key")
+check(output.account == nil && output.readRoom == nil, "unbound history stays compatible")
 
 // A queued change must use the same sign-in that supplied the room list.
 Stub.answer { _ in ok() }
@@ -764,7 +789,7 @@ let otherKey = String(repeating: "0", count: 32)
 output = await slack("--account=" + otherKey, "reply", "C1", ts, text: "wrong account")
 check(output.accountChanged == true && !output.error.isEmpty && Stub.calls.isEmpty, "a switched session cannot reply")
 output = await slack("--account=" + otherKey, "history", "C1")
-check(output.accountChanged == true && Stub.calls.isEmpty, "a switched session cannot supply history")
+check(output.accountChanged == true && output.readRoom == nil && output.account == nil && Stub.calls.isEmpty, "a switched session cannot supply history")
 output = await slack("--account=" + otherKey, "list", "--refresh")
 check(output.accountChanged == true && Stub.calls.isEmpty, "a switched session cannot supply the sidebar")
 Stub.answer { call in
@@ -780,10 +805,17 @@ for (token, arguments) in [("xoxp-bound-history", ["history", "C1"]), ("xoxp-bou
     Stub.answer(workspace)
     output = await run(["--account=" + expectedKey] + arguments)
     check(output.error.isEmpty && Stub.methods.filter { $0 == "auth.test" }.count == 1, "one auth.test for \(arguments[0])")
+    check(output.account == expectedKey && output.readRoom == (arguments[0] == "history" ? "C1" : nil), "the bound read identifies the account and conversation")
     Stub.answer(workspace)
     output = await run(["--account=" + expectedKey] + arguments)
     check(output.error.isEmpty && !Stub.methods.contains("auth.test"), "the confirmed identity is saved by \(arguments[0])")
 }
+Stub.answer { call in
+    if call.method == "conversations.replies" { return ok(#"{"ok":true,"messages":[{"ts":"\#(ts)","text":"root"}]}"#) }
+    return workspace(call)
+}
+output = await slack("--account=" + expectedKey, "replies", "C123", ts)
+check(output.error.isEmpty && output.account == expectedKey && output.readRoom == "C123" && output.messages.first?.ts == ts, "bound replies identify their account and conversation")
 setenv("SLACK_TOKEN", "xoxp-bound-wrong", 1)
 for _ in 0..<2 {
     Stub.answer(workspace)
@@ -822,7 +854,8 @@ do {
     setenv("SLACK_TOKEN", "xoxp-crowd-limited", 1)
     Stub.answer { $0.method == "users.info" ? (429, "{}", ["Retry-After": "9"]) : crowd($0) }
     output = await slack("history", "C1")
-    check(output.messages.count == count && output.messages.allSatisfy { $0.author.hasPrefix("UX") } && output.error.contains("retry after 9s"), "messages without names")
+    check(output.messages.count == count && output.messages.allSatisfy { $0.author.hasPrefix("UX") } && output.error.isEmpty, "messages without names: \(output.error)")
+    check(output.limits == [MethodLimit(method: "users.info", retryAfter: 9)], "the limited method is named: \(output.limits ?? [])")
     check(Stub.methods.filter { $0 == "users.info" }.count == Limit.concurrentLookups, "nothing starts after a rate limit: \(Stub.methods.count)")
     setenv("SLACK_TOKEN", "xoxp-crowd", 1)
     Stub.answer(crowd)
@@ -831,6 +864,112 @@ do {
     check(asked.count == count && Set(asked).count == count && Stub.peak == Limit.concurrentLookups, "bounded, once each: \(asked.count), \(Stub.peak)")
     check(output.error.isEmpty && output.messages.map(\.author) == (0..<count).reversed().map { "Name UX\($0)" }, "every author is named")
     Stub.latency = { _ in 0 }
+    setenv("SLACK_TOKEN", "xoxp-test", 1)
+}
+
+// A limit holds for its own method, in every later command of the same sign-in, and for nothing else.
+do {
+    let calls = { (method: String) in Stub.calls.filter { $0.method == method }.count }
+    let busy: (Stub.Call) -> Stub.Answer? = { call in
+        switch call.method {
+        case "conversations.history", "conversations.replies": return ok(#"{"ok":true,"messages":[{"user":"UX1","text":"m","ts":"\#(ts)"}]}"#)
+        case "users.info": return (429, "{}", ["Retry-After": "40"])
+        default: return workspace(call)
+        }
+    }
+    setenv("SLACK_TOKEN", "xoxp-paused", 1)
+    Stub.answer(busy)
+    output = await slack("history", "C1")
+    check(calls("users.info") == 1 && output.error.isEmpty && output.messages.map(\.author) == ["UX1"], "limited once")
+    for arguments in [["history", "C1"], ["history", "C1", "--before=9999999999.000000"], ["history", "C1", "--around=\(ts)"], ["replies", "C1", ts]] {
+        Stub.answer(keepingPauses: true, busy)
+        output = await run(arguments)
+        check(calls("users.info") == 0 && calls("conversations.history") + calls("conversations.replies") > 0, "\(arguments): only names wait: \(Stub.methods)")
+        check(output.error.isEmpty && output.messages.count == 1 && output.limits?.map(\.method) == ["users.info"], "\(arguments): \(output)")
+        check((1...40).contains(output.limits?.first?.retryAfter ?? 0), "the rest of the wait")
+    }
+    // Another sign-in has its own quota.
+    setenv("SLACK_TOKEN", "xoxp-unpaused", 1)
+    Stub.answer(keepingPauses: true, busy)
+    _ = await slack("history", "C1")
+    check(calls("users.info") == 1, "accounts are independent")
+
+    // A real limit on messages is an error, also in the next command, which does not ask.
+    setenv("SLACK_TOKEN", "xoxp-paused", 1)
+    Stub.answer { $0.method == "conversations.history" ? (429, "{}", ["Retry-After": "40"]) : busy($0) }
+    output = await slack("history", "C1")
+    check(output.error == "rate limited by Slack (conversations.history); retry after 40s" && output.limits?.map(\.method) == ["conversations.history"], "history: \(output.error)")
+    Stub.answer(keepingPauses: true, busy)
+    output = await slack("history", "C2")
+    check(output.error.hasPrefix("rate limited by Slack (conversations.history)") && calls("conversations.history") == 0, "no request during a limit: \(output.error)")
+    output = await slack("replies", "C1", ts)
+    check(output.error.isEmpty && output.messages.count == 1, "threads go on: \(output.error)")
+
+    // An old pause, one from a clock that was set back, and an unreadable one hold nothing up.
+    let key = Access(token: "xoxp-paused").cacheKey
+    let file = TestHooks.folder.appendingPathComponent("\(key).conversations.history.pause.json")
+    let now = Date().timeIntervalSinceReferenceDate
+    for text in ["{\"from\":\(now - 60),\"until\":\(now - 1)}", "{\"from\":\(now + 3_600),\"until\":\(now + 3_700)}",
+                 "{\"from\":\(now),\"until\":1e100}", "junk"] {
+        try! Data(text.utf8).write(to: file)
+        Stub.answer(keepingPauses: true, busy)
+        output = await slack("history", "C1")
+        check(output.error.isEmpty && calls("conversations.history") == 1, "\(text): \(output.error)")
+    }
+    Stub.answer { $0.method == "conversations.history" ? (429, "{}", ["Retry-After": "-1"]) : busy($0) }
+    output = await slack("history", "C1")
+    check(output.error.contains("retry later") && output.limits == [MethodLimit(method: "conversations.history", retryAfter: nil)], "a negative delay cannot reach the app")
+    // A shorter wait never replaces a longer one, and Slack need not say how long.
+    let cooldowns = Cooldowns(key: "pauses")
+    cooldowns.start("m.one", seconds: 50)
+    cooldowns.start("m.one", seconds: 5)
+    cooldowns.start("m.two", seconds: nil)
+    cooldowns.start("chat.postMessage", seconds: 50)
+    check((49...50).contains(cooldowns.remaining("m.one") ?? 0) && cooldowns.remaining("m.two") == nil, "longest wait")
+    check(cooldowns.remaining("chat.postMessage") == nil && Cooldowns(key: "other").remaining("m.one") == nil, "messages are always tried")
+    // A refused message says nothing about the next one.
+    Stub.answer { _ in (429, "{}", ["Retry-After": "40"]) }
+    _ = await slack("send", "C1", text: "x")
+    Stub.answer(keepingPauses: true) { _ in ok() }
+    output = await slack("send", "C2", text: "x")
+    check(output.error.isEmpty && Stub.methods == ["chat.postMessage"], "a send is never refused here")
+    setenv("SLACK_TOKEN", "xoxp-test", 1)
+}
+
+// A list that is too long for the app is not a failure, but older callers must still see that it is incomplete.
+do {
+    setenv("SLACK_TOKEN", "xoxp-long", 1)
+    let long: (Stub.Call) -> Stub.Answer? = { call in
+        guard call.method == "users.conversations" else { return workspace(call) }
+        let page = Int(call.fields["cursor"] ?? "") ?? 0
+        let rooms = (0..<200).map { #"{"id":"C\#(page * 200 + $0)","name":"room"}"# }.joined(separator: ",")
+        return ok(#"{"ok":true,"channels":[\#(rooms)],"response_metadata":{"next_cursor":"\#(page + 1)"}}"#)
+    }
+    for arguments in [["list"], ["list", "--refresh"], ["list", "--resume"]] {
+        Stub.answer(long)
+        output = await run(arguments)
+        check(output.roomsTruncated == true && output.rooms.count == Limit.rooms && output.error == "room list truncated at 1000", "\(arguments): \(output.error)")
+        check(output.account != nil && output.limits == nil && Stub.calls.filter { $0.method == "users.conversations" }.count == 5, "five full pages")
+    }
+    // A list that Slack cut off in the middle is a failure.
+    Stub.answer { $0.method == "users.conversations" && $0.fields["cursor"] == "3" ? (429, "{}", ["Retry-After": "20"]) : long($0) }
+    output = await slack("list", "--refresh")
+    check(output.roomsTruncated == nil && output.rooms.count == 600 && output.error.hasPrefix("rate limited by Slack (users.conversations)"), "interrupted: \(output.error)")
+    check(object(output)["roomsTruncated"] == nil, "left out unless true")
+    for other in ["C1", "invalid"] {
+        Stub.answer { call in
+            call.method == "users.conversations" ? ok(#"{"ok":true,"channels":[{"id":"C1","name":"first"},{"id":"\#(other)","name":"other"}]}"#) : workspace(call)
+        }
+        output = await slack("list")
+        check(output.rooms.map(\.id) == ["C1"] && !output.error.isEmpty, "a repeated or malformed room makes the list incomplete")
+    }
+    // Without names the rooms are still complete. A plain list is also read by people and agents, who need them.
+    setenv("SLACK_TOKEN", "xoxp-nameless", 1)
+    for (arguments, silent) in [(["list", "--refresh"], true), (["list", "--resume"], true), (["list"], false)] {
+        Stub.answer { $0.method == "users.info" ? (429, "{}", ["Retry-After": "20"]) : workspace($0) }
+        output = await run(arguments)
+        check(output.error.isEmpty == silent && output.rooms.count == 5 && output.limits?.map(\.method) == ["users.info"], "\(arguments): \(output.error)")
+    }
     setenv("SLACK_TOKEN", "xoxp-test", 1)
 }
 
@@ -966,6 +1105,12 @@ Stub.answer { call in
 output = await slack("replies", "C1", ts)
 check(output.messages.count == Limit.replies && output.messages.first?.text == "root" && output.messages.last?.text == "r299"
     && output.messages[1].text == "r101", "long thread")
+Stub.answer { call in
+    guard call.method == "conversations.replies" else { return workspace(call) }
+    return ok(#"{"ok":true,"messages":[{"text":"root","ts":"\#(ts)"}],"has_more":true}"#)
+}
+output = await slack("replies", "C1", ts)
+check(output.error.contains("newest replies") && output.messages.map(\.text) == ["root"], "a missing cursor leaves the thread incomplete")
 
 // MARK: Sync
 
@@ -1062,6 +1207,281 @@ let three = #""rooms":[{"id":"C1","after":"1.000000","active":""},{"id":"C2","af
 output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,\#(three)}"#)
 check(output.error.contains("conversations.history); retry after 33s") && output.pages?.map(\.room) == ["C1", "C1"], "quota: \(output.error)")
 check(Stub.calls.filter { $0.method == "conversations.history" }.count == 2, "nothing after a refusal")
+Stub.answer(keepingPauses: true) { $0.method == "conversations.replies" ? syncAnswer("") : ok(syncMe) }
+output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,\#(three)}"#)
+check(output.error.hasPrefix("rate limited by Slack (conversations.history)") && Stub.methods == ["conversations.replies"], "the next pass waits too: \(Stub.methods)")
+
+// Every limited method is reported, and one on messages is the error whatever was limited before it.
+Stub.answer { call in
+    switch call.method {
+    case "auth.test": return ok(syncMe)
+    case "users.conversations": return (429, "", ["Retry-After": "11"])
+    case "conversations.history": return call.fields["channel"] == "C1" ? syncAnswer(#"{"ts":"300.000000","user":"U7","text":"a"}"#) : (429, "", ["Retry-After": "22"])
+    case "conversations.replies": return (429, "", ["Retry-After": "33"])
+    default: return (429, "", ["Retry-After": "44"])
+    }
+}
+output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,"discover":true,"hints":true,\#(three)}"#)
+check(output.error == "rate limited by Slack (conversations.history); retry after 22s" && output.hintsFailed == true, "the error: \(output.error)")
+check(output.limits == [
+    MethodLimit(method: "conversations.history", retryAfter: 22), MethodLimit(method: "conversations.replies", retryAfter: 33),
+    MethodLimit(method: "search.messages", retryAfter: 44), MethodLimit(method: "users.conversations", retryAfter: 11),
+    MethodLimit(method: "users.info", retryAfter: 44),
+], "all limits: \(output.limits ?? [])")
+check(output.pages?.first?.messages.map(\.author) == ["U7"], "what arrived is kept, without a name")
+
+// An interrupted list of conversations still brings what it found. Whatever else is wrong decides the rest of the pass.
+do {
+    setenv("SLACK_TOKEN", "xoxp-interrupted", 1)
+    let count = { (method: String) in Stub.calls.filter { $0.method == method }.count }
+    func pass(_ second: Stub.Answer?) async -> Output {
+        Stub.answer { call in
+            switch call.method {
+            case "auth.test": return ok(syncMe)
+            case "users.info": return ok(#"{"ok":true,"user":{"id":"\#(call.fields["user"]!)","name":"Ana"}}"#)
+            case "users.conversations" where call.fields["cursor"] == "":
+                return ok(#"{"ok":true,"channels":[{"id":"D90","user":"U90","is_im":true},{"id":"C1","name":"known"}],"response_metadata":{"next_cursor":"2"}}"#)
+            case "users.conversations": return second
+            default: return second == nil ? nil : syncAnswer(#"{"ts":"300.000000","user":"U90","text":"hello"}"#)
+            }
+        }
+        return await syncRun(#"{"epoch":"100.000000","take":1,"historyReads":8,"takeThreads":1,"discover":true,\#(three.replacingOccurrences(of: "\"1.000000\"", with: "\"100.000000\""))}"#)
+    }
+    // Offline first, while nobody's name is known yet.
+    output = await pass(nil)
+    check(output.rooms.map(\.id) == ["D90"] && output.rooms.first?.name == "U90" && output.error.hasPrefix("network error"), "offline on page two: \(output)")
+    check(count("users.info") == 0 && count("conversations.history") == 1 && count("conversations.replies") == 0, "no more requests than before: \(Stub.methods)")
+    output = await pass((429, "", ["Retry-After": "11"]))
+    check(output.rooms.map(\.id) == ["D90"] && output.rooms.first?.name == "Ana" && output.rooms.first?.user == "U90", "found before the limit: \(output.rooms)")
+    check(output.pages?.map { "\($0.room)/\($0.thread)" } == ["D90/", "C1/", "C1/4.000000"] && output.pages?.first?.messages.map(\.text) == ["hello"], "and read at once")
+    check(output.error == "rate limited by Slack (users.conversations); retry after 11s", "still reported: \(output.error)")
+    check(output.limits == [MethodLimit(method: "users.conversations", retryAfter: 11)], "for its own method")
+    output = await pass(refused("token_revoked"))
+    check(output.errorCode == .signedOut && output.rooms.isEmpty && output.pages == nil && count("conversations.history") == 0, "signed out ends the pass: \(output)")
+
+    // A limit on the list must not hide that messages cannot be read, and is reported all the same.
+    for (history, error) in [(nil, "network error (conversations.history)"), ((500, "", [:]), "Slack returned HTTP 500 (conversations.history)")] as [(Stub.Answer?, String)] {
+        Stub.answer { call in
+            switch call.method {
+            case "auth.test": return ok(syncMe)
+            case "users.conversations": return (429, "", ["Retry-After": "11"])
+            default: return history
+            }
+        }
+        output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,"discover":true,\#(three)}"#)
+        check(output.error.hasPrefix(error) && output.limits == [MethodLimit(method: "users.conversations", retryAfter: 11)], "\(error): \(output.error)")
+        check(count("conversations.history") == 1 && count("conversations.replies") == 0, "one attempt: \(Stub.methods)")
+    }
+    // One on messages stays the error, also when threads then fail for another reason.
+    Stub.answer { $0.method == "auth.test" ? ok(syncMe) : $0.method == "conversations.history" ? (429, "", ["Retry-After": "22"]) : nil }
+    output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,\#(three)}"#)
+    check(output.error == "rate limited by Slack (conversations.history); retry after 22s" && count("conversations.replies") == 1, "messages first: \(output.error)")
+    setenv("SLACK_TOKEN", "xoxp-test", 1)
+}
+
+// Only `skipThreads` holds every thread. No planned ones can also mean that none is known yet.
+do {
+    func pass(_ plan: String, threads: String = "") async -> [String] {
+        Stub.answer { call in
+            switch call.method {
+            case "auth.test": return ok(syncMe)
+            case "search.messages" where call.fields["query"] == "to:me": return ok(#"{"ok":true,"messages":{"matches":[]}}"#)
+            case "search.messages":
+                let hits = (1...5).map { #"{"channel":{"id":"C1"},"ts":"30\#($0).000000","user":"U2","text":"x","permalink":"https://x.slack.com/archives/C1/p1?thread_ts=5\#($0).000000"}"# }
+                    + [#"{"channel":{"id":"C3"},"ts":"300.000000","user":"U2","text":"x"}"#]
+                return ok(#"{"ok":true,"messages":{"matches":[\#(hits.joined(separator: ","))]}}"#)
+            default: return syncAnswer("")
+            }
+        }
+        let rooms = (1...3).map { #"{"id":"C\#($0)","after":"100.000000","active":""}"# }.joined(separator: ",")
+        output = await syncRun(#"{"epoch":"100.000000","take":1,"historyReads":8,"hints":true,\#(plan)"rooms":[\#(rooms)],"threads":[\#(threads)]}"#)
+        return (output.pages ?? []).map { "\($0.room)/\($0.thread)" }
+    }
+    let known = #"{"room":"C2","id":"40.000000","after":"100.000000"}"#
+    let hinted = ["C1/", "C1/51.000000", "C1/52.000000", "C1/53.000000", "C1/54.000000"]
+    var read = await pass("")
+    check(read == hinted, "no known threads, no field, as an older app sends: \(read)")
+    read = await pass(#""takeThreads":0,"skipThreads":false,"#, threads: known)
+    check(read == hinted, "no hold: \(read)")
+    for plan in [#""skipThreads":true,"#, #""takeThreads":3,"skipThreads":true,"#] {
+        read = await pass(plan, threads: known)
+        check(read == ["C1/", "C3/"] && !Stub.methods.contains("conversations.replies"), "held, and its places go to rooms: \(read)")
+        check(output.error.isEmpty && output.hintsFailed == nil && output.limits == nil, "holding is no failure: \(output.error)")
+    }
+    Stub.answer { _ in ok() }
+    output = await syncRun(#"{"skipThreads":1}"#)
+    check(!output.error.isEmpty && Stub.calls.isEmpty, "only true or false")
+}
+
+// Without the directory a few people are looked up one by one, never the whole crowd.
+do {
+    let count = { (method: String) in Stub.calls.filter { $0.method == method }.count }
+    let people = (100..<160).map { "U\($0)" }
+    func crowd(_ firstPage: [String]) -> (Stub.Call) -> Stub.Answer? {
+        { call in
+            switch call.method {
+            case "users.list" where call.fields["cursor"] == "" && !firstPage.isEmpty:
+                let members = firstPage.map { #"{"id":"\#($0)","name":"Name \#($0)"}"# }.joined(separator: ",")
+                return ok(#"{"ok":true,"members":[\#(members)],"response_metadata":{"next_cursor":"2"}}"#)
+            case "users.list": return (429, "", ["Retry-After": "20"])
+            case "users.conversations": return ok(#"{"ok":true,"channels":[\#(people.map { #"{"id":"D\#($0)","user":"\#($0)","is_im":true}"# }.joined(separator: ","))]}"#)
+            case "conversations.history":
+                return ok(#"{"ok":true,"messages":[{"user":"U100","text":"\#(people.map { "<@\($0)>" }.joined(separator: " "))","ts":"\#(ts)"}]}"#)
+            default: return workspace(call)
+            }
+        }
+    }
+    setenv("SLACK_TOKEN", "xoxp-directory-1", 1)
+    Stub.answer(crowd([]))
+    output = await slack("history", "C1")
+    check(count("users.list") == 1 && count("users.info") == Limit.refreshLookups, "a few lookups: \(Stub.methods.count)")
+    check(output.messages.map(\.author) == ["Name U100"] && output.messages.first?.text.hasSuffix("@U159") == true, "names for some, IDs for the rest")
+    check(output.error.isEmpty && output.limits?.map(\.method) == ["users.list"], "messages are not held up: \(output.error)")
+    for (token, page, lookups, complete) in [("xoxp-directory-2", [], Limit.refreshLookups, false), ("xoxp-directory-3", Array(people.dropLast(5)), 5, true)] as [(String, [String], Int, Bool)] {
+        setenv("SLACK_TOKEN", token, 1)
+        Stub.answer(crowd(page))
+        output = await slack("list")
+        check(count("users.info") == lookups && output.limits?.map(\.method) == ["users.list"], "\(token): \(count("users.info"))")
+        check(output.error.isEmpty == complete && output.rooms.count == people.count, "a plain list says when names are missing: \(output.error)")
+    }
+    // Any other failure of the directory still ends it at once.
+    setenv("SLACK_TOKEN", "xoxp-directory-4", 1)
+    Stub.answer { $0.method == "users.list" ? (500, "", [:]) : crowd([])($0) }
+    output = await slack("history", "C1")
+    check(count("users.info") == 0, "not after an outage: \(count("users.info"))")
+    setenv("SLACK_TOKEN", "xoxp-test", 1)
+}
+
+// Several helpers write the same cache at once. Every open descriptor has its own lock, as in separate processes.
+do {
+    func files() -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: TestHooks.folder.path)) ?? []).sorted() }
+    func hold() -> Int32 {
+        let descriptor = open(TestHooks.folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        check(flock(descriptor, LOCK_EX) == 0, "holds the cache")
+        return descriptor
+    }
+    Cache.removeAll()
+    var shortened = 0
+    for round in 0..<100 {
+        DispatchQueue.concurrentPerform(iterations: 4) { Cooldowns(key: "race\(round)").start("m.one", seconds: [500, 5, 60, 20][$0]) }
+        if (Cooldowns(key: "race\(round)").remaining("m.one") ?? 0) < 490 { shortened += 1 }
+    }
+    check(shortened == 0, "the longest wait wins: \(shortened) of 100 lost")
+    var lost = 0
+    for round in 0..<50 {
+        DispatchQueue.concurrentPerform(iterations: 4) { index in
+            var cache = Cache(key: "race\(round)")
+            cache.remember("U\(index)", "N\(index)", photo: "")
+            if index == 0 { cache.remember(Identity(team_id: "T1", user_id: "UME")) }
+            cache.save()
+        }
+        let saved = Cache(key: "race\(round)").people
+        if saved.names.count != 4 || saved.identity?.user_id != "UME" { lost += 1 }
+    }
+    check(lost == 0, "everyone's names and the identity stay: \(lost) of 50 lost")
+    check(files().count == 150 && files().allSatisfy { $0.hasSuffix(".pause.json") || $0.hasSuffix(".people.json") }, "no lock or temporary files: \(files().count)")
+    let mode = (try? FileManager.default.attributesOfItem(atPath: TestHooks.folder.appendingPathComponent("race0.people.json").path))?[.posixPermissions] as? Int
+    check(mode == 0o600, "private: \(mode ?? -1)")
+    var oldName = Cache(key: "rename")
+    oldName.remember("U1", "Ada", photo: "")
+    var newName = Cache(key: "rename")
+    newName.remember("U1", "Grace", photo: "")
+    newName.save()
+    oldName.save()
+    check(Cache(key: "rename").people.names["U1"]?.text == "Grace", "a slower helper cannot overwrite a newer name")
+
+    // A short wait is waited for. One that does not end costs a note, never the command.
+    var held = hold()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { [held] in close(held) }
+    Cooldowns(key: "waits").start("m.one", seconds: 50)
+    check(Cooldowns(key: "waits").remaining("m.one") != nil, "waits for the other helper")
+    held = hold()
+    var began = Date()
+    Cooldowns(key: "waits").start("m.two", seconds: 50)
+    var took = -began.timeIntervalSinceNow
+    check(Cooldowns(key: "waits").remaining("m.two") == nil && took >= CacheFolder.lockWait && took < CacheFolder.lockWait + 2, "gives up: \(took)")
+    check(Cooldowns(key: "waits").remaining("m.one") != nil, "reading needs no lock")
+    // Signing out holds the session while it removes the cache, and must finish whoever holds that.
+    let session = try lockSession()
+    began = Date()
+    Cache.removeAll()
+    took = -began.timeIntervalSinceNow
+    check(files().isEmpty && took < CacheFolder.lockWait + 2, "removed anyway: \(took)")
+    // The lock on the removed folder is worth nothing. A new folder has its own.
+    began = Date()
+    Cooldowns(key: "after").start("m.one", seconds: 50)
+    check(Cooldowns(key: "after").remaining("m.one") != nil && -began.timeIntervalSinceNow < 1, "a cache never waits for the session")
+    close(held)
+    close(session)
+
+    // What an interrupted write left is replaced, and a link is never followed.
+    let outside = TestHooks.cache.appendingPathExtension("outside")
+    try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+    let target = outside.appendingPathComponent("target")
+    let pause = TestHooks.folder.appendingPathComponent("after.m.one.pause.json")
+    try FileManager.default.createSymbolicLink(at: TestHooks.folder.appendingPathComponent("other.m.one.pause.json"), withDestinationURL: pause)
+    check(Cooldowns(key: "other").remaining("m.one") == nil, "a linked pause from another sign-in is ignored")
+    for name in [".cache.new", "link.m.one.pause.json"] {
+        try Data("mine".utf8).write(to: target)
+        try? FileManager.default.createSymbolicLink(at: TestHooks.folder.appendingPathComponent(name), withDestinationURL: target)
+    }
+    Cooldowns(key: "link").start("m.one", seconds: 50)
+    check((try? String(contentsOf: target, encoding: .utf8)) == "mine" && Cooldowns(key: "link").remaining("m.one") != nil && !files().contains(".cache.new"), "linked files: \(files())")
+    Cache.removeAll()
+    try FileManager.default.createSymbolicLink(at: TestHooks.folder, withDestinationURL: outside)
+    Cooldowns(key: "link").start("m.two", seconds: 50)
+    check((try? FileManager.default.contentsOfDirectory(atPath: outside.path)) == ["target"], "a linked folder")
+    Cache.removeAll()
+    check(FileManager.default.fileExists(atPath: target.path), "removes the link, not what it points to")
+    try? FileManager.default.removeItem(at: outside)
+}
+
+// New conversations and search results share the pass with the ones whose turn it is.
+do {
+    func pass(_ reads: Int, take: Int, new: Int = 0, hits: [String] = [], known: Int = 20) async -> (rooms: [String], output: Output) {
+        Stub.answer { call in
+            switch call.method {
+            case "auth.test": return ok(syncMe)
+            case "users.conversations": return ok(#"{"ok":true,"channels":[\#((0..<new).map { #"{"id":"G\#($0)","name":"mpdm-a--b-1","is_mpim":true}"# }.joined(separator: ","))]}"#)
+            case "search.messages":
+                let found = call.fields["query"] == "to:me" ? [] : hits.map { #"{"channel":{"id":"\#($0)"},"ts":"300.000000","user":"U2","text":"x"}"# }
+                return ok(#"{"ok":true,"messages":{"matches":[\#(found.joined(separator: ","))]}}"#)
+            default: return syncAnswer("")
+            }
+        }
+        let rooms = (0..<known).map { #"{"id":"C\#($0)","after":"100.000000","active":""}"# }.joined(separator: ",")
+        let output = await syncRun(#"{"epoch":"100.000000","take":\#(take),"historyReads":\#(reads),"discover":true,"hints":true,"rooms":[\#(rooms)]}"#)
+        return (Stub.calls.filter { $0.method == "conversations.history" }.compactMap { $0.fields["channel"] }, output)
+    }
+    var result = await pass(8, take: 8, new: 10, hits: ["C12", "C13"])
+    check(result.rooms == ["G3", "G2", "G1", "G0", "C0", "C1", "C2", "C3"], "half for new ones: \(result.rooms)")
+    check(result.output.rooms.count == 10, "the others are introduced and get their turn")
+    result = await pass(8, take: 8, new: 1, hits: ["C5", "C12", "C13", "C14", "C15"])
+    check(result.rooms == ["G0", "C0", "C1", "C2", "C5", "C12", "C13", "C14"], "a result whose turn it is keeps its place: \(result.rooms)")
+    result = await pass(8, take: 2, new: 1, hits: ["C12"])
+    check(result.rooms == ["G0", "C0", "C1", "C12"], "free places cost nobody a turn: \(result.rooms)")
+    result = await pass(1, take: 1, hits: ["C12", "C13"])
+    check(result.rooms == ["C12"], "at the slowest, a mention goes first: \(result.rooms)")
+    result = await pass(0, take: 2, new: 10, hits: ["C12"])
+    check(result.rooms.count == 13, "without a budget nothing changes: \(result.rooms)")
+    // The app holds as many conversations as it can.
+    result = await pass(8, take: 8, new: 10, known: Limit.rooms)
+    check(result.rooms == (0..<8).map { "C\($0)" } && result.output.rooms.isEmpty && !Stub.methods.contains("users.conversations"), "a full list: \(result.rooms)")
+    result = await pass(8, take: 8, new: 10, known: Limit.rooms - 2)
+    check(result.output.rooms.map(\.id) == ["G0", "G1"] && result.rooms.count == 8, "room for two: \(result.rooms)")
+    Stub.answer { call in
+        switch call.method {
+        case "auth.test": return ok(syncMe)
+        case "users.conversations" where call.fields["cursor"] == "":
+            return ok(#"{"ok":true,"channels":[{"id":"D1","is_im":true}],"response_metadata":{"next_cursor":"2"}}"#)
+        case "users.conversations":
+            return ok(#"{"ok":true,"channels":[{"id":"D1","is_im":true},{"id":"D2","is_im":true}]}"#)
+        default: return syncAnswer("")
+        }
+    }
+    let overlap = await syncRun(#"{"epoch":"100.000000","historyReads":4,"discover":true}"#)
+    check(overlap.rooms.map(\.id) == ["D1", "D2"] && overlap.pages?.map(\.room) == ["D2", "D1"], "overlapping list pages spend one read per DM")
+}
 Stub.answer { $0.method == "auth.test" ? ok(syncMe) : nil }
 output = await syncRun(#"{"epoch":"1.000000","take":3,"takeThreads":1,\#(three)}"#)
 check(output.error.hasPrefix("network error") && Stub.calls.filter { $0.method.hasPrefix("conversations") }.count == 1, "offline costs one attempt")
@@ -1166,6 +1586,8 @@ check(clean("a\u{1B}[31m\u{0}b\nc", limit: 100) == "a[31mbc" && clean("a\nb", li
 check(clean("abcd", limit: 3) == "abc…" && clean("abc", limit: 3) == "abc", "limits")
 check(groupName("mpdm-ann--bob--cy-12") == "ann, bob, cy" && groupName("general") == "general", "group names")
 check(mentions("U1", in: "<@U1|x>") && mentions("U1", in: "<!channel>") && !mentions("U1", in: "<@U12> @U1 &lt;@U1&gt;"), "who is mentioned")
+check(["<@U1|x>", "<!here> <@U1>"].allSatisfy { mentions("U1", in: $0, personal: true) }
+    && !["<!channel>", "<!here|here>", "<!everyone>", "<@U12>", "`<@U1>` <!here>"].contains { mentions("U1", in: $0, personal: true) }, "who is mentioned by name")
 check(formEncode(["a": "+/= &é"]) == "a=%2B%2F%3D%20%26%C3%A9", "form encoding")
 
 // MARK: Emoji
@@ -1281,11 +1703,18 @@ check(link?.host == "slack.com" && query["code_challenge"] == "E9Melhoa2OwvFrEMT
     && query["code_challenge_method"] == "S256", "PKCE challenge")
 check(query["state"] == "s&t" && query["redirect_uri"] == OAuth.redirect && query["scope"] == "" && query["client_id"] == "1.2"
     && query["user_scope"] == OAuth.scopes.joined(separator: ","), "sign-in link")
+check(query["team"] == nil, "no workspace hint unless asked")
+let hinted = OAuth.authorizeURL(clientID: "1.2", team: "TEXAMPLE1", state: "s&t", verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+check(hinted?.queryItems == (link?.queryItems ?? []) + [URLQueryItem(name: "team", value: "TEXAMPLE1")], "the hint changes nothing else")
 let randoms = try (0..<50).map { _ in try OAuth.randomToken() }
 check(Set(randoms).count == 50 && randoms.allSatisfy { $0.count == 43 && $0.allSatisfy { $0.isLetter || $0.isNumber || "-_".contains($0) } }, "verifiers")
 check(OAuth.isClientID("12.34") && !OAuth.isClientID("12.34\n") && !OAuth.isClientID("12") && !OAuth.isClientID("a.b"), "client IDs")
 func granted(_ json: String) -> Session? { try? JSONDecoder().decode(TokenReply.self, from: Data(json.utf8)).session(clientID: "1.2") }
 check(granted(#"{"authed_user":{"access_token":"xoxp-u"},"access_token":"xoxb-b"}"#)?.accessToken == "xoxp-u", "the user token, not the bot's")
+for team in ["null", "7", #""T1""#, "[]", "{}", #"{"id":7}"#] {
+    check(granted(#"{"team":\#(team),"authed_user":{"access_token":"xoxp-u"}}"#)?.accessToken == "xoxp-u", "an unexpected team is only checked when expected: \(team)")
+}
 check(granted(#"{"access_token":"xoxb-b"}"#) == nil && granted("{}") == nil, "no user token")
 
 /// Plays the browser: visits the callback with the state from the sign-in link.
@@ -1323,9 +1752,288 @@ if output.error.contains("in use") {
     Stub.answer { _ in ok() }
     output = await slack("login", "12.34")
     check(output.error.contains("cancelled in Slack") && Stub.calls.isEmpty && TestHooks.keychain == before, "declining keeps the old session: \(output.error)")
+    check(output.error == "sign-in cancelled in Slack" && output.errorCode == .signInDenied, "a refusal in the browser may be a pending approval")
+    let line = String(decoding: try JSONEncoder().encode(output), as: UTF8.self)
+    check(line.contains(#""errorCode":"sign_in_denied""#), "the code is in the output")
+    check(!String(decoding: try JSONEncoder().encode(Output(error: "x")), as: UTF8.self).contains("errorCode"), "no code, no field")
 }
 
+// MARK: Sign-in from a setup message
+
+func signedIn(_ team: String, token: String = "xoxp-invited") -> Stub.Answer {
+    ok(#"{"ok":true,"team":\#(team),"authed_user":{"id":"UPRIVATE","access_token":"\#(token)"}}"#)
+}
+/// The identity, rooms and saved drafts that a failed sign-in must leave alone.
+func contents(_ folder: URL) -> [String: Data] {
+    let names = FileManager.default.enumerator(atPath: folder.path)?.compactMap { $0 as? String } ?? []
+    return Dictionary(uniqueKeysWithValues: names.compactMap { name in
+        (try? Data(contentsOf: folder.appendingPathComponent(name))).map { (name, $0) }
+    })
+}
+func roster(_ team: String, _ user: String, name: String = "Harbor") -> (Stub.Call) -> Stub.Answer? {
+    { $0.method == "auth.test" ? ok(#"{"ok":true,"team_id":"\#(team)","user_id":"\#(user)","team":"\#(name)"}"#) : ok(#"{"ok":true,"channels":[]}"#) }
+}
+func revealing(_ output: Output) -> Bool {
+    let text = String(decoding: (try? JSONEncoder().encode(output)) ?? Data(), as: UTF8.self)
+    return ["xox", "UONE", "UTWO", "UPRIVATE", "cacheID"].contains { text.contains($0) }
+}
+do {
+    try FileManager.default.createDirectory(at: TestHooks.support, withIntermediateDirectories: true)
+    TestHooks.keychains = [:]
+    try? FileManager.default.removeItem(at: TestHooks.cache)
+
+    // A session that does not say whose it is yet: `list` asks once, and that is enough to describe it.
+    try Keychain.save(Session(clientID: "11.22", accessToken: "xoxp-one", cacheID: "one"))
+    Stub.answer(roster("TONE1", "UONE"))
+    output = await slack("list")
+    check(output.slackTeam == "TONE1" && output.slackClient == "11.22" && Stub.methods == ["auth.test", "users.conversations"], "confirmed by this list: \(Stub.methods)")
+    let one = output.account ?? ""
+    Stub.answer(roster("TONE1", "UONE"))
+    output = await slack("--account=" + one, "list", "--refresh")
+    check(object(output)["slackTeam"] as? String == "TONE1" && object(output)["slackClient"] as? String == "11.22", "then from the saved confirmation")
+    check(Stub.methods == ["users.conversations"] && !revealing(output), "without asking again, or naming the person")
+    output = await slack("--account=" + one, "history", "C1")
+    check(object(output)["slackTeam"] == nil && object(output)["slackClient"] == nil, "only list describes the setup")
+    let drafts = await slack("--account=" + one, "state-save", "drafts", "--if-current=empty", text: "{}")
+    check(drafts.error.isEmpty, "drafts to protect: \(drafts.error)")
+
+    let keychain = TestHooks.keychains
+    let cache = contents(TestHooks.cache)
+    let support = contents(TestHooks.support)
+    check(!cache.isEmpty && !support.isEmpty, "something to protect")
+    func unchanged() -> Bool {
+        TestHooks.keychains == keychain && contents(TestHooks.cache) == cache && contents(TestHooks.support) == support
+    }
+
+    opened = []
+    TestHooks.open = { opened.append($0); browse($0, [(nil, "code=good")]); return true }
+    for bad in ["--team=E1", "--team=", "--team=T1&x=1", "TONE1"] {
+        Stub.answer { _ in signedIn(#"{"id":"TONE1"}"#) }
+        output = await slack("login", "12.34", bad)
+        check(!output.error.isEmpty && opened.isEmpty && Stub.calls.isEmpty && unchanged(), "stopped before the browser: \(bad)")
+    }
+
+    // A probe, because another sign-in on this Mac may hold the port.
+    var portIsFree = true
+    do { _ = try CallbackServer() } catch { portIsFree = false }
+    if !portIsFree {
+        print("SKIPPED setup message sign-in: another sign-in is using localhost:\(OAuth.port)")
+    } else {
+        for (team, advice) in [
+            (#"{"id":"TTWO2","name":"Other"}"#, "different Slack workspace"), (#"{"id":"TONE12"}"#, "different Slack workspace"),
+            ("null", "didn’t say which"), ("{}", "didn’t say which"), (#""TONE1""#, "didn’t say which"), (#"{"id":7}"#, "didn’t say which"),
+            (#"{"id":""}"#, "didn’t say which"), (#"{"id":"tone1"}"#, "didn’t say which"), (#"{"id":"EORG1"}"#, "didn’t say which"),
+            (#"{"id":"TONE1\n"}"#, "didn’t say which"),
+        ] {
+            Stub.answer { _ in signedIn(team) }
+            output = await slack("login", "12.34", "--team=TONE1")
+            check(output.error.contains(advice) && output.error.contains("Try again"), "advice for \(team): \(output.error)")
+            check(Stub.methods == ["oauth.v2.access"] && unchanged(), "nothing saved, cleared or revoked for \(team)")
+            check(!["xox", "TTWO2", "Other", "TONE1", "UPRIVATE"].contains { output.error.contains($0) }, "no details from the reply: \(output.error)")
+        }
+        Stub.answer { _ in ok(#"{"ok":true,"authed_user":{"access_token":"xoxp-invited"}}"#) }
+        output = await slack("login", "12.34", "--team=TONE1")
+        check(output.error.contains("didn’t say which") && unchanged(), "no team at all: \(output.error)")
+        Stub.answer { _ in signedIn(#"{"id":"TONE1"}"#, token: "xoxb-bot") }
+        output = await slack("login", "12.34", "--team=TONE1")
+        check(output.error.contains("user token") && unchanged(), "the right workspace still needs a user token")
+
+        TestHooks.open = { browse($0, [(nil, "error=access_denied")]); return true }
+        Stub.answer { _ in ok() }
+        output = await slack("login", "12.34", "--team=TONE1")
+        check(!output.error.isEmpty && Stub.calls.isEmpty && unchanged(), "declining an invite changes nothing: \(output.error)")
+
+        // A second workspace, in its own slot.
+        opened = []
+        TestHooks.open = { opened.append($0); browse($0, [(nil, "code=good")]); return true }
+        for attempt in 0..<2 {
+            let before = TestHooks.keychains
+            Stub.answer { _ in signedIn(#"{"id":"TTWO2","name":"Other"}"#, token: "xoxp-two") }
+            output = await slack("--slot=slack:2", "login", "33.44", "--team=TTWO2")
+            check(Stub.methods == ["oauth.v2.access"] && Stub.calls.first?.fields["client_id"] == "33.44", "the invited client")
+            if attempt == 0 {
+                check(output.error.isEmpty, "invited: \(output.error)")
+            } else {
+                check(output.error.contains("Add Slack workspace") && before == TestHooks.keychains, "an invitation cannot overwrite an occupied slot")
+            }
+        }
+        let links = opened.map { url in
+            Dictionary(uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        }
+        check(links.count == 2 && links.allSatisfy { $0["team"] == "TTWO2" && $0["client_id"] == "33.44" && $0["code_challenge_method"] == "S256" }, "the hint reaches Slack")
+        check(Set(links.map { $0["code_challenge"] }).count == 2 && Set(links.map { $0["state"] }).count == 2, "every attempt is fresh")
+        check(TestHooks.keychains[1] == keychain[1] && contents(TestHooks.cache) == cache && contents(TestHooks.support) == support, "the first account is untouched")
+        let occupied = TestHooks.keychains
+        Stub.answer { _ in signedIn(#"{"id":"TTHREE3"}"#) }
+        output = await slack("--slot=slack:2", "login", "55.66", "--new")
+        check(output.error.contains("Add Slack workspace") && occupied == TestHooks.keychains, "a bare invite cannot overwrite a saved sign-in")
+
+        Stub.answer(roster("TTWO2", "UTWO", name: "Other"))
+        output = await slack("--slot=slack:2", "list")
+        check(output.slackTeam == "TTWO2" && output.slackClient == "33.44" && output.accountName == "Other" && !revealing(output), "the second account describes itself")
+        check(Stub.calls.allSatisfy { $0.authorization == "Bearer xoxp-two" }, "with its own token")
+        Stub.answer(roster("TONE1", "UONE"))
+        output = await slack("list", "--refresh")
+        check(output.slackTeam == "TONE1" && output.slackClient == "11.22", "and the first still describes the first")
+
+        // Signing in again to one account, while the browser offers them all
+        let sessions = TestHooks.keychains
+        let known = contents(TestHooks.cache)
+        let state = contents(TestHooks.support)
+        let first = try Keychain.load()!
+        let again = "--reconnect=" + one
+        check(first.account == one && first.state != nil && !known.isEmpty && !state.isEmpty, "something to protect")
+        func kept() -> Bool { TestHooks.keychains == sessions && contents(TestHooks.cache) == known && contents(TestHooks.support) == state }
+        func identity(_ team: String, _ user: String) -> Stub.Answer { ok(#"{"ok":true,"team_id":"\#(team)","user_id":"\#(user)","team":"Harbor"}"#) }
+        /// `meanwhile` happens after Slack named the account and before anything is saved.
+        func attempt(_ named: Stub.Answer?, meanwhile: @escaping () -> Void = {}) async -> Output {
+            Stub.answer {
+                if $0.method == "oauth.v2.access" { return signedIn(#"{"id":"TONE1"}"#, token: "xoxp-again") }
+                meanwhile()
+                return named
+            }
+            let output = await slack(again, "login", "11.22")
+            check(Stub.calls.map(\.method) == ["oauth.v2.access", "auth.test"] && Stub.calls.last?.authorization == "Bearer xoxp-again", "asks with the new token, and revokes nothing: \(Stub.methods)")
+            check(!revealing(output) && !["TONE1", "TTWO2", one].contains { output.error.contains($0) }, "nothing private: \(output.error)")
+            return output
+        }
+        let limited: Stub.Answer = (429, "", ["Retry-After": "30"])
+        for (named, advice) in [
+            (identity("TONE1", "UTWO"), "different account"), (identity("TTWO2", "UONE"), "different account"),
+            (ok(), "couldn’t confirm"), (ok(#"{"ok":true,"team_id":"TONE1"}"#), "couldn’t confirm"), (identity("tone1", "UONE"), "couldn’t confirm"),
+            (refused("invalid_auth"), "couldn’t confirm"), (limited, "couldn’t confirm"), ((500, "", [:]), "couldn’t confirm"), (nil, "couldn’t confirm"),
+        ] as [(Stub.Answer?, String)] {
+            output = await attempt(named)
+            check(output.error.contains(advice) && output.accountChanged == nil && output.errorCode == nil, "advice: \(output.error)")
+            check(kept(), "session, key, cache and drafts stay after: \(advice)")
+        }
+        Stub.answer { _ in signedIn(#"{"id":"TONE1"}"#, token: "xoxb-bot") }
+        output = await slack(again, "login", "11.22")
+        check(output.error.contains("user token") && Stub.methods == ["oauth.v2.access"] && kept(), "no user token: \(output.error)")
+        output = await slack("--account=" + one, "state-load")
+        check(output.savedDrafts == "{}", "the drafts still open: \(output.error)")
+
+        // The cache may name someone else, but only Slack's answer counts.
+        output = await attempt(identity("TONE1", "UONE"))
+        let new = try Keychain.load()
+        check(output.error.isEmpty && new?.accessToken == "xoxp-again" && new?.account == one && new?.state?.secret == first.state?.secret, "the same account: \(output.error)")
+        check(new?.cacheID != first.cacheID && contents(TestHooks.support) == state && TestHooks.keychains[2] == sessions[2], "keeps its drafts, and the other slot")
+        output = await slack("--account=" + one, "state-load")
+        check(output.savedDrafts == "{}", "and can read them: \(output.error)")
+        func restore() throws {
+            TestHooks.keychains = sessions
+            for (name, data) in state { try data.write(to: TestHooks.support.appendingPathComponent(name)) }
+            for (name, data) in known {
+                try FileManager.default.createDirectory(at: TestHooks.cache, withIntermediateDirectories: true)
+                try data.write(to: TestHooks.cache.appendingPathComponent(name))
+            }
+        }
+
+        // Changes by another window while the browser is open
+        func encoded(_ change: (inout Session) -> Void) throws -> Data {
+            var session = first
+            change(&session)
+            return try JSONEncoder().encode(session)
+        }
+        let two = accountKey(Identity(team_id: "TTWO2", user_id: "UTWO"))!
+        let refreshed = try encoded { $0.accessToken = "xoxp-newer" }
+        let other = try encoded { $0.account = two; $0.state = nil; $0.cacheID = "two" }
+        let unknown = try encoded { $0.account = nil; $0.cacheID = "unknown" }  // a plain login keeps the key until it is confirmed
+        let foreign = try encoded { $0.account = nil; $0.state?.account = two }
+        let key = String(decoding: try JSONEncoder().encode(first.state), as: UTF8.self)
+        let damaged = Data(#"{"accessToken":7,"state":\#(key)}"#.utf8)
+        let theirs = Data(#"{"account":"\#(two)","accessToken":7}"#.utf8)
+        for (now, allowed) in [(refreshed, true), (damaged, true), (Data("junk".utf8), true), (nil, true), (other, false), (unknown, false), (foreign, false), (theirs, false)] as [(Data?, Bool)] {
+            try restore()
+            output = await attempt(identity("TONE1", "UONE")) { TestHooks.keychains[1] = now }
+            let name = now == refreshed ? "refreshed" : now == damaged ? "damaged" : now == other ? "other" : now == unknown ? "unknown" : now == foreign ? "foreign" : now == theirs ? "theirs" : "junk or signed out"
+            check(output.error.isEmpty == allowed, "meanwhile \(name): \(output.error)")
+            if allowed {
+                check(try Keychain.load()?.accessToken == "xoxp-again", "recovers from \(name)")
+                if now == refreshed || now == damaged { check(try Keychain.load()?.state?.secret == first.state?.secret && contents(TestHooks.support) == state, "with its drafts: \(name)") }
+            } else {
+                check(output.error.contains("Another sign-in") && TestHooks.keychains[1] == now && contents(TestHooks.support) == state && contents(TestHooks.cache) == known, "leaves \(name) alone")
+            }
+        }
+        // Already someone else's: no browser and no request
+        for now in [other, foreign, theirs] {
+            try restore()
+            TestHooks.keychains[1] = now
+            opened = []
+            Stub.answer { _ in nil }
+            output = await slack(again, "login", "11.22")
+            check(output.error.contains("Another sign-in") && opened.isEmpty && Stub.calls.isEmpty && TestHooks.keychains[1] == now && !revealing(output), "occupied: \(output.error)")
+        }
+        // An unnamed session that was there from the start, from an earlier version, can be replaced.
+        try restore()
+        TestHooks.keychains[1] = unknown
+        output = await attempt(identity("TONE1", "UONE")) { TestHooks.keychains[1] = try? encoded { $0.account = nil; $0.cacheID = "unknown"; $0.accessToken = "xoxp-newer" } }
+        check(try output.error.isEmpty && Keychain.load()?.state?.secret == first.state?.secret, "an unnamed session is recovered, also after a refresh: \(output.error)")
+        try restore()
+    }
+
+    // The Client ID survives a token refresh, and never comes without a confirmed account.
+    var expired = try Keychain.load()!
+    expired.refreshToken = "xoxe-1"
+    expired.expiresAt = Date(timeIntervalSinceNow: 10)
+    try Keychain.save(expired)
+    Stub.answer { $0.method == "oauth.v2.access" ? ok(renewed) : roster("TONE1", "UONE")($0) }
+    output = await slack("list", "--refresh")
+    check(output.slackTeam == "TONE1" && output.slackClient == "11.22" && Stub.methods.contains("oauth.v2.access"), "after a refresh")
+    for answer in [ok(), refused("fatal_error"), nil] as [Stub.Answer?] {
+        try Keychain.save(Session(clientID: "11.22", accessToken: "xoxp-unknown", cacheID: "unknown"))
+        Stub.answer { $0.method == "auth.test" ? answer : ok(#"{"ok":true,"channels":[]}"#) }
+        output = await slack("list")
+        check(object(output)["slackTeam"] == nil && object(output)["slackClient"] == nil, "nothing about an unconfirmed session")
+    }
+    try Keychain.save(Session(clientID: "not an ID", accessToken: "xoxp-odd", cacheID: "odd"))
+    Stub.answer(roster("TONE1", "UONE"))
+    output = await slack("list")
+    check(output.slackTeam == "TONE1" && object(output)["slackClient"] == nil, "a damaged Client ID is left out")
+    try Keychain.save(Session(clientID: "11.22", accessToken: "xoxp-org", cacheID: "org"))
+    Stub.answer(roster("EORG1", "UONE"))
+    output = await slack("list")
+    check(output.account != nil && object(output)["slackTeam"] == nil && object(output)["slackClient"] == nil, "an organization is not a workspace")
+
+    // A token from a terminal does not say which app it came from, even beside a saved session.
+    try Keychain.save(Session(clientID: "11.22", accessToken: "xoxp-one", cacheID: "one", account: one))
+    setenv("SLACK_TOKEN", "xoxp-terminal", 1)
+    for arguments in [["list"], ["--account=" + one, "list", "--refresh"]] {
+        Stub.answer(roster("TONE1", "UONE"))
+        output = await run(arguments)
+        check(output.slackTeam == "TONE1" && object(output)["slackClient"] == nil && !revealing(output), "no Client ID for SLACK_TOKEN")
+    }
+    unsetenv("SLACK_TOKEN")
+
+    TestHooks.keychains = [:]
+    AccountSlot.$number.withValue(2) {
+        try? FileManager.default.removeItem(at: TestHooks.folder)
+        try? FileManager.default.removeItem(atPath: AccountSlot.name(TestHooks.lock))
+    }
+    try? FileManager.default.removeItem(at: TestHooks.support)
+}
+
+do {
+    _ = try CallbackServer().waitForCode(state: "s", timeout: 0)
+    check(false, "a sign-in runs out of time")
+} catch {
+    let late = Output(failure: error)
+    check(late.error == "sign-in timed out; run `slack login` to try again" && late.errorCode == .signInTimeout, "timeout: \(late.error)")
+}
+let closed = Output(failure: SlackError.usage("sign-in cancelled"))
+check(closed.errorCode == nil, "closing the dialog is only a cancellation")
+TestHooks.keychain = nil
+output = await slack("list")
+check(output.error == "not signed in; run `slack login`" && output.errorCode == .signedOut, "signed out: \(output.error)")
+TestHooks.keychain = Data("{".utf8)
+output = await slack("unlock")
+check(output.error.contains("unreadable; run `slack logout`") && output.errorCode == .signedOut, "unreadable: \(output.error)")
+
 try Keychain.save(session(expiresIn: 3_600))
+Stub.answer { $0.method == "conversations.history" ? refused("missing_scope") : ok(syncMe) }
+output = await slack("history", "C1")
+check(output.error.contains("missing_scope") && output.errorCode == .permissionMissing, "history without a permission: \(output.error)")
+
 Stub.answer { _ in ok() }
 output = await slack("logout")
 check(output.error.isEmpty && Stub.methods == ["auth.revoke"] && TestHooks.keychain == nil, "sign-out")

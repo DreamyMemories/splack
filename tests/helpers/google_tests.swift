@@ -16,6 +16,9 @@ final class Stub: URLProtocol, @unchecked Sendable {
     /// Seconds before the answer arrives. Zero answers at once.
     nonisolated(unsafe) static var latency: (Call) -> TimeInterval = { _ in 0 }
 
+    /// Further headers of every answer.
+    nonisolated(unsafe) static var headers: [String: String] = [:]
+
     /// Paths in the order they were answered, with "?more" after later pages.
     static var answered: [String] { lock.withLock { finished } }
     static var calls: [Call] { lock.withLock { recorded } }
@@ -51,7 +54,7 @@ final class Stub: URLProtocol, @unchecked Sendable {
             return
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: answer.status, httpVersion: nil,
-            headerFields: ["Content-Type": answer.json.hasPrefix("<") ? "text/html" : "application/octet-stream"])!
+            headerFields: ["Content-Type": answer.json.hasPrefix("<") ? "text/html" : "application/octet-stream"].merging(Self.headers) { $1 })!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         let payload = answer.json.hasPrefix("base64:") ? Data(base64Encoded: String(answer.json.dropFirst(7)))! : Data(answer.json.utf8)
         client?.urlProtocol(self, didLoad: payload)
@@ -167,6 +170,23 @@ Stub.answer { $0.url.path == "/v1/spaces" ? (200, #"{"spaces":[{"name":"spaces/D
 result = await list(me: me, unread: false, client: api, cache: &cache)
 check(result.rooms.first?.name == "Bea" && result.error.contains("connection lost"), "stale name kept on failure")
 check(roomName([User(name: me, displayName: "Me")], me: me, cache: cache) == "Me (you)", "notes to self")
+for other in ["spaces/A", "invalid"] {
+    Stub.answer { _ in (200, #"{"spaces":[{"name":"spaces/A","spaceType":"SPACE"},{"name":"\#(other)"}]}"#) }
+    let partial = await list(me: me, client: api, cache: &cache)
+    check(partial.rooms.map(\.id) == ["spaces/A"] && !partial.error.isEmpty, "a repeated or malformed space makes the list incomplete")
+}
+for last in [#"{"error":"unexpected"}"#, #"{"spaces":null}"#, #"{"spaces":[],"nextPageToken":null}"#] {
+    Stub.answer { call in
+        (200, call.query("pageToken") == nil ? #"{"spaces":[{"name":"spaces/A"}],"nextPageToken":"n"}"# : last)
+    }
+    let partial = await list(me: me, client: api, cache: &cache)
+    check(partial.rooms.map(\.id) == ["spaces/A"] && partial.error.contains("unexpected response") && Stub.calls.count == 2,
+          "a malformed second page is not a complete conversation list")
+}
+Stub.answer { _ in (200, #"{"spaces":[{"name":"spaces/A","spaceType":"SPACE"}],"nextPageToken":"loop"}"#) }
+result = await list(me: me, client: api, cache: &cache)
+check(result.rooms.map(\.id) == ["spaces/A"] && result.roomsTruncated == true && !result.error.isEmpty && Stub.calls.count == 2,
+      "a repeated page token ends the list and keeps the usable rooms once")
 
 // Unread
 func space(_ id: String, _ active: String) -> String {
@@ -281,8 +301,8 @@ check(result.messages.map(\.ts) == ["spaces/A/messages/1", "spaces/A/messages/3"
 let first = result.messages[0]
 check(first.created == "2026-01-02T09:05:06.123", "the message keeps the timestamp used to order threads")
 check(first.replies == 2 && result.messages[1].replies == 0, "reply counts")
-check(first.thread == "spaces/A/threads/T" && first.author == "User 2" && !first.mine && first.mentioned, "message fields")
-check(result.messages[1].mine && !result.messages[1].mentioned, "own messages never mention me")
+check(first.thread == "spaces/A/threads/T" && first.author == "User 2" && !first.mine && first.mentioned && first.personal == true, "message fields")
+check(result.messages[1].mine && !result.messages[1].mentioned && result.messages[1].personal == nil, "own messages never mention me")
 check(first.reactions.map(\.name) == ["thumbsup", "🥳", "cat"] && first.reactions.map(\.count) == [2, 1, 3], "reactions")
 check(first.reactions.map(\.glyph) == ["👍", "🥳", ""] && first.reactions.map(\.mine) == [true, false, true], "own reactions")
 check(Stub.calls.last?.query("filter") == #"user.name = "users/1""#, "reaction filter")
@@ -296,7 +316,18 @@ check(cache.users["users/2"] == "User 2", "sender names are cached")
 let keys = try JSONSerialization.jsonObject(with: encode(result)) as! [String: Any]
 check(Set(keys.keys) == ["error", "rooms", "messages", "active", "googleReplies"] && result.active == "2026-01-02T09:05:06.123", "envelope")
 check(Set((keys["messages"] as! [[String: Any]])[0].keys)
-    == ["ts", "created", "createTime", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files"], "message keys")
+    == ["ts", "created", "createTime", "thread", "author", "time", "text", "reactions", "replies", "mine", "mentioned", "user", "participating", "date", "files", "personal"], "message keys")
+
+// "@all" mentions you, but not by name.
+do {
+    let me1 = #"{"userMention":{"user":{"name":"users/1"}}}"#
+    let all = #"{"userMention":{"user":{"name":"users/all"}}}"#
+    let bea = #"{"userMention":{"user":{"name":"users/12"}}}"#
+    let raw = [all, me1, all + "," + me1, bea].enumerated().map { message("P\($0.offset)", "P\($0.offset)", extra: #","annotations":[\#($0.element)]"#) }
+    let decoded = try JSONDecoder().decode([RawMessage].self, from: Data(("[" + raw.joined(separator: ",") + "]").utf8))
+    let shown = render(decoded, threads: [:], me: me, cache: &cache)
+    check(shown.map(\.mentioned) == [true, true, true, false] && shown.map(\.personal) == [nil, true, true, nil], "a mention of everyone is not personal")
+}
 
 // Older roots can have replies newer than the boundary, even on another API page.
 do {
@@ -449,6 +480,21 @@ do {
     check(output.error.isEmpty && output.messages.count == 5 && local.reactions.isEmpty, "messages survive a rate limit on reactions")
     check(Set(lookups()) == names([100, 99, 98]) && lookups().count == 3, "and no lookups follow it: \(lookups())")
     Stub.latency = { _ in 0 }
+    Stub.answer(server(3))
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(output.messages.count == 5 && lookups().isEmpty, "refreshing during a reactions limit reads only messages")
+    local.reactionsAfter = .distantPast
+    Stub.answer(server(3))
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(output.error.isEmpty && lookups().count == 5, "reactions return when the wait ends")
+    for thread in [false, true] {
+        local = Cache(account: me)
+        Stub.answer(server(12, second: (429, "{}")))
+        output = thread ? await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, client: api, cache: &local)
+            : await history(room: "spaces/A", me: me, client: api, cache: &local)
+        check(output.error.hasPrefix("rate limited") && output.messages.count == 12 &&
+            lookups().count <= (thread ? 0 : Limit.earlyReactionLookups), "a failed page starts no further reaction lookups")
+    }
 }
 
 @MainActor func participation(_ replyFrom: String, _ extra: String = "") async -> [Bool] {
@@ -593,12 +639,12 @@ do {
               "\(why): once each, not my own: \(unread.map(\.post.ts))")
         check(unread.map(\.room) == ["spaces/AAQAgroup-1", "spaces/AAQAspace_2", "spaces/dm3"], "\(why): rooms")
         if let post = unread.first?.post {
-            check(post.thread == "spaces/AAQAgroup-1/threads/T1x" && post.reply == true && !post.mentioned && !post.mine, "a group chat reply")
+            check(post.thread == "spaces/AAQAgroup-1/threads/T1x" && post.reply == true && !post.mentioned && post.personal == nil && !post.mine, "a group chat reply")
             check(post.createTime == "2026-01-02T14:33:07.123456Z" && post.created == "2026-01-02T14:33:07.123" && !post.time.isEmpty && !post.date.isEmpty, "its times")
             check(post.author == "Bea" && post.text == "ping" && post.reactions.isEmpty, "a remembered name labels it")
         }
         if unread.count == 3 {
-            check(unread[1].post.mentioned && unread[1].post.reply == true && unread[1].post.text.count == SyncLimit.snippetCharacters + 1, "mention and snippet")
+            check(unread[1].post.mentioned && unread[1].post.personal == true && unread[1].post.reply == true && unread[1].post.text.count == SyncLimit.snippetCharacters + 1, "mention and snippet")
             check(unread[2].post.reply == nil && unread[2].post.text == "ping\n[file: b.pdf]" && unread[2].post.files.isEmpty, "a file is only named")
         }
         check(output.pages?.isEmpty ?? true && output.rooms.isEmpty && output.messages.isEmpty, "\(why): never news or history")
@@ -638,6 +684,7 @@ do {
 
     // A failed search leaves the rest of the pass alone, and is not repeated
     for answer: Stub.Answer? in [nil, (429, "{}"), (401, "{}"), (404, "<html>"), (500, "{}"), (200, "[]"), (200, #"{"results":7}"#),
+                                 (200, #"{"results":null}"#), (200, #"{"error":{"status":"UNAVAILABLE"}}"#),
                                  (400, #"{"error":{"status":"INVALID_ARGUMENT","message":"private"}}"#),
                                  (403, #"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#)] {
         serve([answer])
@@ -692,6 +739,11 @@ do {
 }
 
 // Replies
+for bad in [#"{"messages":null}"#, #"{"error":{"status":"UNAVAILABLE"}}"#] {
+    Stub.answer { _ in (200, bad) }
+    let lost = await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, client: api, cache: &cache)
+    check(!lost.error.isEmpty && lost.messages.isEmpty, "a malformed thread is not an empty one")
+}
 Stub.answer { _ in (200, #"{"messages":["# + [message("2", "T", reply: true), message("1", "T")].joined(separator: ",") + "]}") }
 result = await replies(room: "spaces/A", thread: "spaces/A/threads/T", me: me, client: api, cache: &cache)
 check(result.messages.map(\.replies) == [1, 0] && result.messages[0].ts.hasSuffix("/1"), "root first")
@@ -766,7 +818,8 @@ check(result.error.isEmpty && Stub.calls.count == 2, "one retry")
 check(Stub.calls[0].query("requestId") == Stub.calls[1].query("requestId"), "retry reuses the request ID")
 Stub.answer { _ in Stub.callNumber == 1 ? nil : (429, "{}") }
 result = await send(room: "spaces/A", text: "hi", client: api)
-check(result.error.contains("rate limited") && result.error.contains("may have been sent"), "ambiguity survives the retry")
+check(result.error.contains("rate limited") && result.error.contains("may have been sent") && !result.error.contains("retry after"),
+      "ambiguity survives the retry: \(result.error)")
 Stub.answer { _ in (403, #"{"error":{"status":"PERMISSION_DENIED","message":"private detail","details":[{"reason":"SERVICE_DISABLED"}]}}"#) }
 result = await send(room: "spaces/A", text: "hi", client: api)
 check(Stub.calls.count == 1 && result.error.contains("enable the Google Chat API"), "no retry after a refusal")
@@ -1159,11 +1212,25 @@ check(mode == 0o600, "cache is private")
 do {
     let loaded = Cache.load(account: me, from: cacheFile)
     let before = try FileManager.default.attributesOfItem(atPath: cacheFile.path)[.modificationDate] as! Date
-    Thread.sleep(forTimeInterval: 0.05)
+    try await Task.sleep(for: .milliseconds(50))
     var current = loaded
     if current != loaded { current.prune(); current.save(to: cacheFile) }
     let after = try FileManager.default.attributesOfItem(atPath: cacheFile.path)[.modificationDate] as! Date
     check(before == after, "an unchanged cache is not rewritten")
+    current.holdReactions(.rateLimited(method: "reactions.list", retryAfter: 3600))
+    current.save(to: cacheFile)
+    var slow = loaded
+    slow.holdReactions(.rateLimited(method: "reactions.list", retryAfter: 30))
+    slow.save(to: cacheFile)
+    let held = Cache.load(account: me, from: cacheFile)
+    check((held.reactionsAfter?.timeIntervalSinceNow ?? 0) > 3500, "an older cache save preserves a longer reactions wait")
+    check(Cache.load(account: "users/5", from: cacheFile).reactionsAfter == nil, "a wait only belongs to the signed-in account")
+    let linked = folder.appending(path: "linked")
+    try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: cacheFile.deletingLastPathComponent())
+    let linkedFile = linked.appending(path: "names.json")
+    check(Cache.load(account: me, from: linkedFile).users.isEmpty, "a linked cache folder is ignored")
+    Cache.delete(linkedFile)
+    check(FileManager.default.fileExists(atPath: cacheFile.path), "deleting a cache does not follow a linked folder")
     var large = Cache(account: me)
     for i in 0..<(Limit.cachedReactions + 5) {
         large.reactions["m\(i)"] = Cache.Reactions(
@@ -1222,6 +1289,191 @@ for (status, payload, expected) in [
     let output = await history(room: "spaces/A", me: me, client: api, cache: &cache)
     check(output.error.contains(expected) && !output.error.contains("private") && Stub.calls.count == 1,
           "history refusal \(status): \(output.error)")
+    let code: ErrorCode? = status == 401 ? .signedOut : expected.contains("google login") ? .permissionMissing : nil
+    check(output.errorCode == code, "history code \(status)")
+    let listed = await list(me: me, client: api, cache: &cache)
+    check(listed.errorCode == code && listed.error.contains(expected), "list code \(status): \(listed.error)")
+    // Finding out whom a message mentions fails before anything is sent. A plain denial only means unknown members.
+    guard code != nil else { continue }
+    var fresh = Cache(account: me)
+    do {
+        _ = try await roster(of: "spaces/A", client: api, cache: &fresh)
+        check(false, "the lookup is refused")
+    } catch {
+        let refused = Output(failure: error)
+        check(refused.error.hasPrefix("cannot look up mentions, so nothing was sent: ") && refused.errorCode == code, "mention code \(status)")
+    }
+}
+
+// How long to wait, and whether it is a rate limit at all
+do {
+    /// The seconds in an error, or -1 when it names none.
+    func wait(_ error: String) -> Int { error.firstMatch(of: #/retry after (\d+)s/#).flatMap { Int($0.1) } ?? -1 }
+    func near(_ seconds: Int) -> ClosedRange<Int> { seconds + Limit.retryJitter.lowerBound...seconds + Limit.retryJitter.upperBound }
+    func reasons(_ status: String, details: String = "", errors: String = "") -> String {
+        #"{"error":{"code":403,"message":"private","status":"\#(status)","details":[\#(details)],"errors":[\#(errors)]}}"#
+    }
+    var local = Cache(account: me)
+    func read(_ status: Int, _ json: String, _ headers: [String: String] = [:]) async -> String {
+        Stub.headers = headers
+        defer { Stub.headers = [:] }
+        Stub.answer { _ in (status, json) }
+        let output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+        check(Stub.calls.count == 1 && !output.error.contains("private"), "one request for \(status): \(output.error)")
+        return output.error
+    }
+    for json in [reasons("RESOURCE_EXHAUSTED"), reasons("PERMISSION_DENIED", details: #"{},{"reason":"RATE_LIMIT_EXCEEDED"}"#),
+                 reasons("PERMISSION_DENIED", errors: #"{"reason":"rateLimitExceeded"}"#),
+                 #"{"error":{"code":403,"errors":[{"domain":"usageLimits","reason":"userRateLimitExceeded"}]}}"#] {
+        let error = await read(403, json, ["Retry-After": "30"])
+        check(error.hasPrefix("rate limited by Google (messages.list)") && near(30).contains(wait(error)), "403 limit: \(error)")
+    }
+    for json in [reasons("PERMISSION_DENIED"), reasons("PERMISSION_DENIED", details: #"{"reason":"SERVICE_DISABLED"}"#),
+                 reasons("PERMISSION_DENIED", errors: #"{"reason":"quotaExceeded"}"#), reasons("PERMISSION_DENIED", errors: #"{"reason":7}"#),
+                 #"{"error":{"status":"PERMISSION_DENIED","message":"rateLimitExceeded"}}"#, "<html>"] {
+        let error = await read(403, json, ["Retry-After": "30"])
+        check(!error.isEmpty && !error.contains("rate limited") && wait(error) == -1, "403 refusal: \(error)")
+    }
+    let date = "Wed, 30 Dec 2026 10:00:00 GMT"
+    for (header, seconds) in [("90", 90), (" 0 ", 0), ("99999999999999999999", Limit.retrySeconds), ("-5", nil), ("+5", nil), ("1.5", nil), ("soon", nil), ("", nil),
+                              ("Wed, 30 Dec 2026 10:02:00 GMT", 120), ("Wed, 30 Dec 2026 09:00:00 GMT", 0), ("Fri, 30 Dec 2050 10:00:00 GMT", Limit.retrySeconds)] as [(String, Int?)] {
+        let headers = ["Retry-After": header, "Date": date]
+        var error = await read(429, "{}", headers)
+        check(error.hasPrefix("rate limited") && near(seconds ?? Limit.retryDefault).contains(wait(error)), "429 with \(header): \(error)")
+        error = await read(503, #"{"error":{"status":"UNAVAILABLE"}}"#, headers)
+        check(error.hasPrefix("Google error (messages.list): UNAVAILABLE") && (seconds.map { near($0).contains(wait(error)) } ?? (wait(error) == -1)), "503 with \(header): \(error)")
+    }
+    var error = await read(429, "{}")
+    check(near(Limit.retryDefault).contains(wait(error)), "a minute unless told otherwise: \(error)")
+    error = await read(503, "<html>", ["Retry-After": "30"])
+    check(error.hasPrefix("Google returned HTTP 503 (messages.list)") && near(30).contains(wait(error)), "503 without a payload: \(error)")
+
+    // A later refusal can ask for a longer wait than the first.
+    let short = GoogleError.rateLimited(method: "members.list", retryAfter: 60)
+    let long = GoogleError.unavailable(method: "messages.list", code: nil, retryAfter: 3600)
+    let expired = GoogleError.api(method: "spaces.list", code: "UNAUTHENTICATED", reason: nil)
+    for (one, two) in [(short, long), (long, short)] {
+        let requests = await fanOut([one, two]) { problem -> Int in throw problem }
+        check(requests.error?.delay == 3600 && GoogleError.combining(one, two)?.delay == 3600, "keep the longest of simultaneous waits")
+        check(GoogleError.combining(one, expired)?.isSignedOut == true && GoogleError.combining(expired, two)?.isSignedOut == true, "an expired session stops the account")
+    }
+
+    let dm = space("A", "09:30:00", type: "DIRECT_MESSAGE")
+    for status in [429, 503] {
+        Stub.headers = ["Retry-After": "3600"]
+        defer { Stub.headers = [:] }
+        Stub.answer { call in
+            if call.url.path == "/v1/spaces", call.query("pageToken") == nil {
+                return (200, #"{"spaces":[\#(dm)],"nextPageToken":"another"}"#)
+            }
+            return (status, "{}")
+        }
+        var scratch = Cache(account: me)
+        let partial = await list(me: me, client: api, cache: &scratch)
+        check(near(3600).contains(wait(partial.error)) && partial.rooms.map(\.id) == ["spaces/A"] &&
+            Stub.calls.count == 2, "a delayed second page keeps the first and starts no lookups")
+        Stub.answer { call in
+            if call.url.path == "/v1/spaces" { return (200, #"{"spaces":[\#(dm)]}"#) }
+            if call.url.path.hasSuffix("/messages") { return (200, #"{"messages":[\#(message("1", "T"))]}"#) }
+            return (status, "{}")
+        }
+        let pass = await sync(syncPlan(#"{"epoch":"2026-01-02T09:00:00Z","hints":true,"take":3}"#), me: me, readState: true, client: api, cache: &scratch)
+        check(near(3600).contains(wait(pass.error)) && pass.pages?.first?.messages.count == 1 && pass.rooms.count == 1 &&
+            Stub.calls.count == 3 && Stub.calls.last?.url.path.hasSuffix("/members") == true, "a delay on names keeps new rooms but defers the search")
+        let search = await sync(syncPlan(#"{"epoch":"2026-01-02T10:00:00Z","hints":true}"#), me: me, readState: true, client: api, cache: &scratch)
+        check(search.hintsFailed == true && near(3600).contains(search.hintsRetryAfter ?? -1) &&
+            search.error.isEmpty && search.googleUnreadComplete == nil, "a delayed search holds only the next search")
+    }
+
+    // A limit on one conversation is not a loss of access to it.
+    Stub.answer { call in call.url.path == "/v1/spaces" ? (200, #"{"spaces":[\#(spacesNow)]}"#) : (403, reasons("PERMISSION_DENIED", errors: #"{"reason":"rateLimitExceeded"}"#)) }
+    let limited = await sync(syncPlan(#"{\#(knownRooms),"take":5}"#), me: me, readState: true, client: api, cache: &local)
+    check(limited.error.hasPrefix("rate limited") && Stub.calls.count == 2 && limited.pages?.isEmpty == true, "a 403 limit stops the pass: \(limited.error)")
+
+    // A message Google may have accepted: no repeat before the wait is over, and no advice to send it again
+    Stub.headers = ["Retry-After": "30"]
+    for json in [#"{"error":{"status":"UNAVAILABLE"}}"#, ""] {
+        Stub.answer { _ in (503, json) }
+        let output = await send(room: "spaces/A", text: "hi", client: api)
+        check(Stub.calls.count == 1 && output.error.contains("may have been sent") && !output.error.contains("rate limited") && wait(output.error) == -1, "503 on a send: \(output.error)")
+    }
+    Stub.answer { _ in (403, reasons("RESOURCE_EXHAUSTED")) }
+    var output = await send(room: "spaces/A", text: "hi", client: api)
+    check(Stub.calls.count == 1 && output.error.hasPrefix("rate limited") && near(30).contains(wait(output.error)) &&
+          !output.error.contains("may have been sent"), "a limit posts nothing: \(output.error)")
+    for command in [["edit", "spaces/A", target], ["delete", "spaces/A", target], ["react", "spaces/A", target, "👍"]] {
+        Stub.answer { _ in (503, "{}") }
+        failure = await attempt(command, "new")
+        check(Stub.calls.count == 1 && failure.contains("HTTP 503"), "\(command[0]) is not repeated: \(failure)")
+    }
+    for headers in [[:], ["Retry-After": "0"], ["Retry-After": "Wed, 30 Dec 2026 09:59:00 GMT", "Date": date]] {
+        Stub.headers = headers
+        Stub.answer { _ in Stub.callNumber == 1 ? (503, "{}") : (200, #"{"name":"spaces/A/messages/9"}"#) }
+        output = await send(room: "spaces/A", text: "hi", client: api)
+        check(output.error.isEmpty && Stub.calls.count == 2 && Stub.calls[0].query("requestId") != nil &&
+              Stub.calls[0].query("requestId") == Stub.calls[1].query("requestId"), "without a wait, the same request ID once more")
+    }
+    Stub.headers = [:]
+    Stub.answer { _ in Stub.callNumber == 1 ? (503, "{}") : (429, "{}") }
+    output = await send(room: "spaces/A", text: "hi", client: api)
+    check(Stub.calls.count == 2 && wait(output.error) == -1 && output.error.contains("message may have been sent"),
+          "a rate limit on the second attempt leaves the first unconfirmed: \(output.error)")
+}
+
+// Page sizes: each read has its own, and one that is too large for the response limit is read smaller
+do {
+    var local = Cache(account: me)
+    func sizes() -> [String?] { Stub.calls.filter { $0.url.path.hasSuffix("/messages") }.map { $0.query("pageSize") } }
+    func rows(_ ids: some Sequence<Int>, reply: Bool = false) -> String { ids.map { message("\($0)", "T", reply: reply) }.joined(separator: ",") }
+    let huge = String(repeating: " ", count: Limit.responseBytes + 1)
+
+    Stub.answer { call in (200, #"{"messages":[\#(message(call.query("pageToken") ?? "1", "T", reply: true))],"nextPageToken":"\#(Stub.callNumber + 1)"}"#) }
+    _ = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(sizes() == Array(repeating: "100", count: Limit.messagePages), "history: \(sizes())")
+    Stub.answer { call in (200, #"{"messages":[\#(message(call.query("pageToken") ?? "1", "T", reply: true))],"nextPageToken":"\#(Stub.callNumber + 1)"}"#) }
+    _ = await replies(room: "spaces/A", thread: thread, me: me, client: api, cache: &local)
+    check(sizes() == Array(repeating: "200", count: Limit.messagePages), "a thread: \(sizes())")
+    Stub.answer { _ in (200, #"{"messages":[\#(rows((1...200).reversed(), reply: true))],"nextPageToken":"n"}"#) }
+    var output = await replies(room: "spaces/A", thread: thread, me: me, client: api, cache: &local)
+    check(sizes() == ["200"] && output.messages.count == Limit.threadMessages && output.error.contains("truncated"), "one request fills a thread")
+    Stub.answer { call in
+        if call.query("pageSize") == "200" { return (200, huge) }
+        return call.query("pageToken") == nil ? (200, #"{"messages":[\#(message("2", "T", reply: true))],"nextPageToken":"n"}"#) : (200, #"{"messages":[\#(message("1", "T"))]}"#)
+    }
+    output = await replies(room: "spaces/A", thread: thread, me: me, client: api, cache: &local)
+    check(sizes() == ["200", "100", "100"] && output.error.isEmpty && output.messages.count == 2, "a smaller size holds for every page: \(sizes()) \(output.error)")
+    Stub.answer { _ in (200, huge) }
+    output = await replies(room: "spaces/A", thread: thread, me: me, client: api, cache: &local)
+    check(sizes() == ["200", "100"] && output.error.contains("too large"), "and is tried once: \(sizes())")
+
+    // Unread: one message behind more replies than the old page held
+    let busy = Space(name: "spaces/A", spaceType: "SPACE", displayName: "a", lastActiveTime: "2026-01-02T10:00:00Z")
+    func unread(_ page: @escaping (Int) -> String) async throws -> Bool {
+        Stub.answer { call in
+            call.url.path.hasSuffix("spaceReadState") ? (200, #"{"lastReadTime":"2026-01-02T08:00:00Z"}"#) : (200, page(Int(call.query("pageSize") ?? "") ?? 0))
+        }
+        return try await checkUnread(busy, known: nil, me: me, client: api).unread
+    }
+    let crowd = rows((2...151).reversed(), reply: true) + "," + message("1", "T")
+    check(try await unread { _ in #"{"messages":[\#(crowd)]}"# } && sizes() == ["1000"], "found behind 150 replies: \(sizes())")
+    check(try await unread { $0 == 1_000 ? huge : #"{"messages":[\#(message("1", "T"))]}"# } && sizes() == ["1000", "100"], "still checked when too large: \(sizes())")
+
+    // Sync: never more than the app accepts, and the newest of them
+    let plan = syncPlan(#"{"epoch":"2026-01-02T08:30:00Z","take":1,"rooms":[{"id":"spaces/A","after":"2026-01-02T08:30:00Z","active":""}]}"#)
+    for (count, next, more) in [(200, false, false), (200, true, true), (201, false, true)] {
+        Stub.answer { call in
+            call.url.path == "/v1/spaces" ? (200, #"{"spaces":[\#(space("A", "09:00:00"))]}"#)
+                : (200, #"{"messages":[\#(rows((1...count).reversed()))]\#(next ? #","nextPageToken":"n""# : "")}"#)
+        }
+        let page = await sync(plan, me: me, readState: true, client: api, cache: &local).pages?.first
+        check(sizes() == ["200"] && page?.messages.count == 200 && page?.more == more && page?.messages.last?.ts == "spaces/A/messages/\(count)", "\(count) messages, next \(next)")
+    }
+    Stub.answer { call in
+        if call.url.path == "/v1/spaces" { return (200, #"{"spaces":[\#(space("A", "09:00:00"))]}"#) }
+        return (200, call.query("pageSize") == "200" ? huge : #"{"messages":[\#(message("1", "T"))],"nextPageToken":"n"}"#)
+    }
+    let synced = await sync(plan, me: me, readState: true, client: api, cache: &local)
+    check(sizes() == ["200", "100"] && synced.error.isEmpty && synced.pages?.first?.messages.count == 1 && synced.pages?.first?.more == true, "sync reads less when too large: \(synced.error)")
 }
 
 // OAuth
@@ -1246,6 +1498,11 @@ check(session.domain == nil && hosted.domain?.hasPrefix("acme.example") == true 
 let kept = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(session))
 check(kept.domain == nil && kept.me == session.me, "sessions saved without an organization still open")
 check(error { _ = try grant(scope: "openid") }.contains("chat.messages"), "missing permissions")
+do { _ = try grant(scope: "openid") } catch { check(errorCodeOf(error) == .permissionMissing, "missing permissions have a code") }
+do { _ = try CallbackServer().waitForCode(state: "s", timeout: 0); check(false, "a sign-in runs out of time") } catch {
+    let late = Output(failure: error)
+    check(late.error == "sign-in timed out; run `google login` to try again" && late.errorCode == .signInTimeout, "timeout: \(late.error)")
+}
 check(error { _ = try grant(scope: OAuth.scopes.joined(separator: " "), aud: "other") }.contains("identify"), "wrong audience")
 
 let anonymous = Client(token: nil, protocols: [Stub.self])
@@ -1301,6 +1558,322 @@ for round in 1...2 {  // the second round reuses the fixed port at once
     check(received == "c" && status == 302 && location == link.absoluteString, "manual round \(round): \(status)")
     check(location?.contains("very-secret-verifier") == false && location?.contains("client_secret") == false, "nothing secret in the link")
 }
+
+// Refusals in the callback: known policies in plain words, and never the raw values
+for (query, expected) in [
+    ("error=access_denied", "sign-in cancelled in Google"),
+    ("error=admin_policy_enforced&error_description=private-detail", "administrator"),
+    ("error=org_internal", "its own organization"),
+    ("error=private-detail", "Google did not approve the sign-in"),
+    ("scope=private-detail", "Google did not approve the sign-in"),
+] {
+    let server = try CallbackServer()
+    let address = URL(string: server.redirect + "/?state=s&" + query)!
+    let visit = Task.detached { String(decoding: try await URLSession.shared.data(from: address).0, as: UTF8.self) }
+    let refusal = error { _ = try server.waitForCode(state: "s", timeout: 10) }
+    let page = try await visit.value
+    check(refusal.contains(expected) && !refusal.contains("private-detail") && !page.contains("private-detail"), "refusal \(query): \(refusal)")
+}
+
+// Sign-in with only a client ID. Manual sign-in is still on here, so no browser can open.
+TestHooks.protocols = [Stub.self]
+try FileManager.default.createDirectory(at: TestHooks.support, withIntermediateDirectories: true)
+@MainActor func command(_ arguments: [String], stdin: Data) async throws -> Output {
+    let source = folder.appending(path: "stdin")
+    try stdin.write(to: source)
+    let descriptor = open(source.path, O_RDONLY)
+    dup2(descriptor, 0)
+    close(descriptor)
+    return await run(arguments)
+}
+/// Sends the input in two pieces. With `failing`, the read after them fails instead of reaching the end.
+@MainActor func command(_ arguments: [String], pieces: (Data, Data), failing: Bool = false) async throws -> Output {
+    let pipe = Pipe()
+    let writer = pipe.fileHandleForWriting
+    try writer.write(contentsOf: pieces.0)
+    if failing {
+        try writer.write(contentsOf: pieces.1)
+        // An open pipe with nothing left in it reports EAGAIN.
+        _ = fcntl(pipe.fileHandleForReading.fileDescriptor, F_SETFL, O_NONBLOCK)
+    } else {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) {
+            try? writer.write(contentsOf: pieces.1)
+            try? writer.close()
+        }
+    }
+    dup2(pipe.fileHandleForReading.fileDescriptor, 0)
+    let output = await run(arguments)
+    withExtendedLifetime(pipe) {}
+    return output
+}
+struct Visit: Sendable { var authorize: URLComponents; var link: String }
+/// Plays the browser: follows /start, then returns to Splack with Google's answer.
+func approve(_ answer: String = "code=code-1") async throws -> Visit {
+    let start = URL(string: "http://127.0.0.1:\(OAuth.manualPort)/start")!
+    for _ in 0..<200 {
+        guard let (_, response) = try? await URLSession.shared.data(from: start, delegate: Stay()),
+              let link = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location"),
+              let authorize = URLComponents(string: link) else {
+            try await Task.sleep(for: .milliseconds(25))
+            continue
+        }
+        let state = authorize.queryItems?.first { $0.name == "state" }?.value ?? ""
+        _ = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(OAuth.manualPort)/?state=\(state)&\(answer)")!)
+        return Visit(authorize: authorize, link: link)
+    }
+    throw URLError(.cannotConnectToHost)
+}
+func form(_ call: Stub.Call) -> [String: String] {
+    var parts = URLComponents()
+    parts.percentEncodedQuery = String(decoding: call.body, as: UTF8.self)
+    return Dictionary((parts.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
+}
+func tokens(_ audience: String, sub: String = "77") -> String {
+    let claims = OAuth.base64URL(Data(#"{"sub":"\#(sub)","aud":"\#(audience)"}"#.utf8))
+    return #"{"access_token":"a2","refresh_token":"r2","expires_in":3600,"scope":"\#(OAuth.scopes.joined(separator: " "))","id_token":"h.\#(claims).s"}"#
+}
+func savedSession(_ slot: Int) throws -> Session? {
+    try TestHooks.keychains[slot].map { try JSONDecoder().decode(Session.self, from: $0) }
+}
+
+let suffix = ".apps.googleusercontent.com"
+let publicID = "123-Team_x" + suffix
+let byID = ["login", "--client-id-stdin"]
+for id in [publicID, "a" + suffix, String(repeating: "a", count: 200) + suffix] {
+    let pipe = Pipe()
+    try pipe.fileHandleForWriting.write(contentsOf: Data(id.utf8.prefix(3)))
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) {  // the rest arrives in a second piece
+        try? pipe.fileHandleForWriting.write(contentsOf: Data(id.utf8.dropFirst(3)))
+        try? pipe.fileHandleForWriting.close()
+    }
+    let read = try Installed.readID(from: pipe.fileHandleForReading)
+    check(read == Installed(client_id: id, client_secret: nil), "client ID of \(id.count) characters")
+}
+
+let configured = try JSONSerialization.data(withJSONObject: ["installed": ["client_id": installed.client_id, "client_secret": "x"]])
+try configured.write(to: file)
+
+// The sign-in port is taken, so anything that got past validation would report that instead.
+TestHooks.keychains = [:]
+Stub.answer { _ in nil }
+do {
+    let blocker = try CallbackServer(port: OAuth.manualPort)
+    let accepted = try await command(byID, stdin: Data(publicID.utf8))
+    check(accepted.error.contains("in use"), "a valid ID goes on to sign in: \(accepted.error)")
+    let texts: [String] = [
+        "", suffix, "\n", publicID + "\n", publicID + "\r\n", " " + publicID, publicID + " ", publicID + "\0", "12 3\(suffix)",
+        "1.2" + suffix, "a/b" + suffix, publicID + ".", publicID + ".evil.example", publicID + publicID, publicID + "\n" + publicID,
+        "1xappsxgoogleusercontentxcom", "123.APPS.GOOGLEUSERCONTENT.COM", "https://" + publicID, publicID + "?x=1", publicID + "&scope=x",
+        #"{"installed":{"client_id":"\#(publicID)"}}"#, "/tmp/client.json", "\u{212A}" + suffix, "e\u{301}" + suffix, "１" + suffix,
+        String(repeating: "a", count: 201) + suffix, String(repeating: "a", count: 100_000),
+    ]
+    var rejected: [Data] = texts.map { Data($0.utf8) }
+    rejected.append(Data([0xFF]) + Data(publicID.utf8))
+    rejected.append(publicID.data(using: .utf16)!)
+    for (index, bytes) in rejected.enumerated() {
+        let output = try await command(byID, stdin: bytes)
+        check(output.error == "the Google client ID is not valid; it must end in .apps.googleusercontent.com", "rejected ID \(index): \(output.error)")
+        check(output.clientRefused == nil, "Google did not refuse ID \(index)")
+    }
+    // A path is refused in the same way, before anything is opened
+    for text in ["", "relative.json", file.path + "\n", file.path + "\0", "/" + String(repeating: "a", count: 8_192) + ".json"] {
+        let output = try await command(["login", "--config-stdin"], stdin: Data(text.utf8))
+        check(output.error == "Choose the desktop client JSON file downloaded from Google Cloud.", "rejected path: \(output.error)")
+    }
+    // A complete value is not enough when reading then fails
+    for (arguments, text) in [(byID, publicID), (["login", "--config-stdin"], file.path)] {
+        let bytes = Data(text.utf8)
+        let output = try await command(arguments, pieces: (bytes, Data()), failing: true)
+        check(output.error == "cannot read the sign-in details from stdin" && output.clientRefused == nil, "failed read: \(output.error)")
+        let split = try await command(arguments, pieces: (bytes.prefix(5), bytes.dropFirst(5)))
+        check(split.error.contains("in use"), "input in pieces goes on to sign in: \(split.error)")
+        let trailing = try await command(arguments, pieces: (bytes, Data("\n".utf8)))
+        check(!trailing.error.isEmpty && !trailing.error.contains("in use"), "a late newline is refused: \(trailing.error)")
+    }
+    for arguments in [byID + [publicID], byID + ["--config-stdin"], ["login", "--client-id-stdin=" + publicID], ["login", publicID], ["--slot=slack:2"] + byID] {
+        let output = try await command(arguments, stdin: Data(publicID.utf8))
+        check(!output.error.isEmpty && !output.error.contains("in use") && !output.error.contains(publicID), "arguments \(arguments.count): \(output.error)")
+    }
+    check(Stub.calls.isEmpty && TestHooks.keychains.isEmpty, "nothing is sent or saved for a refused ID")
+    withExtendedLifetime(blocker) {}
+}
+
+// The first slot has a session from a client file; the second one signs in again by ID alone.
+let older = Data(#"{"client":{"client_id":"\#(installed.client_id)","client_secret":"x"},"me":"users/9","accessToken":"old","refreshToken":"r1","expiresAt":0,"readState":true}"#.utf8)
+var previous = try JSONDecoder().decode(Session.self, from: older)
+previous.me = "users/77"
+previous.state = SavedState.Key(account: previous.account!)
+TestHooks.keychains = [1: older, 2: try JSONEncoder().encode(previous)]
+Stub.answer { _ in (200, tokens(publicID)) }
+async let approval = approve()
+let signIn = try await command(["--slot=google:2"] + byID, stdin: Data(publicID.utf8))
+let visited = try await approval
+check(signIn.error.isEmpty && signIn.clientRefused == nil && Stub.calls.count == 1, "sign-in by ID: \(signIn.error)")
+func asked(_ name: String) -> String? { visited.authorize.queryItems?.first { $0.name == name }?.value }
+let exchange = form(Stub.calls[0])
+check(visited.authorize.host == "accounts.google.com" && asked("client_id") == publicID && asked("code_challenge_method") == "S256"
+    && asked("scope") == parameter("scope") && !visited.link.contains("client_secret"), "the link names the client, and holds no secret")
+check(Set(exchange.keys) == ["client_id", "grant_type", "code", "code_verifier", "redirect_uri"], "exchange fields: \(exchange.keys.sorted())")
+check(exchange["client_id"] == publicID && exchange["code"] == "code-1" && exchange["grant_type"] == "authorization_code"
+    && exchange["redirect_uri"] == asked("redirect_uri"), "exchange values")
+check(OAuth.base64URL(Data(SHA256.hash(data: Data((exchange["code_verifier"] ?? "").utf8)))) == asked("code_challenge"), "the verifier matches the challenge")
+let renewed = try savedSession(2)
+check(renewed?.client == Installed(client_id: publicID, client_secret: nil) && renewed?.refreshToken == "r2", "the session keeps the ID alone")
+check(renewed?.state?.secret == previous.state?.secret && renewed?.state != nil, "the same account keeps its saved data")
+check(TestHooks.keychains[1] == older, "the first slot is untouched")
+
+// Refresh: without a secret for the new session, and with it for the older one
+for (slot, client, secret) in [(2, publicID, nil), (1, installed.client_id, "x")] as [(Int, String, String?)] {
+    var expired = try savedSession(slot)!
+    expired.expiresAt = .distantPast
+    TestHooks.keychains[slot] = try JSONEncoder().encode(expired)
+    Stub.answer { _ in (200, #"{"access_token":"fresh","expires_in":3600}"#) }
+    let fresh = try await AccountSlot.$number.withValue(slot) { try await currentSession() }
+    let fields = form(Stub.calls[0])
+    check(Stub.calls.count == 1 && fields["client_id"] == client && fields["client_secret"] == secret
+        && fields["refresh_token"] == expired.refreshToken && fields.count == (secret == nil ? 3 : 4), "refresh in slot \(slot)")
+    let kept = try savedSession(slot)
+    check(fresh.accessToken == "fresh" && kept?.accessToken == "fresh" && kept?.client == expired.client && kept?.me == expired.me, "slot \(slot) keeps its client")
+}
+
+// The selected client file still sends its secret, and keeps Google's own error code
+let byFile = ["--slot=google:3", "login", "--config-stdin"]
+Stub.answer { _ in (200, tokens(installed.client_id)) }
+async let fileApproval = approve()
+let fileSignIn = try await command(byFile, stdin: Data(file.path.utf8))
+_ = try await fileApproval
+check(fileSignIn.error.isEmpty && Stub.calls.count == 1 && form(Stub.calls[0])["client_secret"] == "x", "sign-in by file: \(fileSignIn.error)")
+check(try savedSession(3)?.client == installed, "the session keeps the file's client")
+
+// A refused client: one request, no saved change, and advice only where there was no file
+let sessions = TestHooks.keychains
+let advice = "Google couldn’t use this client ID alone. Choose the desktop client JSON file from Google Cloud."
+let refusals: [([String], String, Int, String, String)] = [
+    (byID, publicID, 401, #"{"error":"invalid_client","error_description":"private-detail"}"#, advice),
+    (byID, publicID, 400, #"{"error":"unauthorized_client","error_description":"private-detail"}"#, advice),
+    (byID, publicID, 400, #"{"error":"invalid_request","error_description":"client_secret is missing."}"#, advice),
+    (byID, publicID, 400, #"{"error":"invalid_request","error_description":"private-detail"}"#, "Google error (token): invalid_request"),
+    (byID, publicID, 400, #"{"error":"invalid_grant","error_description":"private-detail"}"#, "invalid_grant"),
+    (byID, publicID, 200, tokens("other" + suffix), "Google did not identify the account"),
+    (byFile, file.path, 400, #"{"error":"invalid_request","error_description":"client_secret is missing."}"#, "Google error (token): invalid_request"),
+    (byFile, file.path, 401, #"{"error":"invalid_client","error_description":"private-detail"}"#, "Google error (token): invalid_client"),
+]
+for (arguments, stdin, status, body, expected) in refusals {
+    Stub.answer { _ in (status, body) }
+    async let visit = approve()
+    let output = try await command(arguments, stdin: Data(stdin.utf8))
+    _ = try await visit
+    check(output.error.contains(expected) && !output.error.contains("private-detail") && !output.error.contains(publicID), "refused client: \(output.error)")
+    check(Stub.calls.count == 1 && TestHooks.keychains == sessions, "a refusal is not retried and changes no session")
+    let refused = expected == advice
+    let line = String(decoding: try encode(output), as: UTF8.self)
+    check(output.clientRefused == (refused ? true : nil) && (output.error == advice) == refused, "only a refused ID is marked: \(output.error)")
+    check(line.contains(#""clientRefused":true"#) == refused && line.contains("clientRefused") == refused && !line.contains("private-detail"), "output line")
+}
+for (answer, expected) in [("error=admin_policy_enforced", "administrator"), ("error=org_internal", "its own organization"), ("error=access_denied", "cancelled")] {
+    Stub.answer { _ in nil }
+    async let visit = approve(answer + "&error_description=private-detail")
+    let output = try await command(byID, stdin: Data(publicID.utf8))
+    _ = try await visit
+    check(output.error.contains(expected) && output.errorCode == nil && output.clientRefused == nil && !output.error.contains("private-detail"), "policy: \(output.error)")
+    check(Stub.calls.isEmpty && TestHooks.keychains == sessions, "a policy refusal sends and saves nothing")
+}
+
+// Signing in again to one account, while the browser offers them all
+do {
+    let mine = accountKey("users/77")!
+    let slot = "--slot=google:2"
+    let reconnect = [slot, "--reconnect=" + mine] + byID
+    func session(_ me: String, _ token: String) -> Session {
+        Session(client: Installed(client_id: publicID, client_secret: nil), me: me, accessToken: token, refreshToken: "r-" + token,
+                expiresAt: .distantPast, readState: true)
+    }
+    func files() -> [String: Data] {
+        let names = FileManager.default.enumerator(atPath: TestHooks.support.path)?.compactMap { $0 as? String } ?? []
+        return Dictionary(uniqueKeysWithValues: names.compactMap { name in
+            (try? Data(contentsOf: TestHooks.support.appending(path: name))).map { (name, $0) }
+        })
+    }
+    func quiet(_ output: Output) throws -> Bool {
+        let line = String(decoding: try encode(output), as: UTF8.self)
+        return !["users/", "77", "88", mine, accountKey("users/88")!, publicID, "a2", "r2", "r-", "private-detail"].contains { line.contains($0) }
+    }
+    /// Signs in as `sub`. `meanwhile` happens after Google answered and before anything is saved.
+    @MainActor func attempt(_ reply: Stub.Answer?, meanwhile: @escaping @Sendable () -> Void = {}) async throws -> Output {
+        Stub.answer { _ in meanwhile(); return reply }
+        async let visit = approve()
+        let output = try await command(reconnect, stdin: Data(publicID.utf8))
+        _ = try await visit
+        check(Stub.calls.count == 1 && Stub.calls[0].url.path.hasSuffix("/token"), "only the exchange, and no revocation")
+        return output
+    }
+    TestHooks.keychains = [1: older, 2: try JSONEncoder().encode(session("users/77", "one"))]
+    let drafts = try await command([slot, "--account=" + mine, "state-save", "drafts", "--if-current=empty"], stdin: Data(#"{"d":1}"#.utf8))
+    AccountSlot.$number.withValue(2) {
+        var cache = Cache(account: "users/77")
+        cache.users["users/77"] = "Me"
+        cache.save()
+    }
+    let keychains = TestHooks.keychains
+    let saved = files()
+    let first = try savedSession(2)!
+    check(drafts.error.isEmpty && first.state != nil && saved.count >= 2, "something to protect: \(saved.keys.sorted())")
+    @MainActor func reopened() async throws -> String? { try await command([slot, "--account=" + mine, "state-load"], stdin: Data()).savedDrafts }
+
+    let failures: [(Stub.Answer?, String)] = [
+        ((200, tokens(publicID, sub: "88")), "different account"), ((200, tokens(publicID, sub: "me")), "did not identify"),
+        ((200, tokens("other", sub: "77")), "did not identify"), ((200, #"{"access_token":"a2"}"#), "did not grant"),
+        ((400, #"{"error":"invalid_grant","error_description":"private-detail"}"#), "invalid_grant"), (nil, "network error"),
+    ]
+    for (reply, expected) in failures {
+        let output = try await attempt(reply)
+        check(output.error.contains(expected) && output.accountChanged == nil, "reconnect refused: \(output.error)")
+        check(try quiet(output), "nothing private in \(output.error)")
+        check(TestHooks.keychains == keychains && files() == saved, "session, key, cache and drafts stay after \(expected)")
+    }
+    check(try await reopened() == #"{"d":1}"#, "the drafts still open")
+
+    var output = try await attempt((200, tokens(publicID)))
+    check(try output.error.isEmpty && savedSession(2)?.refreshToken == "r2" && savedSession(2)?.state?.secret == first.state?.secret, "the same account: \(output.error)")
+    check(files() == saved && TestHooks.keychains[1] == older, "keeps its files, and the other slot")
+    check(try await reopened() == #"{"d":1}"#, "and can read them")
+
+    // Changes by another window while the browser is open
+    let refreshed = try { var new = first; new.accessToken = "newer"; new.refreshToken = "r-newer"; return try JSONEncoder().encode(new) }()
+    let other = try JSONEncoder().encode(session("users/88", "other"))
+    let unknown = try JSONEncoder().encode(session("users/x", "unknown"))
+    let damaged = Data(#"{"me":"users/77","accessToken":7,"state":\#(String(decoding: try JSONEncoder().encode(first.state), as: UTF8.self))}"#.utf8)
+    let theirs = Data(#"{"me":"users/88","accessToken":7}"#.utf8)
+    for (now, allowed) in [(refreshed, true), (damaged, true), (Data("junk".utf8), true), (nil, true), (other, false), (unknown, false), (theirs, false)] as [(Data?, Bool)] {
+        TestHooks.keychains = keychains
+        output = try await attempt((200, tokens(publicID))) { TestHooks.keychains[2] = now }
+        let name = now.map { String(decoding: $0.prefix(24), as: UTF8.self) } ?? "signed out"
+        check(try output.error.isEmpty == allowed && quiet(output), "meanwhile \(name): \(output.error)")
+        if allowed {
+            check(try savedSession(2)?.refreshToken == "r2", "recovers from \(name)")
+            if now == refreshed || now == damaged { check(try await reopened() == #"{"d":1}"#, "with its drafts: \(name)") }
+        } else {
+            check(output.error.contains("Another sign-in") && TestHooks.keychains[2] == now, "leaves \(name) alone")
+        }
+        for (name, data) in saved where !allowed { check(files()[name] == data, "and \(name)") }
+        for (name, data) in saved { try data.write(to: TestHooks.support.appending(path: name)) }
+    }
+    // Already someone else's: no browser and no request
+    for now in [other, theirs] {
+        TestHooks.keychains[2] = now
+        Stub.answer { _ in nil }
+        output = try await command(reconnect, stdin: Data(publicID.utf8))
+        check(output.error.contains("Another sign-in") && Stub.calls.isEmpty && TestHooks.keychains[2] == now && files() == saved, "occupied: \(output.error)")
+    }
+    // An unnamed session that was there from the start can be replaced.
+    TestHooks.keychains[2] = unknown
+    output = try await attempt((200, tokens(publicID)))
+    check(try output.error.isEmpty && savedSession(2)?.me == "users/77", "an unnamed session is recovered: \(output.error)")
+}
+TestHooks.keychains = [:]
+AccountSlot.$number.withValue(2) { Cache.delete() }
+try? FileManager.default.removeItem(at: TestHooks.support)
+for slot in 1...3 { try? FileManager.default.removeItem(atPath: AccountSlot.$number.withValue(slot) { AccountSlot.name(TestHooks.support.path) } + ".lock") }
 
 try? FileManager.default.removeItem(at: folder)
 print(failures == 0 ? "all tests passed" : "\(failures) failed")

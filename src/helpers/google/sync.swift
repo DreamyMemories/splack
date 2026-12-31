@@ -27,8 +27,12 @@ struct UnreadPage: Decodable {
     static let fields = "nextPageToken,results/message(name,sender(name,displayName,type),createTime,lastUpdateTime,text,"
         + "fallbackText,thread/name,threadReply,annotations/userMention/user/name,attachment/contentName,"
         + "attachedGifs/uri,quotedMessageMetadata/quotedMessageSnapshot/text)"
-    var results: [Result]?
+    var results: [Result]
     var nextPageToken: String?
+
+    init(from decoder: any Decoder) throws {
+        (results, nextPageToken) = try readPage(Result.self, named: "results", from: decoder)
+    }
 }
 
 private let googleTimePattern = #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z/#
@@ -50,19 +54,16 @@ func precise(_ time: String) -> String {
 /// changed since the app last read them cost another one. `hints` adds a separate unread search.
 func sync(_ plan: SyncRequest, me: String, readState: Bool, client: Client, cache: inout Cache) async -> Output {
     var output = Output(account: accountKey(me))
-    let (spaces, problem) = await allSpaces(client: client)
+    let (spaces, truncated, failure) = await allSpaces(client: client)
     // A list that was cut short still says what it says about the spaces in it.
-    guard problem.isEmpty || !spaces.isEmpty && problem.hasPrefix("room list truncated") else {
-        output.error = problem
-        return output
-    }
+    if let failure { output.fail(failure); return output }
     let latest = spaces.compactMap { space in space.lastActiveTime.flatMap { isGoogleTime($0) ? $0 : nil } }
         .max { precise($0) < precise($1) }
     guard !plan.epoch.isEmpty else {
         // Google's own time of the newest message. The local clock can be wrong.
         output.clock = latest ?? Date().formatted(.iso8601)
         if plan.hints {
-            await findUnread(in: spaces, all: problem.isEmpty, me: me, readState: readState, client: client, cache: cache, output: &output)
+            await findUnread(in: spaces, all: !truncated, me: me, readState: readState, client: client, cache: cache, output: &output)
         }
         return output
     }
@@ -84,13 +85,16 @@ func sync(_ plan: SyncRequest, me: String, readState: Bool, client: Client, cach
     for room in changed.prefix(plan.take) {
         var page = SyncPage(room: room.id, active: active[room.id])
         do {
-            let found = try await conversationPage(room.id, after: room.after, token: "", client: client)
-            page.more = firstNonEmpty(found.nextPageToken) != nil
-            page.messages = render((found.messages ?? []).reversed(), threads: [:], me: me, cache: &cache)
+            let found = try await shrinking(from: Limit.syncPageSize) { size in
+                try await conversationPage(room.id, after: room.after, token: "", size: size, client: client)
+            }
+            let messages = found.messages
+            page.more = firstNonEmpty(found.nextPageToken) != nil || messages.count > Limit.syncPageSize
+            page.messages = render(messages.prefix(Limit.syncPageSize).reversed(), threads: [:], me: me, cache: &cache)
         } catch GoogleError.api(_, let code, let reason) where reason == nil && isUnavailable(code) {
             page.gone = true
         } catch {
-            output.error = describe(error)
+            output.fail(error)
             switch error as? GoogleError {
             case .rateLimited, .network: break
             default:
@@ -105,8 +109,15 @@ func sync(_ plan: SyncRequest, me: String, readState: Bool, client: Client, cach
     // A conversation is only introduced together with its messages. The others wait for the next pass.
     let read = Set(pages.map(\.room))
     let arrived = strangers.filter { read.contains($0.name) }
-    for id in roomsToName(arrived, cache: cache, limit: SyncLimit.newRooms, stale: 0) {
-        guard let users = try? await members(of: id, pages: 1, client: client) else { break }
+    let nameless = output.error.isEmpty ? roomsToName(arrived, cache: cache, limit: SyncLimit.newRooms, stale: 0) : []
+    for id in nameless {
+        let users: [User]
+        do { users = try await members(of: id, pages: 1, client: client) }
+        catch {
+            // Keep the messages and use IDs for missing names. Honor a wait before doing more work.
+            if let error = error as? GoogleError, error.delay != nil || error.isSignedOut { output.fail(error) }
+            break
+        }
         users.forEach { cache.learn($0) }
         if let name = roomName(users, me: me, cache: cache) {
             cache.rooms[id] = Cache.Entry(name: name, user: otherPerson(users, me: me), at: Date())
@@ -116,7 +127,7 @@ func sync(_ plan: SyncRequest, me: String, readState: Bool, client: Client, cach
     output.pages = pages
     // Last, so that messages have the first claim on the quota, and not at all once a request has failed.
     if plan.hints && output.error.isEmpty {
-        await findUnread(in: spaces, all: problem.isEmpty, me: me, readState: readState, client: client, cache: cache, output: &output)
+        await findUnread(in: spaces, all: !truncated, me: me, readState: readState, client: client, cache: cache, output: &output)
     }
     return output
 }
@@ -124,7 +135,7 @@ func sync(_ plan: SyncRequest, me: String, readState: Bool, client: Client, cach
 /// Asks Google which messages are unread. The read position of a conversation cannot say so for replies:
 /// a thread can stay unread after the conversation around it was read.
 /// `cache` is a copy: names help to label the results, but nothing from a search is remembered.
-/// A failure only sets `hintsFailed`, because everything else in the pass is still good.
+/// A failure delays only the next search, because everything else in the pass is still good.
 func findUnread(
     in spaces: [Space], all: Bool, me: String, readState: Bool, client: Client, cache: Cache, output: inout Output
 ) async {
@@ -143,7 +154,7 @@ func findUnread(
             let page: UnreadPage = try await client.write(
                 "messages.search", "POST", "spaces/-/messages:search", [("fields", UnreadPage.fields)], search)
             if output.googleUnread == nil { output.googleUnread = [] }
-            let results = page.results ?? []
+            let results = page.results
             if results.count > SyncLimit.unreadPageSize { complete = false }
             for result in results.prefix(SyncLimit.unreadPageSize) {
                 guard let message = result.message, let id = message.name, let room = messageRoom(id),
@@ -162,6 +173,7 @@ func findUnread(
         if search.pageToken != nil { complete = false }
     } catch {
         output.hintsFailed = true
+        output.hintsRetryAfter = (error as? GoogleError)?.delay
         complete = false
     }
     guard output.googleUnread != nil else { return }

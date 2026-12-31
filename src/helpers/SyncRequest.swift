@@ -21,15 +21,20 @@ struct SyncRequest: Decodable, Sendable {
     /// Every known conversation, most important first. At most `take` of them are read.
     var rooms: [Room] = []
     var take = 0
+    /// Slack only: the most conversations to read for any reason, so new ones and hints share the pass. 0 sets no limit.
+    var historyReads = 0
     /// Followed threads in the same way. Google needs none: its rooms include the replies.
     var threads: [Thread] = []
     var takeThreads = 0
+    /// Slack only: read no thread at all, not even one that search points at, because replies are limited.
+    /// `takeThreads` 0 alone only means that none was planned.
+    var skipThreads = false
     /// Slack only: look for new direct messages.
     var discover = false
     /// Search for mentions and direct messages on Slack, or unread messages on Google Chat.
     var hints = false
 
-    private enum Key: CodingKey { case epoch, rooms, take, threads, takeThreads, discover, hints }
+    private enum Key: CodingKey { case epoch, rooms, take, historyReads, threads, takeThreads, skipThreads, discover, hints }
 
     init() {}
     /// Whatever the app leaves out keeps its default. A value of the wrong type is still an error.
@@ -38,8 +43,10 @@ struct SyncRequest: Decodable, Sendable {
         epoch = try values.decodeIfPresent(String.self, forKey: .epoch) ?? epoch
         rooms = try values.decodeIfPresent([Room].self, forKey: .rooms) ?? rooms
         take = try values.decodeIfPresent(Int.self, forKey: .take) ?? take
+        historyReads = try values.decodeIfPresent(Int.self, forKey: .historyReads) ?? historyReads
         threads = try values.decodeIfPresent([Thread].self, forKey: .threads) ?? threads
         takeThreads = try values.decodeIfPresent(Int.self, forKey: .takeThreads) ?? takeThreads
+        skipThreads = try values.decodeIfPresent(Bool.self, forKey: .skipThreads) ?? skipThreads
         discover = try values.decodeIfPresent(Bool.self, forKey: .discover) ?? discover
         hints = try values.decodeIfPresent(Bool.self, forKey: .hints) ?? hints
     }
@@ -63,7 +70,7 @@ struct SyncRequest: Decodable, Sendable {
 
     func isValid(room: (String) -> Bool, thread: (String, String) -> Bool, time: (String) -> Bool) -> Bool {
         rooms.count <= Self.entries && threads.count <= Self.entries
-            && (0...20).contains(take) && (0...20).contains(takeThreads) && (epoch.isEmpty || time(epoch))
+            && (0...20).contains(take) && (0...20).contains(takeThreads) && (0...20).contains(historyReads) && (epoch.isEmpty || time(epoch))
             && rooms.allSatisfy { room($0.id) && time($0.after) }
             && threads.allSatisfy { room($0.room) && thread($0.room, $0.id) && time($0.after) }
     }

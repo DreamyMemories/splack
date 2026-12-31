@@ -55,13 +55,15 @@ struct StaticSVG {
     static func image(
         _ data: Data, fitting box: (width: Int, height: Int), maxPixels: Int = .max, seconds: Double = Limit.seconds
     ) -> CGImage? {
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        let deadline = DispatchTime.now() + seconds
         let result = Handoff()
         let thread = Thread {
             result.finish(try? StaticSVG(data).draw(fitting: box, maxPixels: maxPixels))
         }
         thread.stackSize = 4 * 1024 * 1024
         thread.start()
-        return result.wait(seconds)
+        return result.wait(until: deadline)
     }
 
     private init(_ data: Data) throws {
@@ -99,6 +101,7 @@ struct StaticSVG {
                     || declaration.contains(#/encoding\s*=\s*["'](utf-8|us-ascii)["']/#) else { return nil }
             bytes = bytes[(end + 1)...]
         }
+        bytes = withoutIllustratorDTD(bytes)
         for index in bytes.indices {
             if bytes[index] == 0 { return nil }
             guard bytes[index] == UInt8(ascii: "<") else { continue }
@@ -109,6 +112,49 @@ struct StaticSVG {
             }
         }
         return Data(bytes)
+    }
+
+    /// Older versions of Illustrator declare the SVG and XLink namespaces as entities, and use them only in the opening
+    /// tag. Exactly that DTD is dropped and the two bindings are written out from the constants below. Everything else
+    /// comes back as it was: `plainXML` refuses any other DTD, and the parser any other use of the entities.
+    private static func withoutIllustratorDTD(_ bytes: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
+        var start = bytes.startIndex
+        while true {  // the generator comment comes first
+            start = bytes[start...].firstIndex { ![0x20, 0x09, 0x0A, 0x0D].contains($0) } ?? bytes.endIndex
+            guard bytes[start...].starts(with: "<!--".utf8) else { break }
+            guard let end = bytes[(start + 4)...].indices.first(where: { bytes[$0...].starts(with: "-->".utf8) }) else { return bytes }
+            start = end + 3
+        }
+        guard bytes[start...].starts(with: "<!DOCTYPE".utf8) else { return bytes }
+        let head = String(decoding: bytes[start...].prefix(4096), as: UTF8.self)
+        let prologue = #/
+            <!DOCTYPE\s+svg\s+PUBLIC\s+(["'])-\/\/W3C\/\/DTD\ SVG\ 1\.1\/\/EN\1
+            \s+(["'])http:\/\/www\.w3\.org\/Graphics\/SVG\/1\.1\/DTD\/svg11\.dtd\2\s*\[
+            \s*<!ENTITY\s+ns_svg\s+(["'])http:\/\/www\.w3\.org\/2000\/svg\3\s*>
+            \s*<!ENTITY\s+ns_xlink\s+(["'])http:\/\/www\.w3\.org\/1999\/xlink\4\s*>
+            \s*\]\s*>\s*<svg
+            /#.asciiOnlyWhitespace().matchingSemantics(.unicodeScalar)
+        let attribute = #/\s+([^\s"'=<>\/]+)\s*=\s*("[^"<]*"|'[^'<]*')/#.asciiOnlyWhitespace().matchingSemantics(.unicodeScalar)
+        guard let match = head.prefixMatch(of: prologue) else { return bytes }
+        var rest = head[match.range.upperBound...]
+        var tag = "<svg"
+        var bound = 0
+        while let next = rest.prefixMatch(of: attribute) {
+            switch (next.1, next.2.dropFirst().dropLast()) {
+            case ("xmlns", "&ns_svg;"):
+                tag += #" xmlns="http://www.w3.org/2000/svg""#
+                bound += 1
+            case ("xmlns:xlink", "&ns_xlink;"):
+                tag += #" xmlns:xlink="http://www.w3.org/1999/xlink""#
+                bound += 1
+            default:
+                tag += next.0
+            }
+            rest = rest[next.range.upperBound...]
+        }
+        guard bound == 2, rest.drop(while: \.isWhitespace).first == ">" else { return bytes }
+        let end = start + head.utf8.distance(from: head.startIndex, to: rest.startIndex)
+        return (bytes[..<start] + Array(tag.utf8) + bytes[end...])[...]
     }
 
     private static func view(of root: Element) throws -> CGRect {
@@ -135,8 +181,9 @@ struct StaticSVG {
             done.signal()
         }
 
-        func wait(_ seconds: Double) -> CGImage? {
-            guard done.wait(timeout: .now() + seconds) == .success else { return nil }
+        func wait(until deadline: DispatchTime) -> CGImage? {
+            // A signal already queued before wait() can succeed even after the deadline.
+            guard done.wait(timeout: deadline) == .success, .now() <= deadline else { return nil }
             return image.withLock { $0 }
         }
     }

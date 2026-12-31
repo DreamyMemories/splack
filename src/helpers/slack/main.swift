@@ -3,6 +3,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import Security
+import Synchronization
 
 private let sharedDecoder = JSONDecoder()
 private let sharedEncoder = JSONEncoder()
@@ -83,6 +84,7 @@ struct Message: Encodable, Sendable {
     var formatted: String?
     var notice: Bool? = nil  // true for "joined the channel" and the like, which nobody wrote
     var broadcast: Bool? = nil
+    var personal: Bool? = nil  // true when `mentioned` is about you and not only "@here" and the like
 }
 
 /// A link or channel as it appears in `text`, with the Slack markup behind it.
@@ -104,17 +106,29 @@ struct Person: Encodable, Sendable {
     var name: String
 }
 
+/// A Web API method that Slack asked us to leave alone for a while. Its other methods still work.
+struct MethodLimit: Encodable, Equatable, Sendable {
+    let method: String
+    let retryAfter: Int?  // seconds, when Slack said
+}
+
 struct Output: Encodable, Sendable {
     var error = ""
+    var limits: [MethodLimit]?  // only from reads: every method that was limited, even if `error` names another problem
+    var roomsTruncated: Bool?  // only from `list`: it worked, but there are more conversations. `error` says so too
     var rooms: [Room] = []
     var messages: [Message] = []
     var sent: Receipt?
     var emoji: [Emoji]?  // omitted except by `emoji`
     var people: [Person]?  // only from `list`, and only when there are any
-    var account: String?  // only from `list`: a key for preferences that belong to one account
+    var account: String?  // from `list` and account-bound message reads
+    var readRoom: String?  // the conversation read with --account, for callers that check both
     var accountName: String?  // only from `list`: the workspace, to tell several sign-ins apart
+    var slackTeam: String?  // only from `list`: the workspace's ID, from auth.test
+    var slackClient: String?  // only from `list` with a saved session: the public ID of the app that signed it in
     var needsApproval: Bool?
     var accountChanged: Bool?
+    var errorCode: ErrorCode?  // what `error` means, when the app has better advice than a command to run
     var profile: Profile?
     var presence: [Presence]?
     var art: [Art]?
@@ -137,6 +151,7 @@ struct Output: Encodable, Sendable {
 /// Descriptions never include the token, message bodies or request URLs.
 enum SlackError: Error {
     case usage(String)
+    case known(String, ErrorCode)
     case rateLimited(method: String, retryAfter: Int?)
     case api(method: String, code: String, needed: String?)
     case http(method: String, status: Int)
@@ -146,14 +161,14 @@ enum SlackError: Error {
 
     var text: String {
         switch self {
-        case .usage(let message):
+        case .usage(let message), .known(let message, _):
             return message
         case .rateLimited(let method, let seconds):
             let wait = seconds.map { "retry after \($0)s" } ?? "retry later"
             return "rate limited by Slack (\(method)); \(wait)"
         case .api(let method, let code, let needed):
             let scope = needed.map { "; needs scope \($0)" } ?? ""
-            let hint = isSignedOut || code == "missing_scope"
+            let hint = self.code != nil
                 ? "; run `slack login`, or replace SLACK_TOKEN if you set it" : ""
             return "Slack error (\(method)): \(code)" + scope + hint
         case .http(let method, let status):
@@ -165,6 +180,19 @@ enum SlackError: Error {
         case .badResponse(let method):
             return "unexpected response from Slack (\(method))"
         }
+    }
+
+    var code: ErrorCode? {
+        switch self {
+        case .known(_, let code): return code
+        case .api(_, "missing_scope", _): return .permissionMissing
+        default: return isSignedOut ? .signedOut : nil
+        }
+    }
+
+    var isRateLimited: Bool {
+        if case .rateLimited = self { return true }
+        return false
     }
 
     /// Slack no longer accepts the token.
@@ -179,7 +207,7 @@ enum SlackError: Error {
         switch self {
         case .network, .tooLarge, .badResponse: return true
         case .http(_, let status): return status >= 500
-        case .usage, .rateLimited, .api: return false
+        case .usage, .known, .rateLimited, .api: return false
         }
     }
 }
@@ -188,6 +216,8 @@ func describe(_ error: any Error) -> String {
     (error as? SlackError)?.text ?? (error as? SavedState.Failure)?.text ?? (error as? Shots.Failure)?.text
         ?? "internal error"
 }
+
+func errorCodeOf(_ error: any Error) -> ErrorCode? { (error as? SlackError)?.code }
 
 // MARK: - Slack payloads
 
@@ -550,18 +580,18 @@ func mentionedUsers(in text: String) -> [String] {
     return ids
 }
 
-/// True when the text names this user, or everyone in the conversation.
-func mentions(_ user: String, in text: String) -> Bool {
+/// True when the text names this user, or everyone in the conversation unless `personal`.
+func mentions(_ user: String, in text: String, personal: Bool = false) -> Bool {
     if text.contains("`") {
         // A run of three backticks also toggles code an odd number of times.
         return text.split(separator: "`", omittingEmptySubsequences: false).enumerated().contains {
-            $0.offset.isMultiple(of: 2) && mentions(user, in: String($0.element))
+            $0.offset.isMultiple(of: 2) && mentions(user, in: String($0.element), personal: personal)
         }
     }
     var found = false
     _ = replaceTokens(in: text) { token in
         let target = token.prefix { $0 != "|" }
-        if target == "@" + user || ["!here", "!channel", "!everyone"].contains(target) { found = true }
+        if target == "@" + user || !personal && ["!here", "!channel", "!everyone"].contains(target) { found = true }
         return ""
     }
     return found
@@ -569,20 +599,20 @@ func mentions(_ user: String, in text: String) -> Bool {
 
 /// An app can put a mention in a block and only a summary in `text`.
 /// Quoted attachments, literal text, group names and code never identify the reader.
-func mentions(_ user: String, in message: RawMessage) -> Bool {
+func mentions(_ user: String, in message: RawMessage, personal: Bool = false) -> Bool {
     func namesReader(_ block: RawMessage.Block) -> Bool {
         guard !block.isCode else { return false }
         switch block.type {
         case "user": return block.target == user
-        case "broadcast": return ["here", "channel", "everyone"].contains(block.target)
-        case "mrkdwn": return mentions(user, in: block.text ?? "")
+        case "broadcast": return !personal && ["here", "channel", "everyone"].contains(block.target)
+        case "mrkdwn": return mentions(user, in: block.text ?? "", personal: personal)
         case "section": return block.label.contains(where: namesReader) || block.fields.contains(where: namesReader)
         case "context", "rich_text", "rich_text_section", "rich_text_list":
             return block.elements.contains(where: namesReader)
         default: return false
         }
     }
-    return mentions(user, in: message.text ?? "") || message.blocks?.contains(where: namesReader) == true
+    return mentions(user, in: message.text ?? "", personal: personal) || message.blocks?.contains(where: namesReader) == true
 }
 
 func plainText(_ text: String, names: [String: String]) -> String {
@@ -851,14 +881,42 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
+/// The methods that were limited during one command.
+private final class LimitLog: Sendable {
+    private let found = Mutex<[String: Int?]>([:])
+
+    func add(_ method: String, _ seconds: Int?) {
+        found.withLock { found in
+            let known = found[method] ?? nil
+            found[method] = .some([known, seconds].compactMap { $0 }.max())
+        }
+    }
+
+    var limits: [MethodLimit] {
+        found.withLock { $0.map { MethodLimit(method: $0.key, retryAfter: $0.value) } }.sorted { $0.method < $1.method }
+    }
+}
+
 struct Client: Sendable {
     private static let base = "https://slack.com/api/"
     private let token: String?
     private let loader: BoundedHTTP
+    private let cooldowns: Cooldowns?
+    private let log = LimitLog()
+
+    /// For the commands of one sign-in, which wait together when Slack limits a method.
+    init(_ access: Access) { self.init(token: access.token, cooldowns: Cooldowns(key: access.cacheKey)) }
+
+    /// Every method that was limited so far, or nil.
+    var limits: [MethodLimit]? {
+        let limits = log.limits
+        return limits.isEmpty ? nil : limits
+    }
 
     /// Pass nil only for the OAuth token exchange, which is unauthenticated.
-    init(token: String?) {
+    init(token: String?, cooldowns: Cooldowns? = nil) {
         self.token = token
+        self.cooldowns = cooldowns
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
@@ -920,6 +978,8 @@ struct Client: Sendable {
     private func perform<Reply: Decodable>(
         _ method: String, _ original: URLRequest, answered: (HTTPURLResponse) -> Void = { _ in }
     ) async throws -> Reply {
+        // Another helper may have been limited a moment ago. Asking again would only extend that.
+        if let seconds = cooldowns?.remaining(method) { throw limited(method, seconds) }
         var request = original
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
 
@@ -939,20 +999,29 @@ struct Client: Sendable {
         }
         answered(http)
 
-        let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
-        if http.statusCode == 429 { throw SlackError.rateLimited(method: method, retryAfter: retryAfter) }
+        let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }.flatMap { $0 >= 0 ? $0 : nil }
+        if http.statusCode == 429 {
+            cooldowns?.start(method, seconds: retryAfter)
+            throw limited(method, retryAfter)
+        }
 
         let envelope = try? sharedDecoder.decode(Envelope<Reply>.self, from: data)
         if let status = envelope?.status, !status.ok {
             let code = Self.identifier(status.error) ?? "unknown_error"
             if code == "ratelimited" || code == "rate_limited" {
-                throw SlackError.rateLimited(method: method, retryAfter: retryAfter)
+                cooldowns?.start(method, seconds: retryAfter)
+                throw limited(method, retryAfter)
             }
             throw SlackError.api(method: method, code: code, needed: Self.identifier(status.needed))
         }
         guard http.statusCode == 200 else { throw SlackError.http(method: method, status: http.statusCode) }
         guard let reply = envelope?.reply else { throw SlackError.badResponse(method: method) }
         return reply
+    }
+
+    private func limited(_ method: String, _ seconds: Int?) -> SlackError {
+        log.add(method, seconds)
+        return .rateLimited(method: method, retryAfter: seconds)
     }
 
     /// Accepts only identifier-like server strings, so a reply cannot smuggle data into `error`.
@@ -1006,7 +1075,7 @@ struct Cache: Sendable {
 
     init(key: String) {
         self.key = key
-        people = Self.read("\(key).people.json") ?? People()
+        people = Self.folder?.read("\(key).people.json") ?? People()
     }
 
     /// Nil means the name must be looked up. Unknown users are retried daily.
@@ -1029,22 +1098,25 @@ struct Cache: Sendable {
     /// Merges into the file as it is now, because another helper may have written it meanwhile.
     func save() {
         guard !added.isEmpty || identityChanged else { return }
-        var latest: People = Self.read("\(key).people.json") ?? People()
-        latest.names.merge(added) { $1 }
-        if latest.names.count > Limit.cachedNames {
-            let newest = latest.names.sorted { $0.value.fetched > $1.value.fetched }.prefix(Limit.cachedNames)
-            latest.names = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+        Self.folder?.update("\(key).people.json") { (saved: People?) in
+            var latest = saved ?? People()
+            let now = Date()
+            latest.names.merge(added) { saved, incoming in
+                saved.fetched <= now && saved.fetched > incoming.fetched ? saved : incoming
+            }
+            if latest.names.count > Limit.cachedNames {
+                let newest = latest.names.sorted { $0.value.fetched > $1.value.fetched }.prefix(Limit.cachedNames)
+                latest.names = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+            }
+            if identityChanged { latest.identity = people.identity }
+            return latest
         }
-        if identityChanged { latest.identity = people.identity }
-        Self.write(latest, "\(key).people.json")
     }
 
-    func emoji() -> EmojiSet? { Self.read("\(key).emoji.json") }
-    func save(_ emoji: EmojiSet) { Self.write(emoji, "\(key).emoji.json") }
+    func emoji() -> EmojiSet? { Self.folder?.read("\(key).emoji.json") }
+    func save(_ emoji: EmojiSet) { Self.folder?.update("\(key).emoji.json") { (_: EmojiSet?) in emoji } }
 
-    static func removeAll() {
-        if let directory { try? FileManager.default.removeItem(at: directory) }
-    }
+    static func removeAll() { folder?.remove() }
 
     private static var directory: URL? {
         #if SLACK_TESTS
@@ -1055,22 +1127,50 @@ struct Cache: Sendable {
         #endif
     }
 
-    private static func read<Value: Decodable>(_ file: String) -> Value? {
-        guard let url = directory?.appendingPathComponent(file),
-              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Limit.cacheBytes,
-              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        return try? sharedDecoder.decode(Value.self, from: data)
+    fileprivate static var folder: CacheFolder? { directory.map { CacheFolder(directory: $0) } }
+}
+
+/// How long Slack asked each method to wait, on disk, because every command is its own process. One
+/// small file per method, so helpers that are limited at the same time never undo each other's note.
+/// It belongs to one sign-in: a limit in one account says nothing about another.
+struct Cooldowns: Sendable {
+    private struct Pause: Codable {
+        var from: Date
+        var until: Date
     }
 
-    private static func write(_ value: some Encodable, _ file: String) {
-        guard let directory, let data = try? sharedEncoder.encode(value) else { return }
-        let files = FileManager.default
-        try? files.createDirectory(
-            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        // The directory is private, so the temporary file is never readable by others.
-        let url = directory.appendingPathComponent(file)
-        try? data.write(to: url, options: .atomic)
-        try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    static let longest = 86_400
+    let key: String
+
+    /// Slack also limits messages per conversation, so a refused message says nothing about the next one.
+    /// Whatever someone sends, edits or shares is always tried.
+    private static func isShared(_ method: String) -> Bool {
+        !["chat.", "reactions.", "files."].contains { method.hasPrefix($0) }
+    }
+
+    private func file(_ method: String) -> String { "\(key).\(method).pause.json" }
+
+    /// Whole seconds left, rounded up, or nil. A clock that was set back must not prolong a pause.
+    func remaining(_ method: String) -> Int? {
+        guard Self.isShared(method) else { return nil }
+        return Self.left(Cache.folder?.read(file(method)), at: Date())
+    }
+
+    private static func left(_ pause: Pause?, at now: Date) -> Int? {
+        guard let pause, pause.from <= now, pause.until > now,
+              pause.until.timeIntervalSince(pause.from) <= Double(longest) else { return nil }
+        return Int(pause.until.timeIntervalSince(now).rounded(.up))
+    }
+
+    /// Without a time from Slack there is nothing to share, and the app chooses its own.
+    func start(_ method: String, seconds: Int?) {
+        guard Self.isShared(method), let seconds, seconds > 0, seconds > remaining(method) ?? 0 else { return }
+        Cache.folder?.update(file(method)) { (saved: Pause?) -> Pause? in
+            // Another helper may have noted a longer wait since.
+            let now = Date()
+            guard seconds > Self.left(saved, at: now) ?? 0 else { return nil }
+            return Pause(from: now, until: now.addingTimeInterval(Double(min(seconds, Self.longest))))
+        }
     }
 }
 
@@ -1099,6 +1199,10 @@ func identifyNamed(client: Client, cached: Identity?) async -> Result<Identity, 
 struct Names: Sendable {
     var byID: [String: String] = [:]
     var error: SlackError?
+
+    /// What to report. A limit on names is not a problem with what was read: IDs stand in for a while,
+    /// and `Output.limits` still has it.
+    var problem: SlackError? { error?.isRateLimited == true ? nil : error }
 }
 
 /// Best effort: unresolved users are simply absent from `byID`. An expired name beats none.
@@ -1113,9 +1217,10 @@ func resolveNames(_ ids: Set<String>, client: Client, cache: inout Cache, maxAge
 }
 
 private func fetchNames(_ missing: inout Set<String>, client: Client, cache: inout Cache, refresh: Bool) async -> SlackError? {
+    var limited: SlackError?
     if !refresh, missing.count > Limit.directoryThreshold {
         var cursor = ""
-        for _ in 0..<Limit.directoryPages where !missing.isEmpty {
+        directory: for _ in 0..<Limit.directoryPages where !missing.isEmpty {
             do {
                 let page: UserPage = try await client.get("users.list", ["limit": "200", "cursor": cursor])
                 // Keep everyone on the page: they are likely authors in the next conversation opened.
@@ -1126,14 +1231,18 @@ private func fetchNames(_ missing: inout Set<String>, client: Client, cache: ino
                 cursor = page.response_metadata?.next_cursor ?? ""
                 if cursor.isEmpty { break }
             } catch {
-                return error as? SlackError
+                guard let error = error as? SlackError, error.isRateLimited else { return error as? SlackError }
+                limited = error
+                break directory
             }
         }
     }
 
     // Bounded fan-out: start a few lookups, add one as each finishes, stop on a real failure.
     var failure: SlackError?
-    var queue = missing.sorted().prefix(refresh ? Limit.refreshLookups : Limit.userLookups)[...]
+    // Single lookups have their own quota. They cannot stand in for the whole directory, so only a few are made.
+    var queue = missing.sorted().prefix(refresh || limited != nil ? Limit.refreshLookups : Limit.userLookups)[...]
+    if queue.count == missing.count { limited = nil }
     await withTaskGroup(of: (String, Result<User?, SlackError>).self) { group in
         func startNext() {
             guard let id = queue.popFirst() else { return }
@@ -1150,7 +1259,7 @@ private func fetchNames(_ missing: inout Set<String>, client: Client, cache: ino
             }
         }
     }
-    return failure
+    return failure ?? limited
 }
 
 func lookUp(_ id: String, client: Client) async -> Result<User?, SlackError> {
@@ -1194,12 +1303,20 @@ func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Outpu
             if cursor.isEmpty || conversations.count >= Limit.rooms { break }
         }
         if !cursor.isEmpty || conversations.count > Limit.rooms {
+            // Older callers only look at `error`, and must not take this for every conversation.
             output.error = "room list truncated at \(min(conversations.count, Limit.rooms))"
+            output.roomsTruncated = true
         }
     } catch {
-        output.error = describe(error)
+        output.fail(error)
     }
-    conversations = Array(conversations.prefix(Limit.rooms))
+    var seen = Set<String>()
+    let valid = conversations.filter { isSlackID($0.id, kinds: "CDG") && seen.insert($0.id).inserted }
+    if valid.count != conversations.count && output.error.isEmpty {
+        // A partial or ambiguous list must not confirm a destination or remove other rooms.
+        output.fail(SlackError.badResponse(method: "users.conversations"))
+    }
+    conversations = Array(valid.prefix(Limit.rooms))
 
     let people = Set(conversations.filter { $0.is_im == true }.compactMap(\.user))
     let names = await resolveNames(
@@ -1208,10 +1325,12 @@ func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Outpu
     if case .success(let me) = await identity, let key = accountKey(me) {
         output.account = key
         output.accountName = firstNonEmpty(me.team)
+        output.slackTeam = me.team_id.flatMap { OAuth.isTeamID($0) ? $0 : nil }
         if cache.people.identity != me { cache.remember(me) }
     }
     cache.save()
-    if output.error.isEmpty, let error = names.error { output.error = error.text }
+    // A plain list promises names: someone may confirm where a message goes by them.
+    if output.error.isEmpty, let error = mode == .full ? names.error : names.problem { output.fail(error) }
 
     output.rooms = conversations.map { conversation in
         let isGroup = conversation.is_mpim == true
@@ -1292,7 +1411,7 @@ func history(channel: String, range: HistoryRange = .latest, client: Client, cac
             newer = try await newerMessages(
                 channel: channel, after: ts, neighbor: older.newestFirst.first?.ts, first: await first, client: client)
         } catch {
-            if older.error.isEmpty { older.error = describe(error) }
+            if older.error.isEmpty { older.fail(error) }
         }
         // A reply is not in the history itself, which leaves one earlier message too many.
         if older.newestFirst.first?.ts != ts, older.newestFirst.count > Limit.contextMessages {
@@ -1301,7 +1420,7 @@ func history(channel: String, range: HistoryRange = .latest, client: Client, cac
         }
     }
     var output = await present(
-        older.newestFirst.reversed() + newer, error: older.error, identity: await identity, client: client, cache: cache)
+        older.newestFirst.reversed() + newer, error: older.error, code: older.errorCode, identity: await identity, client: client, cache: cache)
     output.hasMore = older.hasMore
     return output
 }
@@ -1310,6 +1429,12 @@ struct Older {
     var newestFirst: [RawMessage] = []
     var hasMore: Bool?  // nil after an error
     var error = ""
+    var errorCode: ErrorCode?
+
+    mutating func fail(_ failure: any Error) {
+        error = describe(failure)
+        errorCode = errorCodeOf(failure)
+    }
 }
 
 /// Slack may return short pages, so this keeps going, up to a limit, until there are enough.
@@ -1339,7 +1464,7 @@ func olderMessages(
             if cursor.isEmpty || older.newestFirst.count >= want { break }
         }
     } catch {
-        older.error = describe(error)
+        older.fail(error)
         older.hasMore = nil
     }
     if older.newestFirst.count > want {
@@ -1414,6 +1539,7 @@ private func newerMessages(
 func replies(channel: String, thread: String, client: Client, cache: Cache) async -> Output {
     async let identity = identify(client: client, cached: cache.people.identity)
     var problem = ""
+    var code: ErrorCode?
     var byTime: [String: RawMessage] = [:]  // Slack may repeat the root on every page
     var cursor = ""
     do {
@@ -1422,23 +1548,27 @@ func replies(channel: String, thread: String, client: Client, cache: Cache) asyn
                 "channel": channel, "ts": thread, "limit": "200", "cursor": cursor,
             ])
             for message in page.messages { if let ts = message.ts { byTime[ts] = message } }
-            cursor = page.response_metadata?.next_cursor ?? ""
-            if cursor.isEmpty { break }
+            cursor = page.cursor
+            if cursor.isEmpty {
+                if page.has_more == true { problem = "Slack didn’t return the newest replies. Try again later." }
+                break
+            }
         }
         if !cursor.isEmpty { problem = "thread is too long; the newest replies are missing" }
     } catch {
         problem = describe(error)
+        code = errorCodeOf(error)
     }
     var messages = byTime.sorted { isEarlier($0.key, $1.key) }.map(\.value)
     if messages.count > Limit.replies { messages.removeSubrange(1...(messages.count - Limit.replies)) }
-    return await present(messages, error: problem, identity: await identity, client: client, cache: cache)
+    return await present(messages, error: problem, code: code, identity: await identity, client: client, cache: cache)
 }
 
 /// Turns Slack's messages into output, resolving names and what concerns the signed-in user.
 func present(
-    _ messages: [RawMessage], error: String, identity: Result<Identity, SlackError>, client: Client, cache: Cache
+    _ messages: [RawMessage], error: String, code: ErrorCode? = nil, identity: Result<Identity, SlackError>, client: Client, cache: Cache
 ) async -> Output {
-    var output = Output(error: error)
+    var output = Output(error: error, errorCode: code)
     var cache = cache
     var me: String?
     switch identity {
@@ -1446,7 +1576,7 @@ func present(
         me = identity.user_id
         if cache.people.identity?.user_id != me { cache.remember(identity) }
     case .failure(let error):
-        if output.error.isEmpty { output.error = error.text }
+        if output.error.isEmpty { output.fail(error) }
     }
 
     var people = Set<String>()
@@ -1456,7 +1586,7 @@ func present(
     }
     let names = await resolveNames(people, client: client, cache: &cache, maxAge: 7 * Cache.day)
     cache.save()
-    if output.error.isEmpty, let error = names.error { output.error = error.text }
+    if output.error.isEmpty, let error = names.problem { output.fail(error) }
     // Blocks and forwarded messages name more people. They get names already saved, but cost no requests.
     let known = cache.people.names.compactMapValues { firstNonEmpty($0.text) }
 
@@ -1478,6 +1608,8 @@ func present(
         let text = body(of: message, names: known)
         let formatted = slackDisplay(message, text: text, names: known)
         let mine = me != nil && message.user == me
+        let mentioned = me.map { mentions($0, in: message) } ?? false
+        let personal = mentioned && !mine && me.map { mentions($0, in: message, personal: true) } == true
         let edit: (links: [Link], loss: String?) = mine ? editing(message, shown: text, names: known) : ([], nil)
         return Message(
             author: clean(author, limit: Limit.nameCharacters), time: local?.time ?? "",
@@ -1485,7 +1617,7 @@ func present(
             replies: UInt(max(0, message.reply_count ?? 0)),
             ts: ts, thread: message.thread_ts.flatMap { isTimestamp($0) ? $0 : nil } ?? ts,
             mine: mine,
-            mentioned: me.map { mentions($0, in: message) } ?? false,
+            mentioned: mentioned,
             user: message.user ?? "", files: slackFileInfo(message.files),
             participating: me.map { message.reply_users?.contains($0) == true } ?? false,
             date: local?.date ?? "",
@@ -1493,7 +1625,8 @@ func present(
             edited: firstNonEmpty(message.edited?.ts) == nil ? nil : true,
             formatted: formatted == text ? nil : formatted, notice: message.isNotice ? true : nil,
             broadcast: message.subtype == "thread_broadcast" && message.thread_ts != ts &&
-                message.thread_ts.map(isTimestamp) == true ? true : nil)
+                message.thread_ts.map(isTimestamp) == true ? true : nil,
+            personal: personal ? true : nil)
     }
     return output
 }
@@ -1507,7 +1640,7 @@ func change(_ warning: String, done: Set<String> = [], _ request: () async throw
         return Output()
     } catch {
         let ambiguous = (error as? SlackError)?.isAmbiguous ?? false
-        return Output(error: describe(error) + (ambiguous ? "; \(warning), check before retrying" : ""))
+        return Output(failure: error, suffix: ambiguous ? "; \(warning), check before retrying" : "")
     }
 }
 
@@ -1566,7 +1699,9 @@ func listEmoji(client: Client, cache: Cache) async -> Output {
         cache.save(Cache.EmojiSet(emoji: emoji, fetched: Date()))
         return Output(emoji: emoji)
     } catch {
-        return Output(error: describe(error), emoji: saved?.emoji ?? mergeEmoji(EmojiReply()))
+        var output = Output(failure: error)
+        output.emoji = saved?.emoji ?? mergeEmoji(EmojiReply())
+        return output
     }
 }
 
@@ -2015,6 +2150,14 @@ struct Session: Codable, Sendable {
     var state: SavedState.Key?  // survives token refreshes and signing in to the same account again
 }
 
+extension Session {
+    /// Tells one sign-in from another when `account` is unknown. Survives token refreshes.
+    var signInID: String { Access(self).cacheKey }
+}
+
+/// Whose session it is, even when the rest of it is damaged.
+struct SessionOwner: Decodable { var account: String? }
+
 extension SavedState { static let provider = "slack" }
 
 /// A token, and the cache that belongs to the same sign-in.
@@ -2023,6 +2166,7 @@ struct Access: Sendable {
     var cacheKey: String
     private(set) var needsAccount = false  // the saved session does not say whose it is yet
     private(set) var account: String?
+    private(set) var clientID: String?  // the app that issued a saved session's token; nil for SLACK_TOKEN
     private var loaded: Cache?
 
     /// The cache that confirmed the account, if one did, rather than reading the same file again.
@@ -2038,10 +2182,13 @@ struct Access: Sendable {
         self.init(token: session.accessToken, cacheID: session.cacheID)
         needsAccount = session.account == nil
         account = session.account
+        clientID = session.clientID
     }
 
-    func keeping(_ cache: Cache) -> Access {
+    /// Pass the account when Slack has just confirmed it for a session that did not say.
+    func keeping(_ cache: Cache, confirmed: String? = nil) -> Access {
         var access = self
+        access.account = confirmed ?? account
         access.loaded = cache
         return access
     }
@@ -2057,7 +2204,7 @@ enum Keychain {
     static func load() throws -> Session? {
         guard let data = try read() else { return nil }
         guard let session = try? sharedDecoder.decode(Session.self, from: data) else {
-            throw SlackError.usage("saved Slack session is unreadable; run `slack logout`, then `slack login`")
+            throw SlackError.known("saved Slack session is unreadable; run `slack logout`, then `slack login`", .signedOut)
         }
         return session
     }
@@ -2143,7 +2290,7 @@ func currentAccess() async throws -> Access {
     // Refresh tokens are single use, so re-read under the lock: another process may have just refreshed.
     let lock = try lockSession()
     defer { close(lock) }
-    guard let session = try Keychain.load() else { throw SlackError.usage("not signed in; run `slack login`") }
+    guard let session = try Keychain.load() else { throw SlackError.known("not signed in; run `slack login`", .signedOut) }
     guard needsRefresh(session), let refreshToken = session.refreshToken else { return Access(session) }
     let reply: TokenReply = try await Client(token: nil).postForm("oauth.v2.access", [
         "grant_type": "refresh_token", "refresh_token": refreshToken, "client_id": session.clientID,
@@ -2206,13 +2353,15 @@ enum OAuth {
         URL(string: "https://api.slack.com/apps?" + formEncode(["new_app": "1", "manifest_json": manifest]))
     }
 
-    static func authorizeURL(clientID: String, state: String, verifier: String) -> URL? {
-        URL(string: "https://slack.com/oauth/v2/authorize?" + formEncode([
+    /// `team` is only a hint: Slack may sign someone in to another workspace, so check its answer too.
+    static func authorizeURL(clientID: String, team: String? = nil, state: String, verifier: String) -> URL? {
+        let hint = team.map { "&" + formEncode(["team": $0]) } ?? ""
+        return URL(string: "https://slack.com/oauth/v2/authorize?" + formEncode([
             "client_id": clientID, "scope": "", "user_scope": scopes.joined(separator: ","),
             "redirect_uri": redirect, "state": state,
             "code_challenge": base64URL(Data(SHA256.hash(data: Data(verifier.utf8)))),
             "code_challenge_method": "S256",
-        ]))
+        ]) + hint)
     }
 
     static func randomToken() throws -> String {
@@ -2233,6 +2382,9 @@ enum OAuth {
     static func isClientID(_ text: String) -> Bool {
         text.wholeMatch(of: #/[0-9]{1,32}\.[0-9]{1,32}/#) != nil
     }
+
+    /// One workspace, never an organization (E…): T, then 1 to 63 uppercase ASCII letters or digits.
+    static func isTeamID(_ text: String) -> Bool { isSlackID(text, kinds: "T") }
 }
 
 struct TokenReply: Decodable {
@@ -2241,11 +2393,32 @@ struct TokenReply: Decodable {
         var refresh_token: String?
         var expires_in: Double?
     }
+    /// Never fails to decode, because only a sign-in that expects a workspace needs one.
+    struct Workspace: Decodable {
+        var id: String?
 
+        private enum CodingKeys: CodingKey { case id }
+        init(from decoder: any Decoder) {
+            id = try? decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .id)
+        }
+    }
+
+    var team: Workspace?  // null when the app was approved for a whole organization
     var authed_user: Grant?
     var access_token: String?
     var refresh_token: String?
     var expires_in: Double?
+
+    /// Call before saving anything. Does not revoke the new grant on a mismatch: Slack may have given the
+    /// same one to a sign-in that is already saved.
+    func check(team expected: String) throws {
+        guard let id = team?.id, OAuth.isTeamID(id) else {
+            throw SlackError.usage("Slack didn’t say which workspace you chose. Nothing was saved. Try again or check the setup message.")
+        }
+        guard id == expected else {
+            throw SlackError.usage("You chose a different Slack workspace. Nothing was saved. Try again with the workspace in the setup message.")
+        }
+    }
 
     /// Sign-in nests the user token in `authed_user`; a refresh may return it at the top level.
     func session(clientID: String) throws -> Session {
@@ -2260,7 +2433,10 @@ struct TokenReply: Decodable {
     }
 }
 
-func login(clientID given: String?) async throws {
+/// With a `team`, saves only a sign-in to that workspace, and with an account to `reconnect`, only one to that
+/// account. Anything else leaves this Mac as it was.
+func login(clientID given: String?, team: String? = nil, newSlot: Bool = false, reconnect account: String? = nil) async throws {
+    let reconnect = try account.map(Reconnect.init)
     let clientID: String
     if let given {
         clientID = given
@@ -2281,7 +2457,7 @@ func login(clientID given: String?) async throws {
     let state = try OAuth.randomToken()
     let verifier = try OAuth.randomToken()
     let server = try CallbackServer()
-    guard let url = OAuth.authorizeURL(clientID: clientID, state: state, verifier: verifier) else {
+    guard let url = OAuth.authorizeURL(clientID: clientID, team: team, state: state, verifier: verifier) else {
         throw SlackError.usage("invalid Slack sign-in URL")
     }
     if environmentValue("SPLACK_MANUAL_OAUTH") == "1" {
@@ -2294,10 +2470,23 @@ func login(clientID given: String?) async throws {
     let reply: TokenReply = try await Client(token: nil).postForm("oauth.v2.access", [
         "client_id": clientID, "code": code, "code_verifier": verifier, "redirect_uri": OAuth.redirect,
     ])
+    if let team { try reply.check(team: team) }
     var session = try reply.session(clientID: clientID)
     session.cacheID = try OAuth.randomToken()
+    if let reconnect {
+        // Ask with the new token alone. Without an `Access`, the client reads and writes no cache.
+        let me = try? await identify(client: Client(token: session.accessToken), cached: nil).get()
+        session.account = me.flatMap(accountKey)
+        try reconnect.check(granted: session.account)
+    }
     let lock = try lockSession()
     defer { close(lock) }
+    // Another window can finish signing in while the invitation is open in the browser.
+    // Only the normal reconnect flow may replace a saved session.
+    if team != nil || newSlot, try Keychain.read() != nil {
+        throw SlackError.usage("This account is already in use. Reopen Splack and choose Add Slack workspace to use the setup message.")
+    }
+    try reconnect?.checkSlot()
     try SavedState.saveSignIn(session)
     Cache.removeAll()
 }
@@ -2476,8 +2665,8 @@ final class CallbackServer {
     }
 
     /// Serves connections side by side, because browsers open idle ones speculatively.
-    func waitForCode(state: String) throws -> String {
-        let deadline = Date(timeIntervalSinceNow: OAuth.timeout)
+    func waitForCode(state: String, timeout: TimeInterval = OAuth.timeout) throws -> String {
+        let deadline = Date(timeIntervalSinceNow: timeout)
         while deadline.timeIntervalSinceNow > 0 {
             var polls = (listeners + connections.map(\.descriptor)).map {
                 pollfd(fd: $0, events: Int16(POLLIN), revents: 0)
@@ -2519,7 +2708,7 @@ final class CallbackServer {
                 connections.append(Connection(descriptor: descriptor))
             }
         }
-        throw SlackError.usage("sign-in timed out; run `slack login` to try again")
+        throw SlackError.known("sign-in timed out; run `slack login` to try again", .signInTimeout)
     }
 
     /// Returns nil for anything that is not our redirect, so stray requests cannot end the sign-in.
@@ -2549,7 +2738,7 @@ final class CallbackServer {
         }
         reply(on: descriptor, status: "200 OK", text: "Slack sign-in was not completed. You can close this tab.")
         let denied = value("error") == "access_denied"
-        return .failure(.usage(denied ? "sign-in cancelled in Slack" : "Slack did not approve the sign-in"))
+        return .failure(denied ? .known("sign-in cancelled in Slack", .signInDenied) : .usage("Slack did not approve the sign-in"))
     }
 
     private func reply(on descriptor: Int32, status: String, text: String) {
@@ -2650,7 +2839,7 @@ func later(_ ts: String, by seconds: UInt64) -> String {
 
 enum Command {
     case setup
-    case login(String?)
+    case login(String?, team: String?, newSlot: Bool)
     case logout
     case forget
     case list(ListMode)
@@ -2666,19 +2855,21 @@ enum Command {
     case huddle(String, browserOnly: Bool)
 
     private static let usage = """
-        usage: slack setup | login [CLIENT_ID] | logout | forget | list [--refresh or --resume] | sync | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
+        usage: slack setup | login [CLIENT_ID [--team=TEAM_ID or --new]] | logout | forget | list [--refresh or --resume] | sync | emoji | history ROOM [--before=TS or --around=TS] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] [--broadcast] | edit ROOM TS [--parts] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | huddle ROOM
         """
 
     init(_ arguments: [String]) throws {
         switch (arguments.first, arguments.count) {
         case ("setup", 1): self = .setup
-        case ("login", 1): self = .login(nil)
-        case ("login", 2):
+        case ("login", 1): self = .login(nil, team: nil, newSlot: false)
+        case ("login", 2), ("login", 3):
             guard OAuth.isClientID(arguments[1]) else {
                 throw SlackError.usage("CLIENT_ID must look like 1234567890.1234567890")
             }
-            self = .login(arguments[1])
+            let option = arguments.dropFirst(2).first
+            let team = option == "--new" ? nil : try Self.team(option)
+            self = .login(arguments[1], team: team, newSlot: option != nil)
         case ("logout", 1): self = .logout
         case ("forget", 1): self = .forget
         case ("list", 1): self = .list(.full)
@@ -2726,6 +2917,17 @@ enum Command {
         }
     }
 
+    private static func team(_ argument: String?) throws -> String? {
+        guard let argument else { return nil }
+        let option = "--team="
+        guard argument.hasPrefix(option) else { throw SlackError.usage(Self.usage) }
+        let id = String(argument.dropFirst(option.count))
+        guard OAuth.isTeamID(id) else {
+            throw SlackError.usage("--team takes a Slack workspace ID such as T0123456789")
+        }
+        return id
+    }
+
     /// An empty list means nobody, so a caller can always pass the option.
     private static func mentions(_ argument: String?) throws -> [String] {
         guard let argument else { return [] }
@@ -2767,7 +2969,7 @@ extension AccountCommand {
         if let owner = access.account { try check(owner) }
         var cache = access.cache
         let known = cache.people.identity
-        let client = Client(token: access.token)
+        let client = Client(access)
         let me: Identity
         if access.needsAccount {
             me = try await confirmAccount(access, client: client)
@@ -2784,10 +2986,11 @@ extension AccountCommand {
                 me = identity
             }
         }
-        try check(accountKey(me))
+        let confirmed = accountKey(me)
+        try check(confirmed)
         // Confirmed above, so the command need not ask Slack again. Whatever saves the cache keeps it.
         if known?.team_id != me.team_id || known?.user_id != me.user_id { cache.remember(me) }
-        return access.keeping(cache)
+        return access.keeping(cache, confirmed: confirmed)
     }
 }
 
@@ -2807,7 +3010,7 @@ private func runInSlot(_ input: [String]) async -> Output {
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
         if arguments == ["unlock"] {
-            guard try Keychain.load() != nil else { throw SlackError.usage("not signed in; run `slack login`") }
+            guard try Keychain.load() != nil else { throw SlackError.known("not signed in; run `slack login`", .signedOut) }
             return Output()
         }
         if let command = try SavedState.Command(request) {
@@ -2822,8 +3025,8 @@ private func runInSlot(_ input: [String]) async -> Output {
         case .setup:
             try await setup()
             return Output()
-        case .login(let clientID):
-            try await login(clientID: clientID)
+        case .login(let clientID, let team, let newSlot):
+            try await login(clientID: clientID, team: team, newSlot: newSlot, reconnect: request.reconnect)
             return Output()
         case .logout:
             try await logout()
@@ -2839,7 +3042,7 @@ private func runInSlot(_ input: [String]) async -> Output {
     } catch is KeychainPolicy.ApprovalRequired {
         return Output(error: "Slack needs Keychain access. Open Settings → Accounts to reconnect.", needsApproval: true)
     } catch {
-        return Output(error: describe(error))
+        return Output(failure: error)
     }
 }
 
@@ -2858,21 +3061,43 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
     default: break
     }
     let access = try await request.access()
-    let client = Client(token: access.token)
+    let client = Client(access)
+
+    /// The methods to leave alone, besides whatever the command itself reports.
+    func noting(_ output: Output) -> Output {
+        var output = output
+        output.limits = client.limits
+        return output
+    }
+
+    // The optional read-only server checks the result as well as binding the request. Use the
+    // identity confirmed for this token, even if someone has since signed in to the same slot.
+    func read(_ output: Output, in channel: String) -> Output {
+        var result = noting(output)
+        guard request.account != nil else { return result }
+        result.account = access.account
+        result.readRoom = channel
+        return result
+    }
 
     switch command {
     case .setup, .login, .logout, .forget:
         return Output()  // handled by run
     case .list(let mode):
-        return await list(mode, client: client, cache: access.cache)
+        var output = await list(mode, client: client, cache: access.cache)
+        // Only the app behind the very session that made this list, and only once Slack confirmed whose it is.
+        if let id = access.clientID, OAuth.isClientID(id), output.slackTeam != nil, access.account == output.account {
+            output.slackClient = id
+        }
+        return noting(output)
     case .sync:
-        return await sync(plan, client: client, cache: access.cache)
+        return noting(await sync(plan, client: client, cache: access.cache))
     case .emoji:
         return await listEmoji(client: client, cache: access.cache)
     case .history(let channel, let range):
-        return await history(channel: channel, range: range, client: client, cache: access.cache)
+        return read(await history(channel: channel, range: range, client: client, cache: access.cache), in: channel)
     case .replies(let channel, let thread):
-        return await replies(channel: channel, thread: thread, client: client, cache: access.cache)
+        return read(await replies(channel: channel, thread: thread, client: client, cache: access.cache), in: channel)
     case .send(let channel, _):
         return await send(channel: channel, text: text, client: client)
     case .reply(let channel, let thread, _, let broadcast):
