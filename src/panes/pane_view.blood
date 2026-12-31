@@ -142,14 +142,14 @@ priv fn pane_pad(mut v: ui.View<Msg>) -> ui.StyleId {
 priv enum PaneButton { Find, Huddle, Browser, Refresh, Threads, NewTab, Right, Down, Zoom, Close }
 
 /// The controls that fit beside the title, in the order they are drawn.
-priv fn pane_buttons(s: State, room: f32) -> Vec<PaneButton> {
+priv fn pane_buttons(s: State, host: str, room: f32) -> Vec<PaneButton> {
     // What a pane needs most comes first. The rest stays in the palette and on the keyboard.
     let ranked: Vec<PaneButton> = if pane_divided(s) { [.Close, .Zoom] } else { [] }
     if !tabbed(s) { ranked.push(.NewTab) }
     for button in [PaneButton.Right, .Down, .Threads, .Find] { ranked.push(button) }
     if s.live {
         ranked.push(.Refresh)
-        if s.host == "slack" { ranked.push(.Huddle); ranked.push(.Browser) }
+        if host == "slack" { ranked.push(.Huddle); ranked.push(.Browser) }
     }
     let most = std.num.max(1.0f32, room / (TOOLBAR_BUTTON + 4.0)).to_u64()
     let keep = ranked.slice(0, std.num.min(ranked.len(), most))
@@ -160,15 +160,43 @@ priv fn pane_buttons(s: State, room: f32) -> Vec<PaneButton> {
     move list
 }
 
+/// The account beside a title when panes mix accounts, unless the title already is its name.
+priv fn pane_account(s: State, slot: str, title: str) -> str {
+    let label = if pane_mixed(s) { slot_label(s, slot) } else { "" }
+    if label == title { "" } else { move label }
+}
+
+/// A conversation and its account on one line. The conversation is shortened first.
+priv fn pane_place(mut v: ui.View<Msg>, title: str, account: str, size: f32, width: f32) -> str {
+    let tail = " · $account"
+    let left = width - v.measure_text(tail, ui.Font.sized(size, ui.FACE_REGULAR))
+    if left < 24.0 { return fit_line(mut v, account, size, false, width) }
+    let room = fit_line(mut v, title, size, false, left)
+    "$room$tail"
+}
+
+/// The controls beside a title. With an account to show, secondary ones give way to the text.
+priv fn pane_tools(s: State, mut v: ui.View<Msg>, host: str, title: str, account: str, inner: f32) -> Vec<PaneButton> {
+    let text: f32 = 96.0
+    if !account.is_empty() {
+        let wanted = v.measure_text(title, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) + v.measure_text(account, ui.Font.sized(11.0, ui.FACE_REGULAR)) + 15.0
+        // Four controls still fit in the narrowest pane.
+        text = std.num.max(text, std.num.min(wanted, inner * 0.58))
+    }
+    pane_buttons(s, host, inner - text)
+}
+
 /// The active pane's header. Its title is also the handle that moves the pane.
 priv fn pane_header(s: State, mut v: ui.View<Msg>, p: Palette, title: str) {
     let inner = panel_sizes(s, v.width()).main - 32.0
-    let buttons = pane_buttons(s, inner - 96.0)
+    let account = pane_account(s, active_slot(s), title)
     let alone = pane_divided(s) && pane_alone(s, pane_area(s, v.width(), v.height()))
     let place = if alone { "${(tree_leaves(s.panes.nodes).find_index(|id| id == s.panes.active) ?? 0) + 1} of ${(s.panes.nodes.len() + 1) / 2}" } else { "" }
-    let room = inner - buttons.len().to_f32() * (TOOLBAR_BUTTON + 4.0) - (if alone { 48.0 } else { 0.0 })
+    let extra: f32 = if alone { 48.0 } else { 0.0 }
+    let buttons = pane_tools(s, mut v, s.host, title, account, if account.is_empty() { inner } else { inner - extra })
+    let room = inner - buttons.len().to_f32() * (TOOLBAR_BUTTON + 4.0) - extra
     v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
-        pane_grip(s, mut v, p, s.panes.active, title, "", room)
+        pane_grip(s, mut v, p, s.panes.active, title, account, room)
         if alone {
             let pill = v.style(ui.Style { radius: 9.0, bg: .Some(ink(p.panel)), hover_bg: .Some(ink(p.selected)), pad: ui.Insets.xy(7.0, 0.0) })
             v.row("place", ui.Box { style: pill, w: .Hug, h: .Fixed(18.0), align: .Center }) { mut v =>
@@ -199,7 +227,8 @@ priv fn pane_header(s: State, mut v: ui.View<Msg>, p: Palette, title: str) {
 /// A pane's title. Press to choose the pane, or drag to move it.
 priv fn pane_grip(s: State, mut v: ui.View<Msg>, p: Palette, id: u64, title: str, detail: str, width: f32) {
     let active = id == s.panes.active
-    v.row("grip", ui.Box { h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+    // A baseline row centers its text only when its height is fixed.
+    v.row("grip", ui.Box { h: .Fixed(HEADER), align: .Baseline, gap: 7.0 }) { mut v =>
         if !active { v.on_click(.Pane(.Focus { id, editor: .Default })); v.describe_label("Go to $title") }
         v.on_drag { e => match e.kind {
             .Start => .Some(.Pane(.Lift { id, x: e.x, y: e.y }))
@@ -207,7 +236,9 @@ priv fn pane_grip(s: State, mut v: ui.View<Msg>, p: Palette, id: u64, title: str
             .End => .Some(.Pane(.Drop))
             .Cancel => .Some(.Pane(.Cancel))
         } }
-        let note = if detail.is_empty() { "" } else { fit_line(mut v, detail, 11.0, false, width * 0.4) }
+        // The detail gets half of the space, and whatever a short title leaves.
+        let spare = width - v.measure_text(title, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) - 15.0
+        let note = if detail.is_empty() { "" } else { fit_line(mut v, detail, 11.0, false, std.num.max(width * 0.5, spare)) }
         let used = if note.is_empty() { 0.0 } else { v.measure_text(note, ui.Font.sized(11.0, ui.FACE_REGULAR)) + 7.0 }
         v.text_box("title", fit_line(mut v, title, 13.0, true, std.num.max(24.0f32, width - used - 8.0)), .Hug, .Hug, type_style(mut v, 13.0, if active { p.text } else { p.soft }, true))
         if !note.is_empty() { v.text_box("detail", note, .Hug, .Hug, type_style(mut v, 11.0, p.muted, false)) }
@@ -248,21 +279,24 @@ priv fn pane_files(s: State, pane: Pane, reply: bool) -> str {
 /// nothing else, so the first click can never send, react or open something by accident.
 priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: ui.Rect) {
     let known = pane_room(s, pane)
-    let reader = if pane.slot == active_slot(s) { Reader.Idle } else { Reader.Foreign }
+    let readable = known is .Some(listed) && !listed.gone
+    let reader = if !active_slot_is(s, pane.slot) && (try s.accounts.index_of(pane.slot)) is .Ok(i) { Reader.Foreign(i) } else { Reader.Idle }
     let title = if known is .Some(room) { room_label(room, slot_host(pane.slot)) } else { slot_label(s, pane.slot) }
     let focus = Msg.Pane(.Focus { id: pane.id, editor: .Default })
     v.row("body", ui.Box { h: .Fill }) { mut v =>
         v.on_click(focus.clone())
         v.describe_label("Go to $title")
-        let thread: Option<u64> = if known.is_none() || pane.thread.is_empty() { .None }
+        let thread: Option<u64> = if !readable || pane.thread.is_empty() { .None }
             else { pane_threads(s, pane).find_index(|t| t.room == pane.room && t.id == pane.thread) }
         let (main, side) = if pane.solo && thread.is_some() { (0.0f32, rect.w) }
             else { pane_columns(rect.w, thread.is_some(), if s.layout.thread > 0 { s.layout.thread.to_f32() } else { 335.0 }) }
         if main > 0.0 {
             v.col("main", ui.Box { style: pane_pad(mut v), h: .Fill, gap: 10.0 }) { mut v =>
                 v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
-                    let detail = if known.is_some() && pane_mixed(s) { slot_label(s, pane.slot) } else { "" }
-                    pane_grip(s, mut v, p, pane.id, title, detail, main - 32.0 - TOOLBAR_BUTTON - 4.0)
+                    let account = pane_account(s, pane.slot, title)
+                    // Leave the space of the active pane's controls, so choosing a pane moves no text.
+                    let taken = if account.is_empty() { 1u64 } else { pane_tools(s, mut v, slot_host(pane.slot), title, account, main - 32.0).len() }
+                    pane_grip(s, mut v, p, pane.id, title, account, main - 32.0 - taken.to_f32() * (TOOLBAR_BUTTON + 4.0))
                     pane_shut(mut v, p, pane.id)
                 }
                 let draft = if known.is_some() { pane_draft(s, pane, false) } else { "" }
@@ -270,10 +304,10 @@ priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: u
                 let limit = draft_limit(s, rect.h, !files.is_empty())
                 let field = pane_draft_height(s, draft, limit)
                 let view = std.num.max(40.0f32, rect.h - HEADER - 36.0 - field)
-                if known.is_some() && pane_posts(s, pane) is .Some(posts) && !posts.is_empty() {
+                if readable && pane_posts(s, pane) is .Some(posts) && !posts.is_empty() {
                     pane_feed(s, mut v, p, pane, posts, main - 32.0, view, reader)
                 } else {
-                    let (head, note) = pane_empty(s, pane, known.is_some())
+                    let (head, note) = pane_empty(s, pane, readable)
                     v.col("notice", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
                         v.text_box("head", fit_line(mut v, head, 13.0, true, main - 40.0), .Hug, .Hug, type_style(mut v, 13.0, p.soft, true))
                         v.text_box("note", fit_line(mut v, note, 12.0, false, main - 40.0), .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))
@@ -294,8 +328,11 @@ priv fn pane_shut(mut v: ui.View<Msg>, p: Palette, id: u64) {
 }
 
 priv fn pane_mixed(s: State) -> bool {
+    if !pane_divided(s) { return false }
     let slot = active_slot(s)
-    for pane in s.panes.items { if pane.id != s.panes.active && pane.slot != slot { return true } }
+    for pane in s.panes.items {
+        if pane.id != s.panes.active && pane.slot != slot && tree_find(s.panes.nodes, pane.id).is_some() { return true }
+    }
     false
 }
 
@@ -313,7 +350,7 @@ priv fn pane_feed(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, posts: 
     let n = posts.len()
     let id = pane.id
     let crown = TIMELINE_TOP
-    let m = TimelineRows { rows: Vec.with_capacity(n), width, active: false, names: RichNames { foreign: reader == .Foreign } }
+    let m = TimelineRows { rows: Vec.with_capacity(n), width, active: false, names: RichNames { reader } }
     let TimelineSpan { spot, hover: _, first, end, lo, top, latest, heights, heads } = timeline_span(s, mut v, pane.timeline, pane.room, posts, mut m, view, view, crown)
     v.stack("timeline", ui.Box { h: .Fixed(view), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         v.col("feed", ui.Box { h: .Fill }) { mut v =>
@@ -360,13 +397,16 @@ priv fn pane_replies(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, t: T
             if cover.is_empty() { v.text_box("title", "Thread", .Hug, .Hug, type_style(mut v, 13.0, p.soft, true)) }
             else {
                 // The thread takes the whole pane, so it has the pane's controls too.
-                pane_grip(s, mut v, p, pane.id, "Thread", cover, width - 32.0 - TOOLBAR_BUTTON - 4.0)
+                let room = width - 32.0 - TOOLBAR_BUTTON - 4.0
+                let account = pane_account(s, pane.slot, cover)
+                let detail = if account.is_empty() { cover.clone() } else { pane_place(mut v, cover, account, 11.0, room - 70.0) }
+                pane_grip(s, mut v, p, pane.id, "Thread", detail, room)
                 pane_shut(mut v, p, pane.id)
             }
         }
         v.spacer("under", .Fill, .Fixed(10.0))
         v.scroll("feed$key", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 11.0, bottom: PANE_BOTTOM } }) { mut v =>
-            let names = RichNames { foreign: reader == .Foreign }
+            let names = RichNames { reader }
             thread_parent(s, mut v, mut names, p, t, width, reader, false, false)
             if !thread_unknown(t) || !t.replies.is_empty() { v.row("replies", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(8.0, 7.0) }) { mut v =>
                 thread_rule(mut v, "left", p)

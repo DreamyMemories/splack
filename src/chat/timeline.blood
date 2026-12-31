@@ -205,8 +205,8 @@ priv enum RichEmoji { Glyph(str), Image(str), Unknown }
 /// Reuse emoji lookups and character measurements across the messages in one
 /// pane. Each draw starts fresh so a new font or workspace cannot reuse them.
 priv struct RichNames {
-    /// The text is from an account that is not the active one, whose pictures are not loaded.
-    foreign: bool = false
+    /// Measurement and drawing must use the same workspace's emoji.
+    reader: Reader = .Active
     known: Map<str, RichEmoji> = Map.new()
     font: ui.Font = ui.Font {}
     ascii: [f32; 128] = [-1.0f32; 128]
@@ -278,8 +278,9 @@ priv fn rich_emoji(s: State, mut names: RichNames, code: str) -> RichEmoji {
         let digit = code.byte(at + 12)
         if digit >= '2' && digit <= '6' { tone = digit.to_u64() - 49; name = code[0..at].clone() }
     }
-    if rich_known(s, name, tone, names.foreign) is .Some(found) { return move found }
-    if names.foreign { return .Unknown }
+    if rich_known(reader_art(s, names.reader), name, tone) is .Some(found) { return move found }
+    // The open picker belongs to the active account only.
+    if names.reader is .Foreign(_) { return .Unknown }
     if names.known.get_cloned(name) is .Some(found) { return move found }
     let result = RichEmoji.Unknown
     let next = name.clone()
@@ -289,20 +290,16 @@ priv fn rich_emoji(s: State, mut names: RichNames, code: str) -> RichEmoji {
         let url = s.picker.custom[item].url.clone()
         if !url.starts_with("alias:") { break }
         next = url[6..url.len()].clone()
-        if rich_known(s, next, tone) is .Some(found) { result = move found; break }
+        if rich_known(s.art, next, tone) is .Some(found) { result = move found; break }
     }
     names.known.insert(move name, result.clone())
     move result
 }
 
 /// The emoji called `name` itself, if it can be found without searching.
-priv fn rich_known(s: State, name: str, tone: u64, foreign: bool = false) -> Option<RichEmoji> {
-    if foreign {
-        let .Some(line) = rich_locate(name) else { return .None }
-        return .Some(.Glyph(emoji_glyph(emoji_line(line), tone)))
-    }
-    if s.art.images.contains("emoji:$name") { return .Some(.Image(name.clone())) }
-    if s.art.aliases.get_cloned(name) is .Some(glyph) { return .Some(.Glyph(move glyph)) }
+priv fn rich_known(art: ArtCache, name: str, tone: u64) -> Option<RichEmoji> {
+    if art.images.contains("emoji:$name") { return .Some(.Image(name.clone())) }
+    if art.aliases.get_cloned(name) is .Some(glyph) { return .Some(.Glyph(move glyph)) }
     let .Some(line) = rich_locate(name) else { return .None }
     .Some(.Glyph(emoji_glyph(emoji_line(line), tone)))
 }
@@ -509,8 +506,8 @@ priv fn rich_body_height(lines: Vec<Vec<RichRun>>, size: f32, limit: u64 = std.u
 }
 
 /// Width of the picture of workspace emoji `name`, drawn to fit `side`.
-priv fn rich_image_width(s: State, name: str, side: f32) -> f32 {
-    if s.art.images.get_view("emoji:$name") is .Some(picture) { picture.w * side / std.num.max(picture.w, picture.h) } else { side }
+priv fn rich_image_width(art: ArtCache, name: str, side: f32) -> f32 {
+    if art.images.get_view("emoji:$name") is .Some(picture) { picture.w * side / std.num.max(picture.w, picture.h) } else { side }
 }
 
 /// Wrap `text` to `width`, with `reserve` points less on the first line. Stops soon after `most`
@@ -603,7 +600,7 @@ priv fn rich_prose(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
         for piece in pieces {
             let one = match piece.kind {
                 .Mention => v.measure_text(piece.text, message_font(s, size, true)) + 6.0
-                .Image => rich_image_width(s, piece.target, size + 4.0)
+                .Image => rich_image_width(reader_art(s, names.reader), piece.target, size + 4.0)
                 _ => if x == 0.0 || w > width { 0.0 } else { rich_measure(mut v, mut names, piece.text, width - w) }
             }
             widths.push(one)
@@ -717,11 +714,11 @@ priv fn rich_run(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) {
     }
 }
 
-priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRun>>, size: f32, rgb: u32, p: Palette) {
+priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRun>>, size: f32, rgb: u32, p: Palette, reader: Reader = .Active) {
     let plain = message_style(s, mut v, size, rgb, false)
     v.col(key, ui.Box {}) { mut v =>
         for i in 0..lines.len() {
-            if table_is(lines[i]) { table_draw(s, mut v, i, lines[i], size, rgb, p); continue }
+            if table_is(lines[i]) { table_draw(s, mut v, i, lines[i], size, rgb, p, reader); continue }
             if md_separate(lines, i) { v.rect("gap$i", ui.Box { h: .Fixed(MD_BLOCK_GAP) }) }
             let pad = rich_padding(lines, i, lines.len())
             let back = if md_block(lines, i) { md_background(mut v, pad, p) } else { ui.StyleId.none() }
@@ -730,7 +727,7 @@ priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRu
                     v.rect("quote", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(p.muted)) }) })
                 }
                 for j in 0..lines[i].len() {
-                    rich_piece(s, mut v, j, lines[i][j], size, rgb, plain, p)
+                    rich_piece(s, mut v, j, lines[i][j], size, rgb, plain, p, reader)
                 }
             }
         }
@@ -738,7 +735,7 @@ priv fn rich_draw(s: State, mut v: ui.View<Msg>, key: str, lines: Vec<Vec<RichRu
 }
 
 /// Draw run `j` of a line or a table cell.
-priv fn rich_piece(s: State, mut v: ui.View<Msg>, j: u64, run: RichRun, size: f32, rgb: u32, plain: ui.StyleId, p: Palette) {
+priv fn rich_piece(s: State, mut v: ui.View<Msg>, j: u64, run: RichRun, size: f32, rgb: u32, plain: ui.StyleId, p: Palette, reader: Reader) {
     if run.space > 0.0 { v.spacer("space$j", .Fixed(run.space), .Fixed(1.0)) }
     if (run.style != MdStyle {}) && run.kind != .Image && run.kind != .Mention {
         md_draw(s, mut v, run, j, p, size, rgb)
@@ -759,7 +756,7 @@ priv fn rich_piece(s: State, mut v: ui.View<Msg>, j: u64, run: RichRun, size: f3
             let back = v.style(ui.Style { bg: .Some(tint), radius: 4.0, pad: ui.Insets.xy(3.0, 0.0) })
             v.row("mention$j", ui.Box { w: .Hug, style: back }) { mut v => v.text_box("name", run.text, .Hug, .Hug, ping) }
         }
-        .Image => if !art_emoji(s.art, mut v, "emoji$j", run.target, size + 4.0) { v.text_box("run$j", run.text, .Hug, .Hug, plain) }
+        .Image => if !art_emoji(reader_art(s, reader), mut v, "emoji$j", run.target, size + 4.0) { v.text_box("run$j", run.text, .Hug, .Hug, plain) }
         .Oversize => {
             v.text_box("cluster", "…", .Hug, .Hug, plain)
             v.describe_label(run.text)
@@ -783,7 +780,7 @@ priv fn rich_text(s: State, mut v: ui.View<Msg>, mut names: RichNames, key: str,
             lines[row][n - 1].text = thread_cut(lines[row][n - 1].text, std.num.max(2u64, chars - std.num.min(chars, 1u64)))
         } else { lines[row].push(RichRun { text: "…" }) }
     }
-    rich_draw(s, mut v, key, lines, size, rgb, p)
+    rich_draw(s, mut v, key, lines, size, rgb, p, names.reader)
 }
 
 // ---- content
@@ -928,7 +925,7 @@ priv fn timeline_row(s: State, mut v: ui.View<Msg>, mut names: RichNames, posts:
         let chip = TimelineChip { at: j, label: "${r.count}" }
         let w: f32 = 20.0
         match if r.glyph.is_empty() { rich_emoji(s, mut names, r.name) } else { RichEmoji.Glyph(r.glyph.clone()) } {
-            .Image(name) => { w += rich_image_width(s, name, TIMELINE_ART) + TIMELINE_GAP; chip.art = name.clone() }
+            .Image(name) => { w += rich_image_width(reader_art(s, names.reader), name, TIMELINE_ART) + TIMELINE_GAP; chip.art = name.clone() }
             .Glyph(symbol) => chip.label = "$symbol  ${r.count}"
             .Unknown => chip.label = "${thread_cut(glyph(r.name), 18)}  ${r.count}"
         }
@@ -1193,7 +1190,7 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                     if row.full {
                         v.col("person", ui.Box { w: .Fixed(TIMELINE_AVATAR), h: .Fixed(TIMELINE_AVATAR) }) { mut v =>
                             if person { v.on_click(.Profile(post.user.clone(), v.scope_id())); v.describe_label("Profile of ${post.author}") }
-                            art_avatar(s, mut v, "avatar", if reader == .Foreign { "" } else { post.user }, post.author, TIMELINE_AVATAR, p.bg)
+                            art_avatar(s, mut v, "avatar", post.user, post.author, TIMELINE_AVATAR, p.bg, reader)
                         }
                     } else if hover {
                         v.row("when", ui.Box { h: .Fixed(rich_height(size)), align: .Center }) { mut v =>
@@ -1220,7 +1217,7 @@ priv fn timeline_post(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i: 
                             }
                         }
                     }
-                    rich_draw(s, mut v, "body", row.lines, size, p.text, p)
+                    rich_draw(s, mut v, "body", row.lines, size, p.text, p, reader)
                     if row.long {
                         // Opening keeps the top of the message still, and closing keeps its end.
                         v.row("more", ui.Box { h: .Fixed(TIMELINE_MORE), align: .Center }) { mut v =>
@@ -1281,7 +1278,7 @@ priv fn timeline_extras(s: State, mut v: ui.View<Msg>, p: Palette, post: Post, i
                 })
                 v.row_ix(chip.at, ui.Box { w: .Hug, h: .Fixed(TIMELINE_CHIP), gap: TIMELINE_GAP, align: .Center, style }) { mut v =>
                     if active { v.on_click(.React(i, chip.at)) }
-                    if !chip.art.is_empty() { let _ = art_emoji(s.art, mut v, "art", chip.art, TIMELINE_ART) }
+                    if !chip.art.is_empty() { let _ = art_emoji(reader_art(s, reader), mut v, "art", chip.art, TIMELINE_ART) }
                     v.text_box("reaction", chip.label, .Hug, .Hug, type_style(mut v, 12.0, if mine { p.text } else { p.emphasis ?? p.text }, false))
                 }
             }
