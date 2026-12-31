@@ -1,6 +1,6 @@
 # Google Chat
 
-The Mac app includes a helper for the official Google Chat API. Live Google Workspace checks covered sign-in, the conversation list, DMs, groups, spaces, thread replies, attachment and reaction metadata, and five pages of message history. Sending, editing, deletion, reaction changes and file transfers have only been tested with fixtures.
+The Mac app includes a helper for the official Google Chat API. Live Google Workspace checks covered sign-in, the conversation list, DMs, groups, spaces, a two-way exchange in a DM thread, attachment and reaction metadata, a raster image preview and five pages of message history. Tests for unread search, inline thumbnails, SVG previews, uploads, saving originals and changes to messages or reactions used offline fixtures.
 
 ## Setup
 
@@ -13,7 +13,7 @@ Use a Google Workspace account with Chat enabled. You may need help from a Works
 5. Under [Clients](https://console.developers.google.com/auth/clients), create a client of type **Desktop app** and download its JSON file.
 6. In Splack, open **Settings → Accounts**, choose **Connect** next to Google Chat, then **Choose JSON file**. Pick the downloaded file and complete sign-in in your browser. Keep the file private.
 
-Allow every permission on the consent screen. Without the read state permission, sign-in still works but `unread` is always false. If you clear any other, sign-in fails and names it.
+Allow every permission on the consent screen. The read state permission is optional. Without it, Splack tracks activity locally and can’t check what Google marks unread. If you clear any other permission, sign-in fails and names it.
 
 ### Internal or External
 
@@ -31,7 +31,7 @@ Allow every permission on the consent screen. Without the read state permission,
 | `https://www.googleapis.com/auth/chat.spaces.readonly` | Sensitive | `list` |
 | `https://www.googleapis.com/auth/chat.memberships.readonly` | Sensitive | names of direct messages and group chats, and mentions |
 | `https://www.googleapis.com/auth/chat.messages` | Restricted | reading, sending, editing, deleting, reacting, `upload`, `share` and `download` |
-| `https://www.googleapis.com/auth/chat.users.readstate.readonly` | Sensitive | `unread` (optional) |
+| `https://www.googleapis.com/auth/chat.users.readstate.readonly` | Sensitive | Room read times and unread search (optional) |
 
 Google offers no narrower scope for editing and deleting than `chat.messages`. It includes reading, sending and reactions, so it replaces `chat.messages.readonly` and `chat.messages.create`. If you signed in with an older build, run `login` again.
 
@@ -83,6 +83,7 @@ printf 'Fixed' | ./google edit spaces/AAAA spaces/AAAA/messages/CCCC
 ./google unreact spaces/AAAA spaces/AAAA/messages/CCCC thumbsup
 ./google upload spaces/AAAA [spaces/AAAA/threads/BBBB]
 ./google download spaces/AAAA/messages/CCCC/attachments/DDDD
+./google thumbnail spaces/AAAA/messages/CCCC/attachments/DDDD display
 ./google preview spaces/AAAA/messages/CCCC/attachments/DDDD
 ```
 
@@ -99,9 +100,11 @@ Every command takes a leading `--slot=google:N`, with N from 2 to 8, for a furth
 - **`logout`** revokes access and removes the session and cache. If Google cannot be reached, the local copy is still removed and `error` says so. `google.json` stays. Revocation can sign your Google account out of other clients in the same Cloud project. Colleagues who signed in with their own Google accounts keep their access.
 - **`list`** returns named spaces first, with `dm` false, then group chats and direct messages, with `dm` true. Google leaves most direct messages unnamed, so they are named after their members.
 - **`list --resume`** gets a fresh list of conversations, looking up missing names and reusing remembered unread states. Splack checks unread activity in the background after the conversation loads. **`list --refresh`** checks up to 30 rooms during routine refreshes. Subsequent commands can be bound to the original account with a leading `--account=KEY` from `list`.
-- **`sync`** is the app's background refresh. It reads a plan from stdin, lists the conversations once, and returns `pages`: the messages, thread replies included, after each cursor in up to `take` conversations that were active since. A pass without changes is a single listing. With an empty `epoch` it reads no messages and returns only a starting time as `clock`. It never asks for access.
+- **`sync`** is the app’s background refresh. It reads a plan from stdin, lists the conversations once and returns `pages`: messages and replies after each cursor in up to `take` conversations with new activity. With an empty `epoch` it returns a starting time as `clock` and skips history. It never asks for access.
+- With **`hints`** and read state permission, even the first `sync` can check Google’s [unread messages](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/search). `googleUnread` contains `{room, post}` entries, newest first. The text is an excerpt. `googleUnreadComplete` says whether the search finished. An incomplete search can add unread items. Only a complete one can clear them. If the search fails, `hintsFailed` tells the app to wait before trying again.
 - **`history`** returns up to 40 top-level messages, oldest first. Times are local and 24-hour. If `hasMore` is true, **Load earlier** uses `--before=CREATE_TIME,MESSAGE` with the exact `createTime` and `ts` of the oldest loaded post. Preserve the fractional seconds and resource name. The helper scans from newest to oldest so later replies still count toward earlier messages.
-- **`replies`** returns the first message of a thread and its replies, oldest first, up to the latest 200.
+- Without `--before`, `history` can include `googleReplies`: up to four recent replies per thread, 24 in total, within 64 KiB. Splack shows these replies from memory while it loads the thread. They come from the same history request.
+- **`replies`** returns the latest 200 distinct messages in a thread, oldest first. The first message can be missing if the thread is longer or Google no longer returns it.
 - **`send`** posts UTF-8 text from stdin as a new top-level message, up to 32,000 bytes.
 - **`reply`** does the same in a thread. It never falls back to a new thread on purpose; see [Limits](#limits).
 - **`edit`** replaces the text of one of your messages with text from stdin.
@@ -110,7 +113,7 @@ Every command takes a leading `--slot=google:N`, with N from 2 to 8, for a furth
 - **`upload ROOM [THREAD]`** opens a file chooser and shares one file, in a thread if you give one. Nothing appears in Google Chat until the whole file has been sent. Folders, apps, empty files and files over 200 MB are refused.
 - **`share ROOM [THREAD] --files=ID,ID`** sends up to ten prepared [attachments](ATTACHMENTS.md) in one message, with an optional caption from stdin.
 - **`download FILE_ID`** opens a save dialog and downloads the file. `FILE_ID` is the `id` of a file in a message. The file is written only once complete, and marked as downloaded so that macOS checks it when opened.
-- **`preview FILE_ID`** opens a supported Chat image in memory. It checks the attachment on the original message and returns a bounded still in `thumbnail` as a base64 PNG. It does not request Google Drive access.
+- **`thumbnail FILE_ID display`** returns an inline image up to 720 × 540 pixels and 2 MiB. **`preview FILE_ID`** returns a larger still when you click. Both check the upload on its original Chat message and return a base64 PNG in `thumbnail`. Pictures stay in memory. Neither command requests Drive access.
 
 Google shows the app's name beside messages sent this way. In Splack, use **Aa** for formatting and **⇧⌘E** to preview a draft or reply. Shortcodes such as `:tada:` become emoji outside code. Splack turns suitable pipe tables into aligned monospace text. See [writing messages](PARITY.md#writing-messages) for limits.
 
@@ -163,17 +166,18 @@ Rooms:
 
 - **`dm`** is true for direct messages and group chats. **`group`** is true only for group chats.
 - **`user`** is the other person's user ID in a one-to-one message, for mention suggestions. It is empty for groups, spaces and Chat apps, and until the members have been looked up.
-- **`unread`** is true when, since you last read the room, someone else posted a top-level message or mentioned you by name in a thread. Other thread replies do not count.
+- **`unread`** in `list` covers new messages and personal mentions since the room was last read. Splack also checks for unread replies separately during `sync`. An unread reply can keep the room bold even when its read time is newer than the reply.
+- A message request may arrive before Google names the other person. Splack can show the sender’s name in a one-to-one conversation until the membership details arrive. This doesn’t accept the request or add the person as a contact.
 
 Messages:
 
 - **`ts`** is Google's message ID. **`created`** is its UTC timestamp to the millisecond, used to sort threads and search results. **`createTime`** is the full timestamp used for pagination.
-- **`formatted`** is optional display text from Google’s Markdown `formattedText`. It is omitted when it would replace a readable name with an internal tag. `text` remains the source for copies, search and edits. **`edited`** indicates a user edit. Successful sends and replies can return `sent` with the confirmed message and thread IDs.
+- **`formatted`** is optional display text from Google’s Markdown `formattedText`. It is omitted when it would replace a readable name with an internal tag. Google can replace code fences with indentation and drop the language. Splack compares the two fields to recognize code and aligned tables when Google added the indentation. `text` remains the source for whole-message copies, search and edits. **`edited`** indicates a user edit. Successful sends and replies can return `sent` with the confirmed message and thread IDs.
 - **`thread`** is the thread name to pass to `replies` and `reply`.
 - **`reply`** is present and true for a reply in a thread.
 - **`user`** is the sender's ID.
 - **`date`** is the local day as `yyyy-MM-dd`, for day dividers. **`time`** is the local time.
-- **`files`** lists files that `download` can fetch. `size` is always 0, meaning unknown, because Google does not report it.
+- **`files`** lists files that `download` can fetch. `size` is always 0, meaning unknown, because Google does not report it. `image: true` means Splack can try to preview the upload. The helper checks the actual file before displaying it.
 - **`mine`** is true for messages you sent.
 - **`mentioned`** is true when someone else mentions you or everyone in this message.
 - **`participating`** is true on a thread's first message when you wrote it, replied, or were mentioned by name anywhere in the thread. `@all` does not count. It is false on replies. For a list of your threads, take messages with `participating` true and `replies` above 0.
@@ -184,14 +188,16 @@ Messages:
 
 ## Limits
 
-- **Replies outside named spaces:** Google documents threaded replies only for named spaces. If it puts a reply elsewhere, the message has been sent and `error` says so.
+- **Replies outside named spaces:** We verified a two-way thread in one direct message. Google documents threaded replies only for named spaces. If it puts a reply elsewhere, the message has been sent and `error` says so.
 - **Google Drive files** cannot be downloaded here, because that needs a separate Drive permission. They appear in `text` with a link instead of in `files`.
+- **Inline pictures:** Google provides no small copy Splack can use. For visible Chat uploads, Splack reads up to 6 MiB for PNG, JPEG, GIF and WebP (16 megapixels) or 256 KiB for simple static SVGs. Larger images, HEIC, TIFF and BMP wait for a click. The viewer accepts up to 16 MiB of raster data or 1 MiB of SVG. [Download](ATTACHMENTS.md#open-a-picture) always requests the original.
 - **File transfers** time out after an hour and are not resumed. They need free disk space for a temporary copy of the file. Files go only to and from `chat.googleapis.com`, and redirects are refused. Google blocks some file types, and an administrator can turn off file sharing.
 - **Cancelling** a file dialog reports `upload cancelled` or `download cancelled` in `error`.
 - **Message size:** Google's documentation gives both 32,000 bytes and 4 KB as the limit for text. The helper allows 32,000, so Google may reject a long message.
-- **Unread is approximate:** Google has no list of unread rooms, so each active room is checked separately, up to 100 per run, most recently active first. Read state in threads and muting are ignored. Marking a room unread in Google Chat may not show here until there is new activity. Reading in Splack does not mark anything as read in Google Chat.
+- **Unread activity:** Google’s search skips muted spaces, blocked senders and some app and private messages. Splack checks up to 200 results at most once a minute and keeps up to 100 unread Inbox items from that search per account. If the search is incomplete, missing results can stay unread. If search is unavailable, the conversation list still checks room read times, up to 100 rooms on a full refresh. Reading or marking messages in Splack never changes read state in Google Chat.
+- **Reading a conversation:** The unread dot stays while the latest messages are loading, even if you can already see an older page. If the first load fails, choose **Try again**. If Google returns only replies and Splack knows the threads, choose **Open thread** or **Browse threads**, which lists the threads of that conversation, read or not. An unread message outside those pages stays in Inbox until it loads or you mark it read.
 - **Your own reactions** need one request per message, so at most 10 changed messages are checked per run, newest first. Until then `mine` is false.
-- **My threads** covers only messages that `history` returns. A thread whose first message is older than that is missing, even if it has new replies.
+- **My threads** includes unread replies Google returns, even in threads you haven’t joined. Splack marks a reply read when it loads in the visible thread. Opening the conversation, seeing a temporary preview or trying to open a thread that fails to load leaves the reply unread. If the first message was deleted or falls outside the latest 200 messages, you can still read the available replies.
 - **Editing** starts from plain text, so formatting and custom link text from the original are lost. `@Full Name` becomes a mention again, unless you pass `--mentions=`.
 - **History off:** Google does not return messages from rooms where history is turned off.
 - **Failed sends:** a dropped connection is retried once with the same request ID, so Google posts the message only once. If the retry fails too, `error` says the message may have been sent.
@@ -208,6 +214,7 @@ Each command makes as few requests as it can, and asks Google only for the field
 
 - **`list`** makes one request per 1,000 rooms. Names and unread checks run side by side, 16 at a time each. Later runs check only rooms that were unread or have new activity.
 - **`history`** usually makes one request, plus one for each message whose reactions changed.
+- When the window is active, Splack can load likely conversations ahead of time. This includes a highlighted Google Chat result in another account when you type in **⌘K**. Each account allows up to six such reads a minute and keeps up to six pages in memory for 15 minutes. A page older than ten seconds or carried over from an account switch refreshes in place. Loading ahead leaves your unread markers alone.
 - **`send`**, **`reply`** and **`edit`** make one request, plus a member lookup when a mention is not in the cache or `--mentions` lists someone.
 
 Every command is a new process, so each one opens a new connection to Google.

@@ -1,0 +1,915 @@
+namespace splack
+
+// Selecting the text of one message with the pointer.
+//
+// Nothing here takes part in drawing or layout. A press finds the message under the pointer in the
+// finished frame and reads its text runs from there, so wrapping, tables, styles and line heights
+// can change without this file. The highlight is added to the finished frame, like the caret.
+
+/// A run of text, or the picture of an emoji, in the finished frame. Its text is `text[at..at + len]`
+/// of the `PickFlat`.
+@derive(Copy)
+priv struct PickSeg { node: u32, id: ui.Id, line: u32, at: u64, len: u64, image: bool = false }
+
+/// `text[from..to]` is copied as `text`, for example a glyph as the code it was written as.
+priv struct PickSub { from: u64, to: u64, text: str }
+
+/// The text of a message as it reads, whatever its width: line breaks and spaces are those of the
+/// message, never those of a wrapped line.
+priv struct PickFlat {
+    /// The node around the text, and how many nodes are in it. 0 while the message is out of view.
+    body: u32 = 0
+    span: u32 = 0
+    id: ui.Id = ui.Id.none()
+    text: str = ""
+    segs: Vec<PickSeg> = []
+    subs: Vec<PickSub> = []
+}
+
+/// The last presses, to tell a double click.
+@derive(Copy)
+priv struct PickTap { time: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, count: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum PickUnit { Character, Word, Line }
+
+/// The selection. It is never saved, and nothing is copied before ⌘C.
+priv struct Pick {
+    /// The message, or empty. `place` is its pane, account, conversation and thread.
+    key: str = ""
+    pane: VimPane = .Messages
+    place: str = ""
+    /// The message as it was when it was pressed. Another text ends the selection.
+    source: str = ""
+    flat: PickFlat = PickFlat {}
+    range: ui.doc.Selection = ui.doc.Selection {}
+    /// What the press itself selected. Dragging extends it by whole units.
+    base: ui.doc.Selection = ui.doc.Selection {}
+    unit: PickUnit = .Character
+    /// The button is down, and has moved far enough to be a drag.
+    held: bool = false
+    dragging: bool = false
+    /// Focus after the press. The keyboard moving elsewhere ends the selection.
+    focus: ui.Id = ui.Id.none()
+    tap: PickTap = PickTap {}
+    /// The last frame has a highlight.
+    painted: bool = false
+}
+
+/// Movement before a press becomes a drag, so a click on a link stays one.
+priv const PICK_SLOP: f32 = 3.0
+priv const PICK_DOUBLE: u64 = 400_000_000
+/// Runs that may be looked up in the rest of the message when they are not where they should be.
+priv const PICK_MISSES: u64 = 64
+
+priv fn pick_clear(mut s: State) { s.pick = Pick { tap: s.pick.tap, painted: s.pick.painted } }
+
+priv fn pick_selected(s: State) -> bool { !s.pick.key.is_empty() && !s.pick.range.is_empty() }
+
+/// Nothing covers the conversation or has the keyboard instead of it.
+priv fn pick_ready(s: State) -> bool {
+    !s.locked && !s.expired && !s.settings && !setup_visible(s) && !s.inbox.open && !s.fonts.open && !focus_layered(s) && !notify_menu_open(s) &&
+        !actions_modal(s) && s.nav.drag.is_none() && s.panel_drag.is_none() && !pane_dragging(s)
+}
+
+priv fn pick_place(s: State, pane: VimPane) -> str { "${s.panes.active}/${active_slot(s)}/${s.account}/${vim_place(s, pane)}" }
+
+priv fn pick_equals(post: Post, text: str) -> bool {
+    if post.formatted.is_empty() { return post.text == text }
+    if post.ts.starts_with("spaces/") && (post.formatted.starts_with("    ") || post.formatted.contains("\n    ")) {
+        return md_display(post) == text
+    }
+    post.formatted == text
+}
+
+priv fn pick_source(s: State, pane: VimPane, i: u64) -> str {
+    if pane == .Messages {
+        if s.history.get_view(current(s)) is .Some(posts) && i < posts.len() { return md_display(posts[i]) }
+    } else if s.threads.selected is .Some(k) {
+        let t = s.threads.items[k]
+        if i == 0 { return md_display(t.root) }
+        if i <= t.replies.len() { return md_display(t.replies[i - 1]) }
+    }
+    ""
+}
+
+/// Whether message `i` still has the text that was pressed.
+priv fn pick_same(s: State, i: u64) -> bool {
+    if s.pick.pane == .Messages {
+        if s.history.get_view(current(s)) is .Some(posts) && i < posts.len() { return pick_equals(posts[i], s.pick.source) }
+    } else if s.threads.selected is .Some(k) {
+        let t = s.threads.items[k]
+        if i == 0 { return pick_equals(t.root, s.pick.source) }
+        if i <= t.replies.len() { return pick_equals(t.replies[i - 1], s.pick.source) }
+    }
+    false
+}
+
+// ---- finding a message in the frame
+
+priv fn pick_inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+priv fn pick_rows(s: State, pane: VimPane) -> ui.Id {
+    let list = vim_list(s, pane)
+    if pane == .Messages { list.child("feed").child("rows") } else { list }
+}
+
+priv fn pick_body_id(row: ui.Id, pane: VimPane) -> ui.Id {
+    (if pane == .Messages { row.child("post").child("message") } else { row }).child("content").child("body")
+}
+
+/// The node of `id` within `from..to`.
+priv fn pick_node(d: ui.engine.Decl, id: ui.Id, from: u64, to: u64) -> Option<u32> {
+    for i in from..std.num.min(to, d.len()) { if d.id[i] == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+@derive(Copy)
+priv struct PickHit { pane: VimPane, index: u64, body: u32 }
+
+/// The message whose text is at this point of the active pane. Only visits the rows in view.
+priv fn pick_find(s: State, scene: ui.Scene<Msg>, x: f32, y: f32) -> Option<PickHit> {
+    let d = scene.slab.v.decl
+    let rects = scene.slab.shown.presented
+    for pane in [VimPane.Messages, VimPane.Replies] {
+        if pane == .Replies && (s.threads.inbox || s.threads.selected.is_none()) { continue }
+        let .Some(view) = d.find(vim_list(s, pane)) else { continue }
+        if view.to_u64() >= rects.len() || !pick_inside(rects[view.to_u64()], x, y) { continue }
+        let rows = pick_rows(s, pane)
+        let .Some(top) = pick_node(d, rows, view.to_u64(), d.end[view.to_u64()].to_u64()) else { return .None }
+        let list = top.to_u64()
+        let at: u64 = if d.kind[list] is .List { at } { d.lists[at.to_u64()].first } else { 0 }
+        let c = list + 1
+        while c < d.end[list].to_u64() && c < rects.len() {
+            let end = d.end[c].to_u64()
+            if d.id[c] == rows.index(at) {
+                if y >= rects[c].y && y < rects[c].y + rects[c].h {
+                    let .Some(body) = pick_node(d, pick_body_id(d.id[c], pane), c, end) else { return .None }
+                    if !pick_inside(rects[body.to_u64()], x, y) { return .None }
+                    return .Some(PickHit { pane, index: at, body })
+                }
+                at += 1
+            }
+            c = end
+        }
+        return .None
+    }
+    .None
+}
+
+/// Whether the text itself is on top here, and not a button over it. `.Some(true)` on a link.
+priv fn pick_exposed(scene: ui.Scene<Msg>, body: u32, x: f32, y: f32) -> Option<bool> {
+    let .Some(top) = scene.pick(.Control, x, y) else { return .Some(false) }
+    let d = scene.slab.v.decl
+    let .Some(node) = d.find(ui.Id { bits: top.target.owner.key }) else { return .None }
+    if node > body && node < d.end[body.to_u64()] { return .Some(d.msg[node.to_u64()].is_some()) }
+    if d.msg[node.to_u64()].is_some() || top.target.action == ui.engine.Action.Field.to_u32() { return .None }
+    .Some(false)
+}
+
+/// The pointer is between the first and last character of a line.
+priv fn pick_over(s: State, scene: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    if !pick_ready(s) || !s.composer.rows.is_empty() { return false }
+    let .Some(hit) = pick_find(s, scene, x, y) else { return false }
+    if pick_exposed(scene, hit.body, x, y) != .Some(false) { return false }
+    let d = scene.slab.v.decl
+    let rects = scene.slab.shown.presented
+    let line = hit.body.to_u64() + 1
+    while line < d.end[hit.body.to_u64()].to_u64() {
+        let end = d.end[line].to_u64()
+        if y >= rects[line].y && y < rects[line].y + rects[line].h {
+            let left = x + 1.0
+            let right = x - 1.0
+            for i in line..end {
+                if !(d.kind[i] is .Text) || d.text_len[i] == 0 { continue }
+                left = std.num.min(left, rects[i].x)
+                right = std.num.max(right, rects[i].x + rects[i].w)
+            }
+            return left <= x && x <= right
+        }
+        line = end
+    }
+    false
+}
+
+/// `base` is the cursor for the control under the pointer.
+priv fn pick_cursor(s: State, scene: ui.Scene<Msg>, base: ui.PointerCursor) -> ui.PointerCursor {
+    if s.pick.dragging { return .Text }
+    if base == .Default && pick_over(s, scene, scene.eph.pointer_x, scene.eph.pointer_y) { .Text } else { base }
+}
+
+// ---- reading its text
+
+priv struct PickWalk {
+    flat: PickFlat
+    source: str
+    /// How far into `source` the text so far reaches.
+    at: u64 = 0
+    misses: u64 = 0
+    /// Spaces still to come for a tab, which is drawn as four.
+    tab: u64 = 0
+    line: u32 = 0
+    right: f32 = 0.0
+}
+
+/// One visible character in the message, and the blanks before it. `sub` if it is written differently.
+priv struct PickStep { from: u64, to: u64, blank: str = "", sub: bool = false }
+
+/// Read inline markup with the same parser that drew it. A closing `*` on one run can look
+/// just like the literal `*` or the bullet in the next, even with a line break in between.
+priv fn pick_inline(mut out: str, text: str) {
+    if md_plain_line(text) { out.push(text); return }
+    for run in md_runs(text) { out.push(run.text) }
+}
+
+/// The text before wrapping. Retain indentation, list markers, tabs and the literal contents
+/// of fences. Only the text of the message being selected is read this way.
+priv fn pick_prose(move text: str) -> str {
+    if !md_possible(text) { return move text }
+    let out = ""
+    let fence = MdFence {}
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let line = text[at..end]
+        let next = md_fence(line, fence)
+        at = end + 1
+        if next != fence {
+            if next.count > 0 && end == text.len() { out.push(line) }
+            fence = next
+            continue
+        }
+        if fence.count > 0 { out.push(line) }
+        else {
+            if line == "---" || line == "***" || line == "___" { continue }
+            let prefix = md_prefix(line)
+            if prefix.kind != .Heading && prefix.kind != .Quote { out.push(line[0..prefix.end]) }
+            pick_inline(mut out, line[prefix.end..line.len()])
+        }
+        if end < text.len() { out.push("\n") }
+    }
+    out
+}
+
+/// Find the visible character `mark` in the message, from `at` on.
+priv fn pick_step(text: str, at: u64, mark: str, image: bool) -> Option<PickStep> {
+    let i = at
+    let n = text.len()
+    let blank = ""
+    while i < n {
+        if (!image || mark != "\u{fffc}") && text[i..n].starts_with(mark) { return .Some(PickStep { from: i, to: i + mark.len(), blank }) }
+        let c = text.byte(i)
+        if c == '\t' && mark == " " { return .Some(PickStep { from: i, to: i + 1, blank, sub: true }) }
+        if (c == '-' || c == '*' || c == '+') && mark == "•" { return .Some(PickStep { from: i, to: i + 1, blank, sub: true }) }
+        if c == ':' && (image || mark.byte(0) >= 128) && rich_code_end(text, i, n) is .Some(end) {
+            return .Some(PickStep { from: i, to: end, blank, sub: true })
+        }
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return .None }
+        blank.push(text[i..i + 1])
+        i += 1
+    }
+    .None
+}
+
+/// What is between two runs, going by where they are.
+priv fn pick_apart(w: PickWalk, line: u32, left: f32) -> str {
+    if w.flat.text.is_empty() { "" } else if line != w.line { "\n" } else if left - w.right > 1.0 { " " } else { "" }
+}
+
+/// Add a run, and take the blanks before it from the message.
+priv fn pick_add(mut w: PickWalk, move seg: PickSeg, text: str, label: str, rect: ui.Rect) {
+    let lost = false
+    let i: u64 = 0
+    while i < text.len() {
+        let end = std.text.next_grapheme(text, i)
+        let mark = text[i..end]
+        let place = w.flat.text.len()
+        if w.tab > 0 && mark == " " {
+            w.tab -= 1
+            if i == 0 { seg.at = place }
+            w.flat.subs.push(PickSub { from: place, to: place + 1, text: "" })
+            w.flat.text.push(mark)
+            i = end
+            continue
+        }
+        w.tab = 0
+        let found = if lost { Option<PickStep>.None } else { pick_step(w.source, w.at, mark, seg.image) }
+        if i == 0 {
+            let blank = if found is .Some(step) { step.blank.clone() } else { pick_apart(w, seg.line, rect.x) }
+            if found.is_none() && !seg.image && w.misses < PICK_MISSES {
+                // Something was drawn that the message does not have. Continue where this run is.
+                w.misses += 1
+                let next = w.source.find_from(text, w.at) ?? w.source.len()
+                if next < w.source.len() { w.at = next; found = pick_step(w.source, next, mark, false) }
+            }
+            w.flat.text.push(blank)
+            place = w.flat.text.len()
+            seg.at = place
+        }
+        match found {
+            .Some(step) => {
+                if step.sub {
+                    w.flat.subs.push(PickSub { from: place, to: place + mark.len(), text: w.source[step.from..step.to].clone() })
+                    if mark == " " { w.tab = 3 }
+                }
+                w.at = step.to
+            }
+            .None => {
+                lost = true
+                if seg.image { w.flat.subs.push(PickSub { from: place, to: place + mark.len(), text: label.clone() }) }
+            }
+        }
+        w.flat.text.push(mark)
+        i = end
+    }
+    seg.len = w.flat.text.len() - seg.at
+    w.line = seg.line
+    w.right = rect.x + rect.w
+    w.flat.segs.push(seg)
+}
+
+/// A run in the frame, with the text it shows.
+priv struct PickRun { seg: PickSeg, text: str, label: str, rect: ui.Rect }
+
+priv fn pick_label(d: ui.engine.Decl, node: u32) -> str {
+    for m in d.marks {
+        if m.node == node && m.value_len > 0 {
+            return std.bytes.to_str(d.bytes[m.value_at.to_u64()..(m.value_at + m.value_len).to_u64()]) ?? ""
+        }
+    }
+    ""
+}
+
+/// The runs in nodes `from..to`, in the order they are drawn.
+priv fn pick_runs(scene: ui.Scene<Msg>, line: u32, from: u64, to: u64) -> Vec<PickRun> {
+    let d = scene.slab.v.decl
+    let rects = scene.slab.shown.presented
+    let out: Vec<PickRun> = []
+    for i in from..std.num.min(to, rects.len()) {
+        let node = i.to_u32()
+        let seg = PickSeg { node, id: d.id[i], line, at: 0, len: 0 }
+        if d.images.find_index(|m| m.node == node).is_some() {
+            let label = pick_label(d, node)
+            if !label.is_empty() { out.push(PickRun { seg: PickSeg { image: true, ..seg }, text: "\u{fffc}", label: move label, rect: rects[i] }) }
+        } else if d.kind[i] is .Text && d.text_len[i] > 0 {
+            let at = d.text_at[i].to_u64()
+            let text = std.bytes.to_str(d.bytes[at..at + d.text_len[i].to_u64()]) ?? ""
+            if text == "…" && d.id[i] == d.id[d.parent[i].to_u64()].child("cluster") {
+                // The label holds one indivisible character, like an emoji image.
+                let original = pick_label(d, node)
+                if !original.is_empty() {
+                    out.push(PickRun { seg: PickSeg { image: true, ..seg }, text: original.clone(), label: move original, rect: rects[i] })
+                    continue
+                }
+            }
+            if !text.is_empty() { out.push(PickRun { seg, text: move text, label: "", rect: rects[i] }) }
+        }
+    }
+    move out
+}
+
+/// The node with the cells, if `line` is one line of a table. See `table_draw`.
+priv fn pick_cells(d: ui.engine.Decl, line: u64) -> Option<u64> {
+    let id = d.id[line].child("cells")
+    let pair = d.id[line].child("pair")
+    let c = line + 1
+    while c < d.end[line].to_u64() {
+        if d.id[c] == id || d.id[c] == pair { return .Some(c) }
+        // Only the grid may come before them.
+        if d.kind[c] is .Row { .. } | .Text { return .None }
+        c = d.end[c].to_u64()
+    }
+    .None
+}
+
+/// A finished row, or one label and value in a narrow pane. Use the original cell for the
+/// spaces inside a wrapped name, even if another cell happens to spell it differently.
+priv fn pick_row(mut w: PickWalk, mut cells: Vec<Vec<PickRun>>, t: Table, mut index: u64, listed: bool) {
+    if cells.is_empty() { return }
+    if index > 0 { w.flat.text.push("\n") }
+    for c in 0..cells.len() {
+        if c > 0 { w.flat.text.push("\t") }
+        let row = if !listed { index } else if c == 0 { 0u64 } else { 1 + index / t.aligns.len() }
+        let col = if listed { index % t.aligns.len() } else { c }
+        w.source = ""
+        w.at = 0
+        w.tab = 0
+        if row < t.rows.len() && col < t.rows[row].len() {
+            let cell = table_shown(t.rows[row][col])
+            let parts = cell.split_views("\n")
+            for j in 0..parts.len() {
+                if j > 0 { w.source.push("\n") }
+                pick_inline(mut w.source, parts[j])
+            }
+        }
+        for run in cells[c] { pick_add(mut w, run.seg, run.text, run.label, run.rect) }
+    }
+    index += 1
+    cells.clear()
+}
+
+/// Add the table that starts at line `from`. Returns the line after it. A wrapped cell reads to its
+/// end before the next one begins.
+priv fn pick_table(mut w: PickWalk, scene: ui.Scene<Msg>, from: u64, to: u64, t: Table) -> u64 {
+    let d = scene.slab.v.decl
+    if !w.flat.text.is_empty() {
+        let start = w.source.len()
+        let gap = start
+        while gap > w.at && std.text.is_ascii_space(w.source.byte(gap - 1)) { gap -= 1 }
+        w.flat.text.push(if gap < start { w.source[gap..start].clone() } else { "\n" })
+    }
+    let cells: Vec<Vec<PickRun>> = []
+    let index: u64 = 0
+    let listed = false
+    let line = from
+    while line < to {
+        let .Some(node) = pick_cells(d, line) else { break }
+        // Only the first line of a table has a rule above it.
+        if line != from && node > line + 1 { break }
+        if d.id[node] == d.id[line].child("pair") {
+            pick_row(mut w, mut cells, t, mut index, listed)
+            listed = true
+        }
+        let c = node + 1
+        let k: u64 = 0
+        while c < d.end[node].to_u64() {
+            // Every cell is a row. The lines of the grid are not.
+            if !(d.kind[c] is .Row { .. }) { c = d.end[c].to_u64(); continue }
+            let runs = pick_runs(scene, line.to_u32(), c, d.end[c].to_u64())
+            if k == cells.len() { cells.push([]) }
+            for run in move runs { cells[k].push(move run) }
+            k += 1
+            c = d.end[c].to_u64()
+        }
+        // The rule below a row ends it.
+        if d.end[node] < d.end[line] { pick_row(mut w, mut cells, t, mut index, listed) }
+        line = d.end[line].to_u64()
+    }
+    pick_row(mut w, mut cells, t, mut index, listed)
+    line
+}
+
+priv fn pick_read(scene: ui.Scene<Msg>, source: str, body: u32) -> PickFlat {
+    let d = scene.slab.v.decl
+    let from = body.to_u64()
+    let to = d.end[from].to_u64()
+    let tables = table_find(source)
+    let next: u64 = 0
+    let before = if tables.is_empty() { source.len() } else { tables[0].start }
+    let w = PickWalk { flat: PickFlat { body, span: to.to_u32() - body, id: d.id[from] }, source: pick_prose(source[0..before].clone()) }
+    let line = from + 1
+    while line < to {
+        if next < tables.len() && pick_cells(d, line).is_some() {
+            line = pick_table(mut w, scene, line, to, tables[next])
+            let start = tables[next].end
+            next += 1
+            let end = if next < tables.len() { tables[next].start } else { source.len() }
+            w.source = pick_prose(source[start..end].clone())
+            w.at = 0
+            w.tab = 0
+            continue
+        }
+        let end = d.end[line].to_u64()
+        for run in pick_runs(scene, line.to_u32(), line, end) { pick_add(mut w, run.seg, run.text, run.label, run.rect) }
+        line = end
+    }
+    move w.flat
+}
+
+/// The nodes still are where they were read, in the message whose text is now at `id`. Another
+/// message of the same shape can have taken the row it was in.
+priv fn pick_current(scene: ui.Scene<Msg>, f: PickFlat, id: ui.Id) -> bool {
+    let d = scene.slab.v.decl
+    let body = f.body.to_u64()
+    if body == 0 || body >= d.len() || f.id != id || d.id[body] != id || d.end[body] != f.body + f.span || (f.body + f.span).to_u64() > scene.slab.shown.presented.len() { return false }
+    for seg in f.segs {
+        let i = seg.node.to_u64()
+        if d.id[i] != seg.id || (!seg.image && d.text_len[i].to_u64() != seg.len) { return false }
+    }
+    true
+}
+
+/// Follow the message to where it is now. False if it is gone or says something else.
+priv fn pick_follow(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let .Some(i) = vim_find(s, s.pick.pane, s.pick.key) else { return false }
+    if !pick_same(s, i) { return false }
+    let id = pick_body_id(pick_rows(s, s.pick.pane).index(i), s.pick.pane)
+    if pick_current(scene, s.pick.flat, id) { return true }
+    let d = scene.slab.v.decl
+    let .Some(body) = d.find(id) else {
+        // Scrolled out of view. The text can still be copied.
+        s.pick.flat.body = 0
+        return true
+    }
+    let next = pick_read(scene, s.pick.source, body)
+    // A long message that was shortened, or a picture that replaced its code.
+    let end = std.num.max(s.pick.range.end(), s.pick.base.end())
+    if next.text.len() < end || next.text[0..next.text.floor_char_boundary(end)] != s.pick.flat.text[0..end] { return false }
+    s.pick.flat = move next
+    true
+}
+
+// ---- measuring
+
+/// The width of the first `len` bytes of a text node, measured like the frame was.
+priv fn pick_width(window: ui.Window, scene: ui.Scene<Msg>, node: u32, len: u64) -> f32 needs { ui.WindowHost } {
+    if len == 0 { return 0.0 }
+    let d = scene.slab.v.decl
+    let i = node.to_u64()
+    window.host_text().line(d.font[i], d.bytes, d.text_at[i], len.to_u32()).w
+}
+
+/// Where the characters of a text node are on its line. Right-to-left text runs the other way, so
+/// neighbours in the text can be apart.
+priv struct PickLine {
+    /// Where each character begins, in bytes from the start of the node, and the end of the last.
+    stops: Vec<u64> = [0]
+    /// The left and right edge of each.
+    cells: Vec<(f32, f32)> = []
+    /// Which of them read from right to left.
+    turns: Vec<bool> = []
+    /// The line itself begins at the right.
+    back: bool = false
+}
+
+/// Shape the node as a whole, like the frame does: letters join, kern and turn in context. A window
+/// without a host has none of that, and gets the width up to each character.
+priv fn pick_line(window: ui.Window, scene: ui.Scene<Msg>, node: u32) -> PickLine needs { ui.WindowHost } {
+    let d = scene.slab.v.decl
+    let i = node.to_u64()
+    let from = d.text_at[i].to_u64()
+    let text = std.bytes.to_str(d.bytes[from..from + d.text_len[i].to_u64()]) ?? ""
+    let l = PickLine {}
+    let at: u64 = 0
+    while at < text.len() { at = std.text.next_grapheme(text, at); l.stops.push(at) }
+    let n = l.stops.len() - 1
+    let x: Vec<f32> = []
+    let font = d.font[i]
+    let shaped = ui.host_field_offsets(window.host_handle(), std.bytes.of_str(text), font.effective_pt(), font.face.to_u64(), l.stops, mut x) == n + 1
+    if !shaped { x = [pick_width(window, scene, node, stop) for stop in l.stops] }
+    l.back = shaped && x[0] > x[n]
+    // A single byte per grapheme is all ASCII.
+    let runs: Vec<ui.tokens.BidiRun> = []
+    if shaped && n < text.len() { runs = pick_bidi(text, l.stops, l.back) }
+    else { runs.push(ui.tokens.BidiRun { start: 0, len: n, level: 0u8 }) }
+    // Where two runs meet in the text, `x` has an edge of the outer one. Together these are all the
+    // edges between runs on the line, so in order they are the sides of each run from the left.
+    let edges = [x[r.start] for r in runs]
+    edges.push(x[n])
+    edges.sort_by(|a, b| if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal })
+    l.cells = [(0.0, 0.0) for _ in 0..n]
+    l.turns = [false for _ in 0..n]
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let turn = r.is_rtl()
+        let (first, last) = if turn { (edges[i + 1], edges[i]) } else { (edges[i], edges[i + 1]) }
+        for k in r.start..r.start + r.len {
+            let a = if k == r.start { first } else { x[k] }
+            let b = if k + 1 == r.start + r.len { last } else { x[k + 1] }
+            l.cells[k] = (std.num.min(a, b), std.num.max(a, b))
+            l.turns[k] = turn
+        }
+    }
+    move l
+}
+
+/// The parts of a line that read in one direction, from the left.
+priv fn pick_bidi(text: str, stops: Vec<u64>, back: bool) -> Vec<ui.tokens.BidiRun> {
+    let levels: Vec<u8> = []
+    for k in 0..stops.len() - 1 {
+        let c = ui.tokens.BidiCluster.new()
+        for ch in text[stops[k]..stops[k + 1]].chars() { c.push(ch) }
+        levels.push(c.finish())
+    }
+    let paired = text.contains(")") || text.contains("]") || text.contains("}")
+    let classes: Vec<u8> = if paired { levels.clone() } else { [] }
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, back)
+    if paired { pick_brackets(text, stops, classes, back, mut levels) }
+    let runs: Vec<ui.tokens.BidiRun> = []
+    ui.tokens.bidi_coalesce_and_reorder(levels.view_of(), mut runs)
+    move runs
+}
+
+/// Core Text resolves paired brackets (UAX #9 N0). Blood's implicit levels leave them neutral.
+/// Track the last strong positions to avoid scanning the whole line for each pair.
+priv fn pick_brackets(text: str, stops: Vec<u64>, classes: Vec<u8>, back: bool, mut levels: Vec<u8>) {
+    // Each opening bracket remembers the direction of the text before it.
+    let open: Vec<(u64, u64, bool)> = []
+    let strong = back
+    let prior = back
+    let last: u64 = 0
+    let same: u64 = 0
+    for k in 0..classes.len() {
+        let cls = classes[k] & ui.tokens.BIDI_CLASS_MASK
+        if cls <= ui.tokens.BIDI_AN {
+            if cls <= ui.tokens.BIDI_AL { strong = cls != ui.tokens.BIDI_L }
+            prior = strong || cls == ui.tokens.BIDI_AN
+            last = k
+            if prior == back { same = k }
+            continue
+        }
+        let c = text[stops[k]..stops[k + 1]]
+        let kind = "([{".find(c) ?? 3
+        if kind < 3 {
+            if open.len() == 63 { return } // UAX #9 BD16 limits pending brackets.
+            open.push((kind, k, prior))
+            continue
+        }
+        kind = ")]}".find(c) ?? 3
+        if kind == 3 { continue }
+        let pair = open.len()
+        while pair > 0 && open[pair - 1].0 != kind { pair -= 1 }
+        if pair == 0 { continue }
+        let (_, at, before) = open[pair - 1]
+        open.truncate(pair - 1)
+        if last <= at { continue }
+        // Follow the line if any text inside the brackets does; otherwise follow the preceding text.
+        prior = if same > at { back } else { before }
+        last = k
+        if prior != back {
+            levels[at] = if back { 2u8 } else { 1u8 }
+            levels[k] = levels[at]
+            continue
+        }
+        same = k
+        // Blanks and signs beside a bracket that goes with the line do so too.
+        for from in [at, k] {
+            let lo = from
+            while lo > 0 && pick_loose(text, stops, classes, lo - 1) { lo -= 1 }
+            let hi = from + 1
+            while hi < classes.len() && pick_loose(text, stops, classes, hi) { hi += 1 }
+            for i in lo..hi { levels[i] = if back { 1u8 } else { 0u8 } }
+        }
+    }
+}
+
+/// A blank or sign that is not a bracket or part of a number.
+priv fn pick_loose(text: str, stops: Vec<u64>, classes: Vec<u8>, k: u64) -> bool {
+    let c = classes[k] & ui.tokens.BIDI_CLASS_MASK
+    c > ui.tokens.BIDI_AN && c != ui.tokens.BIDI_ET && !"()[]{}".contains(text[stops[k]..stops[k + 1]])
+}
+
+/// `at`, or the end of the character it is inside of. Markup can end between a letter and its accent.
+priv fn pick_whole(f: PickFlat, k: u64, at: u64) -> u64 {
+    let first = k
+    while first > 0 && f.segs[first - 1].line == f.segs[k].line { first -= 1 }
+    let i = f.segs[first].at
+    while i < at { i = std.text.next_grapheme(f.text, i) }
+    i
+}
+
+/// The place in the text nearest to a point: in the nearest line, and between two characters.
+priv fn pick_offset(window: ui.Window, scene: ui.Scene<Msg>, f: PickFlat, x: f32, y: f32) -> u64 needs { ui.WindowHost } {
+    if f.segs.is_empty() { return 0 }
+    let rects = scene.slab.shown.presented
+    let best: u64 = 0
+    let far = std.f32.MAX
+    let aside = std.f32.MAX
+    let top = std.f32.MAX
+    let bottom = -std.f32.MAX
+    for k in 0..f.segs.len() {
+        let line = rects[f.segs[k].line.to_u64()]
+        let run = rects[f.segs[k].node.to_u64()]
+        top = std.num.min(top, line.y)
+        bottom = std.num.max(bottom, line.y + line.h)
+        let dy = if y < line.y { line.y - y } else if y >= line.y + line.h { y - line.y - line.h + 0.01 } else { 0.0 }
+        let dx = if x < run.x { run.x - x } else if x > run.x + run.w { x - run.x - run.w } else { 0.0 }
+        if dy < far || (dy == far && dx < aside) { best = k; far = dy; aside = dx }
+    }
+    if y < top { return 0 }
+    if y >= bottom { return f.text.len() }
+    let seg = f.segs[best]
+    let run = rects[seg.node.to_u64()]
+    let local = x - run.x
+    if seg.image { return pick_whole(f, best, if local < run.w / 2.0 { seg.at } else { seg.at + seg.len }) }
+    let l = pick_line(window, scene, seg.node)
+    // At the edge keep the direction of the actual letter, which can differ from the line.
+    // Native pointer coordinates are rounded to sixteenths of a point.
+    if l.cells.is_empty() || local < -0.0625 || local > run.w + 0.0625 {
+        return pick_whole(f, best, if (local <= 0.0) == l.back { seg.at + seg.len } else { seg.at })
+    }
+    let near: u64 = 0
+    let gap = std.f32.MAX
+    for k in 0..l.cells.len() {
+        let (left, right) = l.cells[k]
+        let off = if local < left { left - local } else if local >= right { local - right + 0.01 } else { 0.0 }
+        if off < gap { near = k; gap = off }
+    }
+    let (left, right) = l.cells[near]
+    let after = (local >= (left + right) / 2.0) != l.turns[near]
+    pick_whole(f, best, seg.at + l.stops[if after { near + 1 } else { near }])
+}
+
+/// The word or line around a place in the text.
+priv fn pick_unit(text: str, at: u64, unit: PickUnit) -> ui.doc.Selection {
+    if unit == .Word && !text.is_empty() { return ui.field_run(text, at) }
+    if unit != .Line { return ui.doc.Selection { anchor: at, caret: at } }
+    let from = at
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    ui.doc.Selection { anchor: from, caret: text.find_from("\n", at) ?? text.len() }
+}
+
+priv fn pick_extend(mut s: State, at: u64) {
+    let base = s.pick.base
+    let to = pick_unit(s.pick.flat.text, at, s.pick.unit)
+    s.pick.range = if to.start() < base.start() { ui.doc.Selection { anchor: base.end(), caret: to.start() } }
+        else { ui.doc.Selection { anchor: base.start(), caret: std.num.max(base.end(), to.end()) } }
+}
+
+/// The selected text, as the message has it.
+priv fn pick_text(f: PickFlat, range: ui.doc.Selection) -> str {
+    let out = ""
+    let at = range.start()
+    let end = std.num.min(range.end(), f.text.len())
+    for sub in f.subs {
+        if sub.from < at { continue }
+        if sub.from >= end { break }
+        out.push(f.text[at..sub.from])
+        out.push(sub.text)
+        at = sub.to
+    }
+    if at < end { out.push(f.text[at..end]) }
+    out
+}
+
+// ---- drawing
+
+/// The same blue as Blood's own fields.
+priv fn pick_ink() -> ui.Color { ui.Color.srgb(88u8, 132u8, 255u8, 0.32) }
+
+/// Add a character to the bar it touches. The text goes on beside the last one, or turns.
+priv fn pick_join(mut bars: Vec<(f32, f32)>, cell: (f32, f32)) {
+    for i in 0..bars.len() {
+        let (left, right) = bars[i]
+        if cell.0 <= right + 0.01 && cell.1 >= left - 0.01 { bars[i] = (std.num.min(left, cell.0), std.num.max(right, cell.1)); return }
+    }
+    bars.push(cell)
+}
+
+/// Bars behind the selected text. Each belongs to the run it is behind, so a chip or code block
+/// cannot cover it, or to the line for the space between two runs.
+priv fn pick_marks(window: ui.Window, scene: ui.Scene<Msg>, f: PickFlat, range: ui.doc.Selection) -> Vec<ui.engine.PaintAt> needs { ui.WindowHost } {
+    let out: Vec<ui.engine.PaintAt> = []
+    if f.body == 0 { return move out }
+    let rects = scene.slab.shown.presented
+    let lo = range.start()
+    let hi = range.end()
+    let fill = pick_ink()
+    for k in 0..f.segs.len() {
+        let seg = f.segs[k]
+        let end = seg.at + seg.len
+        if end <= lo || seg.at >= hi { continue }
+        let run = rects[seg.node.to_u64()]
+        let bars: Vec<(f32, f32)> = []
+        if seg.image || (lo <= seg.at && hi >= end) { bars.push((0.0, run.w)) } else {
+            let l = pick_line(window, scene, seg.node)
+            for i in 0..l.cells.len() {
+                if seg.at + l.stops[i + 1] <= lo || seg.at + l.stops[i] >= hi { continue }
+                pick_join(mut bars, l.cells[i])
+            }
+        }
+        for (left, right) in bars {
+            let from = std.num.max(left, 0.0)
+            let to = std.num.min(right, run.w)
+            if to > from { out.push(ui.engine.PaintAt { node: seg.node, mark: ui.PaintRect { at: ui.Rect.new(from, 0.0, to - from, run.h), fill } }) }
+        }
+        if k == 0 || seg.at <= lo { continue }
+        let last = f.segs[k - 1]
+        if last.line != seg.line || last.at + last.len <= lo || f.text[last.at + last.len..seg.at].contains("\t") { continue }
+        let line = rects[seg.line.to_u64()]
+        let before = rects[last.node.to_u64()]
+        let space = run.x - before.x - before.w
+        if space > 0.0 { out.push(ui.engine.PaintAt { node: seg.line, mark: ui.PaintRect { at: ui.Rect.new(before.x + before.w - line.x, run.y - line.y, space, run.h), fill } }) }
+    }
+    move out
+}
+
+/// Bring the selection and its highlight up to date with a finished frame. Returns true when the
+/// frame must be encoded again. Costs nothing while no text is selected.
+priv fn pick_sync(mut s: State, mut scene: ui.Scene<Msg>, window: ui.Window) -> bool needs { ui.WindowHost } {
+    if s.pick.key.is_empty() && !s.pick.painted { return false }
+    if !s.pick.key.is_empty() {
+        let kept = pick_ready(s) && s.pick.place == pick_place(s, s.pick.pane) && scene.focused() == s.pick.focus
+        if !kept || !pick_follow(mut s, scene) { pick_clear(mut s) }
+    }
+    let marks = if pick_selected(s) { pick_marks(window, scene, s.pick.flat, s.pick.range) } else { [] }
+    s.pick.painted = !marks.is_empty()
+    // Fields are buttons to Blood, and theirs stay. The order must be that of the nodes.
+    let d = scene.slab.v.decl
+    for item in scene.slab.shown.field_paints { if item.node.to_u64() < d.len() && d.kind[item.node.to_u64()] is .Button { marks.push(item) } }
+    marks.sort_by(|a, b| std.Ord.cmp(a.node, b.node))
+    let old = scene.slab.shown.field_paints
+    let same = old.len() == marks.len() && (for i in 0..old.len() {
+        if old[i].node != marks[i].node || old[i].mark.at != marks[i].mark.at || old[i].mark.fill != marks[i].mark.fill { break false }
+    } else { true })
+    if same { return false }
+    scene.slab.shown.field_paints = move marks
+    true
+}
+
+// ---- input
+
+@derive(Copy)
+priv enum PickReply {
+    /// Handle the event as before.
+    Pass
+    /// The selection used it.
+    Take
+    /// A drag began. Release what was pressed without a click.
+    Start
+    /// The drag ended. Only the pointer is somewhere else now.
+    Finish
+}
+
+priv fn pick_press(mut s: State, scene: ui.Scene<Msg>, window: ui.Window, ev: ui.engine.HostEvent, x: f32, y: f32) needs { ui.WindowHost } {
+    let hit = if pick_ready(s) && s.composer.rows.is_empty() { pick_find(s, scene, x, y) } else { Option<PickHit>.None }
+    let link = if hit is .Some(h) { pick_exposed(scene, h.body, x, y) } else { Option<bool>.None }
+    let .Some(at) = hit else { pick_clear(mut s); s.pick.tap = PickTap {}; return }
+    let .Some(linked) = link else { pick_clear(mut s); s.pick.tap = PickTap {}; return }
+    let key = vim_key_at(s, at.pane, at.index)
+    let place = pick_place(s, at.pane)
+    let shift = (ev.mods & 2u32) != 0u32
+    if shift && !linked && pick_selected(s) && s.pick.key == key && s.pick.place == place && pick_follow(mut s, scene) {
+        s.pick.held = true
+        pick_extend(mut s, pick_offset(window, scene, s.pick.flat, x, y))
+        return
+    }
+    let tap = s.pick.tap
+    let again = !linked && ev.t_ns >= tap.time && ev.t_ns - tap.time < PICK_DOUBLE && std.f32.abs(tap.x - x) < 4.0 && std.f32.abs(tap.y - y) < 4.0
+    let count: u64 = if again { tap.count % 3 + 1 } else { 1 }
+    let source = pick_source(s, at.pane, at.index)
+    let flat = pick_read(scene, source, at.body)
+    if key.is_empty() || flat.segs.is_empty() { pick_clear(mut s); return }
+    let unit = if count == 3 { PickUnit.Line } else if count == 2 { PickUnit.Word } else { PickUnit.Character }
+    let base = pick_unit(flat.text, pick_offset(window, scene, flat, x, y), unit)
+    s.pick = Pick {
+        key, pane: at.pane, place, source, flat: move flat, range: base, base, unit, held: true
+        tap: PickTap { time: ev.t_ns, x, y, count: if linked { 0 } else { count } }, painted: s.pick.painted
+    }
+}
+
+priv fn pick_event(mut s: State, mut scene: ui.Scene<Msg>, window: ui.Window, ev: ui.engine.HostEvent) -> PickReply needs { ui.WindowHost } {
+    let kind = ev.kind
+    if kind == ui.engine.EV_DOWN {
+        let x = ev.a.to_f32() / 16.0
+        let y = ev.b.to_f32() / 16.0
+        if ui.engine.button_from_mods(ev.mods) is .Left { pick_press(mut s, scene, window, ev, x, y) } else { pick_clear(mut s) }
+        return .Pass
+    }
+    // Everything else only matters to a selection, so ordinary use ends here.
+    if s.pick.key.is_empty() { return .Pass }
+    if kind == ui.engine.EV_MOVE && s.pick.held {
+        let x = ev.a.to_f32() / 16.0
+        let y = ev.b.to_f32() / 16.0
+        let start = !s.pick.dragging
+        if start && std.f32.abs(x - s.pick.tap.x) < PICK_SLOP && std.f32.abs(y - s.pick.tap.y) < PICK_SLOP { return .Pass }
+        if !pick_follow(mut s, scene) { pick_clear(mut s); return .Pass }
+        s.pick.dragging = true
+        if s.pick.flat.body != 0 { pick_extend(mut s, pick_offset(window, scene, s.pick.flat, x, y)) }
+        return if start { .Start } else { .Take }
+    }
+    if kind == ui.engine.EV_UP && s.pick.held && ui.engine.button_from_mods(ev.mods) is .Left {
+        let dragged = s.pick.dragging
+        s.pick.held = false
+        s.pick.dragging = false
+        if s.pick.range.is_empty() { pick_clear(mut s) }
+        return if dragged { .Finish } else { .Pass }
+    }
+    if kind == ui.engine.EV_BLUR { s.pick.held = false; s.pick.dragging = false; return .Pass }
+    if kind == ui.engine.EV_COMMIT || kind == ui.engine.EV_PREEDIT { pick_clear(mut s); return .Pass }
+    if kind != ui.engine.EV_KEY && kind != ui.engine.EV_TEXT { return .Pass }
+    let code = if kind == ui.engine.EV_KEY { ev.a } else { ev.b }
+    let mods = ev.mods & 15u32
+    if code == 27 && mods == 0u32 && pick_selected(s) { let held = s.pick.dragging; pick_clear(mut s); return if held { .Finish } else { .Take } }
+    if mods == 1u32 && code == 99 && pick_selected(s) {
+        // The conversation or account may have changed since the last frame.
+        let kept = pick_ready(s) && s.pick.place == pick_place(s, s.pick.pane) && scene.focused() == s.pick.focus
+        if !kept || !pick_follow(mut s, scene) { pick_clear(mut s); return .Pass }
+        let text = pick_text(s.pick.flat, s.pick.range)
+        if window.host_handle() != 0 && !window.clipboard_write(text) { s.error = "Couldn’t copy the selection."; scene.invalidate(); return .Take }
+        scene.clipboard = move text
+        scene.clipboard_dirty = false
+        return .Take
+    }
+    // Typing and moving around end it. Other shortcuts, such as zoom, do not.
+    if (mods & 9u32) == 0u32 { pick_clear(mut s) }
+    .Pass
+}
+
+/// Every native event goes through here. Text selection comes first, but it only keeps the events of
+/// a drag that has begun, Escape and ⌘C.
+priv fn window_event(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+    match pick_event(mut s, mut scene, window, ev) {
+        .Take => true
+        .Start => window_route(mut window, ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0, a: 0, b: 0, t_ns: ev.t_ns }, mut scene, mut s)
+        .Finish => {
+            if ev.kind != ui.engine.EV_UP { return true }
+            window_route(mut window, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, ..ev }, mut scene, mut s)
+        }
+        .Pass => {
+            let alive = window_route(mut window, ev, mut scene, mut s)
+            if ev.kind == ui.engine.EV_DOWN && s.pick.held { s.pick.focus = scene.focused() }
+            alive
+        }
+    }
+}

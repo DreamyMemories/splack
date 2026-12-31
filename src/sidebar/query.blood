@@ -8,18 +8,27 @@ priv enum QueryOp { From, In, Has, Is, Before, After }
 /// One word, quoted phrase or filter. `value` starts at `at` and has no quotes.
 priv struct QueryToken { start: u64, end: u64, at: u64 = 0, op: Option<QueryOp> = .None, value: str }
 
-/// A conversation in one account. The active account has an empty slot.
-priv struct QueryPlace { slot: str, account: str, room: str, group: u64, host: str }
+/// A conversation in one account. The active account has an empty slot. `at` is its place in that
+/// account's list, so checking it again needs no search.
+priv struct QueryPlace { slot: str, account: str, room: str, group: u64, host: str, at: u64 }
 
-/// The names a filter can complete. Built at most once each time a palette opens.
+/// The names a filter can complete. Built once each time a palette opens, and again if
+/// `query_current` finds that its conversations or accounts have changed.
 priv struct QueryNames {
     ready: bool = false
+    /// Only `from:` needs to walk each directory and the authors of loaded messages.
+    senders: bool = false
     people: Vec<str> = []
     places: Vec<QueryPlace> = []
     /// The name of each place, for the matcher.
     names: Vec<str> = []
     /// Where the conversations of the other accounts start in `places`.
     away: u64 = 0
+    /// The slots that were read, with the account and the number of people each one had. The open one
+    /// has an empty slot.
+    owners: Vec<(str, str, u64)> = []
+    /// Scratch rows reused as completions and away matches are typed.
+    matcher: fuzzy.Matcher = fuzzy.Matcher.new(.Insensitive)
 }
 
 /// A parsed query. Repeated from: or in: filters widen the search. The others narrow it.
@@ -91,7 +100,7 @@ priv fn query_op(name: str) -> Option<QueryOp> {
 
 /// Split at spaces outside quotes. A quote left open runs to the end, as it does while typing.
 priv fn query_tokens(text: str) -> Vec<QueryToken> {
-    let out: Vec<QueryToken> = []
+    let out: Vec<QueryToken> = Vec.with_capacity(4)
     let at: u64 = 0
     while at < text.len() {
         if std.text.is_ascii_space(text.byte(at)) { at += 1; continue }
@@ -107,7 +116,7 @@ priv fn query_tokens(text: str) -> Vec<QueryToken> {
         }
         let op = if colon == std.u64.MAX { Option<QueryOp>.None } else { query_op(std.text.ascii_lower_str(text[start..colon].clone())) }
         let from = if op.is_some() { colon + 1 } else { start }
-        let value: str = text[from..at].clone().replace("\"", "").trim().clone()
+        let value: str = text[from..at].clone().replace("\"", "").trim()
         if op.is_none() && value.is_empty() { continue }
         out.push(QueryToken { start, end: at, at: from, op, value })
     }
@@ -127,16 +136,19 @@ priv fn query_mark(value: str) -> (str, u64) {
     else { (value.clone(), 0) }
 }
 
-priv fn query_same(a: str, b: str) -> bool { a.len() == b.len() && search_at(a, b) == .Some(0u64) }
+priv fn query_same(a: str, b: str) -> bool {
+    if std.text.eq_ignore_ascii_case(a, b) { return true }
+    // Match the directory's case handling for names such as Émilie.
+    !std.text.is_ascii(b) && std.text.lower(a) == std.text.lower(b)
+}
 
 /// Fuzzy matches, best first. Names a typo away follow when there are few others.
-priv fn query_rank(value: str, names: Vec<str>) -> Vec<u64> {
+priv fn query_rank_in(mut matcher: fuzzy.Matcher, value: str, names: [str]) -> Vec<u64> {
     let out: Vec<u64> = []
     if value.is_empty() {
         for i in 0..names.len() { out.push(i) }
         return move out
     }
-    let matcher = fuzzy.Matcher.new(.Insensitive)
     for hit in matcher.rank_lines(value, names, 0, .Fuzzy) { out.push(hit.index) }
     if out.len() < QUERY_SHOWN && value.len() >= 4 && value.len() <= 200 {
         let words = switch_words(value)
@@ -144,6 +156,11 @@ priv fn query_rank(value: str, names: Vec<str>) -> Vec<u64> {
         for i in 0..names.len() { if !ranked.contains(i) && switch_typo(names[i], words) { out.push(i) } }
     }
     move out
+}
+
+priv fn query_rank(value: str, names: [str]) -> Vec<u64> {
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    query_rank_in(mut matcher, value, names)
 }
 
 /// Which names a filter value means: the exact name, else names with every word, else fuzzy ones.
@@ -165,41 +182,98 @@ priv fn query_person(mut out: QueryNames, mut seen: Set<str>, name: str) {
     if seen.insert(std.text.lower(name)) { out.people.push(name.clone()) }
 }
 
-priv fn query_people(mut out: QueryNames, mut seen: Set<str>, people: Vec<Person>, rooms: Vec<Room>, history: Map<str, Vec<Post>>, threads: Vec<Thread>) {
+/// The directory, then whoever wrote in a conversation that is still listed.
+priv fn query_people(mut out: QueryNames, mut seen: Set<str>, s: State, source: u64, people: Vec<Person>) {
+    let rooms = search_roster(s, source)
+    let history = search_history(s, source)
+    let places = search_places(s, source)
     for person in people { query_person(mut out, mut seen, person.name) }
-    for room in rooms { if room.dm && !room.group { query_person(mut out, mut seen, room.name) } }
+    for room in rooms { if room.dm && !room.group && !room.gone { query_person(mut out, mut seen, room.name) } }
     // Neighbors often share an author. Skip the lookup when they do.
     let last = ""
-    for posts in history.values_view() {
+    for id in history.keys_view() {
+        if (places.lookup(id) ?? rooms.len()) == rooms.len() { continue }
+        let .Some(posts) = history.get_view(id) else { continue }
         for post in posts { if post.author != last { last = post.author.clone(); query_person(mut out, mut seen, post.author) } }
     }
-    for t in threads {
-        if t.root.author != last { last = t.root.author.clone(); query_person(mut out, mut seen, t.root.author) }
+    for t in search_threads(s, source) {
+        if (places.lookup(t.room) ?? rooms.len()) == rooms.len() { continue }
+        if !thread_unknown(t) && t.root.author != last { last = t.root.author.clone(); query_person(mut out, mut seen, t.root.author) }
         for post in t.replies { if post.author != last { last = post.author.clone(); query_person(mut out, mut seen, post.author) } }
     }
 }
 
-/// People and conversations in the open account, then in the others unless they are locked.
-priv fn query_names(s: State, away: bool) -> QueryNames {
-    let out = QueryNames { ready: true }
+/// People and conversations in the open account, then in the others. Accounts that are locked and
+/// conversations kept only for what is unsent in them are left out.
+priv fn query_names(s: State, away: bool, senders: bool = true) -> QueryNames {
+    let out = QueryNames { ready: true, senders }
+    let sources = search_sources(s, away)
+    let total: u64 = 0
+    for source in sources { total += search_roster(s, source).len() }
+    out.names.reserve(total)
+    out.places.reserve(total)
     let seen: Set<str> = Set.new()
-    query_people(mut out, mut seen, s.mentions.people, s.rooms, s.history, s.threads.items)
-    for room in s.rooms {
-        out.places.push(QueryPlace { slot: "", account: s.account.clone(), room: room.id.clone(), group: room_group(room), host: s.host.clone() })
-        out.names.push(room.name.clone())
+    if !s.locked && !s.expired {
+        out.owners.push(("", s.account.clone(), s.mentions.people.len()))
+        if senders { query_people(mut out, mut seen, s, 0, s.mentions.people) }
+        for i in 0..s.rooms.len() {
+            let room = s.rooms[i]
+            if room.gone { continue }
+            out.places.push(QueryPlace { slot: "", account: s.account.clone(), room: room.id.clone(), group: room_group(room), host: s.host.clone(), at: i })
+            out.names.push(room.name.clone())
+        }
     }
     out.away = out.places.len()
     if !away || !s.live { return move out }
-    for slot in s.accounts.keys_view() {
+    for source in sources {
+        if source == 0 { continue }
+        let slot = search_slot(s, source)
         let .Some(a) = s.accounts.get_view(slot) else { continue }
-        if a.locked || a.expired { continue }
-        query_people(mut out, mut seen, a.mentions.people, a.rooms, a.history, a.threads.items)
-        for room in a.rooms {
-            out.places.push(QueryPlace { slot: slot.clone(), account: a.account.clone(), room: room.id.clone(), group: room_group(room), host: slot_host(slot) })
+        out.owners.push((slot.clone(), a.account.clone(), a.mentions.people.len()))
+        if senders { query_people(mut out, mut seen, s, source, a.mentions.people) }
+        for i in 0..a.rooms.len() {
+            let room = a.rooms[i]
+            if room.gone { continue }
+            out.places.push(QueryPlace { slot: slot.clone(), account: a.account.clone(), room: room.id.clone(), group: room_group(room), host: slot_host(slot), at: i })
             out.names.push(room.name.clone())
         }
     }
     move out
+}
+
+/// Walk the same rooms in the same order as `query_names`, with one lookup per account.
+priv fn query_roster_current(names: QueryNames, slot: str, rooms: Vec<Room>, mut next: u64) -> bool {
+    for i in 0..rooms.len() {
+        let room = rooms[i]
+        if room.gone { continue }
+        if next >= names.places.len() { return false }
+        let place = names.places[next]
+        if place.slot != slot || place.at != i || place.room != room.id || place.group != room_group(room) || names.names[next] != room.name { return false }
+        next += 1
+    }
+    true
+}
+
+/// Whether the picker still names every account and conversation that can be opened.
+priv fn query_current(s: State, names: QueryNames) -> bool {
+    if search_sources(s, true).len() != names.owners.len() { return false }
+    // An account can have given names of people without having any place.
+    let listed: u64 = 0
+    for (slot, account, people) in names.owners {
+        if slot.is_empty() {
+            if s.locked || s.expired || s.account != account || s.mentions.people.len() != people { return false }
+            if !query_roster_current(names, slot, s.rooms, mut listed) { return false }
+            continue
+        }
+        let .Some(a) = s.accounts.get_view(slot) else { return false }
+        if a.locked || a.expired || a.account != account || a.mentions.people.len() != people { return false }
+        if !query_roster_current(names, slot, a.rooms, mut listed) { return false }
+    }
+    listed == names.places.len()
+}
+
+priv fn query_listed(rooms: Vec<Room>, place: QueryPlace) -> bool {
+    place.at < rooms.len() && rooms[place.at].id == place.room && !rooms[place.at].gone
 }
 
 priv fn query_place_key(slot: str, room: str) -> str { "$slot\n$room" }
@@ -360,7 +434,7 @@ priv fn query_put(mut out: Vec<Completion>, token: QueryToken, op: QueryOp, move
 
 /// Completions of the filter value being typed. A value that is already complete has none, so
 /// Return opens the first result again.
-priv fn query_values(s: State, names: QueryNames, token: QueryToken, op: QueryOp) -> Vec<Completion> {
+priv fn query_values(s: State, mut names: QueryNames, token: QueryToken, op: QueryOp) -> Vec<Completion> {
     let out: Vec<Completion> = []
     match op {
         .From => {
@@ -368,15 +442,32 @@ priv fn query_values(s: State, names: QueryNames, token: QueryToken, op: QueryOp
             let plain = std.text.ascii_lower_str(value)
             if plain == "me" { return move out }
             if plain.is_empty() || plain == "m" { query_put(mut out, token, op, QueryValue { value: "me", detail: "Messages you sent", symbol: "person.crop.circle" }) }
-            for i in query_rank(value, names.people) {
-                if query_same(names.people[i], value) { return [] }
-                if out.len() < QUERY_SHOWN { query_put(mut out, token, op, QueryValue { value: names.people[i].clone(), detail: "Person", symbol: "person" }) }
+            if value.is_empty() {
+                for i in 0..names.people.len() {
+                    if out.len() >= QUERY_SHOWN { break }
+                    query_put(mut out, token, op, QueryValue { value: names.people[i].clone(), detail: "Person", symbol: "person" })
+                }
+            } else {
+                for i in 0..names.people.len() { if query_same(names.people[i], value) { return [] } }
+                for i in query_rank_in(mut names.matcher, value, names.people) {
+                    if out.len() < QUERY_SHOWN { query_put(mut out, token, op, QueryValue { value: names.people[i].clone(), detail: "Person", symbol: "person" }) }
+                }
             }
         }
         .In => {
             let (value, kind) = query_mark(token.value)
             let seen: Set<str> = Set.new()
-            for i in query_rank(value, names.names) {
+            if !value.is_empty() {
+                for i in 0..names.names.len() {
+                    let place = names.places[i]
+                    if (kind == 1 && place.group != 0) || (kind == 2 && place.group == 0) { continue }
+                    if query_same(names.names[i], value) { return [] }
+                }
+            }
+            let found = if value.is_empty() { [] } else { query_rank_in(mut names.matcher, value, names.names) }
+            let count = if value.is_empty() { names.names.len() } else { found.len() }
+            for at in 0..count {
+                let i = if value.is_empty() { at } else { found[at] }
                 let place = names.places[i]
                 if (kind == 1 && place.group != 0) || (kind == 2 && place.group == 0) { continue }
                 if query_same(names.names[i], value) { return [] }
@@ -390,9 +481,10 @@ priv fn query_values(s: State, names: QueryNames, token: QueryToken, op: QueryOp
         }
         .Has | .Is => {
             let choices = query_choices(op)
+            let plain = std.text.ascii_lower_str(token.value)
             for i in query_picks(op, token.value) {
                 let (name, detail, symbol) = choices[i]
-                if name == std.text.ascii_lower_str(token.value) { return [] }
+                if name == plain { return [] }
                 query_put(mut out, token, op, QueryValue { value: name.clone(), detail: detail.clone(), symbol: symbol.clone() })
             }
         }

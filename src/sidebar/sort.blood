@@ -1,0 +1,168 @@
+namespace splack
+
+/// How the conversations of one section are ordered. `Custom` is the order they were dragged to.
+@derive(Copy, Eq)
+priv enum NavSort { Recent, Unread, Name, Custom }
+
+priv const NAV_SORTS: [NavSort; 4] = [.Recent, .Unread, .Name, .Custom]
+
+/// The value saved in `RoomPrefs.sorts`.
+priv fn nav_sort_key(by: NavSort) -> str {
+    match by { .Recent => "recent", .Unread => "unread", .Name => "name", .Custom => "custom" }
+}
+
+priv fn nav_sort_title(by: NavSort) -> str {
+    match by { .Recent => "Most recent", .Unread => "Unread first", .Name => "Name", .Custom => "Custom" }
+}
+
+priv fn nav_sort_label(section: RoomSection, by: NavSort, host: str) -> str {
+    let how = match by { .Recent => "most recent", .Unread => "unread first", .Name => "name", .Custom => "custom order" }
+    "Sort ${nav_title(section, host)} by $how"
+}
+
+/// Pinned and hidden conversations only have an order of their own.
+priv fn nav_sortable(section: RoomSection) -> bool { section != .Pinned && section != .Hidden }
+
+priv fn nav_sort(prefs: RoomPrefs, section: RoomSection) -> NavSort {
+    if !nav_sortable(section) { return .Custom }
+    if prefs.sorts.get_view(nav_key(section)) is .Some(saved) {
+        for by in NAV_SORTS { if nav_sort_key(by) == saved { return by } }
+    }
+    if section == .Direct { .Recent } else { .Name }
+}
+
+/// Preferences from before sorting only have `order`. A move always wrote down its whole section,
+/// so a section without a saved sort was arranged by hand if `order` names any of its rooms.
+/// It takes the rooms to tell, so this waits until they are listed, and is saved with the next change.
+priv fn nav_sort_adopt(s: State, mut prefs: RoomPrefs) {
+    if prefs.order.is_empty() { return }
+    let open: Vec<RoomSection> = []
+    for section in [RoomSection.Channels, RoomSection.Groups, RoomSection.Direct] {
+        if !prefs.sorts.contains(nav_key(section)) { open.push(section) }
+    }
+    if open.is_empty() { return }
+    let ordered: Set<str> = Set.new()
+    for id in prefs.order { let _ = ordered.insert(id.clone()) }
+    for section in open {
+        if s.rooms.find_index({ r => room_group(r) + 1 == nav_index(section) && ordered.contains(r.id) }).is_some() {
+            prefs.sorts.insert(nav_key(section), nav_sort_key(.Custom))
+        }
+    }
+}
+
+/// The changes that can alter this account's order. Recent activity also decides between rooms that
+/// are equally unread.
+priv fn nav_sort_moves(s: State, prefs: RoomPrefs) -> RoomMoves {
+    let moves = RoomMoves {}
+    for section in [RoomSection.Channels, RoomSection.Groups, RoomSection.Direct] {
+        let by = nav_sort(prefs, section)
+        if by == .Recent || by == .Unread { moves.recent = s.moves.recent }
+        if by == .Unread { moves.unread = s.moves.unread }
+        if by == .Name { moves.names = s.moves.names }
+    }
+    moves
+}
+
+/// Spaces and punctuation, then digits, then letters.
+priv fn nav_name_rank(byte: u8) -> u64 {
+    let c = byte.to_u64()
+    if c >= 48 && c <= 57 { 256 + c }
+    else if c >= 65 && c <= 90 { 512 + c + 32 }
+    else if c >= 97 { 512 + c }
+    else { c }
+}
+
+/// The end of the digits at `at`, and where they start without leading zeros.
+priv fn nav_name_digits(name: str, at: u64) -> (u64, u64) {
+    let end = at
+    while end < name.len() && name.byte(end) >= 48 && name.byte(end) <= 57 { end += 1 }
+    let start = at
+    while start + 1 < end && name.byte(start) == 48 { start += 1 }
+    (end, start)
+}
+
+/// Close to Finder order: numbers by value and either case alike. Only the helpers know the rest.
+priv fn nav_name_cmp(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let (x, from) = nav_name_digits(a, i)
+        let (y, to) = nav_name_digits(b, j)
+        if x > i && y > j {
+            if x - from != y - to { return (x - from).cmp(y - to) }
+            for k in 0..x - from { if a.byte(from + k) != b.byte(to + k) { return a.byte(from + k).cmp(b.byte(to + k)) } }
+            i = x
+            j = y
+            continue
+        }
+        let left = nav_name_rank(a.byte(i))
+        let right = nav_name_rank(b.byte(j))
+        if left != right { return left.cmp(right) }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+/// Put the rooms that no full list has placed yet among the others, in one pass.
+priv fn nav_sort_late(s: State, mut rooms: Vec<u64>) {
+    let late: Vec<u64> = []
+    for i in rooms { if s.rooms[i].late { late.push(i) } }
+    if late.is_empty() { return }
+    late.sort_by({ a, b => match nav_name_cmp(s.rooms[a].name, s.rooms[b].name) { .Equal => a.cmp(b), other => other } })
+    let all: Vec<u64> = Vec.with_capacity(rooms.len())
+    let next: u64 = 0
+    for i in rooms {
+        if s.rooms[i].late { continue }
+        while next < late.len() && nav_name_cmp(s.rooms[late[next]].name, s.rooms[i].name) == .Less { all.push(late[next]); next += 1 }
+        all.push(i)
+    }
+    while next < late.len() { all.push(late[next]); next += 1 }
+    rooms = move all
+}
+
+/// Newest first, optionally after the unread ones. Unknown dates come last, and equal rooms keep the
+/// list's order. Each date is read once, because Google's has to be parsed.
+priv fn nav_sort_recent(s: State, unread: bool, mut rooms: Vec<u64>) {
+    let ranked: Vec<(bool, u64, u64)> = Vec.with_capacity(rooms.len())
+    for i in rooms { ranked.push((unread && s.rooms[i].unread, room_recent(s.rooms[i]), i)) }
+    ranked.sort_by({ a, b =>
+        if a.0 != b.0 { if a.0 { .Less } else { .Greater } }
+        else if a.1 != b.1 { b.1.cmp(a.1) }
+        else { a.2.cmp(b.2) }
+    })
+    rooms.clear()
+    for (_, _, i) in ranked { rooms.push(i) }
+}
+
+/// Order one section. `places` has the rank each room was dragged to.
+priv fn nav_sort_rooms(s: State, by: NavSort, places: Vec<u64>, mut rooms: Vec<u64>) {
+    match by {
+        .Custom => rooms.sort_by({ a, b => places[a].cmp(places[b]) })
+        // The helpers list conversations by name in Finder order. The demo has no helper.
+        .Name => if s.live { nav_sort_late(s, mut rooms) } else { rooms.sort_by({ a, b => std.text.cmp(s.rooms[a].name, s.rooms[b].name) }) }
+        .Recent | .Unread => nav_sort_recent(s, by == .Unread, mut rooms)
+    }
+}
+
+/// Choose a section's order. The first `Custom` starts from what is on screen. Returns false when nothing changed.
+priv fn nav_sort_choose(s: State, mut nav: RoomNav, section: RoomSection, by: NavSort) -> bool {
+    let key = nav_key(section)
+    if !nav_sortable(section) || nav.prefs.sorts.get_cloned(key) == .Some(nav_sort_key(by)) { return false }
+    let rooms = nav.sections[nav_index(section)]
+    if by == .Custom && rooms.find_index({ i => nav.prefs.order.contains(s.rooms[i].id) }).is_none() {
+        for i in rooms { nav.prefs.order.push(s.rooms[i].id.clone()) }
+    }
+    nav.prefs.sorts.insert(key, nav_sort_key(by))
+    true
+}
+
+priv fn nav_sort_id(section: RoomSection) -> ui.Id { nav_list_id().child("head${nav_key(section)}").child("line").child("sort") }
+
+/// At the end of a section's heading, inside its line, so the heading keeps its height.
+priv fn nav_sort_button(s: State, nav: RoomNav, mut v: ui.View<Msg>, p: Palette, section: RoomSection, view: f32) {
+    icon_action(mut v, p, IconAction {
+        key: "sort", label: nav_sort_label(section, nav_sort(nav.prefs, section), s.host), symbol: "arrow.up.arrow.down"
+        size: 24.0, icon: 12.0, tint: p.muted, pressed: p.border
+    }, .Nav(.SortMenu { section, view }))
+}

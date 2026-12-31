@@ -1,0 +1,422 @@
+namespace splack
+
+priv const RD: str = "spaces/P"
+
+priv fn rd_post(clock: str) -> Post {
+    Post { author: "Priya Shah", user: "users/7", time: clock[0..5].clone(), date: "2026-12-30", text: "at $clock", ts: "$RD/messages/$clock"
+        thread: "$RD/threads/$clock", created: "2026-12-30T$clock.000", createTime: "2026-12-30T${clock}Z" }
+}
+
+priv fn rd_page(clocks: Vec<str>) -> Reply {
+    let page = Reply { active: "2026-12-30T${clocks[clocks.len() - 1]}.000" }
+    for clock in clocks { page.messages.push(rd_post(clock)) }
+    move page
+}
+
+/// Another conversation is open. Google's list says this one has an unread message from 12:00.
+/// With `item`, the message is in the inbox as well.
+priv fn rd_state(dm: bool = true, item: bool = true) -> State {
+    let s = storage_live()
+    s.host = "google"
+    s.rooms = [
+        Room { id: "spaces/O", name: "Other" }
+        Room { id: RD, name: "Priya Shah", dm, active: "2026-12-30T12:00:00.000", read: "2026-12-30T10:00:00.000", unread: true }
+    ]
+    s.history.insert("spaces/O", [])
+    inbox_enter(mut s)
+    if item { inbox_arrived(mut s, "google", s.account.clone(), s.rooms[1].clone(), "", rd_post("12:00:00")) }
+    assert inbox_badge(s) == (if item && dm { 1u64 } else { 0u64 })
+    move s
+}
+
+/// Whether it is unread, once the dot and the inbox agree.
+priv fn rd_unread(s: State, item: bool = true) -> bool {
+    let .Some(i) = nav_find(s, RD) else { return false }
+    assert inbox_badge(s) == (if item && s.rooms[i].unread { 1u64 } else { 0u64 })
+    s.rooms[i].unread
+}
+
+priv fn rd_retry(mut s: State) {
+    s.pending = ""
+    s.work = []
+    queue_do(mut s, .Refresh)
+}
+
+test "a Google conversation stays unread when its history fails, until it really loads" {
+    for (dm, item) in [(true, true), (true, false), (false, false)] {
+        let s = rd_state(dm, item)
+        queue_do(mut s, .Open(1))
+        inbox_watch(mut s)
+        assert current(s) == RD && rd_unread(s, item)
+        queue_answer(mut s, "history", RD, Reply { error: "Google Chat is taking a break." })
+        inbox_watch(mut s)
+        assert rd_unread(s, item) && !s.error.is_empty()
+        // Neither leaving it nor a new list changes that.
+        s.pending = ""
+        queue_do(mut s, .Open(0))
+        assert rd_unread(s, item)
+        s.pending = ""
+        s.work = []
+        queue_do(mut s, .Open(1))
+        s.pending = ""
+        s.roster = .Some(Reply { account: s.account.clone(), rooms: s.rooms.clone() })
+        assert roster_apply(mut s) && rd_unread(s, item)
+        rd_retry(mut s)
+        queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:00:00"]))
+        inbox_watch(mut s)
+        assert !rd_unread(s, item) && s.rooms[1].seen == "2026-12-30T12:00:00.000"
+        assert s.inbox.visit.line == search_key_in(RD, rd_post("12:00:00"))
+        s.pending = ""
+        queue_do(mut s, .Open(0))
+        assert !rd_unread(s, item)
+    }
+}
+
+test "leaving a Google conversation before it loads keeps it unread" {
+    let s = rd_state()
+    queue_do(mut s, .Open(1))
+    let serial = queue_serial(s, "history", RD)
+    s.pending = ""
+    queue_do(mut s, .Open(0))
+    assert rd_unread(s)
+    receive(mut s, serial, rd_page(["09:00:00", "12:00:00"]))
+    assert rd_unread(s) && s.history.contains(RD)
+    // The cached page has the message, so opening it now reads it at once.
+    s.pending = ""
+    queue_do(mut s, .Open(1))
+    assert !rd_unread(s) && queue_text(s, RD).contains("12:00:00")
+}
+
+test "an older cached or prefetched page shows at once but doesn't read what it lacks" {
+    for warmed in [false, true] { for item in [false, true] {
+        let s = rd_state(true, item)
+        if warmed { s.prefetch.pages.insert(RD.clone(), Prefetched { posts: [rd_post("09:00:00")], active: "2026-12-30T09:00:00.000", more: false, at: s.prefetch.now }) }
+        else { s.history.insert(RD.clone(), [rd_post("09:00:00")]) }
+        queue_do(mut s, .Open(1))
+        inbox_watch(mut s)
+        assert queue_text(s, RD).contains("09:00:00") && rd_unread(s, item)
+        queue_answer(mut s, "history", RD, Reply { error: "offline" })
+        assert rd_unread(s, item)
+        rd_retry(mut s)
+        queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:00:00"]))
+        assert !rd_unread(s, item)
+    } }
+    let s = rd_state()
+    s.prefetch.pages.insert(RD.clone(), Prefetched { posts: [rd_post("12:00:00")], active: "2026-12-30T12:00:00.000", more: false, at: s.prefetch.now })
+    queue_do(mut s, .Open(1))
+    assert !rd_unread(s) && queue_serial(s, "history", RD) == 0
+}
+
+test "a repeated page after the unread message was deleted still reads the conversation" {
+    let s = rd_state()
+    s.history.insert(RD.clone(), [rd_post("09:00:00")])
+    s.more.insert(RD.clone(), false)
+    queue_do(mut s, .Open(1))
+    assert rd_unread(s)
+    for i in 0..s.work.len() { s.work[i].background = true }
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00"]))
+    assert !rd_unread(s)
+}
+
+test "a Google conversation that loads under a cover is read once it shows" {
+    for by in GV_COVERS {
+        let s = rd_state()
+        queue_do(mut s, .Open(1))
+        let serial = queue_serial(s, "history", RD)
+        s.pending = ""
+        gv_cover(mut s, by)
+        receive(mut s, serial, rd_page(["09:00:00", "12:00:00"]))
+        assert rd_unread(s)
+        gv_uncover(mut s, by)
+        inbox_watch(mut s)
+        assert !rd_unread(s)
+    }
+}
+
+test "opening an inbox message whose conversation fails to load keeps it unread" {
+    let s = rd_state()
+    queue_do(mut s, .Inbox(.Open { slot: "google", key: search_key_in(RD, rd_post("12:00:00")) }))
+    assert current(s) == RD && rd_unread(s)
+    queue_answer(mut s, "history", RD, Reply { error: "offline" })
+    assert rd_unread(s)
+    rd_retry(mut s)
+    queue_answer(mut s, "history", RD, rd_page(["12:00:00"]))
+    assert !rd_unread(s)
+}
+
+test "jumping straight to a full-width Google thread never reads the room behind it" {
+    for via in ["inbox", "banner", "search"] { for page in ["cold", "cached", "warm"] {
+        let s = rd_state()
+        s.panes.window = ui.Size { w: 620.0, h: 650.0 }
+        let top = rd_post("12:00:00")
+        let reply = rr_reply("12:10:00")
+        inbox_arrived(mut s, "google", s.account.clone(), s.rooms[1].clone(), RR_THREAD, reply)
+        assert inbox_badge(s) == 2
+        if page == "cached" { s.history.insert(RD.clone(), [top.clone()]) }
+        if page == "warm" { s.prefetch.pages.insert(RD.clone(), Prefetched { posts: [top.clone()], active: top.created.clone(), more: false, at: s.prefetch.now }) }
+        if via == "inbox" { queue_do(mut s, .Inbox(.Open { slot: "google", key: search_key_in(RD, reply) })) }
+        else if via == "banner" { notice_open(mut s, NoticeAddress { slot: "google", account: s.account.clone(), room: RD, root: RR_THREAD, post: reply.ts.clone() }) }
+        else { search_go(mut s, Post { room: RD, ..reply.clone() }, true); capture_request(mut s) }
+        assert main_covered(s) && current(s) == RD && inbox_badge(s) == 2
+        if waiting(s, "history", RD) { queue_answer(mut s, "history", RD, rd_page(["12:00:00"])) }
+        queue_answer(mut s, "replies", RD, Reply { messages: [rd_post("09:00:00"), reply.clone()] })
+        assert !inbox_unread(s, "google", RD, RR_THREAD, reply) && inbox_unread(s, "google", RD, "", top) && rd_unread(s)
+        queue_do(mut s, .Thread(.Close))
+        assert !rd_unread(s) && !s.inbox.visit.due && !writes_pending(s)
+    } }
+}
+
+test "a search for a known Google parent keeps newer messages behind its thread unread" {
+    let s = rd_state()
+    s.panes.window = ui.Size { w: 620.0, h: 650.0 }
+    let parent = Post { room: RD, replies: 1, ..rd_post("09:00:00") }
+    let _ = thread_add(mut s, Thread { id: RR_THREAD.clone(), room: RD, root: parent.clone(), count: 1 })
+    s.history.insert(RD.clone(), [parent.clone(), rd_post("12:00:00")])
+    search_go(mut s, parent, false)
+    capture_request(mut s)
+    assert main_covered(s) && rd_unread(s)
+    queue_do(mut s, .Thread(.Close))
+    assert s.timeline.held && rd_unread(s)
+    queue_do(mut s, .Timeline(.Latest))
+    assert !rd_unread(s)
+}
+
+test "retrying a failed first page reads the same Google conversation without touching its draft" {
+    let s = rd_state()
+    s.drafts.insert(RD.clone(), "still typing")
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, Reply { error: "network error: offline" })
+    let b = nav_bench(move s, 960.0, 640.0)
+    let retry = vim_list(b.s, .Messages).child("Try again")
+    assert rd_unread(b.s)
+    nav_click(mut b, retry)
+    assert b.s.pending == "history"
+    capture_request(mut b.s)
+    nav_frame(mut b)
+    assert waiting(b.s, "history", RD) && wave_seen(b) && rd_unread(b.s) && !writes_pending(b.s)
+    assert nav_rect(b, retry).w == 0.0 && b.s.drafts.lookup(RD) == .Some("still typing")
+    queue_answer(mut b.s, "history", RD, rd_page(["12:00:00"]))
+    assert !rd_unread(b.s)
+    // The same action isn't offered during a provider's mandatory wait.
+    let limited = rd_state()
+    queue_do(mut limited, .Open(1))
+    queue_answer(mut limited, "history", RD, Reply { error: "rate limited: retry after 60s" })
+    let other = nav_bench(move limited, 960.0, 640.0)
+    assert other.s.retry.limited && nav_rect(other, retry).w == 0.0 && rd_unread(other.s)
+}
+
+test "a message that arrives in a Google conversation that failed to load is unread" {
+    let s = rd_state()
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, Reply { error: "offline" })
+    inbox_arrived(mut s, "google", s.account.clone(), s.rooms[1].clone(), "", rd_post("12:30:00"))
+    assert s.rooms[1].unread && inbox_badge(s) == 2
+}
+
+test "a failed Google conversation stays unread across an account switch" {
+    let s = rd_state()
+    s.accounts.insert("slack", people_account("slack-key", [Room { id: "C1", name: "one" }]))
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, Reply { error: "offline" })
+    s.pending = ""
+    queue_do(mut s, .Provider("slack"))
+    assert active_slot(s) == "slack" && inbox_badge(s) == 1
+    s.pending = ""
+    s.work = []
+    queue_do(mut s, .Provider("google"))
+    assert current(s) == RD && rd_unread(s)
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:00:00"]))
+    assert !rd_unread(s)
+}
+
+test "marking a failed Google conversation by hand works, and Slack is still read by opening" {
+    let s = rd_state()
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, Reply { error: "offline" })
+    inbox_update(mut s, .Room { room: RD, unread: false })
+    assert !rd_unread(s)
+    inbox_update(mut s, .Room { room: RD, unread: true })
+    assert s.rooms[1].unread
+    let slack = queue_live()
+    slack.rooms[1].unread = true
+    queue_do(mut slack, .Open(1))
+    assert !slack.rooms[1].unread
+}
+
+test "polling an open Google conversation with an unread thread saves nothing" {
+    let s = rd_state()
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:00:00"]))
+    let reply = Post { ts: "$RD/messages/r", thread: "$RD/threads/09:00:00", reply: true, ..rd_post("12:10:00") }
+    inbox_arrived(mut s, "google", s.account.clone(), s.rooms[1].clone(), reply.thread, reply)
+    assert s.rooms[1].unread && inbox_badge(s) == 1
+    inbox_watch(mut s)
+    s.storage.history.changed = false
+    for _ in 0..3u64 {
+        s.pending = ""
+        s.work = []
+        queue_do(mut s, .Sync(s.generation))
+        queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:00:00"]))
+        assert !s.inbox.visit.due && !s.storage.history.changed && s.rooms[1].unread && inbox_badge(s) == 1
+    }
+}
+
+priv fn rd_sync(mut s: State) {
+    let rec = SyncSlot { account: s.account.clone(), epoch: "2026-12-30T12:00:01Z" }
+    rec.known.insert(RD.clone(), true)
+    s.sync.slots.insert("google", move rec)
+    s.notify.prefs.enabled = true
+    s.notify.access = .Allowed
+    s.notify.front = true
+    s.arrivals.window = .Active
+}
+
+test "an old history response cannot read a newer Google arrival or retract its notification" {
+    let s = rd_state(true, false)
+    rd_sync(mut s)
+    queue_do(mut s, .Open(1))
+    s.work[0].started = true
+    late_sync(mut s, [rd_post("12:30:00")], RD)
+    assert rd_unread(s) && s.notify.targets.len() == 1
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00"]))
+    inbox_watch(mut s)
+    notification_retire(mut s)
+    assert rd_unread(s) && s.notify.targets.len() == 1
+    rd_retry(mut s)
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:30:00"]))
+    notification_retire(mut s)
+    assert !rd_unread(s) && s.notify.targets.is_empty()
+}
+
+test "an unread search ahead of the open Google conversation waits for the actual message" {
+    let s = gu_state()
+    gu_open(mut s, GU, [gu_post("N", "N", "17:11:00")])
+    let newer = gu_item(GU, "P", "18:00:00")
+    assert gu_pass(mut s, gu_list([newer.clone()]))
+    assert gu_dot(s) && inbox_badge(s) == 1
+    assert !gu_pass(mut s, gu_list([newer.clone()]))
+    history_page(mut s, GU, [gu_post("N", "N", "17:11:00"), newer.post.clone()], false)
+    inbox_watch(mut s)
+    assert !gu_dot(s) && inbox_badge(s) == 0 && !gu_pass(mut s, gu_list([newer]))
+}
+
+test "a newer Inbox item forces a fresh Google page even if a warmed page matches the room list" {
+    let s = rd_state()
+    s.rooms[1].active = "2026-12-30T09:00:00.000"
+    s.prefetch.pages.insert(RD.clone(), Prefetched { posts: [rd_post("09:00:00")], active: s.rooms[1].active.clone(), more: false, at: s.prefetch.now })
+    queue_do(mut s, .Open(1))
+    assert rd_unread(s) && queue_text(s, RD).contains("09:00:00")
+    assert waiting(s, "history", RD)
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:00:00"]))
+    assert !rd_unread(s)
+}
+
+test "a Google message already delivered by sync survives an older page in flight" {
+    let s = rd_state()
+    rd_sync(mut s)
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rd_page(["12:00:00"]))
+    assert !rd_unread(s)
+    rd_retry(mut s)
+    s.work[0].started = true
+    late_sync(mut s, [rd_post("12:31:00")], RD)
+    assert queue_text(s, RD).contains("12:31:00") && !rd_unread(s)
+    queue_answer(mut s, "history", RD, rd_page(["12:00:00"]))
+    assert queue_text(s, RD).contains("12:31:00") && !rd_unread(s)
+    // A read started later can confirm a deletion.
+    rd_retry(mut s)
+    queue_answer(mut s, "history", RD, rd_page(["12:00:00"]))
+    assert !queue_text(s, RD).contains("12:31:00")
+}
+
+test "a full Google page keeps edits and joins newer arrivals without duplicates or a gap" {
+    let s = rd_state()
+    rd_sync(mut s)
+    queue_do(mut s, .Open(1))
+    let first: Vec<str> = ["12:00:$n" for n in 10..50u64]
+    queue_answer(mut s, "history", RD, rd_page(first))
+    rd_retry(mut s)
+    s.work[0].started = true
+    late_sync(mut s, [rd_post("12:00:$n") for n in 50..55u64], RD)
+    let older = rd_page(["12:00:$n" for n in 12..52u64])
+    older.messages[39].text = "edited"
+    // Only the newest 40 are in the page itself.
+    let joined = older.clone()
+    sync_rejoin(s, s.work[0], mut joined)
+    assert joined.messages.len() == 40 && joined.hasMore && joined.messages[0].ts == "$RD/messages/12:00:15"
+    queue_answer(mut s, "history", RD, move older)
+    // The open timeline keeps the older messages it has already shown, too.
+    let .Some(posts) = s.history.get_view(RD) else { assert false; return }
+    assert posts.len() == 45 && s.more.get_cloned(RD) == .Some(false)
+    for i in 0..posts.len() { assert posts[i].ts == "$RD/messages/12:00:${10 + i}" }
+    assert posts[41].text == "edited"
+    assert !rd_unread(s) && s.notify.targets.is_empty()
+}
+
+test "an ordinary Google space message received during a failed read still lights the sidebar" {
+    let s = rd_state(false, false)
+    rd_sync(mut s)
+    s.rooms[1].unread = false
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, Reply { error: "offline" })
+    late_sync(mut s, [rd_post("12:35:00")], RD)
+    assert rd_unread(s, false) && s.notify.targets.is_empty()
+    rd_retry(mut s)
+    queue_answer(mut s, "history", RD, rd_page(["12:35:00"]))
+    assert !rd_unread(s, false)
+}
+
+test "a second Google arrival after an older first page doesn't read the one that page lacks" {
+    let s = rd_state(true, false)
+    rd_sync(mut s)
+    queue_do(mut s, .Open(1))
+    s.work[0].started = true
+    late_sync(mut s, [rd_post("12:30:00")], RD)
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00"]))
+    late_sync(mut s, [rd_post("12:31:00")], RD)
+    inbox_watch(mut s)
+    notification_retire(mut s)
+    assert s.rooms[1].unread && inbox_badge(s) == 2 && s.notify.targets.len() == 2
+    // Leaving before the next read doesn't lose them.
+    s.pending = ""
+    queue_do(mut s, .Open(0))
+    assert s.rooms[1].unread && inbox_badge(s) == 2
+    s.pending = ""
+    s.work = []
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:30:00", "12:31:00"]))
+    inbox_watch(mut s)
+    notification_retire(mut s)
+    assert !s.rooms[1].unread && inbox_badge(s) == 0 && s.notify.targets.is_empty()
+    // From here on sync adds to the page again.
+    late_sync(mut s, [rd_post("12:32:00")], RD)
+    assert queue_text(s, RD).contains("12:32:00") && !s.rooms[1].unread
+}
+
+test "an ordinary Google space message left out of an older page leaves a gap too" {
+    let s = rd_state(false, false)
+    rd_sync(mut s)
+    queue_do(mut s, .Open(1))
+    s.work[0].started = true
+    late_sync(mut s, [rd_post("12:30:00")], RD)
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00"]))
+    late_sync(mut s, [rd_post("12:31:00")], RD)
+    inbox_watch(mut s)
+    assert rd_unread(s, false) && !queue_text(s, RD).contains("12:31:00")
+    rd_retry(mut s)
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00", "12:30:00", "12:31:00"]))
+    assert !rd_unread(s, false)
+    late_sync(mut s, [rd_post("12:32:00")], RD)
+    assert queue_text(s, RD).contains("12:32:00") && !s.rooms[1].unread
+}
+
+test "a complete Google read can confirm a deletion without preventing later deliveries" {
+    let s = rd_state()
+    rd_sync(mut s)
+    queue_do(mut s, .Open(1))
+    queue_answer(mut s, "history", RD, rd_page(["09:00:00"]))
+    inbox_watch(mut s)
+    assert !rd_unread(s)
+    late_sync(mut s, [rd_post("12:31:00")], RD)
+    assert queue_text(s, RD).contains("12:31:00") && !rd_unread(s) && s.notify.targets.is_empty()
+}

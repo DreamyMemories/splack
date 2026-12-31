@@ -5,6 +5,14 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+private let artSourceOptions = [
+    kCGImageSourceShouldCache: false,
+    kCGImageSourceShouldCacheImmediately: false,
+] as CFDictionary
+private let artImageTypes = [UTType.png, .jpeg, .gif, .webP].map(\.identifier)
+private let artDecoder = JSONDecoder()
+private let featureEncoder = JSONEncoder()
+
 enum FeatureLimit {
     static let searchResults = 50
     static let queryCharacters = 1_000
@@ -246,9 +254,9 @@ enum SlackHost {
 }
 
 /// For file contents. Every request also refuses redirects, so nothing leaves the host we checked.
-func transferSession(
+func transferConfiguration(
     idle: TimeInterval = 60, total: TimeInterval = FeatureLimit.transferSeconds
-) -> URLSession {
+) -> URLSessionConfiguration {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.urlCache = nil
     configuration.httpCookieStorage = nil
@@ -260,7 +268,13 @@ func transferSession(
     #if SLACK_TESTS
     configuration.protocolClasses = TestHooks.protocols
     #endif
-    return URLSession(configuration: configuration)
+    return configuration
+}
+
+func transferSession(
+    idle: TimeInterval = 60, total: TimeInterval = FeatureLimit.transferSeconds
+) -> URLSession {
+    URLSession(configuration: transferConfiguration(idle: idle, total: total))
 }
 
 /// The URL is a credential of its own for uploads, so errors never include it.
@@ -473,7 +487,7 @@ private func transferFile(_ file: URL, name: String, account: UploadAccount) asy
 private func complete(
     _ tickets: [[String: String]], room: String, thread: String?, caption: String, account: UploadAccount
 ) async throws -> Output {
-    var form = ["files": String(decoding: try JSONEncoder().encode(tickets), as: UTF8.self), "channel_id": room]
+    var form = ["files": String(decoding: try featureEncoder.encode(tickets), as: UTF8.self), "channel_id": room]
     if let thread { form["thread_ts"] = thread }
     // `caption` has passed outgoing(), so only the people chosen can be notified.
     if !caption.isEmpty { form["initial_comment"] = ChatFormatting.usesMarkdown(unescapeMarkup(caption)) ? ChatFormatting.chat(caption) : caption }
@@ -667,7 +681,7 @@ struct ArtStore: Sendable {
     static let pause: TimeInterval = 120
 
     var directory: URL
-    var session: URLSession
+    private let loader: BoundedHTTP
     var maxFiles = 2_000
     var maxBytes = 24 * 1024 * 1024
 
@@ -679,7 +693,8 @@ struct ArtStore: Sendable {
             ?? FileManager.default.temporaryDirectory
         self.directory = directory ?? caches.appendingPathComponent(AccountSlot.name("splack.slack-cli") + "/art", isDirectory: true)
         #endif
-        self.session = session ?? transferSession(idle: 10, total: 20)
+        let configuration = session?.configuration ?? transferConfiguration(idle: 10, total: 20)
+        self.loader = BoundedHTTP(configuration: configuration)
     }
 
     // MARK: Files
@@ -754,7 +769,7 @@ struct ArtStore: Sendable {
            let date = attrs[.modificationDate] as? Date,
            attrs[.type] as? FileAttributeType == .typeRegular, let size = attrs[.size] as? Int,
            (1...65_536).contains(size), let data = try? Data(contentsOf: file),
-           let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let source = CGImageSourceCreateWithData(data as CFData, artSourceOptions),
            CGImageSourceGetType(source) as String? == UTType.png.identifier,
            CGImageSourceGetStatus(source) == .statusComplete {
             // Mark as recently used, at most daily.
@@ -787,22 +802,14 @@ struct ArtStore: Sendable {
 
     private func fetch(_ url: URL) async -> Result<Data, Problem> {
         do {
-            let (bytes, response) = try await session.bytes(for: URLRequest(url: url), delegate: NoRedirects())
+            let (data, response) = try await loader.data(for: URLRequest(url: url), limit: FeatureLimit.imageBytes)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200, response.expectedContentLength <= FeatureLimit.imageBytes else {
-                bytes.task.cancel()
+            guard status == 200 else {
                 return .failure(status == 429 || status == 408 || status >= 500 ? .temporary : .lasting)
             }
-            var data = Data()
-            data.reserveCapacity(max(0, Int(response.expectedContentLength)))
-            for try await byte in bytes {
-                guard data.count < FeatureLimit.imageBytes else {
-                    bytes.task.cancel()
-                    return .failure(.lasting)
-                }
-                data.append(byte)
-            }
             return .success(data)
+        } catch BoundedHTTP.Failure.tooLarge {
+            return .failure(.lasting)
         } catch {
             return .failure(.temporary)
         }
@@ -845,9 +852,8 @@ struct ArtStore: Sendable {
 
 /// Decodes the first frame and draws it again, so the app only ever opens a plain, small, square PNG.
 func squarePNG(_ data: Data, _ picture: Picture) -> Data? {
-    let types = [UTType.png, .jpeg, .gif, .webP].map(\.identifier)
-    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-          let type = CGImageSourceGetType(source) as String?, types.contains(type),
+    guard let source = CGImageSourceCreateWithData(data as CFData, artSourceOptions),
+          let type = CGImageSourceGetType(source) as String?, artImageTypes.contains(type),
           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
           let sourceWidth = properties[kCGImagePropertyPixelWidth] as? Int,
           let sourceHeight = properties[kCGImagePropertyPixelHeight] as? Int,
@@ -856,6 +862,8 @@ func squarePNG(_ data: Data, _ picture: Picture) -> Data? {
     let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCache: false,
+        kCGImageSourceShouldCacheImmediately: false,
         kCGImageSourceThumbnailMaxPixelSize: picture.pixels * 4,
     ]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
@@ -893,7 +901,7 @@ private func readArtRequest() throws -> ArtRequest {
           let chunk = try? FileHandle.standardInput.read(upToCount: 65_536), !chunk.isEmpty {
         data.append(chunk)
     }
-    guard data.count <= FeatureLimit.artRequestBytes, let request = try? JSONDecoder().decode(ArtRequest.self, from: data)
+    guard data.count <= FeatureLimit.artRequestBytes, let request = try? artDecoder.decode(ArtRequest.self, from: data)
     else { throw SlackError.usage(#"art needs JSON such as {"emoji":["name"],"users":["U123"]}"#) }
     guard Set(request.emoji ?? []).count + Set(request.users ?? []).count <= FeatureLimit.artKeys else {
         throw SlackError.usage("art takes at most \(FeatureLimit.artKeys) images at a time")

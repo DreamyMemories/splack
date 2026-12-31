@@ -4,6 +4,12 @@ import CryptoKit
 import Foundation
 import Security
 
+private let sharedDecoder = JSONDecoder()
+private let sharedEncoder = JSONEncoder()
+private let formCharacters = CharacterSet(
+    charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+private let emojiNameCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-+'"))
+
 // MARK: - Limits
 
 enum Limit {
@@ -39,6 +45,14 @@ struct Room: Encodable, Sendable {
     var dm: Bool
     var group = false
     var user = ""
+    var recent: UInt64? = nil  // one-to-one only: the newest message, in microseconds since 1970, when Slack says so
+}
+
+/// When a known one-to-one conversation last had a message or reply, according to search. It says nothing about
+/// what has been read or checked.
+struct DMRecent: Encodable, Sendable {
+    let room: String
+    let recent: UInt64  // microseconds since 1970
 }
 
 struct Reaction: Encodable, Sendable {
@@ -106,6 +120,7 @@ struct Output: Encodable, Sendable {
     var art: [Art]?
     var thumbnail: String?  // `thumbnail` or `preview`: one PNG in base64
     var pages: [SyncPage]?  // only from `sync`
+    var dmRecent: [DMRecent]?  // only from `sync`, and only when search found any
     var clock: String?  // only from the first `sync`: the server's time, from which messages are new
     var hintsFailed: Bool?  // only from `sync`: search could not point at mentions this time
     var hasMore: Bool?  // only from `history`: whether there are older messages, when known
@@ -187,11 +202,23 @@ struct Metadata: Decodable {
 }
 
 struct Conversation: Decodable {
+    /// Slack does not promise this field here, so no shape of it may cost the list. The text is never decoded.
+    struct Latest: Decodable {
+        var ts: String?
+
+        private enum Key: CodingKey { case ts }
+        init(from decoder: any Decoder) { ts = try? decoder.container(keyedBy: Key.self).decode(String.self, forKey: .ts) }
+    }
+
     var id: String
     var name: String?
     var user: String?
     var is_im: Bool?
     var is_mpim: Bool?
+    var latest: Latest?
+
+    /// Never made up from `created`, `updated` or `last_read`, which are not messages.
+    var recent: UInt64? { is_im == true ? latest?.ts.flatMap(microseconds) : nil }
 }
 
 struct ConversationPage: Decodable {
@@ -418,8 +445,41 @@ func firstNonEmpty(_ candidates: String?...) -> String? {
     return nil
 }
 
+@inline(__always) func firstNonEmpty(_ a: String?, _ b: String?) -> String? {
+    if let a, !a.isEmpty { return a }
+    if let b, !b.isEmpty { return b }
+    return nil
+}
+
+@inline(__always) func firstNonEmpty(_ a: String?, _ b: String?, _ c: String?) -> String? {
+    if let a, !a.isEmpty { return a }
+    if let b, !b.isEmpty { return b }
+    if let c, !c.isEmpty { return c }
+    return nil
+}
+
+@inline(__always) func firstNonEmpty(_ a: String?, _ b: String?, _ c: String?, _ d: String?) -> String? {
+    if let a, !a.isEmpty { return a }
+    if let b, !b.isEmpty { return b }
+    if let c, !c.isEmpty { return c }
+    if let d, !d.isEmpty { return d }
+    return nil
+}
+
+@inline(__always) func firstNonEmpty(_ a: String?, _ b: String?, _ c: String?, _ d: String?, _ e: String?) -> String? {
+    if let a, !a.isEmpty { return a }
+    if let b, !b.isEmpty { return b }
+    if let c, !c.isEmpty { return c }
+    if let d, !d.isEmpty { return d }
+    if let e, !e.isEmpty { return e }
+    return nil
+}
+
 /// Drops control characters (terminal escapes and the like) and caps the length.
 func clean(_ text: String, limit: Int, keepLines: Bool = false) -> String {
+    if text.utf8.count <= limit, text.utf8.allSatisfy({
+        ($0 >= 32 && $0 < 127) || (keepLines && ($0 == 10 || $0 == 9))
+    }) { return text }
     var scalars = String.UnicodeScalarView()
     for scalar in text.unicodeScalars {
         if scalar.properties.generalCategory != .control || (keepLines && (scalar == "\n" || scalar == "\t")) {
@@ -434,6 +494,7 @@ func clean(_ text: String, limit: Int, keepLines: Bool = false) -> String {
 
 /// Works on scalars, because a combining mark after "<" would hide it from a character search.
 func escapeMarkup(_ text: String) -> String {
+    guard text.utf8.contains(where: { $0 == 38 || $0 == 60 || $0 == 62 }) else { return text }
     var result = String.UnicodeScalarView()
     for scalar in text.unicodeScalars {
         switch scalar {
@@ -461,7 +522,8 @@ func outgoing(_ text: String, mentions: [String] = []) throws -> String {
 }
 
 func unescapeMarkup(_ text: String) -> String {
-    text.replacingOccurrences(of: "&lt;", with: "<", options: .literal)
+    guard text.utf8.contains(38) else { return text }
+    return text.replacingOccurrences(of: "&lt;", with: "<", options: .literal)
         .replacingOccurrences(of: "&gt;", with: ">", options: .literal)
         .replacingOccurrences(of: "&amp;", with: "&", options: .literal)
 }
@@ -756,7 +818,7 @@ struct EditPart: Decodable {
 
 func readEdit(parts: Bool) throws -> String {
     guard parts else { return try readMessage(limit: Limit.editCharacters) }
-    guard let parts = try? JSONDecoder().decode([EditPart].self, from: Data(try readInput().utf8)) else {
+    guard let parts = try? sharedDecoder.decode([EditPart].self, from: Data(try readInput().utf8)) else {
         throw SlackError.usage("--parts takes a JSON list of text and raw links")
     }
     let result = try parts.map { part in
@@ -771,9 +833,8 @@ func readEdit(parts: Bool) throws -> String {
 
 /// URLComponents leaves "+" alone, which corrupts cursors, so encode strictly.
 func formEncode(_ fields: KeyValuePairs<String, String>) -> String {
-    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-    return fields.map { key, value in
-        "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+    fields.map { key, value in
+        "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: formCharacters) ?? "")"
     }.joined(separator: "&")
 }
 
@@ -793,7 +854,7 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
 struct Client: Sendable {
     private static let base = "https://slack.com/api/"
     private let token: String?
-    private let session: URLSession
+    private let loader: BoundedHTTP
 
     /// Pass nil only for the OAuth token exchange, which is unauthenticated.
     init(token: String?) {
@@ -809,7 +870,7 @@ struct Client: Sendable {
         #if SLACK_TESTS
         configuration.protocolClasses = TestHooks.protocols
         #endif
-        session = URLSession(configuration: configuration)
+        loader = BoundedHTTP(configuration: configuration)
     }
 
     func get<Reply: Decodable>(_ method: String, _ query: KeyValuePairs<String, String>) async throws -> Reply {
@@ -824,7 +885,7 @@ struct Client: Sendable {
     }
 
     func postJSON<Reply: Decodable>(_ method: String, _ body: some Encodable) async throws -> Reply {
-        try await post(method, body: JSONEncoder().encode(body), type: "application/json; charset=utf-8")
+        try await post(method, body: sharedEncoder.encode(body), type: "application/json; charset=utf-8")
     }
 
     func postForm<Reply: Decodable>(_ method: String, _ fields: KeyValuePairs<String, String>) async throws -> Reply {
@@ -862,19 +923,15 @@ struct Client: Sendable {
         var request = original
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
 
-        var data: [UInt8] = []  // much cheaper than Data to grow one byte at a time
+        let data: Data
         let http: HTTPURLResponse
         do {
-            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
+            let (body, response) = try await loader.data(for: request, limit: Limit.responseBytes)
             guard let response = response as? HTTPURLResponse else { throw SlackError.badResponse(method: method) }
+            data = body
             http = response
-            for try await byte in bytes {
-                guard data.count < Limit.responseBytes else {
-                    bytes.task.cancel()
-                    throw SlackError.tooLarge(method: method)
-                }
-                data.append(byte)
-            }
+        } catch BoundedHTTP.Failure.tooLarge {
+            throw SlackError.tooLarge(method: method)
         } catch let error as SlackError {
             throw error
         } catch {
@@ -885,7 +942,7 @@ struct Client: Sendable {
         let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
         if http.statusCode == 429 { throw SlackError.rateLimited(method: method, retryAfter: retryAfter) }
 
-        let envelope = try? JSONDecoder().decode(Envelope<Reply>.self, from: Data(data))
+        let envelope = try? sharedDecoder.decode(Envelope<Reply>.self, from: data)
         if let status = envelope?.status, !status.ok {
             let code = Self.identifier(status.error) ?? "unknown_error"
             if code == "ratelimited" || code == "rate_limited" {
@@ -1001,12 +1058,12 @@ struct Cache: Sendable {
     private static func read<Value: Decodable>(_ file: String) -> Value? {
         guard let url = directory?.appendingPathComponent(file),
               let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Limit.cacheBytes,
-              let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(Value.self, from: data)
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return try? sharedDecoder.decode(Value.self, from: data)
     }
 
     private static func write(_ value: some Encodable, _ file: String) {
-        guard let directory, let data = try? JSONEncoder().encode(value) else { return }
+        guard let directory, let data = try? sharedEncoder.encode(value) else { return }
         let files = FileManager.default
         try? files.createDirectory(
             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -1172,7 +1229,7 @@ func list(_ mode: ListMode = .full, client: Client, cache: Cache) async -> Outpu
             name = isGroup ? groupName(raw) : raw
         }
         return Room(id: conversation.id, name: clean(name, limit: Limit.nameCharacters), dm: isDirect || isGroup,
-                    group: isGroup, user: conversation.user ?? "")
+                    group: isGroup, user: conversation.user ?? "", recent: conversation.recent)
     }
     let known = mentionable(cache.people.names, first: people)
     if !known.isEmpty { output.people = known }
@@ -1613,8 +1670,7 @@ func reactionName(_ input: String) -> String? {
         guard ["2", "3", "4", "5", "6"].contains(name[tone.upperBound...]) else { return nil }
         base = name[..<tone.lowerBound]
     }
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-+'"))
-    guard !base.isEmpty, base.count <= 100, base.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
+    guard !base.isEmpty, base.count <= 100, base.unicodeScalars.allSatisfy(emojiNameCharacters.contains) else { return nil }
     return String(name)
 }
 
@@ -2000,7 +2056,7 @@ enum Keychain {
 
     static func load() throws -> Session? {
         guard let data = try read() else { return nil }
-        guard let session = try? JSONDecoder().decode(Session.self, from: data) else {
+        guard let session = try? sharedDecoder.decode(Session.self, from: data) else {
             throw SlackError.usage("saved Slack session is unreadable; run `slack logout`, then `slack login`")
         }
         return session
@@ -2008,7 +2064,7 @@ enum Keychain {
 
     #if SLACK_TESTS
     static func read() throws -> Data? { TestHooks.keychain }
-    static func save(_ session: Session) throws { TestHooks.keychain = try JSONEncoder().encode(session) }
+    static func save(_ session: Session) throws { TestHooks.keychain = try sharedEncoder.encode(session) }
     static func delete() throws { TestHooks.keychain = nil }
     #else
     static func read() throws -> Data? {
@@ -2024,7 +2080,7 @@ enum Keychain {
     }
 
     static func save(_ session: Session) throws {
-        let value: [CFString: Any] = [kSecValueData: try JSONEncoder().encode(session)]
+        let value: [CFString: Any] = [kSecValueData: try sharedEncoder.encode(session)]
         var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
         if status == errSecItemNotFound {
             let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Slack session" + (AccountSlot.number == 1 ? "" : " \(AccountSlot.number)")]) { $1 }
@@ -2524,9 +2580,29 @@ func isSlackID(_ id: String, kinds: String) -> Bool {
 
 /// Message timestamps are IDs, such as 1712345678.123456. Never treat them as numbers.
 func isTimestamp(_ text: String) -> Bool {
-    let parts = text.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
-    return parts.count == 2 && (1...16).contains(parts[0].count) && parts[1].count == 6
-        && parts.allSatisfy { $0.allSatisfy { (48...57).contains($0) } }
+    var whole = 0
+    var fraction = 0
+    var separator = false
+    for byte in text.utf8 {
+        if byte == 46 {
+            if separator { return false }
+            separator = true
+        } else if (48...57).contains(byte) {
+            if separator { fraction += 1 } else { whole += 1 }
+        } else {
+            return false
+        }
+    }
+    return separator && (1...16).contains(whole) && fraction == 6
+}
+
+/// A timestamp as whole microseconds, only for putting conversations in order. Exact, and nil when it
+/// is malformed, zero or too large.
+func microseconds(_ ts: String) -> UInt64? {
+    guard isTimestamp(ts) else { return nil }
+    // Always six decimals, so without the point the digits already count microseconds.
+    guard let time = UInt64(ts.replacing(".", with: "")), time > 0 else { return nil }
+    return time
 }
 
 #if SLACK_TESTS
@@ -2550,8 +2626,19 @@ enum TestHooks {
 /// Compares whole seconds, then microseconds, because a Double cannot hold every timestamp exactly.
 func isEarlier(_ left: String, _ right: String) -> Bool {
     func parts(_ ts: String) -> (UInt64, UInt64) {
-        let numbers = ts.split(separator: ".").map { UInt64($0) ?? 0 }
-        return (numbers.first ?? 0, numbers.count > 1 ? numbers[1] : 0)
+        var seconds: UInt64 = 0
+        var micros: UInt64 = 0
+        var fraction = false
+        for byte in ts.utf8 {
+            if byte == 46 {
+                if fraction { break }
+                fraction = true
+            } else if (48...57).contains(byte) {
+                let digit = UInt64(byte - 48)
+                if fraction { micros = micros &* 10 &+ digit } else { seconds = seconds &* 10 &+ digit }
+            }
+        }
+        return (seconds, micros)
     }
     return parts(left) < parts(right)
 }

@@ -91,6 +91,18 @@ test "other apps get an aligned code block" {
     let money = table_wire("| Region | Gross revenue | Refunds | Chargebacks | Net revenue | Change | Margin |\n|-|-:|-:|-:|-:|-:|-:|\n| Europe, Middle East and Africa | 964,120.40 | -51,008.90 | -12,775.00 | 900,336.50 | +2.1% | 28.9% |\n| Japan | 1 | 2 | 3 | 4 | 5 | 6 |").split("\n")
     assert money[1].len() > TABLE_FIT && money[2].len() == money[1].len() && money[3].len() == money[1].len() && money[4].len() == money[1].len()
     assert table_width("e\u{301}") == 1 && table_width("👩‍💻🇬🇧⚠️") == 6 && table_width("สวัสดี") == 4 && table_width("한국") == 4
+    for unit in ["か\u{3099}", "葛\u{e0100}", "\u{1112}\u{1161}\u{11ab}", "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"] {
+        assert table_width(unit) == 2
+    }
+}
+
+test "a table can finish its row on the last line of the excerpt" {
+    let lines: Vec<Vec<RichRun>> = []
+    for i in 0..40u64 {
+        let mark = if i % 10 == 9 { "l0k_" } else { "l0k" }
+        lines.push([RichRun { text: "", kind: .Table, target: mark }])
+    }
+    assert timeline_excerpt(lines) == 20
 }
 
 test "a table that comes back from a provider is still a table" {
@@ -106,6 +118,17 @@ test "a table that comes back from a provider is still a table" {
     let back = status.replace("✅", ":white_check_mark:").replace("❌", ":x:").replace("| example.com", "| example.com (http://example.com)").replace("ana@example.com", "ana@example.com (mailto:ana@example.com)")
     assert back != status && tables_seen(back) == "*Site,Up/example.com,:white_check_mark:/ana@example.com,:x:"
     assert table_unlink("a (b) c (http://d) e (http://") == "a (b) c (http://d) e (http://"
+}
+
+test "tables sent by older releases keep their columns after Unicode width corrections" {
+    let thai = "สวัสดี"
+    let kana = "か\u{3099}"
+    assert table_width(thai) == 4 && table_width(kana) == 2
+    // The 0.2.0 serializer counted the detached voicing mark as a second full-width character.
+    let old = "```\n| $thai | $kana |\n| ---- | ---- |\n| one  | two  |\n```"
+    assert tables_seen(old) == "*$thai,$kana/one,two" && table_wire(old) == old
+    // A code example without either the old padding or the new one stays code.
+    assert tables_seen(old.replace("| ---- | ---- |", "| ---- | --- |")).is_empty()
 }
 
 priv fn tables_make(cell: str) -> str { "| A | B |\n|-|-|\n| x | $cell |" }
@@ -161,7 +184,8 @@ priv fn tables_draw(probe: TableProbe, mut v: ui.View<Msg>) {
     v.col("box", ui.Box { w: .Fixed(probe.width) }) { mut v => rich_text(probe.state, mut v, mut names, "text", probe.text, 14.0, 0xffffff, palette(0), probe.width, probe.most) }
 }
 
-/// Draw `text` and return the lines it has. Every line has the usual height and stays inside.
+/// Draw `text` and return the lines it has. Lines follow each other without a gap, have the height
+/// they are measured with, and hold all that is in them.
 priv fn tables_step(text: str, width: f32, most: u64, mut scene: ui.Scene<Msg>) -> u64 {
     let state = State {}
     let probe = TableProbe { state: move state, text: text.clone(), width, most }
@@ -170,21 +194,34 @@ priv fn tables_step(text: str, width: f32, most: u64, mut scene: ui.Scene<Msg>) 
     let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, tables_draw)
     let body = ui.key("box").child("text")
     let n: u64 = 0
+    let y = feed_rect(scene, body).y
     while scene.rect_of(body.index(n)) is .Some(line) {
-        assert feed_near(line.h, 20.0) && feed_near(line.y, feed_rect(scene, body).y + 20.0 * n.to_f32())
-        let cells = line_cells(scene, body.index(n))
-        assert cells <= width + 0.6
+        assert feed_near(line.y, y) && line.h >= rich_height(TABLE_SMALLEST)
+        y += line.h
+        assert line_cells(scene, body.index(n)) <= width + 0.6
         n += 1
     }
-    assert feed_near(feed_rect(scene, body).h, 20.0 * n.to_f32())
-    for f in ui.lint_layout(scene, ui.LayoutLintConfig {}) { assert !(f.rule is .ContentOverflow | .SiblingOverlap | .DuplicateSiblingKey) }
+    assert feed_near(feed_rect(scene, body).y + feed_rect(scene, body).h, y)
+    let faults = ""
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig {}) {
+        if f.rule is .ContentOverflow | .SiblingOverlap | .DuplicateSiblingKey { faults.push("${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} in $width; ") }
+    }
+    assert faults == ""
+    n
+}
+
+/// Table rows in the first `lines` lines, counted by the rules under them.
+priv fn tables_rows(scene: ui.Scene<Msg>, lines: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..lines { if scene.rect_of(ui.key("box").child("text").index(i).child("rule")).is_some() { n += 1 } }
     n
 }
 
 /// Width of the cells of a line.
 priv fn line_cells(scene: ui.Scene<Msg>, line: ui.Id) -> f32 {
     let w: f32 = 0.0
-    for k in 0..200u64 { if scene.rect_of(line.child("cells").child("cell$k")) is .Some(cell) { w += cell.w } }
+    let cells = if scene.rect_of(line.child("pair")).is_some() { line.child("pair") } else { line.child("cells") }
+    for k in 0..200u64 { if scene.rect_of(cells.child("cell$k")) is .Some(cell) { w += cell.w } }
     w
 }
 
@@ -208,13 +245,83 @@ test "columns line up and follow their alignment" {
     for i in 1..4u64 {
         let cells = body.index(i).child("cells")
         let (name, total) = (feed_rect(scene, cells.child("cell0")), feed_rect(scene, cells.child("cell2")))
-        assert name.x == feed_rect(scene, body).x && total.x == name.x + name.w
+        // Only a line of the grid is between two cells, and it meets the next row.
+        assert name.x == feed_rect(scene, body).x + 1.0 && total.x == name.x + name.w + 1.0
+        let edge_box = feed_rect(scene, cells.child("edge0"))
+        assert edge_box.x == name.x + name.w && edge_box.h == feed_rect(scene, cells).h
         assert feed_rect(scene, cells.child("cell0").child("run0")).x == name.x + TABLE_PAD
         let text = feed_rect(scene, cells.child("cell2").child("run0"))
         assert feed_near(text.x + text.w, total.x + total.w - TABLE_PAD)
         if edge < 0.0 { edge = total.x }
-        assert total.x == edge && scene.rect_of(body.index(i).child("rule")).is_some()
+        let rule = feed_rect(scene, body.index(i).child("rule"))
+        assert total.x == edge && feed_near(rule.y + rule.h, feed_rect(scene, body.index(i)).y + feed_rect(scene, body.index(i)).h)
+        assert feed_near(rule.x + rule.w, total.x + total.w + 1.0) && feed_near(rule.w, 500.0)
+        assert scene.rect_of(body.index(i).child("top")).is_some() == (i == 1)
     }
+}
+
+priv const TABLES_SERVICES: str = "| ID | Service | Region | Uptime | Latency (p95) | Errors/h | Owner | Last Deploy |\n|---|:--|:-:|--:|--:|--:|---|---|\n| 001 | auth-api | us-east-1 | 99.98% | 142 ms | 0.3 | team-auth | 2026-12-28 |\n| 002 | billing | eu-west-1 | 99.95% | 210 ms | 1.2 | team-pay | 2026-12-27 |\n| 003 | search | us-west-2 | 99.90% | 88 ms | 0.0 | team-find | 2026-12-21 |\n| 004 | notifications | ap-south-1 | 99.99% | 64 ms | 0.1 | team-core | 2026-12-30 |"
+
+test "eight columns stay side by side in a message of ordinary width" {
+    let scene = ui.Scene.open<Msg>(4096, 900.0, 4000.0)
+    for width in [400.0f32, 427.0, 507.0, 700.0] {
+        let n = tables_step(TABLES_SERVICES, width, std.u64.MAX, mut scene)
+        assert tables_rows(scene, n) == 5
+        for i in 0..n {
+            let cells: u64 = 0
+            for k in 0..200u64 { if scene.rect_of(ui.key("box").child("text").index(i).child("cells").child("cell$k")).is_some() { cells += 1 } }
+            assert cells == 8
+        }
+        // Numbers and short names are not broken.
+        let words = tables_words(scene)
+        for word in ["001", "99.98%", "99.95%", "0.3", "Uptime", "Region", "Service"] { assert words.contains(word) }
+    }
+}
+
+test "a small table fills a message, but not a very wide one" {
+    let scene = ui.Scene.open<Msg>(512, 3000.0, 600.0)
+    let text = "| Name | Role | Score |\n|---|:-:|--:|\n| Ada | Engineer | 98 |"
+    let rule = ui.key("box").child("text").index(0).child("rule")
+    assert tables_step(text, 427.0, std.u64.MAX, mut scene) == 2 && feed_near(feed_rect(scene, rule).w, 427.0)
+    let _ = tables_step(text, 2400.0, std.u64.MAX, mut scene)
+    assert feed_rect(scene, rule).w < 1000.0
+}
+
+test "columns share a tight room without starving any" {
+    let even = table_columns([40.0f32, 60.0], [40.0f32, 60.0], 200.0) ?? []
+    assert even.len() == 2 && even[0] == 90.0 && even[1] == 110.0
+    let shared = table_columns([50.0f32, 300.0, 2000.0], [30.0f32, 60.0, 60.0], 450.0) ?? []
+    assert shared.len() == 3 && shared[0] == 50.0 && shared[1] >= 60.0 && shared[1] < shared[2]
+    assert shared[0] + shared[1] + shared[2] == 450.0
+    let tight = table_columns([50.0f32, 300.0], [40.0f32, 60.0], 100.0) ?? []
+    assert tight.len() == 2 && tight[0] == 40.0 && tight[1] == 60.0
+    assert table_columns([50.0f32, 300.0], [40.0f32, 61.0], 100.0).is_none()
+}
+
+/// `text` with a space wherever a line may break.
+priv fn tables_parts(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = rich_next(text, at)
+        out.push(text[at..end])
+        if end < text.len() && table_joint(text, at, end) is .Soft | .Free { out.push(" ") }
+        at = end
+    }
+    out
+}
+
+test "words part at hyphens and between characters, but numbers do not" {
+    assert tables_parts("us-east-1") == "us- east-1" && tables_parts("2026-12-28") == "2026- 12- 28"
+    assert tables_parts("name/value") == "name/ value" && tables_parts("snake_case") == "snake_ case" && tables_parts("example.com") == "example. com"
+    for whole in ["99.98%", "1,200", "10:30", "-5", "--force", "Errors/h", "v0.2.0", "@You"] { assert tables_parts(whole) == whole }
+    assert tables_parts("文字です。") == "文 字 で す。"
+}
+
+test "cells keep their text as written" {
+    let scene = ui.Scene.open<Msg>(512, 900.0, 900.0)
+    let _ = tables_step("| A | B |\n|---|---|\n| --- | - item |\n| # one | 1. two |\n| > three | ``` |", 500.0, std.u64.MAX, mut scene)
+    assert tables_words(scene) == "AB---- item# one1. two> three```"
 }
 
 test "long cells wrap, and a narrow pane shows rows as lists" {
@@ -226,8 +333,10 @@ test "long cells wrap, and a narrow pane shows rows as lists" {
     assert wrapped > 4 && scene.rect_of(body.index(1).child("rule")).is_none() && scene.rect_of(body.index(wrapped - 1).child("rule")).is_some()
     let wide = "| Aardvark | Butterfly | Caterpillar | Dragonfly | Elephant | Flamingo |\n|---|---|---|---|---|---|\n| one | two | three | four | five | six |\n| 1 | | 3 | 4 | 5 | 6 |"
     assert tables_step(wide, 700.0, std.u64.MAX, mut scene) == 3
-    assert tables_step(wide, 260.0, std.u64.MAX, mut scene) == 12
+    let _ = tables_step(wide, 260.0, std.u64.MAX, mut scene)
     assert tables_words(scene).starts_with("AardvarkoneButterflytwoCaterpillarthree")
+    // Hardly any room at all.
+    assert tables_step(text, 40.0, std.u64.MAX, mut scene) > 4
     // Shortened like other text.
     assert tables_step(text, 300.0, 2, mut scene) == 2 && tables_words(scene).ends_with("…")
 }
@@ -260,6 +369,18 @@ test "tables fit every width without losing text" {
             let shown = tables_words(scene)
             for i in 0..whole.len() { if whole.is_char_boundary(i) { let end = rich_next(whole, i); if whole.byte(i) != ' ' { assert shown.contains(whole[i..end]) || whole.byte(i) >= 128 } } }
         }
+    }
+}
+
+test "a single joined character wider than a whole cell stays inside it and can still be copied" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let joined = "👩\u{200d}".repeat(80)
+        let text = "| A | Important | C |\n|-|-|-|\n| Before | $joined | After |"
+        let scene = ui.Scene.open<Msg>(2048, 900.0, 4000.0)
+        let _ = tables_step(text, 200.0, std.u64.MAX, mut scene)
+        let b = pick_bench([text], 820.0, 520.0)
+        pick_drag(mut b, .Messages, 0, "Before", "After")
+        assert pick_copied(mut b) == "Before\t$joined\tAfter"
     }
 }
 

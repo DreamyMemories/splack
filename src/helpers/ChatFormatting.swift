@@ -3,9 +3,13 @@ import Foundation
 /// Both services accept Markdown on new posts. Keep their existing chat
 /// syntax for chosen mentions and text that already uses provider markup.
 enum ChatFormatting {
+    private static let heading = #/(?m)^[ \t]*(?:\#{1,6}|[0-9]{1,9}\.|[-+*>])[ \t]+/#
+    private static let chatMarkers = #/(?i)https?:\/\/\S+|\*\*([^*\r\n]+)\*\*|~~([^~\r\n]+)~~/#
+    private static let displayMarkers = #/(^|[\s(\[{])\*([^\s*](?:[^*\r\n]*[^\s*])?)\*(?=$|[\s.,;:!?)\]}])/#
+
     static func usesMarkdown(_ text: String) -> Bool {
         if text.contains("**") || text.contains("~~") || text.contains("](") || text.contains("```") { return true }
-        return text.firstMatch(of: #/(?m)^[ \t]*(?:\#{1,6}|[0-9]{1,9}\.|[-+*>])[ \t]+/#) != nil
+        return text.firstMatch(of: heading) != nil
     }
 
     /// Apply substitutions outside code. Walk ASCII delimiters in
@@ -13,8 +17,19 @@ enum ChatFormatting {
     /// examples stay literal to the end, inline ones to the next line.
     static func mapProse(_ text: String, _ transform: (String) -> String) -> String {
         guard text.utf8.contains(96) || text.contains("~~~") else { return transform(text) }
-        let bytes = Array(text.utf8)
+        if let result = text.utf8.withContiguousStorageIfAvailable({ bytes in
+            mapProse(bytes, transform)
+        }) {
+            return result
+        }
+        return Array(text.utf8).withUnsafeBufferPointer { bytes in
+            mapProse(bytes, transform)
+        }
+    }
+
+    private static func mapProse(_ bytes: UnsafeBufferPointer<UInt8>, _ transform: (String) -> String) -> String {
         var result = ""
+        result.reserveCapacity(bytes.count)
         var start = 0
         var offset = 0
         var line = 0
@@ -69,12 +84,59 @@ enum ChatFormatting {
     /// left alone by the composer instead of invoking Slack's table parser.
     static func hasBarePipe(_ text: String) -> Bool {
         guard text.utf8.contains(124) else { return false }
-        var found = false
-        _ = mapProse(text) { part in
-            if part.utf8.contains(124) { found = true }
-            return ""
+        guard text.utf8.contains(96) || text.contains("~~~") else { return true }
+        let check: (UnsafeBufferPointer<UInt8>) -> Bool = { bytes in
+            func hasPipe(_ range: Range<Int>) -> Bool {
+                range.contains { bytes[$0] == 124 }
+            }
+            var start = 0
+            var offset = 0
+            var line = 0
+            var marker: UInt8 = 0
+            var count = 0
+            var block = false
+            while offset < bytes.count {
+                let byte = bytes[offset]
+                if byte == 10 || byte == 13 {
+                    if count > 0 && !block {
+                        start = offset
+                        count = 0
+                    }
+                    offset += 1
+                    line = offset
+                    continue
+                }
+                if count == 0 && byte == 92 && offset + 1 < bytes.count
+                    && (bytes[offset + 1] == 96 || bytes[offset + 1] == 92) {
+                    offset += 2
+                    continue
+                }
+                guard byte == 96 || byte == 126 else { offset += 1; continue }
+                let at = offset
+                while offset < bytes.count && bytes[offset] == byte { offset += 1 }
+                let length = offset - at
+                let fence = length >= 3 && bytes[line..<at].allSatisfy { $0 == 32 || $0 == 9 }
+                if count == 0 {
+                    guard byte == 96 || fence else { continue }
+                    if hasPipe(start..<at) { return true }
+                    start = at
+                    count = length
+                    marker = byte
+                    block = fence
+                } else if byte == marker && (block ? fence && length >= count : length == count) {
+                    if block {
+                        var tail = offset
+                        while tail < bytes.count && (bytes[tail] == 32 || bytes[tail] == 9) { tail += 1 }
+                        if tail < bytes.count && bytes[tail] != 10 && bytes[tail] != 13 { continue }
+                    }
+                    start = offset
+                    count = 0
+                }
+            }
+            return count == 0 && hasPipe(start..<bytes.count)
         }
-        return found
+        if let found = text.utf8.withContiguousStorageIfAvailable(check) { return found }
+        return Array(text.utf8).withUnsafeBufferPointer(check)
     }
 
     /// Common Markdown emphasis has double delimiters. Both providers'
@@ -82,7 +144,7 @@ enum ChatFormatting {
     static func chat(_ text: String) -> String {
         guard text.contains("**") || text.contains("~~") else { return text }
         return mapProse(text) { prose in
-            prose.replacing(#/(?i)https?:\/\/\S+|\*\*([^*\r\n]+)\*\*|~~([^~\r\n]+)~~/#) { match in
+            prose.replacing(chatMarkers) { match in
                 if let bold = match.1 { return "*\(bold)*" }
                 if let strike = match.2 { return "~\(strike)~" }
                 return String(match.0)
@@ -95,7 +157,7 @@ enum ChatFormatting {
     static func display(_ text: String) -> String {
         guard text.contains("*") else { return text }
         return mapProse(text) { prose in
-            prose.replacing(#/(^|[\s(\[{])\*([^\s*](?:[^*\r\n]*[^\s*])?)\*(?=$|[\s.,;:!?)\]}])/#) {
+            prose.replacing(displayMarkers) {
                 "\($0.1)**\($0.2)**"
             }
         }

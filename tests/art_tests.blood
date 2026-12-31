@@ -94,3 +94,62 @@ test "sync uploads, reuses, replaces, evicts and frees textures" {
         assert again.raw == 1
     }
 }
+
+test "prepared art uploads from ready without reading files on the UI thread" {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs } {
+        let window = ui.Window.open(64.0, 64.0, "art", .Dark, .Headless {})
+        defer window.close()
+        let probe = window.upload_image([0, 0, 0, 255], 1, 1)
+        if probe.is_none() { return }
+        window.release_image(probe)
+        let host = window.host_handle()
+        let dir = std.r#test.TempDir.with_prefix("splack-art")?
+        defer dir.close_quiet()
+        let red = std.path.join(dir.path(), "red.png")
+        std.sys.Fs.write(red, art_png(12, 8, [255, 0, 0]))?
+        let prepared = art_prepare(Art { key: "user:U1", path: red.clone() }, ArtShape.Circle)
+        assert prepared.picture is .Some(picture) && picture.w == 8 && picture.h == 8
+        assert prepared.picture is .Some(picture) && picture.pixels[3] == 0
+        // A ready picture uses its decoded pixels even though there is no file to read.
+        let c = ArtCache {}
+        art_ready(mut c, [ArtUpload { key: "user:U1", path: "/nonexistent/ready.png", picture: prepared.picture }])
+        art_sync(mut c, host)
+        assert c.ready.is_empty() && c.images.contains("user:U1")
+        // Missing files stay pictureless and never fail the synchronous fallback.
+        let missing = art_prepare(Art { key: "user:U2", path: "/nonexistent/x.png" }, ArtShape.Circle)
+        assert missing.picture is .None
+        art_ready(mut c, [missing])
+        art_sync(mut c, host)
+        assert c.ready.is_empty() && !c.images.contains("user:U2")
+    }
+}
+
+test "worker art replies are queued decoded and do not touch the sync file queue" {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs } {
+        let window = ui.Window.open(64.0, 64.0, "art", .Dark, .Headless {})
+        defer window.close()
+        let probe = window.upload_image([0, 0, 0, 255], 1, 1)
+        if probe.is_none() { return }
+        window.release_image(probe)
+        let dir = std.r#test.TempDir.with_prefix("splack-art")?
+        defer dir.close_quiet()
+        let icon = std.path.join(dir.path(), "icon.png")
+        std.sys.Fs.write(icon, art_png(8, 8, [0, 128, 255]))?
+        let s = queue_live()
+        s.pending = ""
+        s.serial += 1
+        s.work.push(Request { slot: request_slot(s), verb: "art", account: s.account.clone(), helper: s.helper.clone(), body: "{}", id: "", background: true, serial: s.serial })
+        let prepared = art_prepare(Art { key: "emoji:party", path: icon.clone() }, ArtShape.Circle)
+        receive(mut s, s.serial, Reply {}, 0, .None, .None, [], [prepared])
+        assert s.art.queue.is_empty() && s.art.ready.len() == 1 && s.pending.is_empty()
+        art_sync(mut s.art, window.host_handle())
+        assert s.art.images.contains("emoji:party") && s.art.ready.is_empty()
+    }
+}
+
+test "shape travels with an art request without reaching the helper" {
+    let s = queue_live()
+    s.art.shape = .Rounded
+    assert art_shape_arg(s.art.shape) == "rounded" && art_shape_parse("rounded") == .Rounded
+    assert art_shape_arg(ArtShape.Circle) == "" && art_shape_parse("") == .Circle
+}

@@ -1,0 +1,138 @@
+namespace splack
+
+/// Three dots that rise one after another where messages are about to appear.
+/// They are declared at rest. Like the caret, `wave_sync` moves them in the
+/// finished frame, so a wave needs no draw or layout.
+@derive(Copy)
+priv struct Wave {
+    /// When the dots appeared, so that every wave starts from rest.
+    since: u64 = 0
+    shown: bool = false
+    /// Whether the dots need the next display frame.
+    running: bool = false
+}
+
+priv const WAVE_DOT: f32 = 8.0
+/// From the center of one dot to the next.
+priv const WAVE_STEP: f32 = 15.0
+priv const WAVE_RISE: f32 = 7.0
+priv const WAVE_PERIOD: u64 = 1_200_000_000
+/// How long one dot takes to go up and down, and how far each follows the one before it.
+priv const WAVE_HOP: u64 = 600_000_000
+priv const WAVE_LAG: u64 = 150_000_000
+
+/// Whether the open conversation has nothing to show until a read that is under way returns.
+priv fn room_loading(s: State, id: str) -> bool {
+    if id.is_empty() || !s.live || s.locked || s.expired || s.paused || s.history.contains(id) { return false }
+    for r in s.work { if r.verb == "history" && r.id == id && !r.prefetch { return true } }
+    false
+}
+
+priv const ROOM_REPLIES: str = "All recent messages are in threads."
+
+/// Explain an empty conversation in place. A cached page, a mandatory wait or a lost
+/// connection to the account has its own presentation.
+priv fn room_status(s: State, id: str) -> bool {
+    if !s.paused || !s.live || s.locked || s.expired || s.retry.limited || s.history_error.is_empty() ||
+        id.is_empty() || s.rooms[s.active].gone || waiting(s, "history", id) { return false }
+    if s.history.get_view(id) is .Some(posts) { return posts.is_empty() && s.history_error == HISTORY_REPLIES }
+    true
+}
+
+/// Leave room for the button in a small split. Prefer a whole word before the ellipsis.
+priv fn room_reason(error: str) -> str {
+    let short = thread_cut(error, 160)
+    if short == error { return move short }
+    let end = short.len() - "…".len()
+    let word = short.rfind(" ") ?? 0
+    if word > end / 2 && !std.text.is_ascii_space(error.byte(end)) { return "${short[0..word].trim()}…" }
+    move short
+}
+
+priv fn room_status_view(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.col("timeline", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        let replies = s.history_error == HISTORY_REPLIES
+        let reason = if replies { ROOM_REPLIES.clone() }
+            else if s.retry.failures > 0 { "Couldn’t load messages. Splack will retry automatically." } else { room_reason(s.history_error) }
+        let style = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.soft)) })
+        v.text_box("reason", reason, .Fill, .Hug, style)
+        if !replies && s.retry.failures == 0 && reason != s.history_error { v.describe_label(s.history_error) }
+        v.describe_live_polite()
+        if !replies { control(mut v, p, "Try again", false, .Refresh) }
+        else if !thread_open(s) {
+            let rows = [i for i in 0..s.threads.items.len() if thread_local(s, s.threads.items[i])]
+            if rows.len() == 1 { control(mut v, p, "Open thread", false, .Thread(.Jump(rows[0]))) }
+            else if !rows.is_empty() { control(mut v, p, "Browse threads", false, .Thread(.Nearby)) }
+        }
+    }
+}
+
+/// The same for the replies of an open thread. Its first message is there, unless it is a Google one
+/// that still has to load too.
+priv fn replies_loading(s: State, t: Thread) -> bool {
+    s.live && !s.locked && !s.expired && !t.loaded && t.replies.is_empty() && thread_waiting(s, t, "replies")
+}
+
+/// How far dot `i` is above its place, `past` nanoseconds after the wave began.
+priv fn wave_lift(past: u64, i: u64) -> f32 {
+    if past < i * WAVE_LAG { return 0.0 }
+    let at = (past - i * WAVE_LAG) % WAVE_PERIOD
+    if at >= WAVE_HOP { return 0.0 }
+    // Starts and ends without a jolt.
+    WAVE_RISE * (0.5 - 0.5 * std.f32.cos(at.to_f32() / WAVE_HOP.to_f32() * 6.2831855))
+}
+
+/// The dots, called "loading" in the box they are drawn in. `label` is what VoiceOver reads.
+priv fn wave_view(mut v: ui.View<Msg>, p: Palette, label: str) {
+    let size = ui.Size { w: WAVE_STEP * 2.0 + WAVE_DOT + 2.0, h: WAVE_RISE + WAVE_DOT + 2.0 }
+    let dot = ui.canvas.StrokeStyle { width: WAVE_DOT, ink: ink(p.accent), caps: ui.CAP_ROUND }
+    v.canvas_static("loading", size) { mut c =>
+        for i in 0..3u64 {
+            let x = 1.0 + WAVE_DOT / 2.0 + i.to_f32() * WAVE_STEP
+            let y = size.h - 1.0 - WAVE_DOT / 2.0
+            c.line(ui.canvas.Pt.new(x - 0.01, y), ui.canvas.Pt.new(x + 0.01, y), dot)
+        }
+    }
+    v.describe_label(label)
+    v.describe_live_polite()
+}
+
+/// The dots of the active conversation, or of the thread open beside it.
+priv fn wave_id(s: State, reply: bool) -> ui.Id {
+    if reply { vim_list(s, .Replies).child("waiting").child("loading") } else { vim_list(s, .Messages).child("loading") }
+}
+
+/// Put the dots where they belong at `now`. Returns true when the frame must be encoded again.
+/// They rest in an inactive window and with Reduce Motion on, and then ask for no frames.
+priv fn wave_sync(mut w: Wave, s: State, mut scene: ui.Scene<Msg>, now: u64, focus: WindowFocus) -> bool {
+    let changed = false
+    let shown = false
+    let moving = focus == .Active && !s.guide.reduced
+    let messages = wave_id(s, false)
+    let replies = if s.threads.selected.is_some() { wave_id(s, true) } else { ui.Id.none() }
+    for k in 0..scene.slab.shown.lives.len() {
+        let live = scene.slab.shown.lives[k]
+        let id = scene.slab.v.decl.id[live.node.to_u64()]
+        if id != messages && id != replies { continue }
+        let .Some(c) = scene.slab.v.decl.canvases.find_index(|rec| rec.node == live.node) else { continue }
+        let rest = scene.slab.v.decl.canvases[c]
+        // Scrolled out of view.
+        if live.to - live.from != rest.to - rest.from { continue }
+        if !shown && (!w.shown || !w.running) { w.since = now }
+        shown = true
+        for i in 0..(live.to - live.from).to_u64() {
+            let lift = if moving { wave_lift(now - w.since, i) } else { 0.0 }
+            let from = scene.slab.v.decl.strokes[rest.from.to_u64() + i]
+            let dot = scene.slab.shown.live[live.from.to_u64() + i]
+            let next = ui.canvas.shifted(from, 0.0, -lift)
+            if std.simd.f32x4.to_array(dot.ctrl)[1] == std.simd.f32x4.to_array(next.ctrl)[1] { continue }
+            dot.ctrl = next.ctrl
+            dot.end_w = next.end_w
+            scene.slab.shown.live[live.from.to_u64() + i] = dot
+            changed = true
+        }
+    }
+    w.shown = shown
+    w.running = shown && moving
+    changed
+}

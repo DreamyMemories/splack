@@ -66,6 +66,8 @@ priv struct Notify {
     checked: Option<u64> = .None
     /// Messages already announced, oldest first.
     seen: Vec<str> = []
+    /// Recent Reply callbacks that queued a send. Only IDs; a repeated callback is not a failure.
+    answered: Vec<u64> = []
     /// Work for `notification_advance`.
     queue: Vec<NotifyNote> = []
     remove: Vec<u64> = []
@@ -148,7 +150,7 @@ priv fn notify_badge(s: State) -> str {
     if n == 0 { "" } else if n > 99 { "99+" } else { "$n" }
 }
 
-/// Whether the account is still signed in and still lists the room.
+/// Whether the account is still signed in and still lists the room. One kept only for its draft doesn't count.
 priv fn notify_reachable(s: State, t: NoticeAddress) -> bool {
     notify_place(s, t, 0).is_some()
 }
@@ -156,13 +158,13 @@ priv fn notify_reachable(s: State, t: NoticeAddress) -> bool {
 /// Where the room is in its account's list, looking at `hint` first.
 priv fn notify_place(s: State, t: NoticeAddress, hint: u64) -> Option<u64> {
     if t.slot == active_slot(s) {
-        if !s.live || s.account != t.account { return .None }
-        if hint < s.rooms.len() && s.rooms[hint].id == t.room { return .Some(hint) }
-        return nav_find(s, t.room)
+        if !s.live || s.locked || s.expired || s.account != t.account { return .None }
+        let place: Option<u64> = if hint < s.rooms.len() && s.rooms[hint].id == t.room { .Some(hint) } else { nav_find(s, t.room) }
+        return if place is .Some(i) && !s.rooms[i].gone { place } else { .None }
     }
-    if s.accounts.get_view(t.slot) is .Some(saved) && saved.account == t.account {
-        if hint < saved.rooms.len() && saved.rooms[hint].id == t.room { return .Some(hint) }
-        return saved.rooms.find_index(|r| r.id == t.room)
+    if s.accounts.get_view(t.slot) is .Some(saved) && !saved.locked && !saved.expired && saved.account == t.account {
+        let place: Option<u64> = if hint < saved.rooms.len() && saved.rooms[hint].id == t.room { .Some(hint) } else { saved.rooms.find_index(|r| r.id == t.room) }
+        return if place is .Some(i) && !saved.rooms[i].gone { place } else { .None }
     }
     .None
 }
@@ -185,12 +187,51 @@ priv fn notify_involved(s: State, slot: str, room: str, root: str) -> bool {
     false
 }
 
-/// Whether the user is looking at that conversation or thread right now.
+/// Whether the user is looking at that message right now. The window can report that it lost focus
+/// before `front` is asked for again, so either one is enough to say no.
 priv fn notify_visible(s: State, t: NoticeAddress) -> bool {
-    if !s.notify.front || t.slot != active_slot(s) || s.account != t.account || current(s) != t.room { return false }
+    s.notify.front && s.arrivals.window != .Inactive && notify_shown(s, t)
+}
+
+/// A window launched in the background may get no focus event. Use the app and
+/// key window state reported by macOS until the first focus or blur arrives.
+priv fn window_away(s: State, focus: WindowFocus) -> bool {
+    focus == .Inactive || (focus == .Unknown && !s.notify.front)
+}
+
+/// Whether nothing covers the message, and it has arrived where it would show.
+priv fn notify_shown(s: State, t: NoticeAddress) -> bool {
+    if t.slot != active_slot(s) || s.account != t.account || current(s) != t.room { return false }
     if s.settings || setup_visible(s) || s.inbox.open || s.switching || s.search.open || image_modal(s) || s.locked || s.expired { return false }
-    if t.root.is_empty() { return !s.panes.solo && s.context.is_empty() && !s.timeline.held }
-    if s.threads.selected is .Some(i) { !s.threads.inbox && s.threads.items[i].room == t.room && s.threads.items[i].id == t.root } else { false }
+    if !t.root.is_empty() && s.threads.selected is .Some(i) && !s.threads.inbox && s.threads.items[i].room == t.room && s.threads.items[i].id == t.root && notify_thread_has(s, i, t) { return true }
+    if !s.context.is_empty() || s.timeline.held || room_covered(s) { return false }
+    if t.root.is_empty() { return notify_room_has(s, t) }
+    // Slack can show a reply in the channel as well.
+    s.history.get_view(t.room) is .Some(posts) && posts.find_index(|p| p.broadcast && p.ts == t.post).is_some()
+}
+
+/// Whether the open conversation shows the message. Once it is read, one that is missing was deleted
+/// or is older than the page, and waiting for it would keep its notification forever.
+priv fn notify_room_has(s: State, t: NoticeAddress) -> bool {
+    if s.history.get_view(t.room) is .Some(posts) && posts.find_index(|p| p.ts == t.post).is_some() { return true }
+    if s.pending == "history" || waiting(s, "history", t.room) { return false }
+    // Google can have only replies to show, which another try doesn't change.
+    if google_replies_current(s) { return true }
+    if s.host == "google" && !s.rooms.is_empty() && !google_shown(s, s.active) { return false }
+    s.history_error.is_empty() && !s.paused
+}
+
+/// The same for the open thread. A page can be older than the reply, so a missing one also has to be
+/// read as far as the inbox knows.
+priv fn notify_thread_has(s: State, i: u64, t: NoticeAddress) -> bool {
+    if google_delivered(s.threads, i, t.post) { return true }
+    let thread = s.threads.items[i]
+    if !thread.loaded || thread_peeked(s.threads, thread) || thread_waiting(s, thread, "replies") { return false }
+    let .Some(book) = s.inbox.books.get_view(t.slot) else { return true }
+    let key = "${t.room}/${t.post}"
+    if book.flags.get_view(key) is .Some(flag) { return !flag.unread }
+    let .Some(at) = book.items.find_index(|item| inbox_named(item, key)) else { return true }
+    !inbox_fresh(book, slot_host(t.slot), t.room, t.root, book.items[at].post, book.items[at].at)
 }
 
 /// Why to announce a message: the first reason that applies and is turned on.
@@ -202,14 +243,27 @@ priv fn notify_kind(s: State, slot: str, room: Room, root: str, post: Post) -> O
     .None
 }
 
+priv fn notify_can_post(n: Notify) -> bool {
+    n.prefs.enabled && (n.access == .Allowed || n.access == .Unknown)
+}
+
+/// Keep the latest messages in a burst. Give priority to delivery reports and the one test
+/// whose result Settings is waiting for. Only a message has a chat target.
+priv fn notify_enqueue(mut n: Notify, move note: NotifyNote) {
+    n.queue.push(move note)
+    if n.queue.len() <= NOTIFY_QUEUE { return }
+    let first = n.queue.find_index(|item| item.id != 0 && item.reply)
+    if first.is_none() { first = n.queue.find_index(|item| item.id != 0) }
+    if first is .Some(i) && n.queue.try_remove(i) is .Some(old) { n.targets.retain { t => t.id != old.id } }
+}
+
 /// Announce a new message. Call it once for each message that arrived, for any connected account:
 /// this ignores your own, muted, repeated and visible ones, and channel messages that don't concern
 /// you. `slot` is the account's key in `State.accounts`, or `active_slot`. `root` is the thread's ID,
 /// or empty for a top-level message. For a thread this Mac hasn't loaded, set `post.participating`
 /// if the user takes part in it.
 priv fn notification_arrived(mut s: State, slot: str, account: str, room: Room, root: str, post: Post) {
-    let access = s.notify.access
-    if update_closing(s) || !s.notify.prefs.enabled || !(access == .Allowed || access == .Unknown) { return }
+    if update_closing(s) || !notify_can_post(s.notify) { return }
     if post.mine || post.ts.is_empty() || notify_muted(s, account, room.id) { return }
     let key = "$account/${room.id}/${post.ts}"
     let target = NoticeAddress { slot: slot.clone(), account: account.clone(), room: room.id.clone(), root: root.clone(), post: post.ts.clone() }
@@ -219,15 +273,15 @@ priv fn notification_arrived(mut s: State, slot: str, account: str, room: Room, 
     if s.notify.seen.len() > NOTIFY_SEEN { let _ = s.notify.seen.try_remove(0) }
     s.notify.serial += 1
     let id = s.notify.serial
+    let n = s.arrivals.recent.len()
+    if n > 0 && s.arrivals.recent[n - 1].address == target { s.arrivals.recent[n - 1].banner = id }
     let group = id
     for t in s.notify.targets { if t.at.account == account && t.at.room == room.id { group = t.id; break } }
     let note = notify_note(s.notify.prefs, kind, room, slot_host(slot) == "google", root, post)
     note.id = id
     note.group = group
-    s.notify.queue.push(move note)
     s.notify.targets.push(NotifyTarget { id, at: move target })
-    // A burst shows its newest messages. The rest are still in the conversation.
-    if s.notify.queue.len() > NOTIFY_QUEUE && s.notify.queue.try_remove(0) is .Some(old) { s.notify.targets.retain { t => t.id != old.id } }
+    notify_enqueue(mut s.notify, move note)
     if s.notify.targets.len() > NOTIFY_TARGETS {
         let old = s.notify.targets[0].id
         notify_retire(mut s.notify, [old])
@@ -259,8 +313,7 @@ priv fn notify_note(prefs: NotifyPrefs, kind: NotifyKind, room: Room, plain: boo
 /// at Splack, so this is a notification too. It never repeats what they wrote.
 priv fn notification_unsent(mut s: State, reason: str) {
     s.error = reason.clone()
-    s.notify.serial += 1
-    s.notify.queue.push(NotifyNote { id: s.notify.serial, group: s.notify.serial, title: "Reply not sent", body: reason.clone() })
+    notice_tell(mut s, "Reply not sent", reason)
 }
 
 /// Handle one report from `bridge.m`.
@@ -282,7 +335,12 @@ priv fn notification_event(mut s: State, kind: u32, id: u64, value: u32, text: s
         }
         return
     }
-    if kind == NOTIFY_FAILED { s.notify.refresh = true; s.notify.error = "macOS didn’t accept the last notification."; return }
+    if kind == NOTIFY_FAILED {
+        notify_retire(mut s.notify, [id])
+        s.notify.refresh = true
+        s.notify.error = "macOS didn’t accept the last notification."
+        return
+    }
     if kind == NOTIFY_STALE_REPLY { notification_unsent(mut s, "That notification was from before Splack last opened."); return }
     let target: Option<NotifyTarget> = .None
     if s.notify.targets.find_index(|t| t.id == id) is .Some(at) { target = s.notify.targets.try_remove(at) }
@@ -291,6 +349,8 @@ priv fn notification_event(mut s: State, kind: u32, id: u64, value: u32, text: s
             if !setup_visible(s) { s.error = "This notification has expired. Open the conversation instead."; pane_refused(mut s) }
             return
         }
+        // macOS can deliver the same response twice. The first request owns its outcome.
+        if kind == NOTIFY_REPLY && s.notify.answered.contains(id) { return }
         // IDs are never reused in a run, so this is exactly the conversation it was typed for.
         let reason = "That conversation is no longer open to replies from here."
         if s.notify.retired.find_index(|t| t.id == id) is .Some(at) && s.notify.retired.try_remove(at) is .Some(old) { notice_refused(mut s, old.at, text, reason) }
@@ -366,6 +426,8 @@ priv fn notify_toggle_mute(mut s: State, room: str) {
     else if s.notify.prefs.muted.len() < NOTIFY_MUTED { s.notify.prefs.muted.push(move key) }
     else { s.error = "Unmute a conversation before muting another one."; return }
     notify_change(mut s.notify)
+    // A pending callback can run before the next check of visible notifications.
+    notification_retire(mut s)
 }
 
 priv fn notification_update(mut s: State, move msg: NotifyMsg) {
@@ -402,9 +464,10 @@ priv fn notification_update(mut s: State, move msg: NotifyMsg) {
             s.notify.error = ""
             s.notify.trial = .Sending
             // Zero is reserved for this one local test. It never has a chat target.
-            s.notify.queue.push(NotifyNote {
+            let sound = s.notify.prefs.direct_sound.clone()
+            notify_enqueue(mut s.notify, NotifyNote {
                 id: 0, group: 0, title: "Test notification", body: "Try replying. Your reply stays on this Mac."
-                sound: s.notify.prefs.direct_sound.clone(), reply: true
+                sound, reply: true
             })
         }
         .Kind(kind) => {

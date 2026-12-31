@@ -6,7 +6,7 @@
 - [x] **Panes.** Split, resize, rearrange and restore conversations from both services.
 - [x] **Performance.** Publish [reproducible macOS measurements](PERFORMANCE.md).
 - [x] **Slack messaging.** Confirm replies, edits, reactions, uploads, downloads and cleanup in a self-DM.
-- [ ] **Google Chat.** Confirm a live send and threaded reply with a consenting recipient.
+- [x] **Google Chat.** Sent a reply from Splack and confirmed a two-way exchange in the same DM thread.
 - [x] **Notifications.** Check permission, sound output and delivery to Notification Center on a Mac.
 - [ ] **Banner replies.** Confirm the visible banner and reply to a local test notification.
 - [ ] **Private links.** Check authenticated GitHub and Linear previews with test credentials.

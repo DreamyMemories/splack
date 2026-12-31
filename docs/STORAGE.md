@@ -6,9 +6,9 @@ Splack saves drafts for connected accounts on this Mac. You can quit with a half
 
 - Unsent messages and replies, including the people you explicitly chose to mention. Two panes on the same conversation can keep separate drafts. If the layout can’t be restored and there are two drafts, open the conversation and split it to see the other draft. If a send was still in progress when Splack closed, check the conversation before trying again. Reopening never sends a draft.
 - Up to 20 saved searches per account, each at most 1,024 UTF-8 bytes. Searches live in encrypted history. When the list fills up, saving another search replaces the least recently used one.
-- Recent messages from up to 12 conversations. The open conversation can hold 200 top-level messages. Other conversations normally keep the most recent 40.
+- Recent messages from up to 12 conversations. The open conversation can hold 200 top-level messages. Other conversations normally keep the most recent 40. Splack also remembers the latest known message time for each conversation so it can sort the sidebar after a restart.
 - Up to 100 threads, the open thread or My threads view, the selected filter, followed threads, expanded messages and reading positions. While Splack runs, threads open in any pane can keep 200 replies each. On reopening, Splack restores up to 200 replies in the selected thread and 20 in each other thread.
-- Inbox: up to 200 recent direct messages, mentions and thread replies per account, and what you have read or marked unread. This read state stays on this Mac. Splack never changes it in Slack or Google Chat, though reading in Google Chat elsewhere also marks messages read here.
+- Inbox: up to 200 recent direct messages, mentions and thread replies per account, and what you have read or marked unread. Splack can pick up what you read elsewhere in Google Chat. A thread can stay unread after you open its conversation. Your own choices in Splack stay on this Mac and never change read state in Slack or Google Chat.
 
 **Unfinished edits to sent messages don’t come back after you quit.** **Esc** closes the editor and keeps your changes in memory, up to 20 edits per account. They stay when you switch conversations or accounts, but quitting or signing out clears them. Save them first, or copy their text from [**Settings → Version**](UPDATES.md#unsaved-message-edits). They are separate from the encrypted drafts described below.
 
@@ -36,7 +36,7 @@ Each account has 2 MiB for drafts and 8 MiB for history, including encoded metad
 
 | Location | Contents |
 | --- | --- |
-| `~/Library/Preferences/local.splack.theme` and companion files | Theme, message font, app zoom, panel widths, arrow editing, Vim navigation, changed keyboard shortcuts, last provider and conversation IDs, sidebar order, pins, hidden conversations, collapsed sections and the public Slack Client ID |
+| `~/Library/Preferences/local.splack.theme` and companion files | Theme, message font, app zoom, panel widths, arrow editing, Vim navigation, changed keyboard shortcuts, last provider and conversation IDs, sidebar order and section sort choices, pins, hidden conversations, collapsed sections and the public Slack Client ID |
 | `~/Library/Preferences/local.splack.theme.panes` | Tab order, split layouts, focused panes, opaque account keys, conversation and thread IDs and which pane uses each draft. Draft text stays encrypted. Splack confirms membership before showing a conversation. |
 | `~/Library/Preferences/local.splack.theme.updates` | Whether to check for and download updates automatically |
 | `~/Library/Application Support/Splack/updates/` | The time and signed details of the last update check, any downloaded update with its signature, and the result of the last installation. During installation it also holds the previous version. [How updates work](UPDATES.md) |
@@ -51,7 +51,7 @@ These preferences and caches are outside the encrypted message files. The origin
 
 Images and files waiting in a draft are copied to a private temporary folder until you send or remove them, or quit. See [images and files](ATTACHMENTS.md#how-it-works).
 
-Slack and Google Chat image previews stay in memory. History can contain file names, identifiers, image flags and dimensions. A page fetched speculatively stays in memory until you open that conversation or Splack evicts the page. While Splack is open, anyone using your unlocked Mac may be able to read the chats on screen.
+Slack and Google Chat image previews stay in memory. History can contain file names, identifiers, image flags and dimensions. A page loaded ahead of time stays in memory until you open that conversation or Splack evicts the page. Google Chat reply previews stay in memory too. The full thread and Inbox excerpts can be saved in encrypted history. While Splack is open, anyone using your unlocked Mac may be able to read the chats on screen.
 
 ## When a save fails
 

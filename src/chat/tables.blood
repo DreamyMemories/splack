@@ -30,8 +30,15 @@ priv const TABLE_LAST: u64 = 20
 /// Longest message to make, in characters as Slack counts them. It can still be edited there, and
 /// is not split. Google Chat allows more.
 priv const TABLE_WIRE: u64 = 4000
-/// Space at each side of a cell.
+/// Space at each side of a cell. Tables with many columns get less, see `table_plan`.
 priv const TABLE_PAD: f32 = 10.0
+/// Space above and below a row. With the line under it, a row of one line is 12 points taller than its text.
+priv const TABLE_ABOVE: f32 = 6.0
+priv const TABLE_BELOW: f32 = 5.0
+/// A small table is spread out to this many times the text size, if the message is that wide.
+priv const TABLE_SPREAD: f32 = 52.0
+/// Text in a table is not made smaller than this.
+priv const TABLE_SMALLEST: f32 = 11.0
 /// Rows that decide the widths of the columns, and how much of each cell.
 priv const TABLE_SAMPLE: u64 = 50
 priv const TABLE_MEASURE: u64 = 400
@@ -194,6 +201,14 @@ priv fn table_unlink(text: str) -> str {
     out
 }
 
+/// A returned header must still have the exact padding Splack sent. A long header can stick
+/// out of its column only when the column reached its limit.
+priv fn table_header_fits(line: str, cell: str, width: u64, align: TableAlign, limit: u64, old: bool = false) -> bool {
+    let w = table_width(cell, old)
+    if w > width && width < limit { return false }
+    line.starts_with(" ${table_padded(cell, w, width, align)} |")
+}
+
 /// Whether `text` has the exact shape `table_text` gives a table, so that other code stays code.
 /// Slack may have replaced an emoji by its name, so only the header has to line up.
 priv fn table_shaped(text: str, t: Table) -> bool {
@@ -207,12 +222,11 @@ priv fn table_shaped(text: str, t: Table) -> bool {
     for c in 0..marks.len() {
         if marks[c].len() < 3 || marks[c].contains(" ") { return false }
         let cell = t.rows[0][c]
-        let w = table_width(cell)
         let most = if c + 1 == marks.len() { TABLE_LAST } else { TABLE_LEAST }
-        if w > marks[c].len() { if marks[c].len() < most && !cell.contains(":") { return false } }
-        // Built again, a header with the same padding is the same text.
-        let whole = if w > marks[c].len() { " $cell |" } else { " ${table_padded(cell, w, marks[c].len(), t.aligns[c])} |" }
-        if !lines[0][at..lines[0].len()].starts_with(whole) && !cell.contains(":") { return false }
+        let rest = lines[0][at..lines[0].len()]
+        if !cell.contains(":") && !table_header_fits(rest, cell, marks[c].len(), t.aligns[c], most) {
+            if std.text.is_ascii(cell) || !table_header_fits(rest, cell, marks[c].len(), t.aligns[c], most, true) { return false }
+        }
         let next = lines[0].find_from(if cell.is_empty() { "|" } else { cell }, at) ?? lines[0].len()
         next = lines[0].find_from("|", next + cell.len()) ?? lines[0].len()
         at = std.num.min(next + 1, lines[0].len())
@@ -271,7 +285,7 @@ priv fn table_scan(text: str) -> (Vec<Table>, bool) {
         }
         let next = md_fence(line, fence)
         if line.contains("```") && (next == fence || line.contains("````")) { safe = false }
-        if fence.count == 0 && next.count == 0 && table_read(text, at, text.len()) is .Some(t) {
+        if fence.count == 0 && next.count == 0 && line.contains("|") && table_read(text, at, text.len()) is .Some(t) {
             at = t.end + 1
             if !t.rows.is_empty() { out.push(move t) }
             continue
@@ -308,16 +322,35 @@ priv const TABLE_WIDE: [u32; 88] = [
     0xffe0, 0xffe6, 0x1f1e6, 0x1f1ff, 0x1f300, 0x1faff, 0x20000, 0x3fffd
 ]
 
+/// Only for reading tables sent before Splack measured full grapheme clusters. The older
+/// counter joined common accents and emoji, but counted e.g. Japanese voicing marks twice.
+priv fn table_old_end(text: str, one: u64, first: u32) -> u64 {
+    let end = one
+    let flag = first >= 0x1f1e6 && first <= 0x1f1ff
+    while end < text.len() && text.byte(end) >= 128 {
+        let next = end + 1
+        while !text.is_char_boundary(next) { next += 1 }
+        let c = rich_point(text, end, next)
+        if c == 0x200d && next < text.len() {
+            next += 1
+            while !text.is_char_boundary(next) { next += 1 }
+        } else if flag && c >= 0x1f1e6 && c <= 0x1f1ff { flag = false }
+        else if !(c >= 0x1f3fb && c <= 0x1f3ff) && c != 0xfe0f && c != 0x20e3 && !(c >= 0x300 && c <= 0x36f) { break }
+        end = next
+    }
+    end
+}
+
 /// Columns that `text` takes in a monospace font.
-priv fn table_width(text: str) -> u64 {
+priv fn table_width(text: str, old: bool = false) -> u64 {
     let w: u64 = 0
     let at: u64 = 0
     while at < text.len() {
         if text.byte(at) < 128 && (at + 1 == text.len() || text.byte(at + 1) < 128) { w += 1; at += 1; continue }
-        let next = rich_next(text, at)
         let one = at + 1
         while !text.is_char_boundary(one) { one += 1 }
         let c = rich_point(text, at, one)
+        let next = if old { table_old_end(text, one, c) } else { rich_next(text, at) }
         // A variation selector makes an emoji of a sign such as ⚠.
         if table_within(c, TABLE_WIDE) || (next > one && text[one..next].contains("\u{fe0f}")) { w += 2 }
         else if !table_within(c, TABLE_MARKS) { w += 1 }
@@ -461,7 +494,7 @@ priv fn table_size(text: str) -> u64 {
 
 /// A cell as it is read: without the backslash before a pipe, and with its line breaks.
 priv fn table_shown(cell: str) -> str {
-    let text = cell.replace("\\|", "|")
+    let text = if cell.contains("\\|") { cell.replace("\\|", "|") } else { cell.clone() }
     if !text.contains("<") { return text }
     let code = rich_code(text)
     let span: u64 = 0
@@ -488,68 +521,449 @@ priv fn table_shown(cell: str) -> str {
     out
 }
 
-/// The width of a cell on one line, and that of its longest word.
-priv fn table_measure(mut v: ui.View<Msg>, mut names: RichNames, text: str) -> (f32, f32) {
-    let line: f32 = 0.0
-    let word: f32 = 0.0
-    let natural: f32 = 0.0
-    let least: f32 = 0.0
-    let at: u64 = 0
-    while at < text.len() && at < TABLE_MEASURE {
-        let end = rich_next(text, at)
-        let c = text.byte(at)
-        if c == '\n' { line = 0.0; word = 0.0; at = end; continue }
-        let w = rich_advance(mut v, mut names, text, at, end)
-        // Chinese and Japanese can be broken anywhere.
-        word = if c == ' ' { 0.0 } else if c >= 0xe3 { w } else { word + w }
-        line += w
-        natural = std.num.max(natural, line)
-        least = std.num.max(least, word)
-        at = end
-    }
-    // A mention has a bold name and some space around it.
-    if text.contains("@You") { natural += 10.0; least += 10.0 }
-    (natural.ceil() + 1.0, least.ceil() + 1.0)
+/// Add text to a line of a cell. Plain text joins the plain text before it.
+priv fn table_push(mut runs: Vec<RichRun>, move run: RichRun) {
+    let n = runs.len()
+    if n > 0 && run.kind == .Plain && runs[n - 1].kind == .Plain && runs[n - 1].style == run.style { runs[n - 1].text.push(run.text) }
+    else { runs.push(move run) }
 }
 
-/// Share `room` between the columns. Narrow ones keep their width and wide ones wrap.
-/// `.None` if not even the words fit.
-priv fn table_columns(natural: Vec<f32>, least: Vec<f32>, room: f32) -> Option<Vec<f32>> {
-    let all: f32 = 0.0
-    let low: f32 = 0.0
-    for w in natural { all += w }
-    for w in least { low += w }
-    if all <= room { return .Some(natural.clone()) }
-    if low > room { return .None }
-    let a: f32 = 0.0
-    let b = room
-    for _ in 0..20u64 {
-        let level = (a + b) / 2.0
-        let total: f32 = 0.0
-        for c in 0..natural.len() { total += std.num.clamp(level, least[c], natural[c]) }
-        if total <= room { a = level } else { b = level }
+/// The styled text of each line of a cell. Marks that start a list, a heading or code on a line of
+/// a message are text here.
+priv fn table_runs(s: State, mut names: RichNames, cell: str, head: bool) -> Vec<Vec<RichRun>> {
+    let out: Vec<Vec<RichRun>> = []
+    let style = MdStyle { bold: head }
+    for line in table_shown(cell).replace("\t", "    ").split("\n") {
+        let runs: Vec<RichRun> = []
+        for run in md_runs(line, style) {
+            if run.kind != .Plain || !(run.text.contains("@") || run.text.contains(":")) { table_push(mut runs, run.clone()); continue }
+            let from: u64 = 0
+            let at: u64 = 0
+            while at < run.text.len() {
+                while at < run.text.len() && run.text.byte(at) == ' ' { at += 1 }
+                let start = at
+                while at < run.text.len() && run.text.byte(at) != ' ' { at += 1 }
+                let word = run.text[start..at].clone()
+                if !word.starts_with("@") && !word.contains(":") { continue }
+                if start > from { table_push(mut runs, RichRun { text: run.text[from..start].clone(), style: run.style }) }
+                let pieces: Vec<RichRun> = []
+                rich_word(s, mut names, mut pieces, word)
+                for piece in move pieces { piece.style = run.style; table_push(mut runs, move piece) }
+                from = at
+            }
+            if from < run.text.len() { table_push(mut runs, RichRun { text: run.text[from..run.text.len()].clone(), style: run.style }) }
+        }
+        out.push(move runs)
     }
-    let out: Vec<f32> = []
-    for c in 0..natural.len() { out.push(std.num.clamp(a, least[c], natural[c]).floor()) }
+    move out
+}
+
+/// How a part of a cell follows the one before it, from never to always broken when needed. `Soft`
+/// is a place inside a name, date or address, such as after a hyphen.
+@derive(Copy, Eq)
+priv enum TableJoin { Glued, Soft, Free, Space }
+
+/// Whether the character at `at` is Chinese, Japanese, Korean or an emoji. Lines can break beside it.
+priv fn table_free(text: str, at: u64) -> bool {
+    let c = text.byte(at)
+    if c < 0xe3 { return false }
+    if c == 0xee { return false }
+    if c != 0xef { return true }
+    rich_point(text, at, at + 3) >= 0xff01
+}
+
+/// How the character `text[at..end]` can be parted from the one after it.
+priv fn table_joint(text: str, at: u64, end: u64) -> TableJoin {
+    let c = text.byte(at)
+    let last = end == text.len()
+    let next: u8 = if last { 0 } else { text.byte(end) }
+    if table_free(text, at) || (!last && table_free(text, end)) {
+        if "（「『【《〈〔([".contains(text[at..end]) { return .Glued }
+        // Punctuation does not start a line.
+        if !last && "、。，．！？：；）」』】》〉〕ー…,.!?:;)]%".contains(text[end..rich_next(text, end)]) { return .Glued }
+        return .Free
+    }
+    if at == 0 || text.byte(at - 1) == ' ' { return .Glued }
+    let before = text.byte(at - 1)
+    // One character is not left alone, as in us-east-1 or Errors/h.
+    if !last {
+        let after = rich_next(text, end)
+        if after == text.len() || text.byte(after) == ' ' { return .Glued }
+    }
+    if c == '-' { return if md_word(before) && (last || md_word(next)) { .Soft } else { .Glued } }
+    if c == '/' { return if next == '/' { .Glued } else { .Soft } }
+    if last { return .Glued }
+    if c == '_' || c == '?' || c == '&' || c == '=' || c == '@' { return if md_word(before) && md_word(next) { .Soft } else { .Glued } }
+    // Not in 99.98, 1,200 or 10:30.
+    if c == '.' || c == ',' || c == ':' || c == ';' {
+        return if md_word(before) && md_word(next) && !std.text.is_ascii_digit(before) && !std.text.is_ascii_digit(next) { .Soft } else { .Glued }
+    }
+    if c == 0xe2 && (text[at..end] == "–" || text[at..end] == "—") { return .Soft }
+    .Glued
+}
+
+/// A part of a cell that is measured at once: `runs[run].text[from..to]`, after `gaps` spaces.
+@derive(Copy)
+priv struct TablePart {
+    run: u64
+    from: u64
+    to: u64
+    gaps: u64
+    gap: f32
+    /// Without `pad`, which is the space around code and mentions.
+    width: f32
+    pad: f32
+    join: TableJoin
+}
+
+@derive(Copy)
+priv struct TableReader { run: u64 = 0, at: u64 = 0, join: TableJoin = .Space }
+
+/// The next part of a line of a cell.
+priv fn table_part(s: State, mut v: ui.View<Msg>, runs: Vec<RichRun>, mut r: TableReader, size: f32) -> Option<TablePart> {
+    let gaps: u64 = 0
+    while r.run < runs.len() {
+        let text: view str = runs[r.run].text
+        let kind = runs[r.run].kind
+        let whole = kind == .Mention || kind == .Image
+        // Spaces at either end of code are part of it.
+        let code = kind == .Code
+        let from = r.at
+        let at = from
+        while !whole && at < text.len() && text.byte(at) == ' ' { at += 1 }
+        if code && from == 0 { } else { gaps += at - from; from = at }
+        if from >= text.len() { r.run += 1; r.at = 0; continue }
+        let join = TableJoin.Glued
+        let end = if whole { text.len() } else { at }
+        while end < text.len() && text.byte(end) != ' ' {
+            let next = rich_next(text, end)
+            join = table_joint(text, end, next)
+            end = next
+            if join != .Glued || end - from >= 64 { break }
+        }
+        if code {
+            let rest = end
+            while rest < text.len() && text.byte(rest) == ' ' { rest += 1 }
+            if rest == text.len() { end = rest }
+        }
+        let font = md_font(s, size, kind, runs[r.run].style)
+        let part = TablePart {
+            run: r.run, from, to: end, gaps
+            // Spaces before code are not as wide as those in it.
+            gap: if gaps == 0 { 0.0 } else { std.num.min(gaps, 16u64).to_f32() * v.measure_text(" ", if r.at == 0 { message_font(s, size, false) } else { font }) }
+            width: if kind == .Image { rich_image_width(s, runs[r.run].target, size + 4.0) } else { v.measure_text(text[from..end], font) }
+            pad: if code || kind == .Mention { 6.0 } else { 0.0 }
+            join: if gaps > 0 { .Space } else { r.join }
+        }
+        r.at = end
+        r.join = join
+        if end >= text.len() { r.run += 1; r.at = 0 }
+        return .Some(part)
+    }
+    .None
+}
+
+/// Widths of a cell: on one line, of its longest word, and of the longest part of a word.
+@derive(Copy)
+priv struct TableNeed { line: f32 = 0.0, word: f32 = 0.0, part: f32 = 0.0 }
+
+/// Widths up to this many points can be worth keeping a word whole for in a crowded table.
+priv const TABLE_TALLY: u64 = 128
+
+priv fn table_count(mut tally: Vec<u64>, width: f32, worth: u64) {
+    let at = width.ceil().to_u64() + 1
+    if width > 0.0 && at < tally.len() { tally[at] += worth }
+}
+
+/// Measure a cell, and add to `tally` what each width is worth: a word that is not broken at all,
+/// and more for a part that is not broken where nobody would.
+priv fn table_measure(s: State, mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, size: f32, mut tally: Vec<u64>, worth: u64) -> TableNeed {
+    let need = TableNeed {}
+    let bytes: u64 = 0
+    for runs in lines {
+        let r = TableReader {}
+        let now = TableNeed {}
+        let run = std.u64.MAX
+        while bytes < TABLE_MEASURE {
+            let .Some(p) = table_part(s, mut v, runs, mut r, size) else { break }
+            let more = p.width + (if p.run == run { 0.0 } else { p.pad })
+            now.line += more + p.gap
+            if p.join != .Glued { table_count(mut tally, now.part, worth * 4) }
+            if p.join is .Space | .Free && now.word > now.part { table_count(mut tally, now.word, worth) }
+            now.word = if p.join is .Space | .Free { p.width + p.pad } else { now.word + more }
+            now.part = if p.join == .Glued { now.part + more } else { p.width + p.pad }
+            need.line = std.num.max(need.line, now.line)
+            need.word = std.num.max(need.word, now.word)
+            need.part = std.num.max(need.part, now.part)
+            run = p.run
+            bytes += p.to - p.from
+        }
+        table_count(mut tally, now.part, worth * 4)
+        if now.word > now.part { table_count(mut tally, now.word, worth) }
+    }
+    TableNeed { line: need.line.ceil() + 1.0, word: need.word.ceil() + 1.0, part: need.part.ceil() + 1.0 }
+}
+
+/// The lines of a cell while it is wrapped. `run` is the last one on the line.
+priv struct TableWrap { lines: Vec<Vec<RichRun>> = [], x: f32 = 0.0, run: u64 = std.u64.MAX }
+
+priv fn table_break(mut w: TableWrap) {
+    w.lines.push([])
+    w.x = 0.0
+    w.run = std.u64.MAX
+}
+
+priv fn table_put(mut w: TableWrap, runs: Vec<RichRun>, p: TablePart) {
+    let row = w.lines.len() - 1
+    let source = runs[p.run]
+    let gap = if w.x > 0.0 { p.gap } else { 0.0 }
+    if w.run == p.run && p.gaps <= 16 {
+        // One run stays one, so its letters and its background are drawn together.
+        let last = w.lines[row].len() - 1
+        for _ in 0..p.gaps { w.lines[row][last].text.push(" ") }
+        w.lines[row][last].text.push(source.text[p.from..p.to])
+        w.x += gap + p.width
+    } else {
+        w.lines[row].push(RichRun { text: source.text[p.from..p.to].clone(), kind: source.kind, target: source.target.clone(), space: gap, style: source.style })
+        w.x += gap + p.width + p.pad
+    }
+    w.run = p.run
+}
+
+/// Width of `parts[from..to]` placed after what is on the line.
+priv fn table_reach(w: TableWrap, parts: Vec<TablePart>, from: u64, to: u64) -> f32 {
+    let x = w.x + (if w.x > 0.0 { parts[from].gap } else { 0.0 })
+    let run = w.run
+    for i in from..to {
+        x += parts[i].width + (if parts[i].run == run { 0.0 } else { parts[i].pad })
+        run = parts[i].run
+    }
+    x
+}
+
+/// Place a word. One that is too long is broken where it reads best, and only then anywhere.
+priv fn table_word(s: State, mut v: ui.View<Msg>, mut w: TableWrap, runs: Vec<RichRun>, parts: Vec<TablePart>, size: f32, width: f32, most: u64) {
+    if parts.is_empty() { return }
+    if table_reach(w, parts, 0, parts.len()) > width && w.x > 0.0 { table_break(mut w) }
+    if table_reach(w, parts, 0, parts.len()) <= width {
+        for p in parts { table_put(mut w, runs, p) }
+        return
+    }
+    let at: u64 = 0
+    while at < parts.len() && w.lines.len() <= most {
+        let end = at + 1
+        while end < parts.len() && parts[end].join == .Glued { end += 1 }
+        if w.x > 0.0 && table_reach(w, parts, at, end) > width { table_break(mut w) }
+        let fits = table_reach(w, parts, at, end) <= width
+        for i in at..end {
+            let p = parts[i]
+            if fits || runs[p.run].kind == .Image {
+                if !fits && w.x > 0.0 && w.x + p.width > width { table_break(mut w) }
+                table_put(mut w, runs, p)
+                continue
+            }
+            let font = md_font(s, size, runs[p.run].kind, runs[p.run].style)
+            let from = p.from
+            while from < p.to && w.lines.len() <= most {
+                let room = width - w.x - (if w.run == p.run { 0.0 } else { p.pad })
+                let to = from
+                let used: f32 = 0.0
+                while to < p.to {
+                    let next = rich_next(runs[p.run].text, to)
+                    let one = v.measure_text(runs[p.run].text[to..next], font)
+                    if used + one > room && (to > from || w.x > 0.0) { break }
+                    used += one
+                    to = next
+                }
+                if to > from && used > room {
+                    // One joined character would overflow even on an empty line. Leave it intact
+                    // for copying and accessibility, with a single ellipsis in the grid.
+                    w.lines[w.lines.len() - 1].push(RichRun { kind: .Oversize, text: runs[p.run].text[from..to].clone() })
+                    w.x = width
+                    w.run = std.u64.MAX
+                } else if to > from { table_put(mut w, runs, TablePart { run: p.run, from, to, gaps: 0, gap: 0.0, width: used, pad: p.pad, join: .Glued }) }
+                if to < p.to { table_break(mut w) }
+                from = to
+            }
+        }
+        at = end
+    }
+}
+
+/// Wrap a cell to `width`. Stops soon after `most` lines.
+priv fn table_wrap(s: State, mut v: ui.View<Msg>, lines: Vec<Vec<RichRun>>, size: f32, width: f32, most: u64) -> Vec<Vec<RichRun>> {
+    let w = TableWrap {}
+    for runs in lines {
+        if w.lines.len() > most { break }
+        table_break(mut w)
+        let r = TableReader {}
+        let word: Vec<TablePart> = []
+        while w.lines.len() <= most {
+            let .Some(p) = table_part(s, mut v, runs, mut r, size) else { break }
+            if p.join is .Space | .Free {
+                table_word(s, mut v, mut w, runs, word, size, width, most)
+                word.clear()
+            }
+            word.push(p)
+        }
+        table_word(s, mut v, mut w, runs, word, size, width, most)
+    }
+    move w.lines
+}
+
+/// Share `room` between the columns, none narrower than `low`. Short ones keep their width. Long
+/// ones wrap, and share what is left by the square root of their length, so that the longest gets
+/// the most without starving the others. `.None` if there is not enough room.
+priv fn table_columns(natural: Vec<f32>, low: Vec<f32>, room: f32) -> Option<Vec<f32>> {
+    let n = natural.len()
+    let all: f32 = 0.0
+    let least: f32 = 0.0
+    for c in 0..n { all += natural[c]; least += std.num.min(low[c], natural[c]) }
+    if least > room { return .None }
+    let out = natural.clone()
+    if all <= room {
+        for c in 0..n { out[c] += ((room - all) / n.to_f32()).floor() }
+    } else {
+        let level: f32 = 0.0
+        // First the level below which columns stay whole, then the share of the others.
+        for pass in 0..2u64 {
+            let a: f32 = 0.0
+            let b = room
+            let next = out.clone()
+            for _ in 0..24u64 {
+                let middle = (a + b) / 2.0
+                let total: f32 = 0.0
+                for c in 0..n {
+                    let weight = if pass == 0 { 1.0f32 } else { natural[c].sqrt() }
+                    next[c] = if pass == 1 && natural[c] <= level { natural[c] } else { std.num.clamp(middle * weight, std.num.min(low[c], natural[c]), natural[c]) }
+                    total += next[c]
+                }
+                if total <= room { a = middle; out = next.clone() } else { b = middle }
+            }
+            level = a
+        }
+        // Not even the first step fits when the least widths take all of the room.
+        if level == 0.0 { for c in 0..n { out[c] = std.num.min(low[c], natural[c]) } }
+        for c in 0..n { out[c] = out[c].floor() }
+    }
+    let used: f32 = 0.0
+    for w in out { used += w }
+    // Whole points only, so that the lines between the columns stay sharp.
+    let left = std.num.clamp(room - used, 0.0f32, n.to_f32()).floor().to_u64()
+    for c in 0..n { if left > 0 && (all <= room || out[c] < natural[c]) { out[c] += 1.0; left -= 1 } }
     .Some(move out)
 }
 
-/// Start a cell `width` points wide. The runs after it, up to the next cell, are inside it.
-/// `target` has its alignment, and `_` if a line is drawn below it.
-priv fn table_cell(kind: RichKind, width: f32, align: TableAlign, last: bool) -> RichRun {
+/// Widen the columns in `low` while there is room, each time by what keeps the most words whole for
+/// every point it takes. One long word does not decide about the rest of its column.
+priv fn table_keep(mut low: Vec<f32>, tallies: Vec<Vec<u64>>, room: f32) {
+    let free = room
+    for w in low { free -= w }
+    while free >= 1.0 {
+        let (best, to, rate) = (low.len(), 0.0f32, 0.0f32)
+        for c in 0..low.len() {
+            let worth: u64 = 0
+            let from = low[c].to_u64()
+            for w in from + 1..std.num.min(tallies[c].len(), from + free.to_u64() + 1) {
+                if tallies[c][w] == 0 { continue }
+                worth += tallies[c][w]
+                let now = worth.to_f32() / (w - from).to_f32()
+                if now > rate { best = c; to = w.to_f32(); rate = now }
+            }
+        }
+        if best == low.len() { return }
+        free -= to - low[best]
+        low[best] = to
+    }
+}
+
+/// How a table is set: how much smaller its text is, the space beside its cells, and their widths
+/// without that space.
+priv struct TablePlan { step: u64 = 0, pad: u64 = 10, widths: Vec<f32> = [] }
+
+priv fn table_text_size(size: f32, step: u64) -> f32 { std.num.max(std.num.min(size, TABLE_SMALLEST), size - step.to_f32()) }
+
+/// Find the roomiest way to show the columns side by side. Space beside the cells goes first, then
+/// up to two points of text size, then names and dates are broken at a hyphen or the like.
+/// `.None` if the columns are too narrow to read.
+priv fn table_plan(s: State, mut v: ui.View<Msg>, sample: Vec<Vec<Vec<Vec<RichRun>>>>, n: u64, size: f32, width: f32) -> Option<TablePlan> {
+    let needs: Vec<TableNeed> = []
+    let tallies: Vec<Vec<u64>> = []
+    let measured = std.u64.MAX
+    // The text size, the space beside a cell, and the longest word to keep whole, in text sizes.
+    // Zero is a whole line.
+    let tries: [(u64, u64, f32); 12] = [
+        (0, 10, 0.0), (0, 8, 0.0), (0, 6, 0.0), (0, 10, 16.0), (0, 6, 16.0), (0, 10, 9.0)
+        (0, 8, 9.0), (0, 6, 9.0), (1, 6, 9.0), (1, 5, 9.0), (2, 5, 9.0), (2, 4, 9.0)
+    ]
+    let lines = n.to_f32() + 1.0
+    for (step, pad, words) in tries {
+        let small = table_text_size(size, step)
+        if measured != step {
+            measured = step
+            needs = Vec.filled(n, TableNeed {})
+            tallies = Vec.filled(n, Vec.filled(TABLE_TALLY, 0u64))
+            for i in 0..sample.len() {
+                for c in 0..n {
+                    // The header is on its own, and is read first.
+                    let need = table_measure(s, mut v, sample[i][c], small, mut tallies[c], if i == 0 { 3 } else { 1 })
+                    needs[c].line = std.num.max(needs[c].line, need.line)
+                    needs[c].word = std.num.max(needs[c].word, need.word)
+                    needs[c].part = std.num.max(needs[c].part, need.part)
+                }
+            }
+        }
+        let sides = lines + n.to_f32() * pad.to_f32() * 2.0
+        let natural: Vec<f32> = []
+        let low: Vec<f32> = []
+        let all: f32 = 0.0
+        for need in needs {
+            natural.push(need.line)
+            low.push(if words == 0.0 { need.line } else { std.num.min(need.word, (small * words).floor()) })
+            all += need.line
+        }
+        let room = std.num.min(width, std.num.max(all + sides, size * TABLE_SPREAD)).floor() - sides
+        if table_columns(natural, low, room) is .Some(widths) { return .Some(TablePlan { step, pad, widths: widths.clone() }) }
+        if step < 2 || pad > 4 { continue }
+        let least: Vec<f32> = []
+        let total: f32 = 0.0
+        for need in needs {
+            least.push(std.num.min(need.part, (small * 3.3).floor()))
+            total += least[least.len() - 1]
+        }
+        if total > room { break }
+        table_keep(mut least, tallies, room)
+        if table_columns(natural, least, room) is .Some(widths) { return .Some(TablePlan { step, pad, widths: widths.clone() }) }
+    }
+    if n == 1 { return .Some(TablePlan { pad: 4, widths: [std.num.max(1.0f32, width.floor() - 10.0)] }) }
+    .None
+}
+
+/// Where a row is in its table, and which of its lines have space or a rule beside them.
+@derive(Copy)
+priv struct TableRow { first: bool, above: bool = true, below: bool = true }
+
+/// Start a cell `width` points wide, with the space beside its text. The runs after it, up to the
+/// next cell, are inside it. `target` has its alignment, how much smaller its text is, and the space
+/// at each side as a letter. Then `=` for a line that starts the table, `^` for the first line of a
+/// row, `+` for the start of a stacked label and value, and `_` for the last line of a row.
+priv fn table_cell(kind: RichKind, plan: TablePlan, width: f32, align: TableAlign, marks: str) -> RichRun {
     let side = match align { .Right => "r", .Center => "c", _ => "l" }
-    RichRun { text: "", kind, target: if last { "${side}_" } else { side.clone() }, space: width }
+    let pad = std.num.min(plan.pad, 10u64)
+    RichRun { text: "", kind, target: "$side${plan.step}${"abcdefghijk"[pad..pad + 1]}$marks", space: width + plan.pad.to_f32() * 2.0 }
 }
 
 /// Add one row. Its cells are already wrapped, and it is as tall as the tallest.
-priv fn table_row(mut lines: Vec<Vec<RichRun>>, cells: Vec<Vec<Vec<RichRun>>>, kinds: Vec<RichKind>, widths: Vec<f32>, aligns: Vec<TableAlign>, ends: bool, most: u64) {
+priv fn table_row(mut lines: Vec<Vec<RichRun>>, cells: Vec<Vec<Vec<RichRun>>>, kinds: Vec<RichKind>, plan: TablePlan, aligns: Vec<TableAlign>, row: TableRow, most: u64) {
     let tall: u64 = 1
     for cell in cells { tall = std.num.max(tall, cell.len()) }
+    let pair = kinds.len() == 2 && kinds[0] == .TableHeader && kinds[1] == .Table
     for j in 0..tall {
         if lines.len() > most { return }
+        let marks = "${if row.first && j == 0 { "=" } else { "" }}${if row.above && j == 0 { "^" } else { "" }}${if pair && j == 0 { "+" } else { "" }}${if row.below && j + 1 == tall { "_" } else { "" }}"
         let line: Vec<RichRun> = []
         for c in 0..cells.len() {
-            line.push(table_cell(kinds[c], widths[c] + TABLE_PAD * 2.0, aligns[c], ends && j + 1 == tall))
+            line.push(table_cell(kinds[c], plan, plan.widths[c], aligns[c], marks))
             if j < cells[c].len() {
                 for run in cells[c][j] { line.push(run.clone()) }
             }
@@ -562,68 +976,51 @@ priv fn table_row(mut lines: Vec<Vec<RichRun>>, cells: Vec<Vec<Vec<RichRun>>>, k
 /// becomes a list of its cells, with the header beside them.
 priv fn table_lines(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut lines: Vec<Vec<RichRun>>, t: Table, size: f32, width: f32, most: u64) {
     let n = t.aligns.len()
-    let regular = message_font(s, size, false)
-    if names.font != regular { names.font = regular; names.ascii = [-1.0f32; 128] }
-    let bold = RichNames { font: message_font(s, size, true) }
-    let natural: Vec<f32> = Vec.filled(n, 0.0f32)
-    let least: Vec<f32> = Vec.filled(n, 0.0f32)
-    let titles: Vec<f32> = []
+    let sample: Vec<Vec<Vec<Vec<RichRun>>>> = []
     for i in 0..std.num.min(t.rows.len(), TABLE_SAMPLE) {
-        for c in 0..n {
-            let text = table_shown(t.rows[i][c])
-            let (all, word) = if i == 0 { table_measure(mut v, mut bold, text) } else { table_measure(mut v, mut names, text) }
-            if i == 0 { titles.push(all) }
-            natural[c] = std.num.max(natural[c], all)
-            least[c] = std.num.max(least[c], word)
-        }
+        let row: Vec<Vec<Vec<RichRun>>> = []
+        for cell in t.rows[i] { row.push(table_runs(s, mut names, cell, i == 0)) }
+        sample.push(move row)
     }
-    let room = width - n.to_f32() * TABLE_PAD * 2.0
-    let columns: Option<Vec<f32>> = .None
-    // Keep words whole if they fit, and otherwise break only the long ones.
-    for words in [16.0f32, 7.0] {
-        if columns.is_some() { break }
-        let low: Vec<f32> = []
-        for c in 0..n { low.push(std.num.min(natural[c], std.num.clamp(least[c], size * 2.0, size * words))) }
-        columns = table_columns(natural, low, room)
-    }
-    if n == 1 && columns.is_none() { columns = .Some([std.num.max(room, size)]) }
-    if columns is .Some(widths) {
+    if table_plan(s, mut v, sample, n, size, width) is .Some(plan) {
+        let small = table_text_size(size, plan.step)
         for i in 0..t.rows.len() {
             if lines.len() > most { return }
             let left = if most == std.u64.MAX { most } else { most - lines.len() }
             let cells: Vec<Vec<Vec<RichRun>>> = []
             for c in 0..n {
-                // The words are measured in the regular weight, and the header is a little wider.
-                let full = if i == 0 && widths[c] < titles[c] { widths[c] * 0.92 } else { widths[c] }
-                cells.push(rich_prose(s, mut v, mut names, table_shown(t.rows[i][c]), size, full, 0.0, left))
+                if i < sample.len() { cells.push(table_wrap(s, mut v, sample[i][c], small, plan.widths[c], left)) }
+                else { cells.push(table_wrap(s, mut v, table_runs(s, mut names, t.rows[i][c], false), small, plan.widths[c], left)) }
             }
-            table_row(mut lines, cells, Vec.filled(n, if i == 0 { RichKind.TableHeader } else { RichKind.Table }), widths, t.aligns, true, most)
+            table_row(mut lines, cells, Vec.filled(n, if i == 0 { RichKind.TableHeader } else { RichKind.Table }), plan, t.aligns, TableRow { first: i == 0 }, most)
         }
         return
     }
     let title: f32 = 0.0
     let word: f32 = 0.0
+    let tally: Vec<u64> = []
     for c in 0..n {
-        title = std.num.max(title, titles[c])
-        word = std.num.max(word, table_measure(mut v, mut bold, table_shown(t.rows[0][c])).1)
+        let need = table_measure(s, mut v, sample[0][c], size, mut tally, 0)
+        title = std.num.max(title, need.line)
+        word = std.num.max(word, need.word)
     }
+    let pad = std.num.clamp(width * 0.04, 2.0f32, TABLE_PAD).floor().to_u64()
+    let inner = std.num.max(2.0f32, width.floor() - 3.0 - pad.to_f32() * 4.0)
     // Do not break a word of the header if a little more room is enough.
-    let inner = width - TABLE_PAD * 4.0
-    title = std.num.min(title, std.num.max(inner * 0.4, std.num.min(word * 1.09, inner * 0.55)).floor())
-    let widths: Vec<f32> = [title, std.num.max(inner - title, size)]
+    title = std.num.max(1.0f32, std.num.min(title, std.num.max(inner * 0.4, std.num.min(word, inner * 0.55))).floor())
+    let plan = TablePlan { pad, widths: [title, inner - title] }
     let aligns: Vec<TableAlign> = [TableAlign.None, TableAlign.None]
     // A table without rows still has its header to show.
-    for i in std.num.min(1u64, t.rows.len() - 1)..t.rows.len() {
+    let start = std.num.min(1u64, t.rows.len() - 1)
+    for i in start..t.rows.len() {
         for c in 0..n {
             if lines.len() > most { return }
             let left = if most == std.u64.MAX { most } else { most - lines.len() }
-            let label = table_shown(t.rows[0][c])
-            let value = if i == 0 { "" } else { table_shown(t.rows[i][c]) }
-            let cells: Vec<Vec<Vec<RichRun>>> = [
-                rich_prose(s, mut v, mut names, label, size, if title < titles[c] { title * 0.92 } else { title }, 0.0, left)
-                rich_prose(s, mut v, mut names, value, size, widths[1], 0.0, left)
-            ]
-            table_row(mut lines, cells, [RichKind.TableHeader, RichKind.Table], widths, aligns, c + 1 == n, most)
+            let value: Vec<Vec<RichRun>> = if i == 0 { [] }
+                else if i < sample.len() { table_wrap(s, mut v, sample[i][c], size, plan.widths[1], left) }
+                else { table_wrap(s, mut v, table_runs(s, mut names, t.rows[i][c], false), size, plan.widths[1], left) }
+            let cells: Vec<Vec<Vec<RichRun>>> = [table_wrap(s, mut v, sample[0][c], size, title, left), move value]
+            table_row(mut lines, cells, [RichKind.TableHeader, RichKind.Table], plan, aligns, TableRow { first: i == start && c == 0, above: c == 0, below: c + 1 == n }, most)
         }
     }
 }
@@ -635,8 +1032,8 @@ priv fn table_flow(s: State, mut v: ui.View<Msg>, mut names: RichNames, text: st
     for t in found {
         if t.start > at { table_between(s, mut v, mut names, mut lines, text[at..t.start], size, width, reserve, most) }
         if lines.len() > most { return move lines }
-        // The actions are over the first line, and all lines of a table are equally wide.
-        table_lines(s, mut v, mut names, mut lines, t, size, if lines.is_empty() { width - reserve } else { width }, most)
+        // The timeline puts actions above a leading grid, leaving all its columns the full width.
+        table_lines(s, mut v, mut names, mut lines, t, size, width, most)
         if lines.len() > most { return move lines }
         at = t.end
         if at < text.len() && text.byte(at) == '\n' { at += 1 }
@@ -654,16 +1051,38 @@ priv fn table_between(s: State, mut v: ui.View<Msg>, mut names: RichNames, mut l
     for line in move rich_prose(s, mut v, mut names, part, size, width, if lines.is_empty() { reserve } else { 0.0 }, left) { lines.push(move line) }
 }
 
-/// Draw one line of a table. All lines are equally high, so messages can be measured as before.
+priv fn table_is(line: Vec<RichRun>) -> bool { !line.is_empty() && line[0].kind is .Table | .TableHeader }
+
+/// Height of a line of a message: more than `rich_height` for the first and last line of a table row.
+priv fn table_height(line: Vec<RichRun>, size: f32) -> f32 {
+    if !table_is(line) { return rich_height(size) }
+    let mark: view str = line[0].target
+    let h = rich_height(table_text_size(size, (mark.byte(1) - '0').to_u64()))
+    if mark.contains("=") { h += 1.0 }
+    if mark.contains("^") { h += TABLE_ABOVE }
+    if mark.ends_with("_") { h += TABLE_BELOW + 1.0 }
+    h
+}
+
+/// Draw one line of a table, `table_height` high. The lines of the grid meet those of the next.
 priv fn table_draw(s: State, mut v: ui.View<Msg>, i: u64, line: Vec<RichRun>, size: f32, rgb: u32, p: Palette) {
-    let height = rich_height(size)
-    let ends = line[0].target.ends_with("_")
-    let plain = message_style(s, mut v, size, rgb, false)
-    let strong = message_style(s, mut v, size, rgb, true)
-    let tint = v.style(ui.Style { bg: .Some(ink(p.panel)) })
-    let total: f32 = 0.0
-    v.col_ix(i, ui.Box { h: .Fixed(height) }) { mut v =>
-        v.row("cells", ui.Box { h: .Fixed(if ends { height - 1.0 } else { height }) }) { mut v =>
+    let mark: str = line[0].target.clone()
+    let small = table_text_size(size, (mark.byte(1) - '0').to_u64())
+    let pad = (mark.byte(2) - 'a').to_f32()
+    let (first, above, ends) = (mark.contains("="), mark.contains("^"), mark.ends_with("_"))
+    let inside = ui.Insets { top: if above { TABLE_ABOVE } else { 0.0 }, bottom: if ends { TABLE_BELOW } else { 0.0 }, left: pad, right: pad }
+    let height = table_height(line, size) - (if first { 1.0 } else { 0.0 }) - (if ends { 1.0 } else { 0.0 })
+    let plain = message_style(s, mut v, small, rgb, false)
+    let strong = message_style(s, mut v, small, p.heading, true)
+    let grid = v.style(ui.Style { bg: .Some(ink(p.border)) })
+    // A single grapheme can be wider than its entire column. Never paint over the next cell.
+    let clip = v.style(ui.Style { clip_children: true })
+    let total: f32 = 1.0
+    for run in line { if run.kind is .Table | .TableHeader { total += run.space + 1.0 } }
+    v.col_ix(i, ui.Box { h: .Fixed(table_height(line, size)) }) { mut v =>
+        if first { v.rect("top", ui.Box { w: .Fixed(total), h: .Fixed(1.0), style: grid }) }
+        v.row(if mark.contains("+") { "pair" } else { "cells" }, ui.Box { h: .Fixed(height) }) { mut v =>
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: grid })
             let at: u64 = 0
             while at < line.len() {
                 let cell = line[at]
@@ -671,13 +1090,13 @@ priv fn table_draw(s: State, mut v: ui.View<Msg>, i: u64, line: Vec<RichRun>, si
                 while end < line.len() && line[end].kind != .Table && line[end].kind != .TableHeader { end += 1 }
                 let head = cell.kind == .TableHeader
                 let justify: ui.Justify = if cell.target.starts_with("r") { .End } else if cell.target.starts_with("c") { .Center } else { .Start }
-                v.row("cell$at", ui.Box { w: .Fixed(cell.space), h: .Fill, align: .Center, justify, style: if head { tint } else { ui.StyleId.none() }, pad: ui.Insets.xy(TABLE_PAD, 0.0) }) { mut v =>
-                    for j in at + 1..end { rich_piece(s, mut v, j - at - 1, line[j], size, rgb, if head { strong } else { plain }, p) }
+                v.row("cell$at", ui.Box { w: .Fixed(cell.space), h: .Fill, align: .Center, justify, pad: inside, style: clip }) { mut v =>
+                    for j in at + 1..end { rich_piece(s, mut v, j - at - 1, line[j], small, if head { p.heading } else { rgb }, if head { strong } else { plain }, p) }
                 }
-                total += cell.space
+                v.rect("edge$at", ui.Box { w: .Fixed(1.0), h: .Fill, style: grid })
                 at = end
             }
         }
-        if ends { v.rect("rule", ui.Box { w: .Fixed(total), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink(p.border)) }) }) }
+        if ends { v.rect("rule", ui.Box { w: .Fixed(total), h: .Fixed(1.0), style: grid }) }
     }
 }

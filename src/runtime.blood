@@ -4,6 +4,9 @@ namespace splack
 /// change of selection can never redirect a write or consume somebody else's draft.
 priv const MAX_WORKERS: u64 = 4
 priv const SYNC_INTERVAL: u64 = 20_000_000_000
+/// How often a running helper checks for cancellation. Short enough to free a worker
+/// promptly when a read is dropped, long enough not to wake the CPU needlessly.
+priv const CANCEL_POLL: u64 = 25_000_000
 
 /// Delivery problems stay with the draft even if a later background read succeeds.
 priv struct SendFailure { room: str, reply: bool, reason: str, file: bool = false }
@@ -40,7 +43,15 @@ priv struct Worker {
     job: std.sys.Thread<WorkerResult>
 }
 
-priv struct WorkerResult { reply: Reply, picture: Option<image.Image> = .None, restored: Option<Restored> = .None, shots: Vec<Option<image.Image>> = [] }
+priv struct WorkerResult {
+    reply: Reply
+    picture: Option<image.Image> = .None
+    restored: Option<Restored> = .None
+    shots: Vec<Option<image.Image>> = []
+    hidden: Option<Vec<str>> = .None
+    /// Avatars and emoji decoded, squared and masked on the worker thread.
+    art: Vec<ArtUpload> = []
+}
 
 priv struct WindowTask { task: Task, host: u64, done: std.sync.Sink<bool> }
 
@@ -103,7 +114,7 @@ priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { s
             std.sys.IoChild.abort(move child)
             return ""
         }
-        let ready = child.wait_within(120_000_000) catch { std.sys.IoError { .. } => {
+        let ready = child.wait_within(CANCEL_POLL) catch { std.sys.IoError { .. } => {
             std.sys.IoChild.abort(move child)
             return ""
         } }
@@ -127,7 +138,7 @@ priv fn fetch(req: Request, cancelled: std.sync.Channel<bool>) -> Reply needs { 
 }
 
 priv fn waiting(s: State, verb: str, id: str) -> bool {
-    for r in s.work { if r.verb == verb && (id.is_empty() || id == r.id) { return true } }
+    for r in s.work { if r.verb == verb && (id.is_empty() || id == r.id) && !prefetch_foreign(s.account, r) { return true } }
     false
 }
 
@@ -155,7 +166,6 @@ priv fn activity(s: State, id: str) -> str {
             "logout" => return "Signing out…"
             "list" => return "Loading conversations…"
             "send" => if delivery_key(r) == compose_key(s, false) { return if r.files.len() > 1 { "Sending ${r.files.len()} attachments…" } else if r.files.len() == 1 { "Sending an attachment…" } else { "Sending…" } }
-            "history" => if r.id == id && !s.history.contains(id) { return "Loading messages…" }
             "upload" => if r.id == id { return "Attaching a file…" }
             _ => {}
         }
@@ -193,7 +203,7 @@ priv fn capture_request(mut s: State) {
         if r.verb == "search" { s.search.submitted = ""; s.search.error = "Reconnect in Settings → Accounts." }
         return
     }
-    if r.verb == "history" && s.work.find_index(|job| job.prefetch && job.id == r.id) is .Some(i) {
+    if r.verb == "history" && s.work.find_index(|job| job.prefetch && job.id == r.id && job.account == r.account && job.slot == r.slot) is .Some(i) {
         // A click caught the speculative read in flight. Promote the same
         // worker, including its serial, rather than starting a second one.
         s.work[i].prefetch = false
@@ -202,9 +212,12 @@ priv fn capture_request(mut s: State) {
         return
     }
     for active in s.work {
+        // A guess left here is for the same room in another account.
+        if active.prefetch { continue }
         if active.verb == r.verb && active.id == r.id && active.argument == r.argument && active.extra == r.extra && active.body == r.body && active.wire == r.wire && active.draft == r.draft { return }
     }
     if r.verb == "history" {
+        r.known = google_known(s, s.active)
         let count: u64 = 0
         for active in s.work { if active.verb == "history" { count += 1 } }
         if count >= 2 {
@@ -216,6 +229,8 @@ priv fn capture_request(mut s: State) {
     if r.verb == "profile" || r.verb == "search" { s.work.retain { old => old.verb != r.verb } }
     if s.work.len() >= 12 {
         s.error = "Several requests are still running. Try again in a moment."
+        // Nothing would fill the panel in. The next click asks again.
+        if r.verb == "profile" { s.profile = .None }
         // Nothing was sent, so the editor must not wait for an answer.
         if r.verb == "edit" || r.verb == "delete" { actions_reply(mut s, r.verb, Reply { error: "Several requests are still running. Try again in a moment." }) }
         return
@@ -231,8 +246,8 @@ priv fn capture_request(mut s: State) {
     s.work.push(move r)
 }
 
-priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None, move shots: Vec<Option<image.Image>> = []) {
-    let _ = receive_work(mut s, serial, WorkerResult { reply, picture, restored, shots }, now)
+priv fn receive(mut s: State, serial: u64, move reply: Reply, now: u64 = 0, move picture: Option<image.Image> = .None, move restored: Option<Restored> = .None, move shots: Vec<Option<image.Image>> = [], move art: Vec<ArtUpload> = []) {
+    let _ = receive_work(mut s, serial, WorkerResult { reply, picture, restored, shots, art }, now)
 }
 
 /// These successful background reads can advance their clocks without changing
@@ -249,7 +264,7 @@ priv fn quiet_read(s: State, r: Request, reply: Reply) -> bool {
     }
     if r.verb != "history" || r.id != current(s) || r.id.is_empty() || s.search.open || thread_open(s) ||
        s.paused || s.retry.failures != 0 || !s.history_error.is_empty() || !s.error.is_empty() || !s.context.is_empty() ||
-       s.inbox.visit.fresh || s.rooms[s.active].unread || !reply.art.is_empty() || s.more.lookup(r.id) != .Some(reply.hasMore) { return false }
+       s.inbox.visit.fresh || s.rooms[s.active].unread != google_waiting(s, r.id) || !reply.art.is_empty() || s.more.lookup(r.id) != .Some(reply.hasMore) { return false }
     s.history.get_view(r.id) is .Some(posts) && posts == reply.messages
 }
 
@@ -260,18 +275,21 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     let .Some(index) = s.work.find_index(|job| job.serial == serial) else { return false }
     let .Some(r) = s.work.try_remove(index) else { return false }
     defer { if s.locked || s.expired { private_controls_clear(mut s) } }
-    let WorkerResult { reply, picture, restored, shots } = move result
+    let WorkerResult { reply, picture, restored, shots, hidden, art } = move result
     if r.verb == "shots" { shot_receive(mut s, r, move reply, move shots); return true }
-    if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, now); return true }
+    if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, move hidden, now); return true }
     if inline_write(r.verb) { inline_received(mut s, move r, move reply); return true }
     if sync_work(r) { return sync_receive(mut s, r, move reply, now) }
-    if r.slot != request_slot(s) && r.slot != active_slot(s) { return false }
+    if r.slot != request_slot(s) && r.slot != active_slot(s) {
+        return if r.prefetch { prefetch_away_receive(mut s, r, move reply, now) } else { false }
+    }
+    if r.account == s.account && !reply.needsApproval && !reply.accountChanged { sync_rejoin(s, r, mut reply) }
     let news = sync_note(mut s, r, reply, now)
     let quiet = news.is_empty() && quiet_read(s, r, reply)
-    let account = r.account.clone()
-    let slot = active_slot(s)
+    let account = if news.is_empty() { "" } else { r.account.clone() }
+    let slot = if news.is_empty() { "" } else { active_slot(s) }
     let stopped = s.locked || s.expired
-    receive_reply(mut s, move r, move reply, now, move picture, move restored)
+    receive_reply(mut s, move r, move reply, now, move picture, move restored, move art)
     // The inbox and the Dock only count accounts that can be read.
     if stopped != (s.locked || s.expired) { inbox_index(mut s) }
     if news.is_empty() { return !quiet }
@@ -279,8 +297,9 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     true
 }
 
-priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64, move picture: Option<image.Image>, move restored: Option<Restored>) {
+priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64, move picture: Option<image.Image>, move restored: Option<Restored>, move art: Vec<ArtUpload>) {
     if !r.account.is_empty() && r.account != s.account { return }
+    if !r.outread.is_empty() { reply.googleReplies.retain { post => !r.outread.contains(post.thread) } }
     if reply.needsApproval {
         if r.verb == "replies" && thread_find(s, r.id, r.thread) is .Some(i) {
             s.threads.items[i].asked = false
@@ -330,6 +349,8 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     }
     if r.verb == "send" || r.verb == "reply" {
         s.storage.drafts.changed = true
+        // Also a conversation that isn't loaded, or a reply that ended up outside its thread.
+        if reply.sent is .Some(sent) && sent.room == r.id { recent_note(mut s, active_slot(s), r.id, receipt_at(sent)) }
         let key = delivery_key(r)
         // Two panes can be reading different places in the same history.
         // Only the originating composer should jump to its outgoing message.
@@ -365,9 +386,19 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
         return
     }
     if r.verb == "list" && account_repeats(mut s, reply) { capture_request(mut s); return }
-    if r.verb == "history" && r.id == here && reply.error.is_empty() && !here.is_empty() && inbox_watching(s) { roster_seen(mut s, s.active, reply.active) }
+    // Google counts replies that the page may leave out.
+    let loaded = r.verb == "history" && reply.error.is_empty()
+    let only = r.verb == "history" && s.host == "google" && reply.error == HISTORY_REPLIES
+    if loaded || only {
+        recent_note(mut s, active_slot(s), r.id, inbox_moment(reply.active))
+        if r.id == here && !here.is_empty() { google_loaded(mut s, reply.active, r.known, only) }
+    }
     if r.verb == "history" && r.id != here {
-        if reply.error.is_empty() { history_page(mut s, r.id, move reply.messages, reply.hasMore) }
+        if reply.error.is_empty() {
+            let tails = tails_checked(s.host, r.id, reply.messages, reply.googleReplies)
+            tails_keep(mut s, r.id, move tails)
+            history_page(mut s, r.id, move reply.messages, reply.hasMore)
+        }
         return
     }
     if changes_server(r.verb) && !r.id.is_empty() && reply.error.is_empty() {
@@ -387,8 +418,9 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
                 if t.room == r.id && thread_has(t, r.argument) { thread = t.id.clone(); break }
             }
         }
-        s.work.retain { old => old.id != r.id || (old.verb != "history" && old.verb != "earlier" && old.verb != "around" &&
+        s.work.retain { old => old.id != r.id || prefetch_foreign(s.account, old) || (old.verb != "history" && old.verb != "earlier" && old.verb != "around" &&
             (old.verb != "replies" || old.thread != thread)) }
+        if !thread.is_empty() { tail_drop(mut s, r.id, thread) }
         if !thread.is_empty() && thread_find(s, r.id, thread) is .Some(i) {
             s.threads.items[i].asked = false
             if r.verb == "upload" {
@@ -417,8 +449,8 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
             return
         }
     }
-    if r.verb == "profile" && (s.settings || setup_visible(s) || s.switching || s.search.open || actions_visible(s) ||
-       emoji_open(s) || s.account_menu || s.nav.menu.is_some() || s.nav.drag.is_some()) { return }
+    // The panel was closed, or shows someone else by now.
+    if r.verb == "profile" && !(s.profile is .Some(open) && open.id == r.id) { return }
     s.pending = r.verb.clone()
     s.background_sync = r.background
     if r.verb == "edit" { s.submitted = r.body.clone() }
@@ -430,7 +462,7 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     let restore = r.restore && r.verb == "list" && (!s.live || s.account != reply.account) && !reply.rooms.is_empty()
     let prefill = !s.prefill.is_empty()
     let limited = reply.error.starts_with("rate limited")
-    let loaded = r.verb == "history" && reply.error.is_empty()
+    if r.verb == "art" { art_ready(mut s.art, move art) }
     apply_reply(mut s, move reply)
     // Slack can acknowledge a share before it appears in conversations.replies.
     if r.verb == "reply" && !r.files.is_empty() && loaded_share(s, r) { s.threads.recheck = 1 }
@@ -442,6 +474,8 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
     if r.verb == "list" { pane_arrive(mut s); lane_gather(mut s) }
     search_sync(mut s)
     capture_request(mut s)
+    // A repeated page and an answer with only replies both skip the usual scan.
+    if (loaded || only) && s.host == "google" && s.inbox.visit.due { inbox_watch(mut s) }
     if loaded { roster_settle(mut s) }
 }
 
@@ -449,20 +483,38 @@ priv fn loaded_share(s: State, r: Request) -> bool {
     s.host == "slack" && s.pending == "replies" && s.threads.target == r.thread
 }
 
-priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Process, WindowInbox } {
+priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Process, std.sys.Fs, WindowInbox } {
     let WindowTask { task, host, done } = move work
     let Task { req, cancelled } = move task
     defer std.sync.Channel.release(move cancelled)
     let preview = req.verb == "thumbnail"
     let sharp = req.argument == "display"
+    let shape = art_shape_parse(req.thread)
     let reply = fetch(req, cancelled)
+    // Art files are read, decoded, squared and masked here so the UI thread only
+    // uploads the finished pixels. Cancellation stops between pictures.
+    let art: Vec<ArtUpload> = if req.verb == "art" {
+        let decoded: Vec<ArtUpload> = []
+        if !cancelled.is_closed() {
+            for item in move reply.art {
+                if cancelled.is_closed() { decoded = []; break }
+                if !item.key.starts_with("user:") && !item.key.starts_with("emoji:") { continue }
+                if !item.path.is_empty() && !item.path.starts_with("/") { continue }
+                decoded.push(art_prepare(move item, shape))
+            }
+        }
+        reply.art = []
+        move decoded
+    } else { [] }
     let restored: Option<Restored> = .None
+    let hidden: Option<Vec<str>> = .None
     if req.restore && !reply.accountChanged && !reply.needsApproval && !cancelled.is_closed() {
         let key = if (req.verb == "list" || req.verb == "resume-slot") && !reply.rooms.is_empty() { reply.account.clone() }
             else if req.verb == "history" { req.account.clone() } else { "" }
         if local_account(key) {
             let load = Request { helper: req.helper.clone(), slot: req.slot.clone(), verb: "state-load", account: key.clone(), id: "", body: "" }
             restored = .Some(local_decode(key, fetch(load, cancelled)))
+            hidden = resume_hidden(req, reply)
         }
     }
     let picture: Option<image.Image> = if !reply.error.is_empty() || cancelled.is_closed() { .None }
@@ -470,21 +522,28 @@ priv fn fetch_and_wake(move work: WindowTask) -> WorkerResult needs { std.sys.Pr
         else if req.verb == "preview" { bounded_png(reply.thumbnail, 2560, 3_240_000, 7_000_000) }
         else { .None }
     reply.thumbnail = ""
-    let shots = if req.verb == "shots" { shot_decode_all(req.id, mut reply.shots) } else { [] }
+    let shots = if req.verb == "shots" {
+        if cancelled.is_closed() { reply.shots = []; [] } else { shot_decode_all(req.id, mut reply.shots, cancelled) }
+    } else { [] }
     // Signal completion before posting. The main thread may handle the event
     // before this thread finishes returning.
     std.sync.Sink.release(move done)
     let _ = WindowInbox.post_event(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
-    WorkerResult { reply: move reply, picture: move picture, restored: move restored, shots: move shots }
+    WorkerResult { reply: move reply, picture: move picture, restored: move restored, shots: move shots, hidden: move hidden, art: move art }
 }
 
-priv fn start_worker(mut r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+priv fn start_worker(mut r: Request, host: u64) -> Option<Worker> needs { std.sys.Threads, std.sys.Process, std.sys.Fs, WindowInbox } {
     let cancelled = std.sync.Channel.new<bool>(1)
     let stop = cancelled.sink()
-    // A pasted picture can be large, and only the worker needs it.
+    // A pasted picture can be large, and only the worker needs it. Build the worker's
+    // copy without the draft history, which only the UI applies after delivery.
     let blob = std.mem.take(mut r.blob)
-    let req = r.clone()
-    req.blob = move blob
+    let req = Request {
+        helper: r.helper.clone(), verb: r.verb.clone(), id: r.id.clone(), body: r.body.clone()
+        argument: r.argument.clone(), extra: r.extra.clone(), account: r.account.clone(), slot: r.slot.clone()
+        wire: r.wire.clone(), serial: r.serial, background: r.background, thread: r.thread.clone()
+        broadcast: r.broadcast, prefetch: r.prefetch, restore: r.restore, files: r.files.clone(), blob: move blob
+    }
     let task = Task { req: move req, cancelled: move cancelled }
     let done = std.sync.Channel.new<bool>(1)
     let work = WindowTask { task: move task, host, done: done.sink() }
@@ -532,7 +591,7 @@ priv fn next_work(s: State, count: u64) -> Option<u64> {
 
 priv fn sync_work(r: Request) -> bool { r.verb == "sync" || r.verb == "sync-list" }
 
-priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, WindowInbox } {
+priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, std.sys.Fs, WindowInbox } {
     let dirty = false
     for _ in 0..jobs.len() {
         if jobs.try_recv() is .Ok(item) {
@@ -565,8 +624,22 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, no
 /// Keep only opaque room identifiers and section choices. Unconfirmed identities,
 /// including a helper whose identity check failed, never share a preference file.
 priv fn sidebar_file(s: State) -> str {
-    if s.prefs.is_empty() || !s.live || (s.host != "slack" && s.host != "google") || !local_account(s.account) { return "" }
-    "${s.prefs}.${s.host}.${s.account}.rooms"
+    if s.live { sidebar_path(s.prefs, s.host, s.account) } else { "" }
+}
+
+priv fn sidebar_path(prefs: str, host: str, account: str) -> str {
+    if prefs.is_empty() || (host != "slack" && host != "google") || !local_account(account) { return "" }
+    "$prefs.$host.$account.rooms"
+}
+
+/// Without a file nothing was arranged or hidden yet. Any other problem means that nobody knows.
+priv fn sidebar_read(file: str) -> Option<RoomPrefs> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, 524288) catch { std.sys.IoError { kind, .. } =>
+        return if kind == .NotFound { .Some(RoomPrefs {}) } else { .None }
+    }
+    let .Ok(json) = (try data.to_str()) else { return .None }
+    let .Ok(prefs) = (try std.json.decode<RoomPrefs>(json)) else { return .None }
+    .Some(prefs)
 }
 
 priv fn sidebar_sync(mut s: State) needs { std.sys.Fs } {
@@ -575,10 +648,9 @@ priv fn sidebar_sync(mut s: State) needs { std.sys.Fs } {
         let file = sidebar_file(s)
         if file.is_empty() { return }
         s.nav_file = move file
-        if (try std.sys.Fs.read_regular_bounded_nofollow(s.nav_file, 524288)) is .Ok(data) &&
-           (try data.to_str()) is .Ok(json) && (try std.json.decode<RoomPrefs>(json)) is .Ok(prefs) {
-            room_nav_load(mut s, move prefs)
-        }
+        let prefs = sidebar_read(s.nav_file)
+        s.nav_known = prefs.is_some()
+        if move prefs is .Some(saved) { room_nav_load(mut s, move saved) }
         s.nav_saved = s.nav.revision
     }
     if s.nav.revision != s.nav_saved {
@@ -595,7 +667,7 @@ priv fn save_prefs(mut s: State, theme: u64, layout: Layout, connected: bool, ro
     if layout != s.layout {
         std.sys.Fs.write_atomic("${s.prefs}.layout", std.json.encode(s.layout)) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the layout and zoom." }
     }
-    if (s.live && (!connected || host != active_slot(s) || room != current(s))) || (connected && s.host == "demo") {
+    if (s.live && (!connected || !active_slot_is(s, host) || !current_is(s, room))) || (connected && s.host == "demo") {
         std.sys.Fs.write_atomic("${s.prefs}.place", std.json.encode(last_place(s))) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the last conversation." }
     }
 }
@@ -651,7 +723,7 @@ priv fn draft_clipboard(window: ui.Window, mut scene: ui.Scene<Msg>, mut s: Stat
 
 /// Use the same step driver as Window.poll_inputs_with. In particular a burst
 /// of keys can change focus before the paste, all in one native event batch.
-priv fn window_event(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+priv fn window_route(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost, ui.desktop.Host } {
     let (driver, pump) = ui.engine.RouteDriver.begin_step(mut window, ev, mut scene)
     let done = false
     defer { if !done { driver.abort(mut scene) } }
@@ -736,11 +808,14 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
     let provider = active_slot(s)
     let room = current(s)
     let first = true
+    let arranged: u64 = 0
     let drops = DropHost.attach(window.host_handle(), ui.engine.EV_TICK.to_u64()) == 1
     defer DropHost.close()
     capture_request(mut s)
     loop {
         let now = std.sys.Clock.now()
+        // Set before anything that arrived can move a row under the pointer.
+        s.nav.pressed = !scene.pressed().is_none()
         if reduced != s.guide.reduced {
             s.guide = KeyGuide { page: s.guide.page, reduced }
             scene.invalidate()
@@ -764,11 +839,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         }
         if s.fonts.pending.is_some() { font_apply(mut window, mut s); scene.invalidate() }
         let restoring = s.setup.page == .Restoring || s.setup.page == .Unlocking
-        let profile = s.profile.is_some()
         let editing_image = s.shots.editor.is_some()
-        if !profile && waiting(s, "profile", "") && s.profile_panel.anchor.w == 0.0 && scene.rect_of(s.profile_button) is .Some(box) {
-            s.profile_panel.anchor = box
-        }
         if advance_work(mut s, jobs, window.host_handle(), now) { scene.invalidate() }
         let image_saved = editing_image && s.shots.editor.is_none()
         if image_saved && s.inbox.visit.due { inbox_watch(mut s) }
@@ -796,9 +867,9 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
             let body = std.mem.take(mut s.clipboard)
             if !window.clipboard_write(body) { s.error = "Couldn’t copy the message."; scene.invalidate() }
         }
-        if !s.art.queue.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() || s.art.previews.full.is_some() {
+        if !s.art.queue.is_empty() || !s.art.ready.is_empty() || !s.art.stale.is_empty() || !s.art.previews.queue.is_empty() || s.art.previews.full.is_some() {
             // A newly available emoji can change line wrapping.
-            if s.art.queue.find_index(|item| item.key.starts_with("emoji:")).is_some() { thread_reflow(mut s) }
+            if s.art.queue.find_index(|item| item.key.starts_with("emoji:")).is_some() || s.art.ready.find_index(|item| item.key.starts_with("emoji:")).is_some() { thread_reflow(mut s) }
             art_sync(mut s.art, window.host_handle())
             scene.invalidate()
         }
@@ -815,18 +886,20 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
             scene.invalidate()
         }
         nav_reveal(mut s)
+        // A new order can come without any new message on screen, or wait for a press to end.
+        if s.nav.arranged != arranged { arranged = s.nav.arranged; scene.invalidate() }
         save_prefs(mut s, theme, layout, connected, room, provider)
         accounts_sync(mut s)
         slack_client_sync(mut s, client)
-        client = s.slack_client.clone()
+        if s.slack_client != client { client = s.slack_client.clone() }
         theme = s.theme
         layout = s.layout
         connected = s.live
-        provider = active_slot(s)
-        room = current(s)
+        if !active_slot_is(s, provider) { provider = active_slot(s) }
+        if !current_is(s, room) { room = current(s) }
         let kind = caret_step(mut caret, s, mut scene, mut window)
-        if (!profile && s.profile.is_some()) || image_saved {
-            scene.input_with(mut s, .Focus { id: if image_saved { editor_focus(s) } else { initial_focus(s) } }, draw, on)
+        if image_saved {
+            scene.input_with(mut s, .Focus { id: editor_focus(s) }, draw, on)
             let focused = caret_step(mut caret, s, mut scene, mut window)
             if !(focused is ui.engine.FrameKind.Idle) { kind = focused }
         }
@@ -850,13 +923,18 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
             scene.invalidate()
             kind = caret_step(mut caret, s, mut scene, mut window)
         }
-        let _ = window.set_cursor(pointer_cursor(scene, s.panel_drag.is_some(), s.panes.grip))
-        let active = scene.wants_frame()
+        let marked = pick_sync(mut s, mut scene, window)
+        let _ = window.set_cursor(pick_cursor(s, scene, pointer_cursor(scene, s.panel_drag.is_some(), s.panes.grip)))
         let frame = kind
-        if kind is ui.engine.FrameKind.Idle && caret_sync(mut caret, s, mut scene, std.sys.Clock.now()) {
+        if kind is ui.engine.FrameKind.Idle && caret_paint(mut caret, s, mut scene, std.sys.Clock.now()) {
             frame = .Paint
             window.encode(scene, frame)
         }
+        if marked {
+            if frame is ui.engine.FrameKind.Idle { frame = .Paint }
+            window.encode(scene, frame)
+        }
+        let active = scene.wants_frame() || caret.wave.running
         if !(frame is ui.engine.FrameKind.Idle) || window.has_pending_submit() || animating != active {
             let _ = window.present(mut scene, frame, active)
         }
@@ -870,7 +948,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         if prefetch > 0 { wait = std.num.min(wait, if prefetch > time { (prefetch - time + 999_999) / 1_000_000 } else { 0 }) }
         if sync > 0 { wait = std.num.min(wait, if sync > time { (sync - time + 999_999) / 1_000_000 } else { 0 }) }
         if !s.art.previews.queue.is_empty() || next_work(s, jobs.len()).is_some() { wait = 0 }
-        else if animating || !s.art.queue.is_empty() { wait = std.num.min(wait, 16u64) }
+        else if animating || !s.art.queue.is_empty() || !s.art.ready.is_empty() { wait = std.num.min(wait, 16u64) }
         else if s.art.scan && s.art.next_scan > now {
             wait = if s.art.next_scan > time { std.num.min(wait, (s.art.next_scan - time + 999_999) / 1_000_000) } else { 0 }
         }
@@ -891,7 +969,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         let previous_focus = caret.window
         caret_events(mut caret, mut into)
         s.arrivals.window = caret.window
-        if inbox_attend(mut s, caret.window == .Inactive) { scene.invalidate() }
+        if inbox_attend(mut s, window_away(s, caret.window)) { scene.invalidate() }
         if previous_focus != caret.window { s.art.scan = true; s.cards.scan = true }
         if previous_focus != .Active && caret.window == .Active {
             reduced = MotionHost.reduced() != 0

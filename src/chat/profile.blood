@@ -1,14 +1,158 @@
 namespace splack
 
+/// Details kept for the people opened last.
+priv const PROFILES: u64 = 128
+
+priv fn profile_focus() -> ui.Id { popover_id("profile").child("person").child("Close profile") }
+
+/// Whether a click on this author opens a profile. Google IDs must name exactly one person.
+priv fn profile_opens(s: State, user: str) -> bool {
+    if s.locked || s.expired { return false }
+    if s.host == "google" { mention_id(s.host, user) } else { s.host == "slack" && !user.is_empty() }
+}
+
+/// The one direct message with this Google user in the open account, unless it is open already.
+/// People are matched by ID only. With several conversations it is unclear which one is meant.
+priv fn profile_direct(s: State, user: str) -> Option<u64> {
+    if !s.live || s.host != "google" || !profile_opens(s, user) { return .None }
+    let found: Option<u64> = .None
+    for i in 0..s.rooms.len() {
+        let room = s.rooms[i]
+        if !room.dm || room.group || room.gone || room.user != user { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    if found == .Some(s.active) { .None } else { found }
+}
+
+/// Look for the conversation again: the list may have changed since the button was drawn.
+priv fn profile_message(mut s: State) {
+    let .Some(person) = s.profile else { return }
+    if profile_direct(s, person.id) is .Some(i) { open_room(mut s, i); return }
+    s.profile = .None
+    s.error = "That direct message is no longer available."
+}
+
+/// A visible control under the open panel. `user` is empty unless it opens a profile.
+priv struct ProfileButton { user: str, id: ui.Id, rect: ui.Rect }
+
+/// The photo and the name that open a profile, for the message in row `at` of a pane's `list`.
+priv fn profile_ids(list: ui.Id, pane: VimPane, at: u64) -> (ui.Id, ui.Id) {
+    let row = list.index(at)
+    if pane == .Replies { return (row.child("avatar"), row.child("content").child("meta").child("name")) }
+    let message = row.child("post").child("message")
+    (message.child("gutter").child("person"), message.child("content").child("meta").child("name"))
+}
+
+priv fn profile_feed(s: State) -> ui.Id { vim_list(s, .Messages).child("feed").child("rows") }
+
+/// The author buttons in view, and the controls that can cover one, in drawing order. They come from
+/// the messages of the frame that was laid out, in one pass, and only while a profile is open.
+priv fn profile_buttons(scene: ui.Scene<Msg>) -> Vec<ProfileButton> {
+    let decl = scene.slab.v.decl
+    let shown = scene.slab.shown
+    let found: Vec<ProfileButton> = []
+    // Laying out a frame moves its messages here.
+    let .Some(block) = scene.routing.current else { return move found }
+    let msgs = scene.bindings[block].msgs
+    let .Some(panel) = decl.find(ui.key("window").child("profile")) else { return move found }
+    let last = std.num.min(panel.to_u64(), std.num.min(shown.id.len(), shown.clip.len()))
+    for node in 0..last {
+        let .Some(at) = decl.msg[node] else { continue }
+        if at.to_u64() >= msgs.len() || shown.id[node] != decl.id[node] { continue }
+        let rect = ui.engine.clip_to(shown.clip[node], shown.presented[node])
+        if rect.w <= 0.0 || rect.h <= 0.0 { continue }
+        if msgs[at.to_u64()] is .Profile(user, id) { found.push(ProfileButton { user: user.clone(), id, rect }) }
+        else if !found.is_empty() { found.push(ProfileButton { user: "", id: decl.id[node], rect }) }
+    }
+    move found
+}
+
+/// Whether the panel is already open for this person at this button, as in a double click.
+priv fn profile_kept(s: State, user: str, button: ui.Id) -> bool {
+    s.profile is .Some(open) && open.id == user && s.profile_button == button
+}
+
+/// Let a press on the backdrop pick an author. Any other press is left to the backdrop, which
+/// closes the panel.
+priv fn profile_switch(s: State, mut v: ui.View<Msg>) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        if !(e.kind is .Down { button: .Left, .. }) { return .Pass }
+        let i = s.profile_people.len()
+        while i > 0 {
+            i -= 1
+            let b = s.profile_people[i]
+            if !b.rect.contains(e.rect.x + e.x, e.rect.y + e.y) { continue }
+            return if b.user.is_empty() { .Pass } else { .Send(.Profile(b.user.clone(), b.id)) }
+        }
+        .Pass
+    }
+}
+
+/// Open the panel at once with what is known: the details from last time, or else the name on the
+/// message. The photo and presence have their own caches. The answer fills in the rest.
+priv fn profile_open(mut s: State, user: str, button: ui.Id) {
+    s.profile_button = button
+    s.profile_panel = Popover {}
+    let known = s.art.people.lookup(user)
+    if known.is_none() {
+        known = .Some(Profile { id: user.clone(), name: profile_name(s, user, button), title: "", pronouns: "", status: "", emoji: "", glyph: "", presence: "", photo: "" })
+    }
+    s.profile = move known
+}
+
+/// The author name on the message whose `button` was clicked. The same person can have an older name
+/// on another message, so any message by `user` is only a fallback.
+priv fn profile_name(s: State, user: str, button: ui.Id) -> str {
+    let other = ""
+    if s.history.get_view(current(s)) is .Some(posts) {
+        let list = profile_feed(s)
+        for i in 0..posts.len() {
+            if posts[i].user != user { continue }
+            let (photo, name) = profile_ids(list, .Messages, i)
+            if button == photo || button == name { return posts[i].author.clone() }
+            if other.is_empty() { other = posts[i].author.clone() }
+        }
+    }
+    if s.threads.selected is .Some(i) {
+        let t = s.threads.items[i]
+        let list = vim_list(s, .Replies)
+        for at in 0..t.replies.len() + 1 {
+            let post = if at == 0 { t.root } else { t.replies[at - 1] }
+            if post.user != user { continue }
+            let (photo, name) = profile_ids(list, .Replies, at)
+            if button == photo || button == name { return post.author.clone() }
+            if other.is_empty() { other = post.author.clone() }
+        }
+    }
+    move other
+}
+
+/// Remember the details, and show them if the panel is still open for this person.
+priv fn profile_receive(mut s: State, person: Profile) {
+    if !person.photo.is_empty() { art_queue(mut s.art, [Art { key: "user:${person.id}", path: person.photo.clone() }]) }
+    let _ = s.art.people.shift_remove(person.id)
+    if s.art.people.len() >= PROFILES {
+        let oldest = s.art.people.keys_view()[0].clone()
+        let _ = s.art.people.shift_remove(oldest)
+    }
+    s.art.people.insert(person.id.clone(), person.clone())
+    if s.profile is .Some(open) && open.id == person.id { s.profile = .Some(person.clone()) }
+}
+
 priv fn profile_panel(s: State, person: Profile, mut v: ui.View<Msg>, p: Palette) {
     let small = type_style(mut v, 12.0, p.muted, false)
+    let google = s.host == "google"
+    // The helper falls back to the ID.
+    let name = if google && (person.name.is_empty() || person.name == person.id) { "Name unavailable" } else { person.name.clone() }
     let spec = PopoverSpec { width: 322.0, pad: 14.0, gap: 10.0, leading: true }
     popover(s, mut v, p, "profile", "Profile", s.profile_panel, spec, .Close) { mut v =>
         v.row("person", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-            art_avatar(s, mut v, "avatar", person.id, person.name, 46.0, p.bg)
+            art_avatar(s, mut v, "avatar", person.id, name, 46.0, p.bg)
             v.col("details", ui.Box { gap: 4.0 }) { mut v =>
-                v.text("name", person.name, type_style(mut v, 16.0, p.text, true))
+                v.text("name", name, type_style(mut v, 16.0, p.text, true))
                 if !person.pronouns.is_empty() { v.text("pronouns", person.pronouns, small) }
+                if google { v.text("account", slot_title(s, active_slot(s)), small) }
                 let status = presence_label(s.art, person.id)
                 if !status.is_empty() {
                     v.text("presence", status, type_style(mut v, 12.0, if status == "Active" { p.green } else { p.muted }, false))
@@ -24,5 +168,6 @@ priv fn profile_panel(s: State, person: Profile, mut v: ui.View<Msg>, p: Palette
                 v.text("label", "$mark ${person.status}".trim(), type_style(mut v, 13.0, p.text, false))
             }
         }
+        if profile_direct(s, person.id).is_some() { control(mut v, p, "Open direct message", false, .ProfileMessage) }
     }
 }

@@ -72,8 +72,8 @@ static void notify_push(uint32_t kind, uint64_t ident, uint32_t value, NSString 
     event.text = [text dataUsingEncoding:NSUTF8StringEncoding];
     os_unfair_lock_lock(&g_lock);
     if (g_events == nil) g_events = [NSMutableArray array];
-    // Only the last status matters. Clicks and replies are the user's, so none are dropped.
-    if (kind == EVENT_STATUS || kind == EVENT_FAILED) {
+    // Only the last permission status matters. Each failure belongs to a separate notification.
+    if (kind == EVENT_STATUS) {
         NSIndexSet *old = [g_events indexesOfObjectsPassingTest:^BOOL(SplackNotifyEvent *e, __unused NSUInteger i, __unused BOOL *stop) {
             return e.kind == kind;
         }];
@@ -93,7 +93,11 @@ static NSString *notify_name(uint64_t ident) {
 static uint64_t notify_ident(NSString *name) {
     NSString *prefix = [g_session stringByAppendingString:@"."];
     if (prefix == nil || ![name hasPrefix:prefix]) return 0;
-    return strtoull([name substringFromIndex:prefix.length].UTF8String, NULL, 10);
+    // strtoull also accepts signs, whitespace and a numeric prefix of a longer string.
+    // A callback may only address the exact identifier that was posted.
+    NSString *number = [name substringFromIndex:prefix.length];
+    uint64_t ident = strtoull(number.UTF8String ?: "", NULL, 10);
+    return ident != 0 && [name isEqualToString:notify_name(ident)] ? ident : 0;
 }
 
 // ---- Clicks and replies ----
@@ -401,7 +405,9 @@ int32_t splack_notify_post(uint64_t ident, uint64_t group, const uint8_t *title,
         // The default level, so Focus and scheduled summaries hold it back like any other app's.
         content.interruptionLevel = UNNotificationInterruptionLevelActive;
         if (reply != 0) content.categoryIdentifier = kCategory;
-        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:ident == 0 ? kTest : notify_name(ident) content:content trigger:nil];
+        // A delivery report has no chat to open. A click just brings the app forward.
+        NSString *name = ident == 0 ? kTest : (reply ? notify_name(ident) : NSUUID.UUID.UUIDString);
+        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:name content:content trigger:nil];
         UNUserNotificationCenter *center = notify_center();
         [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
             if (ident != 0) {

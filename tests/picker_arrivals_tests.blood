@@ -1,0 +1,180 @@
+namespace splack
+
+priv const ARRIVED: str = "Zadie Quill"
+
+/// Slack in front and Google behind it, with a palette, new tab or split already typed into.
+priv fn arrived_state(how: u64, tab: SwitchTab, query: str) -> State {
+    let s = people_state()
+    s.accounts.with_value_mut(0) { mut a => a.account = SYNC_OTHER.clone() }
+    access_open(mut s, how, tab, query)
+    assert s.quick.known.ready && !arrived_shown(s)
+    s.work = []
+    s.pending = ""
+    move s
+}
+
+/// Through the merge that a background pass uses.
+priv fn arrived_sync(mut s: State, away: bool, move room: Room) {
+    let slot = if away { "google" } else { "slack" }
+    let account = if away { SYNC_OTHER.clone() } else { s.account.clone() }
+    s.sync.slots.insert(slot.clone(), SyncSlot { account: account.clone(), epoch: "100.000000" })
+    let r = Request { helper: "", verb: "sync", id: "", body: "", slot, account: account.clone(), background: true }
+    let n = inbox_rooms(s, r.slot).len()
+    let _ = sync_receive(mut s, r, Reply { account, rooms: [move room] }, T0)
+    assert inbox_rooms(s, r.slot).len() == n + 1
+}
+
+priv fn arrived_friend() -> Room { Room { id: "NEW", name: ARRIVED.clone(), dm: true } }
+
+priv fn arrived_shown(s: State) -> bool {
+    for row in s.quick.rows {
+        match row.item {
+            .Room(i) => if s.rooms[i].name == ARRIVED { return true }
+            .Away(i) => if s.quick.known.names[i] == ARRIVED { return true }
+            .Complete(i) => if s.quick.completions[i].label == ARRIVED { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+test "a person who arrives while a picker is open is found on the next change, not before" {
+    for away in [false, true] {
+        for how in 0..3u64 {
+            for (query, next) in [("zadi", "zadie"), ("@zadi", "@zadie")] {
+                let s = arrived_state(how, .Conversations, query)
+                let revision = s.quick.revision
+                let rows = people_rows(s)
+                arrived_sync(mut s, away, arrived_friend())
+                assert s.quick.revision == revision && people_rows(s) == rows && s.filter == query
+                update(mut s, .Filter(next.clone()))
+                assert arrived_shown(s) && s.work.is_empty() && s.pending.is_empty()
+            }
+        }
+        for (tab, query, next) in [(SwitchTab.All, "zadi", "zadie"), (SwitchTab.All, "@zadi", "@zadie"), (SwitchTab.Messages, "from:zadi", "from:zadie"), (SwitchTab.All, "in:zadi", "in:zadie"), (SwitchTab.Conversations, "is:dm zadi", "is:dm zadie")] {
+            let s = arrived_state(0, tab, query)
+            arrived_sync(mut s, away, arrived_friend())
+            assert !arrived_shown(s)
+            update(mut s, .Filter(next.clone()))
+            assert arrived_shown(s) && s.work.is_empty()
+        }
+        // Changing section is enough.
+        let s = arrived_state(0, .All, "zadie")
+        arrived_sync(mut s, away, arrived_friend())
+        update(mut s, .SwitchTab(.Conversations))
+        assert arrived_shown(s)
+    }
+}
+
+test "an account that becomes available behind an open picker is listed on the next change" {
+    for ended in [false, true] {
+        for (tab, query, next) in [(SwitchTab.All, "zadi", "zadie"), (SwitchTab.Conversations, "@zadi", "@zadie"), (SwitchTab.Messages, "from:zadi", "from:zadie")] {
+            let s = people_state()
+            let other = people_account("slack-two", [arrived_friend()])
+            other.expired = ended
+            other.locked = !ended
+            s.accounts.insert("slack:2", move other)
+            access_open(mut s, 0, tab, query)
+            assert !arrived_shown(s)
+            let _ = s.accounts.modify("slack:2", { mut a => a.expired = false; a.locked = false })
+            update(mut s, .Filter(next.clone()))
+            assert arrived_shown(s)
+            // Access that ends again takes the names away again.
+            let _ = s.accounts.modify("slack:2", { mut a => if ended { a.expired = true } else { a.locked = true } })
+            update(mut s, .Filter(query.clone()))
+            assert !arrived_shown(s)
+        }
+    }
+}
+
+test "a workspace resumed behind an open picker joins the accounts already read" {
+    for how in 0..3u64 {
+        let s = storage_live()
+        s.accounts.insert("slack:2", people_account("slack-two", [Room { id: "D9", name: "Zoe", dm: true }]))
+        s.recent.insert("google", "NEW")
+        resume_workspaces(mut s, 10)
+        assert waiting(s, "resume-slot", "")
+        let serial = s.serial
+        access_open(mut s, how, .Conversations, "@zadi")
+        assert s.quick.known.ready && !arrived_shown(s)
+        let revision = s.quick.revision
+        receive(mut s, serial, Reply { account: ARRIVAL_ACCOUNT, rooms: [arrived_friend()] }, 20)
+        assert s.accounts.contains("google") && s.quick.revision == revision && !arrived_shown(s)
+        update(mut s, .Filter("@zadie"))
+        assert arrived_shown(s)
+    }
+}
+
+test "a conversation that comes back or gets its real name in another account is found" {
+    for renamed in [false, true] {
+        let s = people_state()
+        let room = if renamed { Room { id: "NEW", name: "Direct message", dm: true } } else { Room { gone: true, ..arrived_friend() } }
+        s.accounts.with_value_mut(0) { mut a => a.rooms.push(room.clone()) }
+        access_open(mut s, 0, .Conversations, "zadi")
+        assert !arrived_shown(s)
+        s.accounts.with_value_mut(0) { mut a =>
+            let rooms = a.rooms.clone()
+            rooms[rooms.len() - 1] = arrived_friend()
+            sync_list(mut a, Reply { account: "google-one", rooms })
+        }
+        update(mut s, .Filter("zadie"))
+        assert arrived_shown(s)
+    }
+}
+
+test "names are read again once per arrival, and not on every key" {
+    let s = arrived_state(0, .All, "zadi")
+    assert query_current(s, s.quick.known)
+    for away in [false, true] {
+        arrived_sync(mut s, away, Room { id: "NEW", name: ARRIVED.clone(), dm: true })
+        assert !query_current(s, s.quick.known)
+        update(mut s, .Filter("zadie"))
+        assert query_current(s, s.quick.known) && s.quick.listed == s.rooms.len()
+    }
+    // A sleeping account with names of its own is no reason to read again.
+    let other = people_account("slack-two", [arrived_friend()])
+    other.locked = true
+    s.accounts.insert("slack:2", move other)
+    assert query_current(s, s.quick.known)
+}
+
+test "a corrected room kind in another account changes which picker scope finds it" {
+    let s = arrived_state(0, .Conversations, "@zad")
+    arrived_sync(mut s, true, Room { id: "spaces/N", name: ARRIVED })
+    update(mut s, .Filter("@zadi"))
+    assert !arrived_shown(s)
+    let _ = s.accounts.modify("google", { mut a =>
+        let rooms = a.rooms.clone()
+        rooms[rooms.len() - 1].dm = true
+        sync_list(mut a, Reply { account: SYNC_OTHER, rooms })
+    })
+    update(mut s, .Filter("@zadie"))
+    assert arrived_shown(s)
+    update(mut s, .Filter("#zadie"))
+    assert !arrived_shown(s)
+}
+
+test "a conversation search can become a sender search without reopening the picker" {
+    let s = arrived_state(0, .All, "zadi")
+    assert !s.quick.known.senders && s.quick.known.people.is_empty()
+    let _ = s.accounts.modify("google", { mut a =>
+        a.history.insert("spaces/S", [Post { author: ARRIVED, time: "10:40", text: "chart review" }])
+    })
+    update(mut s, .Filter("from:zadi"))
+    assert arrived_shown(s) && s.quick.known.senders
+    update(mut s, .Filter("from:\"Zadie Quill\" chart"))
+    assert s.quick.messages.len() == 1 && s.quick.messages[0].slot == "google"
+    assert s.quick.messages[0].post.author == ARRIVED
+}
+
+test "a resize that reads new names keeps the highlighted person" {
+    let s = people_state()
+    s.accounts.with_value_mut(0) { mut a => a.rooms.push(Room { id: "spaces/N", name: "Maya Novak", dm: true }) }
+    access_open(mut s, 0, .Conversations, "maya")
+    let .Some(at) = s.quick.rows.find_index(|row| row.item is .Away(i) && s.quick.known.places[i].room == "spaces/N") else { assert false; return }
+    s.cursor = at
+    // One more here moves the place of every name in the other accounts.
+    arrived_sync(mut s, false, Room { id: "NEW", name: "Maya Abel", dm: true })
+    switch_resize(mut s, true)
+    assert s.quick.rows[s.cursor].item is .Away(i) && s.quick.known.places[i].room == "spaces/N"
+}

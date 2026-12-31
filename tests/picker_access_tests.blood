@@ -1,0 +1,179 @@
+namespace splack
+
+/// Slack in front with "Wanted" in both accounts, each with one loaded message and an unsent draft.
+priv fn access_state() -> State {
+    let s = queue_live()
+    s.today = "2026-12-30"
+    s.threads = Threads { seeded: true }
+    s.rooms[1].name = "Wanted here"
+    s.history.insert("C1", [queue_post("8.1", "hello")])
+    s.history.insert("C2", [access_post("C2")])
+    s.drafts.insert("C2", "unsent here")
+    let other = people_account("google-one", [Room { id: "spaces/A", name: "Previous" }, Room { id: "spaces/B", name: "Wanted there", unread: true }])
+    other.history.insert("spaces/B", [access_post("spaces/B")])
+    other.drafts.insert("spaces/B", "unsent there")
+    s.accounts.insert("google", move other)
+    move s
+}
+
+priv fn access_post(room: str) -> Post { Post { author: "Bo", time: "10:00", date: "2026-12-30", ts: "9.1", thread: "9.1", replies: 1, text: "wanted words", room: room.clone() } }
+
+/// What can end while a palette is open: the room, access to the account, its sign-in, its identity.
+@derive(Copy, Eq)
+priv enum AccessEnd { Gone, Locked, Expired, Replaced, Closed }
+
+priv fn access_end(mut s: State, away: bool, end: AccessEnd) {
+    if away {
+        if end == .Closed { let _ = s.accounts.remove("google"); return }
+        let _ = s.accounts.modify("google", { mut a =>
+            match end { .Gone => a.rooms[1].gone = true, .Locked => a.locked = true, .Expired => a.expired = true, _ => a.account = "google-two" }
+        })
+    } else { match end { .Gone => s.rooms[1].gone = true, .Locked => s.locked = true, _ => s.expired = true } }
+}
+
+/// Open the command palette, a new tab or a split.
+priv fn access_open(mut s: State, how: u64, tab: SwitchTab, query: str) {
+    match how { 0 => update(mut s, .Switch), 1 => update(mut s, .Pane(.NewTab)), _ => update(mut s, .Pane(.Split { down: false })) }
+    update(mut s, .SwitchTab(tab))
+    update(mut s, .Filter(query.clone()))
+}
+
+/// The row that leads to one of the two rooms.
+priv fn access_row(s: State, away: bool) -> Option<u64> {
+    for i in 0..s.quick.rows.len() {
+        let hit = match s.quick.rows[i].item {
+            .Room(k) => !away && s.rooms[k].id == "C2"
+            .Away(k) => away && s.quick.known.places[k].room == "spaces/B"
+            .Message(k) => s.quick.messages[k].post.room == (if away { "spaces/B" } else { "C2" })
+            _ => false
+        }
+        if hit { return .Some(i) }
+    }
+    .None
+}
+
+test "a result that can no longer be opened says so, opens nothing and leaves the next results" {
+    for away in [false, true] {
+        let ends: Vec<AccessEnd> = if away { [.Gone, .Locked, .Expired, .Replaced, .Closed] } else { [.Gone, .Locked, .Expired] }
+        for end in ends {
+            for how in 0..3u64 {
+                let other: SwitchTab = if how == 1 { .Threads } else { .Messages }
+                for (tab, query) in [(SwitchTab.Conversations, "wanted"), (SwitchTab.Conversations, "#wanted"), (other, "wanted")] {
+                    let s = access_state()
+                    access_open(mut s, how, tab, query)
+                    let panes = s.panes.items.len()
+                    let .Some(row) = access_row(s, away) else { assert false; return }
+                    access_end(mut s, away, end)
+                    s.cursor = row
+                    queue_do(mut s, .Choose)
+                    assert s.switching && !s.quick.problem.is_empty() && (end != .Gone || s.quick.problem == ROOM_GONE)
+                    assert active_slot(s) == "slack" && current(s) == "C1" && s.panes.items.len() == panes && s.work.is_empty() && s.pending.is_empty()
+                    assert s.drafts.lookup("C2") == .Some("unsent here")
+                    // Typing again, in the same palette, no longer lists it, but still lists the other account.
+                    update(mut s, .Filter("$query "))
+                    // Somebody else's sign-in in the same slot is listed as theirs.
+                    assert access_row(s, away).is_some() == (end == .Replaced) && access_row(s, !away).is_some() && s.quick.problem.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "people are found with @ until their conversation is gone" {
+    let s = access_state()
+    s.rooms[1].dm = true
+    access_open(mut s, 0, .All, "@wanted")
+    let .Some(row) = access_row(s, false) else { assert false; return }
+    s.rooms[1].gone = true
+    s.cursor = row
+    queue_do(mut s, .Choose)
+    assert s.quick.problem == ROOM_GONE && current(s) == "C1"
+    update(mut s, .Filter("@wante"))
+    assert access_row(s, false).is_none()
+}
+
+test "a list that arrives behind an open palette counts at once and moves nothing" {
+    for how in 0..3u64 {
+        let s = access_state()
+        s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
+        access_open(mut s, how, .Conversations, "wanted")
+        s.pending = ""
+        s.work = []
+        let .Some(row) = access_row(s, false) else { assert false; return }
+        roster_receive(mut s, Reply { account: s.account.clone(), rooms: [Room { id: "C3", name: "three" }, Room { id: "C1", name: "one" }] })
+        assert s.roster.is_some() && roster_ids(s) == "C1 C2 C3"
+        s.cursor = row
+        queue_do(mut s, .Choose)
+        assert s.quick.problem == ROOM_GONE && current(s) == "C1"
+        // Closing applies the list. The draft keeps its row, and the sidebar opens it here or in a tab.
+        update(mut s, .Switch)
+        assert roster_apply(mut s) && roster_ids(s) == "C3 C1 C2" && s.rooms[2].gone
+        if how == 0 { room_nav_update(mut s, .Open("C2")) } else { room_nav_update(mut s, .Tab("C2")) }
+        assert current(s) == "C2" && s.drafts.lookup("C2") == .Some("unsent here")
+    }
+}
+
+test "filters, recent rooms and message search leave out a room kept for its draft" {
+    let s = access_state()
+    s.rooms[1].unread = true
+    for gone in [false, true] {
+        s.rooms[1].gone = gone
+        for (tab, query) in [(SwitchTab.All, ""), (SwitchTab.All, "wanted"), (SwitchTab.Conversations, ""), (SwitchTab.Conversations, "is:unread"), (SwitchTab.Conversations, "in:wanted"), (SwitchTab.Messages, "words"), (SwitchTab.Messages, "in:wanted")] {
+            s.switching = false
+            access_open(mut s, 0, tab, query)
+            assert access_row(s, false).is_some() != gone
+            assert access_row(s, true).is_some() == !query.is_empty()
+        }
+        update(mut s, .Filter("in:wan"))
+        assert s.quick.completions.find_index(|c| c.label == "Wanted here").is_some() != gone
+        s.switching = false
+        s.search = Search { generation: s.generation }
+        update(mut s, .Search(.Open))
+        update(mut s, .Search(.Edit("words")))
+        assert s.search.hits.is_empty() == gone
+        s.search.open = false
+    }
+}
+
+test "a message search result whose room or account closed stays put and says why" {
+    for locked in [false, true] {
+        let s = access_state()
+        update(mut s, .Search(.Open))
+        update(mut s, .Search(.Edit("words")))
+        assert s.search.hits.len() == 1
+        if locked { s.locked = true } else { s.rooms[1].gone = true }
+        // The first row offers to ask Slack.
+        update(mut s, .Search(.Pick(1)))
+        assert s.search.open && current(s) == "C1" && s.search.error.contains(if locked { "Reconnect" } else { "isn’t in your conversation list" })
+        search_sync(mut s)
+        assert s.search.hits.is_empty()
+    }
+}
+
+test "with only a removed room left, the palette still offers actions and the sidebar its draft" {
+    let s = queue_live()
+    s.rooms = [Room { id: "C2", name: "Wanted", gone: true }]
+    s.history.insert("C2", [access_post("C2")])
+    s.drafts.insert("C2", "unsent")
+    for how in 0..3u64 {
+        s.switching = false
+        access_open(mut s, how, .Conversations, "")
+        assert s.switching && s.quick.rows.is_empty()
+        queue_do(mut s, .Choose)
+        assert s.switching && current(s) == "C2"
+        if how == 0 { update(mut s, .SwitchTab(.All)); assert !s.quick.rows.is_empty() && access_row(s, false).is_none() }
+    }
+    update(mut s, .Switch)
+    room_nav_update(mut s, .Open("C2"))
+    assert current(s) == "C2" && s.drafts.lookup("C2") == .Some("unsent") && s.error.is_empty()
+}
+
+test "a hidden room is still found by name and opened" {
+    let s = access_state()
+    s.nav.prefs.hidden = ["C2"]
+    access_open(mut s, 0, .All, "wanted")
+    let .Some(row) = access_row(s, false) else { assert false; return }
+    s.cursor = row
+    queue_do(mut s, .Choose)
+    assert !s.switching && current(s) == "C2"
+}

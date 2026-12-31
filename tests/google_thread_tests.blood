@@ -1,0 +1,623 @@
+namespace splack
+
+// Opening one reply of a Google group chat. Pages have the shape the Google helper returns: room
+// history has only first messages, and a thread page is oldest first with `reply` on each reply.
+
+priv const GT_ROOM: str = "spaces/GROUP1"
+priv const GT_THREAD: str = "spaces/GROUP1/threads/T1"
+priv const GT_ROOT: str = "spaces/GROUP1/messages/T1.T1"
+
+priv fn gt_time(n: u64) -> str { "2026-12-30T${10 + n / 60}:${if n % 60 < 10 { "0" } else { "" }}${n % 60}:00.000" }
+
+priv fn gt_post(name: str, thread: str, n: u64, text: str) -> Post {
+    let created = gt_time(n)
+    Post {
+        author: "Bo", user: "users/2", text: text.clone(), date: "2026-12-30", time: created[11..16].clone(), created: created.clone(), createTime: "${created}Z"
+        ts: "spaces/GROUP1/messages/$name", thread: "spaces/GROUP1/threads/$thread"
+    }
+}
+
+priv fn gt_root(replies: u64) -> Post { Post { author: "Ana", user: "users/3", replies, ..gt_post("T1.T1", "T1", 0, "Where do we meet?") } }
+
+priv fn gt_reply(n: u64) -> Post { Post { reply: true, ..gt_post("T1.R$n", "T1", n, "answer $n") } }
+
+/// The thread from reply `from` to `end`, with its first message if `whole`.
+priv fn gt_thread(from: u64, end: u64, whole: bool = true) -> Reply {
+    let page = Reply {}
+    if whole { page.messages.push(gt_root(end)) }
+    for n in from..end + 1 { page.messages.push(gt_reply(n)) }
+    move page
+}
+
+/// Later talk in the same group chat, without the thread's first message.
+priv fn gt_recent() -> Reply { Reply { messages: [gt_post("X.X", "X", 200, "Lunch?"), gt_post("Y.Y", "Y", 201, "Yes")] } }
+
+priv fn gt_live() -> State {
+    let s = storage_live()
+    s.host = "google"
+    s.helper = "/helpers/google"
+    s.account = INBOX_GOOGLE
+    s.rooms = [Room { id: "spaces/HOME", name: "home" }, Room { id: GT_ROOM, name: "Ana, Bo", dm: true, group: true }]
+    inbox_enter(mut s)
+    move s
+}
+
+/// Put reply `n` in the inbox and open it from there.
+priv fn gt_choose(mut s: State, n: u64) {
+    let post = gt_reply(n)
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, Room { id: GT_ROOM, name: "Ana, Bo", dm: true, group: true }, GT_THREAD, post)
+    queue_do(mut s, .Inbox(.Show(.All)))
+    queue_do(mut s, .Inbox(.Open { slot: "google", key: search_key_in(GT_ROOM, post) }))
+}
+
+priv fn gt_open(s: State) -> view Thread from { s } { s.threads.items[s.threads.selected ?? 0] }
+
+/// The thread shows its real first message once, and each reply once.
+priv fn gt_whole(s: State, n: u64) {
+    assert s.threads.selected.is_some()
+    let t = gt_open(s)
+    assert t.id == GT_THREAD && t.room == GT_ROOM && t.root.ts == GT_ROOT && t.root.text == "Where do we meet?" && t.root.author == "Ana"
+    assert t.replies.len() == n && t.count == n
+    for post in t.replies { assert post.reply && post.ts != GT_ROOT }
+}
+
+test "a Google reply from an unknown thread opens under its real first message" {
+    let s = gt_live()
+    gt_choose(mut s, 3)
+    assert current(s) == GT_ROOM && !s.inbox.open && s.threads.selected.is_some()
+    // Until it loads, the reply's author must not pass for the author of the first message.
+    assert gt_open(s).root.author.is_empty() && gt_open(s).root.ts.is_empty()
+    queue_answer(mut s, "history", GT_ROOM, gt_recent())
+    let .Some(at) = s.work.find_index(|r| r.verb == "replies") else { assert false; return }
+    assert s.work[at].id == GT_ROOM && s.work[at].argument == GT_THREAD && s.work[at].thread == GT_THREAD && s.work[at].account == INBOX_GOOGLE
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+    gt_whole(s, 5)
+    assert s.error.is_empty() && s.work.is_empty() && s.inbox.rows.find_index(|r| r.key.ends_with(GT_ROOT)).is_none()
+}
+
+test "a room page with only thread replies still loads the chosen Google thread" {
+    let s = gt_live()
+    gt_choose(mut s, 3)
+    let before = s.serial
+    queue_answer(mut s, "history", GT_ROOM, Reply { error: "only thread replies in the latest messages", hasMore: true })
+    // The read that started with the jump is still the only one.
+    assert s.serial == before && s.work.len() == 1 && s.history_error == GT_ONLY && s.error.is_empty()
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+    gt_whole(s, 5)
+    assert s.history_error == GT_ONLY && s.error.is_empty() && s.found.is_none()
+    // The room said what it could. Asking again at once would only fail again.
+    assert s.work.is_empty() && s.pending.is_empty()
+}
+
+test "the first message in a loaded Google room is used at once" {
+    let s = gt_live()
+    history_page(mut s, GT_ROOM, [gt_root(5), gt_recent().messages[0].clone()], false)
+    gt_choose(mut s, 3)
+    let t = gt_open(s)
+    assert t.root.ts == GT_ROOT && t.root.text == "Where do we meet?" && t.count == 5
+}
+
+test "a room page brings the first message before the replies, and it stays out of the thread inbox" {
+    let s = gt_live()
+    gt_choose(mut s, 3)
+    queue_answer(mut s, "history", GT_ROOM, Reply { messages: [gt_root(5), gt_recent().messages[0].clone()] })
+    assert gt_open(s).root.ts == GT_ROOT && gt_open(s).count == 5
+    let .Some(book) = s.inbox.books.get_view("google") else { assert false; return }
+    let .Some(i) = book.items.find_index(|item| item.post.ts == GT_ROOT) else { assert false; return }
+    assert book.items[i].root.is_empty()
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+    gt_whole(s, 5)
+    // The room beside it is at the same message.
+    assert s.timeline.held && s.found.is_none()
+}
+
+test "a Google thread page without its first message says so and promotes no reply" {
+    let s = gt_live()
+    gt_choose(mut s, 150)
+    queue_answer(mut s, "history", GT_ROOM, gt_recent())
+    let page = gt_thread(100, 299, false)
+    page.error = "thread truncated to the latest 200 messages"
+    queue_answer(mut s, "replies", GT_ROOM, move page)
+    let t = gt_open(s)
+    assert t.root.ts.is_empty() && t.root.author.is_empty() && !t.root.text.contains("Loading") && t.replies.len() == 200
+    // The room can still bring it later.
+    history_page(mut s, GT_ROOM, [gt_root(299)], false)
+    assert gt_open(s).root.ts == GT_ROOT
+}
+
+test "a Google thread page cut short by the network does not call its first message gone" {
+    let s = gt_live()
+    gt_choose(mut s, 150)
+    queue_answer(mut s, "history", GT_ROOM, gt_recent())
+    let page = gt_thread(100, 199, false)
+    page.error = "network error: offline"
+    queue_answer(mut s, "replies", GT_ROOM, move page)
+    assert gt_open(s).root.text == THREAD_LOADING && gt_open(s).replies.len() == 100
+    queue_do(mut s, .Thread(.Load))
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 199))
+    gt_whole(s, 199)
+}
+
+test "an old reply is scrolled into view after the whole Google thread loads" {
+    let s = gt_live()
+    // Only the end of a thread is kept while it is closed.
+    let t = Thread { id: GT_THREAD, room: GT_ROOM, root: gt_root(80), count: 80, replies: gt_thread(61, 80, false).messages.clone(), named: true }
+    let _ = thread_add(mut s, move t)
+    gt_choose(mut s, 7)
+    let b = nav_bench(move s, 1100.0, 760.0)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+    queue_answer(mut b.s, "history", GT_ROOM, gt_recent())
+    nav_frame(mut b)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+    queue_answer(mut b.s, "replies", GT_ROOM, gt_thread(1, 80))
+    nav_frame(mut b)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+    gt_whole(b.s, 80)
+    let list = vim_list(b.s, .Replies)
+    let .Some(view) = b.scene.rect_of(list) else { assert false; return }
+    let .Some(row) = b.scene.rect_of(list.index(7)) else { assert false; return }
+    assert gt_open(b.s).replies[6].ts == gt_reply(7).ts
+    assert row.y >= view.y && row.y + row.h <= view.y + view.h
+    // Later refreshes leave the reader alone.
+    let before = b.scene.eph.scroll_at(list, b.scene.now_ns).x
+    assert b.s.threads.reveal.is_none() && b.s.found.is_none()
+    thread_request(mut b.s, b.s.threads.selected ?? 0, "replies")
+    b.s.background_sync = true
+    capture_request(mut b.s)
+    queue_answer(mut b.s, "replies", GT_ROOM, gt_thread(1, 81))
+    nav_frame(mut b)
+    for _ in 0..3u64 { if !view_settle(mut b.s, mut b.scene) { break }; nav_frame(mut b) }
+    let after = b.scene.eph.scroll_at(list, b.scene.now_ns).x
+    assert after - before < 1.0 && before - after < 1.0
+}
+
+test "a notification for an uncached Google thread leaves no copy of the reply over the room" {
+    let s = gt_live()
+    notice_open(mut s, NoticeAddress { slot: "google", account: INBOX_GOOGLE, room: GT_ROOM, root: GT_THREAD, post: gt_reply(2).ts })
+    assert s.threads.selected.is_some() && s.found.is_some()
+    queue_answer(mut s, "history", GT_ROOM, gt_recent())
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 3))
+    gt_whole(s, 3)
+    assert s.found.is_none() && !s.timeline.held
+    assert s.threads.reveal is .Some(goal) && !goal.wait && goal.post is .Some(post) && post.ts == gt_reply(2).ts
+}
+
+test "a deleted Google reply keeps its text in view after the thread loads" {
+    let s = gt_live()
+    gt_choose(mut s, 9)
+    queue_answer(mut s, "history", GT_ROOM, gt_recent())
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 3))
+    gt_whole(s, 3)
+    assert s.found is .Some(hit) && hit.text == "answer 9"
+}
+
+test "loading a Google thread again after a failure still goes to the chosen reply" {
+    let s = gt_live()
+    gt_choose(mut s, 3)
+    queue_answer(mut s, "history", GT_ROOM, gt_recent())
+    queue_answer(mut s, "replies", GT_ROOM, Reply { error: "network error: offline" })
+    assert s.threads.reveal.is_none() && s.work.is_empty() && s.error.contains("offline")
+    queue_do(mut s, .Thread(.Load))
+    assert s.threads.reveal is .Some(goal) && goal.post is .Some(post) && post.ts == gt_reply(3).ts
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+    gt_whole(s, 5)
+    assert s.found.is_none() && s.error.is_empty()
+    // From now on, loading goes to the newest reply again.
+    queue_do(mut s, .Thread(.Load))
+    assert s.threads.reveal is .Some(next) && next.post.is_none()
+}
+
+test "Escape before a Google thread loads stays in the room and a late page cannot reopen it" {
+    let s = gt_live()
+    gt_choose(mut s, 3)
+    queue_answer(mut s, "history", GT_ROOM, gt_recent())
+    let late = queue_serial(s, "replies", GT_ROOM)
+    queue_do(mut s, .Thread(.Back))
+    assert !thread_open(s) && current(s) == GT_ROOM && s.found.is_none()
+    receive(mut s, late, gt_thread(1, 5))
+    assert !thread_open(s) && !s.timeline.held && s.threads.reveal.is_none()
+    // The page was still worth keeping, under the right parent.
+    let .Some(i) = thread_find(s, GT_ROOM, GT_THREAD) else { assert false; return }
+    assert s.threads.items[i].root.ts == GT_ROOT && s.threads.items[i].replies.len() == 5
+}
+
+test "a Google reply opens from another workspace with its own draft" {
+    let s = inbox_pair()
+    let room = Room { id: GT_ROOM, name: "Ana, Bo", dm: true, group: true }
+    s.accounts.with_value_mut(0) { mut a =>
+        a.rooms.push(room.clone())
+        a.threads.drafts.insert("$GT_ROOM/$GT_THREAD", "half a thought")
+    }
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, room, GT_THREAD, gt_reply(3))
+    queue_do(mut s, .Inbox(.Toggle))
+    queue_do(mut s, .Inbox(.Choose))
+    assert s.host == "google" && s.account == INBOX_GOOGLE && current(s) == GT_ROOM
+    assert compose_key(s, true) == "$GT_ROOM/$GT_THREAD" && drafted(s, true) == "half a thought"
+    queue_answer(mut s, "history", GT_ROOM, gt_recent())
+    let .Some(at) = s.work.find_index(|r| r.verb == "replies") else { assert false; return }
+    assert s.work[at].helper == "/helpers/google" && s.work[at].account == INBOX_GOOGLE && s.work[at].argument == GT_THREAD
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+    gt_whole(s, 5)
+    assert drafted(s, true) == "half a thought"
+}
+
+test "a parent saved by an earlier version, a draft and a restored tab all find the first message" {
+    for kind in 0..3u64 {
+        let s = gt_live()
+        s.active = 1
+        if kind == 0 {
+            // What 0.2.0 could save: a stand-in with the thread's name, and the real message as a reply.
+            let stand = Post { author: "Bo", time: "10:03", text: "Loading original message…", ts: GT_THREAD, thread: GT_THREAD }
+            let _ = thread_add(mut s, Thread { id: GT_THREAD, room: GT_ROOM, root: move stand, count: 6, replies: gt_thread(1, 5).messages.clone(), named: true })
+        } else if kind == 1 {
+            let allowed: Set<str> = Set.new()
+            let _ = allowed.insert(GT_ROOM.clone())
+            restore_drafts(mut s, SavedDrafts { version: 1, account: INBOX_GOOGLE, items: [SavedDraft { room: GT_ROOM, thread: GT_THREAD, parent: GT_THREAD, text: "unsent" }] }, allowed)
+        } else { assert pane_thread(mut s, GT_ROOM, GT_THREAD) == .Some(0) }
+        thread_select(mut s, 0)
+        capture_request(mut s)
+        queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+        gt_whole(s, 5)
+        assert drafted(s, true) == (if kind == 1 { "unsent" } else { "" })
+    }
+}
+
+test "an unknown Slack thread still names its parent by the thread" {
+    let s = queue_live()
+    jump_to_message(mut s, Post { author: "Ana", time: "09:00", text: "reply", room: "C2", ts: "9.2", thread: "9.1" }, true)
+    let t = s.threads.items[s.threads.selected ?? 0]
+    assert t.root.ts == "9.1" && t.id == "9.1" && s.context == "9.1" && s.pending == "around" && s.found.is_some()
+}
+
+// ---- the thread and its room are read together
+
+priv const GT_ONLY: str = "only thread replies in the latest messages"
+
+/// How many reads of `verb` are queued.
+priv fn gt_reads(s: State, verb: str) -> u64 {
+    let n: u64 = 0
+    for r in s.work { if r.verb == verb { n += 1 } }
+    n
+}
+
+/// One read of the thread, first in line, and at most one of the room.
+priv fn gt_together(s: State, history: u64) {
+    assert gt_reads(s, "replies") == 1 && gt_reads(s, "history") == history && s.pending.is_empty()
+    let .Some(i) = next_work(s, 0) else { assert false; return }
+    let r = s.work[i]
+    assert r.verb == "replies" && r.id == GT_ROOM && r.argument == GT_THREAD && r.thread == GT_THREAD && !r.background
+    assert r.helper == "/helpers/google" && r.account == INBOX_GOOGLE && r.slot == request_slot(s)
+}
+
+test "a chosen Google reply is read beside its room, once each, whichever answers first" {
+    for thread_first in [true, false] {
+        for truncated in [false, true] {
+            let s = gt_live()
+            gt_choose(mut s, 150)
+            gt_together(s, 1)
+            let asked = s.serial
+            let page = if truncated { gt_thread(100, 299, false) } else { gt_thread(1, 199) }
+            if truncated { page.error = "thread truncated to the latest 200 messages" }
+            let room = Reply { messages: [gt_root(if truncated { 299 } else { 199 }), gt_recent().messages[0].clone()] }
+            if thread_first {
+                queue_answer(mut s, "replies", GT_ROOM, page.clone())
+                assert gt_reads(s, "history") == 1 && s.found.is_some()
+                queue_answer(mut s, "history", GT_ROOM, room)
+            } else {
+                queue_answer(mut s, "history", GT_ROOM, room)
+                queue_answer(mut s, "replies", GT_ROOM, page.clone())
+            }
+            assert s.serial == asked && s.work.is_empty() && s.pending.is_empty()
+            assert gt_open(s).root.ts == GT_ROOT && gt_open(s).loaded && gt_open(s).count == (if truncated { 299 } else { 199 })
+            assert s.found.is_none() && s.timeline.held && s.error == page.error
+            assert s.threads.reveal is .Some(goal) && !goal.wait && goal.post is .Some(post) && post.ts == gt_reply(150).ts
+        }
+    }
+}
+
+test "a reply deleted since the last visit costs no second read" {
+    for thread_first in [true, false] {
+        let s = gt_live()
+        let _ = thread_add(mut s, Thread { id: GT_THREAD, room: GT_ROOM, root: gt_root(6), count: 6, replies: gt_thread(1, 6, false).messages.clone(), named: true })
+        gt_choose(mut s, 3)
+        let asked = s.serial
+        let room = Reply { messages: [gt_root(5)] }
+        if thread_first {
+            queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+            queue_answer(mut s, "history", GT_ROOM, room)
+        } else {
+            queue_answer(mut s, "history", GT_ROOM, room)
+            queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+        }
+        gt_whole(s, 5)
+        assert s.serial == asked && s.work.is_empty()
+    }
+}
+
+test "a warm Google room asks only for the thread, and an empty one still finishes" {
+    let s = gt_live()
+    s.prefetch.now = 1_000_000_000_000
+    s.prefetch.pages.insert(GT_ROOM.clone(), Prefetched { posts: [gt_root(5)], more: false, at: s.prefetch.now, active: gt_time(300) })
+    gt_choose(mut s, 3)
+    gt_together(s, 0)
+    queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+    gt_whole(s, 5)
+    assert s.work.is_empty() && s.found.is_none()
+    let empty = gt_live()
+    gt_choose(mut empty, 3)
+    queue_answer(mut empty, "replies", GT_ROOM, gt_thread(1, 5))
+    queue_answer(mut empty, "history", GT_ROOM, Reply {})
+    gt_whole(empty, 5)
+    assert empty.work.is_empty() && empty.found.is_none()
+}
+
+test "a jump takes over reads that are already running" {
+    let s = gt_live()
+    let _ = thread_add(mut s, Thread { id: GT_THREAD, room: GT_ROOM, root: gt_root(5), count: 5, named: true })
+    for verb in ["replies", "history"] {
+        s.serial += 1
+        let r = Request { helper: "/helpers/google", slot: request_slot(s), verb: verb.clone(), id: GT_ROOM, body: "", account: INBOX_GOOGLE, serial: s.serial, started: true, background: true }
+        if verb == "replies" { r.argument = GT_THREAD; r.thread = GT_THREAD } else { r.prefetch = true }
+        s.work.push(move r)
+    }
+    let asked = s.serial
+    gt_choose(mut s, 3)
+    assert s.serial == asked && s.work.len() == 2
+    for r in s.work { assert !r.background && !r.prefetch }
+    // Leaving and coming back uses them too.
+    queue_do(mut s, .Thread(.Back))
+    queue_do(mut s, .Inbox(.Open { slot: "google", key: search_key_in(GT_ROOM, gt_reply(3)) }))
+    assert s.serial == asked && s.work.len() == 2
+}
+
+test "moving on to another Google reply drops reads that never started, and late ones stay in their thread" {
+    for started in [false, true] {
+        let s = gt_live()
+        gt_choose(mut s, 3)
+        let first = queue_serial(s, "replies", GT_ROOM)
+        if started { for i in 0..s.work.len() { s.work[i].started = true } }
+        let room = Room { id: "spaces/HOME", name: "home" }
+        let post = Post { author: "Cy", text: "elsewhere", time: "15:00", date: "2026-12-30", created: gt_time(301), ts: "spaces/HOME/messages/H.R1", thread: "spaces/HOME/threads/H", reply: true, mentioned: true }
+        inbox_arrived(mut s, "google", INBOX_GOOGLE, room, post.thread, post)
+        // Something unread in a third place must stay unread.
+        s.rooms.push(Room { id: "spaces/OTHER", name: "Di", dm: true })
+        let dot = Post { author: "Di", text: "psst", time: "15:01", date: "2026-12-30", created: gt_time(302), ts: "spaces/OTHER/messages/O.O", thread: "spaces/OTHER/threads/O" }
+        inbox_arrived(mut s, "google", INBOX_GOOGLE, s.rooms[2].clone(), "", dot)
+        queue_do(mut s, .Inbox(.Open { slot: "google", key: search_key_in("spaces/HOME", post) }))
+        assert current(s) == "spaces/HOME" && gt_open(s).id == post.thread && gt_reads(s, "replies") == (if started { 2 } else { 1 })
+        assert queue_serial(s, "replies", "spaces/HOME") != 0
+        receive(mut s, first, gt_thread(1, 5))
+        assert current(s) == "spaces/HOME" && gt_open(s).id == post.thread && gt_open(s).replies.is_empty() && s.found.is_some()
+        assert s.rooms[2].unread && inbox_unread(s, "google", "spaces/OTHER", "", dot)
+        if thread_find(s, GT_ROOM, GT_THREAD) is .Some(i) { assert s.threads.items[i].replies.len() == (if started { 5 } else { 0 }) }
+    }
+}
+
+test "a room that fails leaves the thread read alone, and starts no other" {
+    for error in [GT_ONLY.clone(), "NOT_FOUND (messages.list)", "PERMISSION_DENIED (messages.list)", "network error: offline", "rate limited (messages.list), retry after 60s"] {
+        for thread_first in [true, false] {
+            let s = gt_live()
+            gt_choose(mut s, 3)
+            let asked = s.serial
+            if thread_first {
+                queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+                queue_answer(mut s, "history", GT_ROOM, Reply { error: error.clone() })
+            } else {
+                queue_answer(mut s, "history", GT_ROOM, Reply { error: error.clone() })
+                assert gt_reads(s, "replies") == 1
+                queue_answer(mut s, "replies", GT_ROOM, gt_thread(1, 5))
+            }
+            gt_whole(s, 5)
+            assert s.serial == asked && s.work.is_empty() && s.pending.is_empty() && s.found.is_none()
+            assert s.history_error == error && (if error == GT_ONLY { s.error.is_empty() } else { s.error == error })
+        }
+    }
+}
+
+test "a replies-only Google answer never hides a thread failure or appears as an account error" {
+    for thread_first in [true, false] {
+        let s = gt_live()
+        gt_choose(mut s, 3)
+        let failure = Reply { error: "Couldn’t load this thread." }
+        if thread_first { queue_answer(mut s, "replies", GT_ROOM, failure.clone()) }
+        queue_answer(mut s, "history", GT_ROOM, Reply { error: GT_ONLY, hasMore: true })
+        if !thread_first { queue_answer(mut s, "replies", GT_ROOM, failure.clone()) }
+        assert s.error == failure.error && s.history_error == GT_ONLY && room_status(s, GT_ROOM)
+        queue_do(mut s, .Thread(.Close))
+        assert s.error.is_empty() && room_status(s, GT_ROOM) && s.work.is_empty()
+        queue_do(mut s, .Inbox(.Toggle))
+        assert s.inbox.open && s.error.is_empty()
+    }
+}
+
+test "a thread that fails is not asked for again when its room arrives" {
+    for error in ["NOT_FOUND (messages.list)", "PERMISSION_DENIED (messages.list)", "rate limited (messages.list), retry after 60s", "network error: offline"] {
+        for thread_first in [true, false] {
+            let s = gt_live()
+            gt_choose(mut s, 3)
+            let asked = s.serial
+            let room = Reply { messages: [gt_root(5)] }
+            if thread_first {
+                queue_answer(mut s, "replies", GT_ROOM, Reply { error: error.clone() })
+                queue_answer(mut s, "history", GT_ROOM, room)
+            } else {
+                queue_answer(mut s, "history", GT_ROOM, room)
+                queue_answer(mut s, "replies", GT_ROOM, Reply { error: error.clone() })
+            }
+            assert s.serial == asked && s.work.is_empty() && s.error == error && gt_open(s).root.ts == GT_ROOT
+        }
+    }
+}
+
+test "leaving a failed Google thread clears only the failure of that thread" {
+    for action in [ThreadMsg.Close, .Back, .Inbox, .Open(0)] {
+        for other in ["", "Download failed", "History failed"] {
+            let s = gt_live()
+            gt_choose(mut s, 3)
+            queue_answer(mut s, "history", GT_ROOM, gt_recent())
+            queue_answer(mut s, "replies", GT_ROOM, Reply { error: "Thread failed" })
+            assert s.error == "Thread failed"
+            if other == "Download failed" { s.error = other.clone() }
+            if other == "History failed" {
+                queue_do(mut s, .Refresh)
+                queue_answer(mut s, "history", GT_ROOM, Reply { error: other.clone() })
+            }
+            // Check the selection itself, before a new foreground request clears the status.
+            update(mut s, .Thread(action.clone()))
+            assert s.error == other && s.threads.error.is_empty()
+        }
+    }
+}
+
+test "a Google sign-in that ended or a room limit in force starts no thread read" {
+    let s = gt_live()
+    s.retry = HistoryRetry { failures: 1, skip: 3, limited: true }
+    gt_choose(mut s, 3)
+    assert s.work.is_empty() && s.threads.selected.is_some() && s.paused
+    let ended = gt_live()
+    gt_choose(mut ended, 3)
+    let asked = ended.serial
+    queue_answer(mut ended, "history", GT_ROOM, Reply { error: "not signed in" })
+    assert ended.expired && ended.serial == asked && gt_reads(ended, "replies") == 1
+    queue_answer(mut ended, "replies", GT_ROOM, Reply { error: "not signed in" })
+    assert ended.expired && ended.serial == asked && ended.work.is_empty()
+}
+
+test "a thread that waits behind its room at a workspace switch falls back only when that page is all replies" {
+    for error in [GT_ONLY.clone(), "NOT_FOUND (messages.list)", "PERMISSION_DENIED (messages.list)", "network error: offline", "rate limited (messages.list), retry after 60s", "not signed in"] {
+        let s = gt_live()
+        let i = thread_add(mut s, Thread { id: GT_THREAD, room: GT_ROOM, root: gt_root(5), count: 5, named: true })
+        s.active = 1
+        thread_select(mut s, i)
+        // What a switch to this workspace leaves: the thread open, and its room asked for first.
+        s.threads.items[i].asked = false
+        s.pending = "history"
+        capture_request(mut s)
+        assert gt_reads(s, "history") == 1 && gt_reads(s, "replies") == 0
+        queue_answer(mut s, "history", GT_ROOM, Reply { error: error.clone() })
+        assert gt_reads(s, "replies") == (if error == GT_ONLY { 1 } else { 0 })
+    }
+}
+
+test "a notification for a known Google thread reads it beside the room" {
+    let s = gt_live()
+    let _ = thread_add(mut s, Thread { id: GT_THREAD, room: GT_ROOM, root: gt_root(5), count: 5, named: true })
+    notice_open(mut s, NoticeAddress { slot: "google", account: INBOX_GOOGLE, room: GT_ROOM, root: GT_THREAD, post: gt_reply(2).ts })
+    gt_together(s, 1)
+}
+
+// ---- a first message that is unknown is nobody's message
+
+/// The open thread with a stand-in as its first message: one from the inbox, one that names a replier, or the
+/// one 0.2.0 saved with the thread's name as its ID.
+priv fn gt_standing(kind: u64, replies: u64) -> NavBench {
+    let s = gt_live()
+    s.active = 1
+    let root = thread_stand_in("google", GT_THREAD)
+    if kind > 0 { root.author = "Bo"; root.user = "users/2"; root.time = "10:03" }
+    if kind == 2 { root.ts = GT_THREAD }
+    let t = Thread { id: GT_THREAD, room: GT_ROOM, root: move root, count: replies, named: true }
+    for n in 1..replies + 1 { t.replies.push(gt_reply(n)) }
+    let _ = thread_add(mut s, move t)
+    s.history.insert(GT_ROOM.clone(), gt_recent().messages.clone())
+    s.threads.drafts.insert("$GT_ROOM/$GT_THREAD", "half a thought")
+    thread_select(mut s, 0)
+    capture_request(mut s)
+    nav_bench(move s, 1100.0, 760.0)
+}
+
+priv fn gt_shown(b: NavBench, part: str) -> bool { nav_rect(b, vim_list(b.s, .Replies).child(part)).w > 0.0 }
+
+priv fn gt_retry(b: NavBench) -> bool { nav_rect(b, vim_list(b.s, .Replies).index(0).child("Try again")).w > 0.0 }
+
+priv fn gt_parent_acts(b: NavBench) -> bool {
+    let row = vim_list(b.s, .Replies).index(0)
+    nav_rect(b, row.child("avatar")).w > 0.0 || nav_rect(b, row.child("content").child("meta").child("more")).w > 0.0
+}
+
+test "an unknown first message offers no person and no actions while it loads, fails or is gone" {
+    for kind in 0..3u64 {
+        for replies in [0u64, 3] {
+            let b = gt_standing(kind, replies)
+            assert gt_reads(b.s, "replies") == 1 && !gt_parent_acts(b)
+            assert wave_seen(b, true) == (replies == 0) && gt_shown(b, "replies") == (replies > 0) && !gt_retry(b)
+            if replies == 0 {
+                let dots = nav_rect(b, wave_id(b.s, true))
+                let space = nav_rect(b, vim_list(b.s, .Replies))
+                assert std.f32.abs(dots.x + dots.w / 2.0 - space.x - space.w / 2.0) <= 1.0 && std.f32.abs(dots.y + dots.h / 2.0 - space.y - space.h / 2.0) <= 4.0
+            }
+            queue_answer(mut b.s, "replies", GT_ROOM, Reply { error: "network error: offline" })
+            nav_frame(mut b)
+            assert !gt_parent_acts(b) && !wave_seen(b, true) && gt_retry(b)
+            // Neither the mouse, the keyboard nor a late message can act on it.
+            queue_do(mut b.s, .ThreadMore(0))
+            queue_do(mut b.s, .Thread(.Picker(.Post(0))))
+            queue_do(mut b.s, .Thread(.React { post: 0, name: "👍" }))
+            assert b.s.actions.target.is_none() && !emoji_open(b.s) && b.s.pending.is_empty() && b.s.work.is_empty()
+            queue_do(mut b.s, .Thread(.Load))
+            nav_frame(mut b)
+            assert gt_reads(b.s, "replies") == 1 && !gt_retry(b)
+            let page = gt_thread(1, 3, false)
+            page.error = "thread truncated to the latest 200 messages"
+            queue_answer(mut b.s, "replies", GT_ROOM, move page)
+            nav_frame(mut b)
+            assert thread_title(gt_open(b.s)) == "Reply from Bo" && gt_open(b.s).root.text == THREAD_GONE && !gt_parent_acts(b) && !gt_retry(b) && gt_shown(b, "replies")
+            assert nav_rect(b, vim_list(b.s, .Replies).index(3).child("content").child("meta").child("more")).w > 0.0
+            queue_do(mut b.s, .ThreadMore(0))
+            assert b.s.actions.target.is_none() && drafted(b.s, true) == "half a thought"
+            history_page(mut b.s, GT_ROOM, [gt_root(3)], false)
+            nav_frame(mut b)
+            assert gt_parent_acts(b) && gt_open(b.s).replies.len() == 3
+            queue_do(mut b.s, .ThreadMore(0))
+            assert b.s.actions.target.is_some()
+        }
+    }
+}
+
+test "a thread cut short by the network can be asked for again" {
+    let b = gt_standing(1, 0)
+    let page = gt_thread(1, 3, false)
+    page.error = "network error: offline"
+    queue_answer(mut b.s, "replies", GT_ROOM, move page)
+    nav_frame(mut b)
+    assert gt_open(b.s).loaded && gt_retry(b) && !gt_parent_acts(b)
+    queue_do(mut b.s, .Thread(.Load))
+    queue_answer(mut b.s, "replies", GT_ROOM, gt_thread(1, 5))
+    nav_frame(mut b)
+    gt_whole(b.s, 5)
+    assert gt_parent_acts(b) && !gt_retry(b)
+}
+
+test "the keyboard selects replies but never an unknown first message" {
+    for vim in [false, true] {
+        for replies in [0u64, 3] {
+            let b = gt_standing(1, replies)
+            b.s.layout.vim = vim
+            for motion in [VimMove.First, VimMove.Up, VimMove.Last, VimMove.Up, VimMove.Up, VimMove.Up, VimMove.Up] {
+                vim_move(mut b.s, .Replies, motion)
+                nav_frame(mut b)
+                let _ = view_settle(mut b.s, mut b.scene)
+                assert if replies == 0 { b.s.vim.key.is_empty() } else { (vim_index(b.s, .Replies) ?? 0) > 0 }
+            }
+            vim_update(mut b.s, .React)
+            assert emoji_open(b.s) == (replies > 0)
+        }
+    }
+}
+
+test "a real message that says it is loading is still a message" {
+    // One without a thread is named after itself.
+    for thread in [GT_THREAD.clone(), ""] {
+        let s = gt_live()
+        s.active = 1
+        let post = Post { thread: thread.clone(), text: THREAD_LOADING, ..gt_root(1) }
+        let t = Thread { id: thread_id(post), room: GT_ROOM, root: post, count: 1, replies: [gt_reply(1)], loaded: true, asked: true, named: true }
+        assert !thread_unknown(t) && thread_title(t) == THREAD_LOADING
+        let _ = thread_add(mut s, move t)
+        s.threads.selected = .Some(0)
+        let b = nav_bench(move s, 1100.0, 760.0)
+        assert gt_parent_acts(b) && !gt_retry(b)
+        queue_do(mut b.s, .ThreadMore(0))
+        assert b.s.actions.target.is_some()
+    }
+}

@@ -1,0 +1,189 @@
+namespace splack
+
+priv fn people_account(id: str, move rooms: Vec<Room>) -> Account {
+    Account {
+        account: id.clone(), locked: false, expired: false, active: 0, drafts: Map.new(), mentions: Mentions {}, failures: Map.new()
+        more: Map.new(), history: Map.new(), threads: Threads { seeded: true }, rooms: move rooms
+    }
+}
+
+/// Slack writes group chats in lowercase, so the matcher alone prefers them to "Maya".
+priv fn people_state() -> State {
+    let s = queue_live()
+    s.today = "2026-12-30"
+    s.threads = Threads { seeded: true }
+    s.rooms = [
+        Room { id: "C1", name: "general" }, Room { id: "C2", name: "design" }, Room { id: "C3", name: "design-system" }
+        Room { id: "P1", name: "maya, bea", dm: true, group: true }, Room { id: "P2", name: "maya, bea, cy", group: true }
+        Room { id: "P3", name: "maya, dan", dm: true, group: true }, Room { id: "P4", name: "maya, eli", group: true }
+        Room { id: "D1", name: "Maya", dm: true, user: "U1" }, Room { id: "P5", name: "ana, maya", dm: true, group: true }
+        Room { id: "D2", name: "Dan Reed", dm: true, user: "U2" }
+    ]
+    for id in ["C1", "C2", "C3", "P1"] {
+        s.history.insert(id.clone(), [Post { author: "Bea", date: "2026-12-29", time: "09:00", text: "ask maya about design", ts: "1.1", thread: "1.1" }])
+    }
+    s.accounts.insert("google", people_account("google-one", [
+        Room { id: "spaces/S", name: "design review" }, Room { id: "spaces/G", name: "Maya Chen, Bo Lind", dm: true, group: true }
+        Room { id: "spaces/M", name: "Maya Chen", dm: true }
+    ]))
+    move s
+}
+
+/// The conversations listed, in order, with the slot of those in other accounts.
+priv fn people_rows(s: State) -> str {
+    let out: Vec<str> = []
+    for row in s.quick.rows {
+        match row.item {
+            .Room(i) => out.push(s.rooms[i].id.clone())
+            .Away(i) => out.push("${s.quick.known.places[i].slot}=${s.quick.known.places[i].room}")
+            _ => {}
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn people_find(mut s: State, tab: SwitchTab, query: str) -> str {
+    if !s.switching { update(mut s, .Switch) }
+    update(mut s, .SwitchTab(tab))
+    update(mut s, .Filter(query.clone()))
+    people_rows(s)
+}
+
+test "one-to-one chats in every account come before group chats, even when messages crowd All" {
+    let s = people_state()
+    assert people_find(mut s, .All, "maya") == "D1 google=spaces/M P1 P3 google=spaces/G"
+    assert s.quick.messages.len() == 4 && s.quick.rows[s.cursor].item == .Room(7)
+    assert people_find(mut s, .Conversations, "maya").starts_with("D1 google=spaces/M ")
+    assert people_find(mut s, .Conversations, "@MAY").starts_with("D1 google=spaces/M ") && s.quick.rows.len() == 8
+    assert people_find(mut s, .All, "@").starts_with("D1 D2 P1 ")
+    assert people_find(mut s, .Conversations, "chn my").starts_with("google=spaces/M")
+    switch_provider(mut s, "google")
+    s.pending = ""
+    assert people_find(mut s, .All, "maya").starts_with("slack=D1 spaces/M spaces/G ")
+    assert s.quick.messages.len() == 4 && s.quick.rows[s.cursor].item is .Away(_)
+}
+
+test "Return and Down open the person listed, in the account it is listed for" {
+    for google in [false, true] {
+        for tab in [SwitchTab.All, .Conversations] {
+            for down in [false, true] {
+                let s = people_state()
+                if google { switch_provider(mut s, "google"); s.pending = "" }
+                let b = nav_bench(move s, 1100.0, 760.0)
+                command_open(mut b, "maya")
+                editor_action(mut b, .SwitchTab(tab))
+                if down { editor_input(mut b, .Key { key: .Down }) }
+                editor_input(mut b, .Key { key: .Enter })
+                assert !b.s.switching && b.s.host == (if down { "google" } else { "slack" })
+                assert current(b.s) == (if down { "spaces/M" } else { "D1" })
+                assert b.s.account == (if down { "google-one" } else { queue_live().account })
+            }
+        }
+    }
+}
+
+test "the limit in All keeps people that longer lists of channels and group chats would push out" {
+    let s = people_state()
+    for i in 0..8u64 { s.rooms.push(Room { id: "X$i", name: "maya-$i" }) }
+    s.accounts.with_value_mut(0) { mut a =>
+        for i in 0..8u64 { a.rooms.push(Room { id: "spaces/$i", name: "maya $i" }) }
+        for i in 0..9u64 { a.rooms.push(Room { id: "spaces/D$i", name: "Maya Person$i", dm: true }) }
+    }
+    let found = people_find(mut s, .All, "maya")
+    assert found.starts_with("D1 ") && found.contains("google=spaces/M") && !found.contains("P1") && !found.contains("spaces/G")
+    let there: u64 = 0
+    for row in s.quick.rows { if row.item is .Away(_) { there += 1 } }
+    assert there == 6 && !s.quick.messages.is_empty()
+}
+
+test "group chats are found by full name or by several names, and loose matches stay below them" {
+    let s = people_state()
+    s.rooms.push(Room { id: "D3", name: "Mary Bealey", dm: true })
+    assert people_find(mut s, .All, "maya, bea").starts_with("P1 P2")
+    assert people_find(mut s, .Conversations, "maya bea").starts_with("P1 P2")
+    assert people_find(mut s, .Conversations, "cy, maya") == "P2"
+    assert people_find(mut s, .Conversations, "bo maya") == "google=spaces/G"
+    // The exact name of a group chat beats a person whose name only starts with it.
+    update(mut s, .Switch)
+    s.rooms.push(Room { id: "P6", name: "Mary", group: true })
+    s.rooms.push(Room { id: "P7", name: "mbly, bea", group: true })
+    assert people_find(mut s, .Conversations, "mary").starts_with("P6 D3")
+    // A person matched by skipped letters does not displace a group chat that has the word.
+    assert people_find(mut s, .Conversations, "mbly") == "P7 D3"
+}
+
+test "the same name in two workspaces stays two conversations, with this one first" {
+    let s = people_state()
+    s.accounts.insert("slack:2", people_account("slack-two", [Room { id: "D1", name: "Maya", dm: true }, Room { id: "P1", name: "maya, bea", group: true }]))
+    assert people_find(mut s, .All, "maya").starts_with("D1 slack:2=D1 google=spaces/M ")
+    update(mut s, .Step(true))
+    queue_do(mut s, .Choose)
+    assert active_slot(s) == "slack:2" && s.account == "slack-two" && current(s) == "D1"
+}
+
+test "channel, action and filter searches keep their meaning" {
+    let s = people_state()
+    assert people_find(mut s, .All, "design") == "C2 C3 google=spaces/S"
+    assert people_find(mut s, .Conversations, "#des") == "C2 C3 google=spaces/S" && people_find(mut s, .Conversations, "#maya").is_empty()
+    assert people_find(mut s, .All, "open settings").is_empty() && s.quick.rows[0].item is .Command(_)
+    assert people_find(mut s, .Conversations, "is:dm maya").starts_with("D1 google=spaces/M P1 ")
+    assert people_find(mut s, .Conversations, "in:\"maya, bea\"") == "P1"
+    // Recent conversations are not sorted by kind.
+    update(mut s, .Switch)
+    s.active = 3
+    assert people_find(mut s, .All, "").starts_with("P1 ")
+}
+
+test "new tab and split list people first and open the one chosen" {
+    for split in [false, true] {
+        let b = nav_bench(people_state(), 1100.0, 760.0)
+        editor_input(mut b, .Focus { id: main_focus(b.s) })
+        map_key(mut b, if split { 'd' } else { 't' }, M_CMD)
+        assert b.s.switching && b.scene.focused() == switch_focus()
+        // Before anything is typed, only a new tab lists the other accounts.
+        assert people_rows(b.s) == (if split { "C1 C2 C3 D1 D2 P1 P2 P3 P4 P5" } else { "C1 C2 C3 D1 D2 google=spaces/S google=spaces/M P1 P2 P3 P4 P5 google=spaces/G" })
+        editor_input(mut b, .Commit { text: "maya" })
+        assert people_rows(b.s).starts_with("D1 google=spaces/M ")
+        editor_input(mut b, .Key { key: .Enter })
+        assert !b.s.switching && current(b.s) == "D1" && b.s.host == "slack" && pane_split(b.s)
+    }
+}
+
+test "a person here names their account only beside people in another one" {
+    let row = popover_id("switcher").child("results").child("rows")
+    for width in [1100.0f32, 420.0] {
+        let b = nav_bench(people_state(), 1100.0, 760.0)
+        command_open(mut b, "maya")
+        editor_input(mut b, .Resize { width, height: 520.0 })
+        let item = row.index(0).child("item")
+        assert nav_text(b, item.child("kind")) == "Slack · Direct message"
+        assert nav_text(b, row.index(1).child("item").child("detail")) == "Google Chat · Direct message"
+        assert nav_text(b, row.index(2).child("item").child("kind")) == "Group chat"
+        let name = nav_rect(b, item.child("name"))
+        let kind = nav_rect(b, item.child("kind"))
+        let whole = nav_rect(b, item)
+        assert name.x + name.w <= kind.x && kind.x + kind.w <= whole.x + whole.w
+    }
+    let s = people_state()
+    s.accounts = Map.new()
+    let b = nav_bench(move s, 1100.0, 760.0)
+    command_open(mut b, "maya")
+    assert nav_text(b, row.index(0).child("item").child("kind")) == "Direct message"
+}
+
+test "the sidebar draws group chats below people, and the arrow keys follow" {
+    let s = people_state()
+    room_nav_load(mut s, RoomPrefs { order: [], pins: ["P2"], hidden: ["C3"], collapsed: [] })
+    let b = nav_bench(move s, 1100.0, 900.0)
+    let last: f32 = 0.0
+    for id in ["P2", "C1", "C2", "D1", "D2", "P1", "P3", "P4", "P5", "C3"] {
+        assert nav_drawn(b, id) && nav_rect(b, nav_row_id(id)).y > last
+        last = nav_rect(b, nav_row_id(id)).y
+    }
+    nav_input(mut b, .Focus { id: nav_row_id("D2") })
+    nav_input(mut b, .Key { key: .Down })
+    assert b.scene.focused() == nav_row_id("P1")
+    room_nav_load(mut b.s, RoomPrefs { order: [], pins: [], hidden: [], collapsed: ["groups"] })
+    nav_frame(mut b)
+    assert nav_drawn(b, "D2") && !nav_drawn(b, "P1") && nav_section(b.s.nav.prefs, b.s.rooms[3]) == .Groups
+}

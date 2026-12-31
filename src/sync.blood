@@ -53,6 +53,9 @@ priv struct SyncSlot {
     /// Conversations that were there at `epoch`, or read since. What was said in a channel before you
     /// joined it is not news.
     known: Map<str, bool> = Map.new()
+    /// Google replies that a thread's count already has from the list of unread messages, although no
+    /// pass has brought them yet. Oldest first, at most `SYNC_SEEN`.
+    counted: Map<str, bool> = Map.new()
     start: u64 = 0
     due: u64 = 0
     /// The end of a provider's limit. Nothing brings it forward.
@@ -67,6 +70,10 @@ priv struct SyncSlot {
     list: u64 = 0
     /// An inactive account's own history limit was taken into account.
     held: bool = false
+    /// The pass being merged changed when a conversation was last active, or its unread state.
+    heard: bool = false
+    bold: bool = false
+    named: bool = false
 }
 
 priv struct SyncState {
@@ -244,9 +251,12 @@ priv fn sync_queue(mut s: State, slot: str, mut rec: SyncSlot, now: u64) {
         if host == "slack" {
             ask.discover = rec.discover <= now
             if ask.discover { rec.discover = now + SYNC_DISCOVER }
-            ask.hints = rec.hints <= now
-            if ask.hints { rec.hints = now + SYNC_HINTS * (1u64 << rec.penalty) }
         }
+    }
+    // Google's list of unread messages needs no cursor, so the first pass can ask for it as well.
+    if !list && (host == "google" || !rec.epoch.is_empty()) {
+        ask.hints = rec.hints <= now
+        if ask.hints { rec.hints = now + SYNC_HINTS * (1u64 << rec.penalty) }
     }
     s.serial += 1
     s.work.push(Request {
@@ -377,6 +387,14 @@ priv fn sync_wanted(threads: Threads, room: Room, root: str, post: Post) -> bool
 
 priv fn sync_mark(mut rec: SyncSlot, key: str) -> SyncMark { rec.marks.remove(key) ?? SyncMark {} }
 
+/// A sync pass can get ahead of a Google history read. Don't append across that gap: the next pass
+/// won't bring the missing messages again. A complete read covers deletions known when it was queued.
+priv fn sync_caught_up(s: State, i: u64, r: Request, reply: Reply) -> bool {
+    let last = if reply.error.is_empty() { std.num.max(inbox_moment(reply.active), r.known) } else { 0u64 }
+    for post in reply.messages { last = std.num.max(last, inbox_at(post)) }
+    inbox_millisecond(last) >= google_known(s, i)
+}
+
 /// The open conversation and thread are read by `history` and `replies`. Find what is new in such an
 /// answer before it is merged. Only for answers that `receive` is going to accept.
 priv fn sync_note(mut s: State, r: Request, reply: Reply, now: u64) -> Vec<SyncNews> {
@@ -414,7 +432,7 @@ priv fn sync_note(mut s: State, r: Request, reply: Reply, now: u64) -> Vec<SyncN
         mark.turn.checked = now
         if thread { mark.count = if reply.messages.is_empty() { mark.count } else { std.num.max(reply.messages[0].replies, reply.messages.len() - 1) } }
         else {
-            mark.joined = true
+            mark.joined = host != "google" || sync_caught_up(s, at, r, reply)
             mark.tail = if reply.messages.is_empty() { "" } else { reply.messages[reply.messages.len() - 1].ts.clone() }
         }
         // Google's room page leaves out replies posted between its messages. Only a pass, which reads
@@ -447,11 +465,13 @@ priv struct SyncView {
     open: Vec<str> = []
     /// File-only drafts have no entry in the account's text drafts.
     attached: Vec<str> = []
+    /// Threads in this pass whose count is only a guess, by draft key, with the IDs of their listed replies.
+    guesses: Map<str, Vec<str>> = Map.new()
 }
 
 priv fn sync_view(s: State, slot: str, account: str, now: u64) -> SyncView {
     let active = sync_active(s, slot)
-    let shown = if active && !s.inbox.away && !s.inbox.open && !s.settings && !setup_visible(s) && !s.switching && !s.search.open && !image_modal(s) &&
+    let shown = if active && inbox_thread_shown(s) &&
         s.threads.selected is .Some(i) { thread_draft_key(s.threads.items[i]) } else { "" }
     let view = SyncView { host: slot_host(slot), here: if active { current(s) } else { "" }, frozen: !s.context.is_empty(), thread: shown, panes: pane_targets(s, slot), now }
     for pane in s.panes.items {
@@ -459,6 +479,26 @@ priv fn sync_view(s: State, slot: str, account: str, now: u64) -> SyncView {
     }
     view.attached = shot_destinations(s, shot_place(slot, account, ""))
     move view
+}
+
+/// Whether the count only stands for what Google listed as unread. See `google_threads`.
+priv fn sync_guessed(t: Thread) -> bool { t.count == 1 && t.root.replies == 0 && t.replies.is_empty() }
+
+/// The listed replies of threads with a guessed count that these pages have replies to. Usually none.
+priv fn sync_guesses(s: State, slot: str, account: str, threads: Threads, pages: Vec<SyncPage>) -> Map<str, Vec<str>> {
+    let guesses: Map<str, Vec<str>> = Map.new()
+    if slot_host(slot) != "google" { return move guesses }
+    let .Some(book) = s.inbox.books.get_view(slot) else { return move guesses }
+    if book.account != account { return move guesses }
+    for t in threads.items {
+        if !sync_guessed(t) || pages.find_index(|page| page.room == t.room && page.messages.find_index(|post| post.reply && post.thread == t.id).is_some()).is_none() { continue }
+        let ids: Vec<str> = []
+        for item in book.items {
+            if item.room == t.room && item.root == t.id && !item.post.ts.is_empty() && !ids.contains(item.post.ts) { ids.push(item.post.ts.clone()) }
+        }
+        if !ids.is_empty() { guesses.insert(thread_draft_key(t), move ids) }
+    }
+    move guesses
 }
 
 /// Empty pages update cursors and scheduling without invalidating a measured thread or drawing a frame.
@@ -476,6 +516,9 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
     let news: Vec<SyncNews> = []
     let posts = reply.pages.find_index(|page| !page.messages.is_empty()).is_some()
     let active = sync_active(s, slot)
+    rec.heard = false
+    rec.bold = false
+    rec.named = false
     if r.verb == "sync-list" {
         if !active && reply.account == r.account {
             let reads = if s.accounts.get_view(slot) is .Some(a) { inbox_reads(a.rooms) } else { Map.new() }
@@ -495,12 +538,15 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
         }
     } else if reply.account == r.account || reply.account.is_empty() {
         // A row under the pointer or in a menu must not move. A new conversation is found again later.
-        if active && (s.nav.drag.is_some() || s.nav.menu.is_some()) { reply.rooms = [] }
+        if active && (s.nav.drag.is_some() || s.nav.menu.is_some() || s.nav.pressed) { reply.rooms = [] }
         let pages = std.mem.take(mut reply.pages)
         let view = sync_view(s, slot, r.account, now)
+        if posts && active { view.guesses = sync_guesses(s, slot, r.account, s.threads, pages) }
+        else if posts && s.accounts.get_view(slot) is .Some(a) { view.guesses = sync_guesses(s, slot, r.account, a.threads, pages) }
         if posts { pane_reflow(mut s.panes) }
         if active {
             sync_rooms(mut s.rooms, reply.rooms)
+            sync_landed(mut s, pages)
             for page in pages { sync_merge(mut rec, view, page, mut s.rooms, mut s.history, mut s.threads, mut news) }
             if posts { s.storage.history.changed = s.storage.history.changed || !news.is_empty(); s.viewport = ThreadWindow {} }
         } else {
@@ -509,13 +555,97 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
                 for page in pages { sync_merge(mut rec, view, page, mut a.rooms, mut a.history, mut a.threads, mut news) }
             })
         }
-        if reply.hintsFailed { rec.hints = now + SYNC_NO_HINTS }
         sync_trim(mut rec)
     }
+    if r.verb == "sync" && slot_host(slot) == "slack" && (reply.account == r.account || reply.account.is_empty()) {
+        if active { if sync_dms(mut s.rooms, reply.dmRecent) { rec.heard = true } }
+        else { let _ = s.accounts.modify(slot, { mut a => if sync_dms(mut a.rooms, reply.dmRecent) { rec.heard = true } }) }
+    }
+    if r.verb == "sync" && slot_host(slot) == "google" && reply.account == r.account {
+        if active { if sync_unread_dates(mut s.rooms, reply.googleUnread) { rec.heard = true } }
+        else { let _ = s.accounts.modify(slot, { mut a => if sync_unread_dates(mut a.rooms, reply.googleUnread) { rec.heard = true } }) }
+        // A request can be older than the first pass, so no page brings it.
+        if active { if sender_unread(mut s.rooms, reply.googleUnread) { rec.named = true } }
+        else { let _ = s.accounts.modify(slot, { mut a => if sender_unread(mut a.rooms, reply.googleUnread) { rec.named = true } }) }
+    }
+    if active {
+        if rec.heard { s.moves.recent += 1; s.storage.history.changed = true }
+        if rec.bold { s.moves.unread += 1 }
+        if rec.named { sender_moved(mut s) }
+    } else if rec.heard { let _ = s.accounts.modify(slot, { mut a => a.storage.history.changed = true }) }
+    if reply.hintsFailed { rec.hints = now + SYNC_NO_HINTS }
+    let marked = r.verb == "sync" && google_unread(mut s, slot, r.account, reply)
+    // Sync can deliver a reply that an earlier unread search found, even on a pass without search.
+    if active && (posts || marked) && reply.account == r.account { google_look(mut s) }
+    let named = rec.named
     sync_schedule(mut s, slot, mut rec, reply, !news.is_empty(), now)
     s.sync.slots.insert(slot.clone(), move rec)
+    if named { inbox_index(mut s) }
     sync_announce(mut s, slot, r.account, move news)
-    posts || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
+    posts || marked || named || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
+}
+
+/// A room or thread read already running can be older than this pass. Remember which messages
+/// sync adds, so the older response can't remove them. A later read can confirm deletions.
+priv fn sync_landed(mut s: State, pages: Vec<SyncPage>) {
+    if s.host != "google" { return }
+    for j in 0..s.work.len() {
+        let r = s.work[j]
+        if !r.started || r.prefetch || r.account != s.account || (r.slot != request_slot(s) && r.slot != active_slot(s)) { continue }
+        let room = r.verb == "history"
+        let thread: Option<u64> = if r.verb == "replies" { thread_find(s, r.id, r.thread) } else { .None }
+        if thread.is_none() && !(room && s.history.contains(r.id)) { continue }
+        let found: Vec<str> = []
+        for page in pages {
+            if page.room != r.id || page.gone || page.messages.len() > 200 { continue }
+            for post in page.messages {
+                if post.ts.is_empty() || r.landed.contains(post.ts) { continue }
+                if thread is .Some(i) {
+                    if !post.reply || post.thread != r.thread || thread_real(s.threads, i, post.ts) { continue }
+                } else if post.reply || (s.history.get_view(r.id) is .Some(old) && old.find_index(|p| p.ts == post.ts).is_some()) { continue }
+                found.push(post.ts.clone())
+            }
+        }
+        for ts in found { s.work[j].landed.push(ts.clone()) }
+        let n = s.work[j].landed.len()
+        let limit = if room { HISTORY_LIMIT } else { REPLIES_KEPT }
+        if n > limit { s.work[j].landed = s.work[j].landed.slice(n - limit, n) }
+    }
+}
+
+/// Whether a thread has this reply, and not only from a preview.
+priv fn thread_real(threads: Threads, i: u64, ts: str) -> bool {
+    let t = threads.items[i]
+    if threads.peeks.get_view(thread_draft_key(t)) is .Some(peek) {
+        if peek.added.contains(ts) { return false }
+        if peek.rest.find_index(|post| post.ts == ts).is_some() { return true }
+    }
+    t.replies.find_index(|post| post.ts == ts).is_some()
+}
+
+/// Keep only messages that actually joined the loaded history and are newer than the answer.
+priv fn sync_rejoin(s: State, r: Request, mut reply: Reply) {
+    if r.landed.is_empty() || s.host != "google" || (reply.messages.is_empty() && (r.verb != "history" || !reply.error.is_empty())) { return }
+    let newest = ""
+    for post in reply.messages {
+        let stamp = sync_stamp(s.host, post)
+        if sync_later(stamp, newest) { newest = move stamp }
+    }
+    if r.verb == "history" {
+        let .Some(posts) = s.history.get_view(r.id) else { return }
+        for post in posts {
+            if !r.landed.contains(post.ts) || !sync_later(sync_stamp(s.host, post), newest) { continue }
+            reply.messages.push(post.clone())
+            if post.created > reply.active { reply.active = post.created.clone() }
+        }
+        let n = reply.messages.len()
+        if n > 40 { reply.messages = reply.messages.slice(n - 40, n); reply.hasMore = true }
+        return
+    }
+    let .Some(i) = thread_find(s, r.id, r.thread) else { return }
+    for post in s.threads.items[i].replies {
+        if r.landed.contains(post.ts) && thread_real(s.threads, i, post.ts) && sync_later(sync_stamp(s.host, post), newest) { reply.messages.push(post.clone()) }
+    }
 }
 
 /// Only an explicit reconnect in Settings may continue from here.
@@ -563,11 +693,32 @@ priv fn sync_schedule(mut s: State, slot: str, mut rec: SyncSlot, reply: Reply, 
     if reply.hasMore && rec.failures == 0 && rec.penalty == 0 { rec.due = std.num.min(rec.due, now + 5 * SYNC_SECOND) }
 }
 
+/// Dates of direct messages only. They are no messages: cursors, unread states and the inbox stay as
+/// they are.
+priv fn sync_dms(mut rooms: Vec<Room>, hints: Vec<DMRecent>) -> bool {
+    if hints.is_empty() { return false }
+    let last: Map<str, u64> = Map.new()
+    for hint in hints { last.insert(hint.room.clone(), std.num.max(hint.recent, last.get_cloned(hint.room) ?? 0)) }
+    for room in rooms { if !room.dm || room.group || room.gone { let _ = last.remove(room.id) } }
+    room_recall(mut rooms, last)
+}
+
+/// Google's unread list can bring a message before the page of its conversation is read, or one that no
+/// page will bring. It was posted all the same, so its conversation is at least that recent.
+priv fn sync_unread_dates(mut rooms: Vec<Room>, list: Vec<GoogleUnread>) -> bool {
+    if list.is_empty() { return false }
+    let last: Map<str, u64> = Map.new()
+    for item in list { if google_usable(item) { last.insert(item.room.clone(), std.num.max(inbox_at(item.post), last.get_cloned(item.room) ?? 0)) } }
+    room_recall(mut rooms, last)
+}
+
 /// Conversations are only added, so indexes elsewhere stay valid.
 priv fn sync_rooms(mut rooms: Vec<Room>, found: Vec<Room>) {
     for room in found {
         if room.id.is_empty() || rooms.len() >= 1000 || rooms.find_index(|r| r.id == room.id).is_some() { continue }
-        rooms.push(room.clone())
+        let added = room.clone()
+        added.late = true
+        rooms.push(move added)
     }
 }
 
@@ -577,7 +728,12 @@ priv fn sync_list(mut a: Account, reply: Reply) {
     let places: Map<str, u64> = Map.new()
     for i in 0..a.rooms.len() { places.insert(a.rooms[i].id.clone(), i) }
     for room in reply.rooms {
-        if places.get_cloned(room.id) is .Some(i) { a.rooms[i] = roster_merge(a.rooms[i], room, reply.error.is_empty()) }
+        if places.get_cloned(room.id) is .Some(i) {
+            // It is not moved to where the list has it.
+            let late = a.rooms[i].late
+            a.rooms[i] = roster_merge(a.rooms[i], room, reply.error.is_empty())
+            a.rooms[i].late = late
+        }
     }
     sync_rooms(mut a.rooms, reply.rooms)
     roster_mark(mut a.rooms, reply)
@@ -629,22 +785,37 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
     // Slack pages replies from the oldest, so the next pass continues. A room's page is its newest end.
     if page.thread.is_empty() && (page.more || !sync_attached(history, page.room, mark.tail)) { mark.joined = false }
     if page.thread.is_empty() && mark.joined && !(page.room == view.here && view.frozen) {
-        sync_history(mut history, page.room, top, page.room == view.here)
+        sync_history(mut history, page.room, top, page.room == view.here, view.host == "google")
         if !top.is_empty() { mark.tail = top[top.len() - 1].ts.clone() }
     }
     for root in replies.keys_view() {
-        if replies.get_view(root) is .Some(posts) { sync_thread(mut threads, mut history, view, page.room, root, posts, page.more) }
+        if replies.get_view(root) is .Some(posts) {
+            // A Google page is everything from some moment on, so with a thread's first message come all its replies.
+            let whole = view.host == "google" && page.thread.is_empty() && top.find_index(|p| p.thread == root).is_some()
+            let counted: Vec<str> = []
+            if view.host == "google" {
+                if !whole { sync_settle(mut rec, view, history, mut threads, page.room, root) }
+                if !rec.counted.is_empty() { for post in posts { if rec.counted.shift_remove("${page.room}|${post.ts}").is_some() { counted.push(post.ts.clone()) } } }
+            }
+            sync_thread(mut threads, mut history, view, page.room, root, posts, page.more, whole, counted)
+        }
     }
     if !page.thread.is_empty() && thread_at(threads, page.room, page.thread) is .Some(i) {
         mark.count = if page.more { 0u64 } else { std.num.max(mark.count, threads.items[i].count) }
         if page.more && !page.messages.is_empty() { mark.turn.checked = 0 }
     }
+    let before = room_recent(rooms[at])
     if view.host == "google" && page.thread.is_empty() {
         mark.active = page.active.clone()
         if !top.is_empty() && top[top.len() - 1].created > rooms[at].active { rooms[at].active = top[top.len() - 1].created.clone() }
     }
+    // Your own messages from elsewhere count, and so do replies.
+    let _ = room_heard(mut rooms[at], std.num.max(recent_post(page.messages), inbox_moment(page.active)))
+    // Compared with the date before `active` moved as well.
+    if room_recent(rooms[at]) > before { rec.heard = true }
+    if view.host == "google" && sender_apply(mut rooms[at], page.messages) { rec.named = true }
     for item in fresh {
-        if !on && (item.root.is_empty() || item.post.mentioned) { rooms[at].unread = true }
+        if !on && !rooms[at].unread && (item.root.is_empty() || item.post.mentioned) { rooms[at].unread = true; rec.bold = true }
         if sync_wanted(threads, item.room, item.root, item.post) { news.push(SyncNews { room: rooms[at].clone(), root: item.root.clone(), post: item.post.clone() }) }
     }
     mark.after = move newest
@@ -656,12 +827,21 @@ priv fn sync_attached(history: Map<str, Vec<Post>>, room: str, tail: str) -> boo
     tail.is_empty() || list.find_index(|p| p.ts == tail).is_some()
 }
 
-/// Add messages after the ones that are loaded. A message that is already there is replaced.
-priv fn sync_history(mut history: Map<str, Vec<Post>>, room: str, posts: Vec<Post>, open: bool) {
+/// Add messages after the ones that are loaded. A message that is already there is replaced, but a
+/// Google pass doesn't look at a thread as a whole, so its reply count and your part in it stay.
+priv fn sync_history(mut history: Map<str, Vec<Post>>, room: str, posts: Vec<Post>, open: bool, google: bool) {
     if posts.is_empty() || !history.contains(room) { return }
     let _ = history.modify(room, { mut list =>
         for post in posts {
-            if list.find_index(|old| old.ts == post.ts) is .Some(i) { list[i] = post.clone() } else { list.push(post.clone()) }
+            if list.find_index(|old| old.ts == post.ts) is .Some(i) {
+                let replies = list[i].replies
+                let participating = list[i].participating
+                list[i] = post.clone()
+                if google {
+                    list[i].replies = std.num.max(replies, post.replies)
+                    list[i].participating = participating || post.participating
+                }
+            } else { list.push(post.clone()) }
         }
         // `history_page` keeps the same bounds.
         let most = if open { HISTORY_LIMIT } else { 40u64 }
@@ -676,39 +856,79 @@ priv fn sync_root(mut threads: Threads, room: str, post: Post) {
     threads.items[i].root = post.clone()
 }
 
+/// Whether the last page of a Google room came with replies to this thread.
+priv fn sync_tailed(threads: Threads, room: str, id: str) -> bool {
+    if threads.tails.get_view(room) is .Some(posts) { posts.find_index(|old| old.thread == id).is_some() } else { false }
+}
+
+/// Whether that page counted a reply. It did for those it came with, and for every reply before them:
+/// it reads backwards from now to the first message.
+priv fn sync_paged(threads: Threads, room: str, id: str, post: Post) -> bool {
+    let .Some(posts) = threads.tails.get_view(room) else { return false }
+    posts.find_index(|old| old.thread == id && (old.ts == post.ts || post_order(post, old) is .Less)).is_some()
+}
+
+/// Replace a guessed count by the number of listed replies, and remember which ones those are.
+priv fn sync_settle(mut rec: SyncSlot, view: SyncView, history: Map<str, Vec<Post>>, mut threads: Threads, room: str, id: str) {
+    let .Some(ids) = view.guesses.get_view("$room/$id") else { return }
+    // A page with the first message has a better count.
+    if sync_tailed(threads, room, id) && history.get_view(room) is .Some(list) && list.find_index(|p| !p.reply && p.thread == id).is_some() { return }
+    let .Some(i) = thread_at(threads, room, id) else { return }
+    if !sync_guessed(threads.items[i]) { return }
+    threads.items[i].count = ids.len()
+    for ts in ids {
+        if rec.counted.len() >= SYNC_SEEN { let _ = rec.counted.shift_remove(rec.counted.keys_view()[0].clone()) }
+        rec.counted.insert("$room|$ts", true)
+    }
+}
+
 /// New replies to one thread. A thread that has nothing to do with you only gets its count raised.
-priv fn sync_thread(mut threads: Threads, mut history: Map<str, Vec<Post>>, view: SyncView, room: str, id: str, posts: Vec<Post>, more: bool) {
+/// `whole` means that `posts` are all replies the thread had when the page was read. `counted` are the
+/// IDs of those that its count already has.
+priv fn sync_thread(mut threads: Threads, mut history: Map<str, Vec<Post>>, view: SyncView, room: str, id: str, posts: Vec<Post>, more: bool, whole: bool = false, counted: Vec<str> = []) {
     let named = false
     let mine = false
     for post in posts { if post.mine { mine = true } else if post.mentioned { named = true } }
     let parent: Option<Post> = .None
     if history.get_view(room) is .Some(list) && list.find_index(|p| thread_id(p) == id && !sync_reply(view.host, p)) is .Some(i) { parent = .Some(list[i].clone()) }
+    // The page's count is the one its first message has in the history.
+    let tailed = view.host == "google" && parent.is_some() && sync_tailed(threads, room, id)
     let at = thread_at(threads, room, id)
+    // Without either, there is no count yet that could have any of them.
+    let based = at.is_some() || parent.is_some()
     if at.is_none() {
         let yours = if parent is .Some(p) { p.mine || p.mentioned || p.participating } else { false }
         if named || mine || yours {
             // Opening it asks for the original message when the history does not have it.
-            let root = parent.clone() ?? Post { author: posts[0].author.clone(), time: posts[0].time.clone(), text: "Loading original message…", ts: if view.host == "slack" { id.clone() } else { "" }, thread: id.clone() }
+            let root = parent.clone() ?? Post { author: posts[0].author.clone(), time: posts[0].time.clone(), ..thread_stand_in(view.host, id) }
             let t = Thread { id: id.clone(), room: room.clone(), count: if view.host == "google" { root.replies } else { 0u64 }, root: move root }
             thread_note(mut t)
             at = sync_thread_add(mut threads, view, move t)
         }
     }
-    let added = posts.len()
-    if at is .Some(i) {
-        added = 0
-        let incoming = false
-        let ping = false
-        for post in posts {
+    let added: u64 = 0
+    let incoming = false
+    let ping = false
+    for post in posts {
+        if at is .Some(i) {
             if threads.items[i].replies.find_index(|old| old.ts == post.ts) is .Some(j) { threads.items[i].replies[j] = post.clone(); continue }
+            if tail_behind(mut threads, i, post) { continue }
             threads.items[i].replies.push(post.clone())
-            added += 1
             if !post.mine && !post.notice { incoming = true; if post.mentioned { ping = true } }
         }
+        if !(based && counted.contains(post.ts)) && !(tailed && sync_paged(threads, room, id, post)) { added += 1 }
+    }
+    if at is .Some(i) {
+        tail_confirm(mut threads, i, posts)
         if mine { threads.items[i].joined = true }
         if named { threads.items[i].named = true }
-        let counted = threads.items[i].root.replies
-        threads.items[i].count = if view.host == "slack" && counted > 0 { std.num.max(threads.items[i].count, counted) } else { threads.items[i].count + added }
+        let total = threads.items[i].root.replies
+        let count = threads.items[i].count
+        // A room in another pane can have a newer count even when its previews didn't fit.
+        if view.host == "google" && parent is .Some(p) { count = std.num.max(count, p.replies) }
+        threads.items[i].count = if view.host == "slack" && total > 0 { std.num.max(count, total) }
+            else if whole { std.num.max(count, std.num.max(posts.len(), threads.items[i].replies.len())) }
+            else { count + added }
         let key = "$room/$id"
         let open = view.thread == key
         if incoming && !open { threads.items[i].fresh = true; if ping { threads.items[i].ping = true } }
@@ -722,7 +942,7 @@ priv fn sync_thread(mut threads: Threads, mut history: Map<str, Vec<Post>>, view
         threads.items[i].root.replies = threads.items[i].count
     }
     if parent is .Some(p) {
-        let total = if at is .Some(i) { threads.items[i].count } else { p.replies + added }
+        let total = if at is .Some(i) { threads.items[i].count } else if whole { std.num.max(p.replies, posts.len()) } else { p.replies + added }
         let _ = history.modify(room, { mut list => if list.find_index(|old| old.ts == p.ts) is .Some(i) { list[i].replies = total } })
     }
 }
@@ -755,4 +975,5 @@ priv fn sync_trim(mut rec: SyncSlot) {
     rec.epoch = ""
     rec.marks = Map.new()
     rec.known = Map.new()
+    rec.counted = Map.new()
 }

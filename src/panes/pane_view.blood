@@ -29,6 +29,10 @@ priv fn pane_stage(s: State, mut v: ui.View<Msg>, p: Palette) {
     }
 }
 
+priv const TAB_KEYS: [KeyAct; 6] = [.Tab1, .Tab2, .Tab3, .Tab4, .Tab5, .Tab6]
+/// The narrowest tab with a close button of its own.
+priv const TAB_CLOSE_MIN: f32 = 104.0
+
 /// Focus mode hides the sidebar, so its controls and those of the window go above the panes.
 priv fn pane_strip(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
     v.row("strip", ui.Box { h: .Fixed(HEADER), align: .Center, gap: 4.0 }) { mut v =>
@@ -38,8 +42,20 @@ priv fn pane_strip(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
         }
         if tabbed(s) {
             let available = width - (if s.layout.focus { 135.0 + zoom_inset(s) } else { 0.0 }) - TOOLBAR_BUTTON - 8.0
-            let size = std.num.min(202.0f32, (available / s.panes.tabs.len().to_f32()).floor() - 4.0)
+            let n = s.panes.tabs.len().to_f32()
+            let size = std.num.min(202.0f32, (available / n).floor() - 4.0)
+            // Narrow tabs share one close button. In the tab it would appear under a pointer that just chose it.
+            let narrow = size < TAB_CLOSE_MIN
+            if narrow { size = ((available - TOOLBAR_BUTTON - 4.0) / n).floor() - 4.0 }
             for at in 0..s.panes.tabs.len() { pane_tab(s, mut v, p, at, size) }
+            if narrow {
+                // Panes of a split have their own. Keep the space so that nothing moves.
+                if pane_divided(s) { v.spacer("closeSpace", .Fixed(TOOLBAR_BUTTON), .Fixed(1.0)) }
+                else {
+                    icon_action(mut v, p, IconAction { key: "close", label: "Close tab ${s.panes.tab + 1}", symbol: "xmark", size: TOOLBAR_BUTTON, icon: 11.0, tint: p.muted, pressed: p.border },
+                        .Pane(.Close(.Some(s.panes.active))))
+                }
+            }
             icon_button(mut v, p, "plus", "New tab", .Pane(.NewTab), TOOLBAR_BUTTON)
         }
         v.space()
@@ -47,17 +63,18 @@ priv fn pane_strip(s: State, mut v: ui.View<Msg>, p: Palette, width: f32) {
     }
 }
 
-priv fn pane_tab(s: State, mut v: ui.View<Msg>, p: Palette, at: u64, width: f32) {
+/// The conversation in a tab, the tab's own name and the account they belong to.
+priv struct TabText { title: str, name: str, account: str, threads: bool }
+
+priv fn tab_text(s: State, at: u64) -> Option<TabText> {
     let selected = at == s.panes.tab
-    let id = tab_active(s.panes, at)
-    let .Some(i) = pane_index(s, id) else { return }
+    let .Some(i) = pane_index(s, tab_active(s.panes, at)) else { return .None }
     let pane = s.panes.items[i]
     let slot = if selected { active_slot(s) } else { pane.slot.clone() }
     let room: Option<Room> = if selected { if s.active < s.rooms.len() && !s.locked && !s.expired { .Some(s.rooms[s.active].clone()) } else { .None } }
         else { pane_room(s, pane) }
     let title = if room is .Some(r) { room_label(r, slot_host(slot)) } else { slot_label(s, slot) }
     let threads = if selected { pane_solo(s) } else { pane.solo && room.is_some() }
-    let multiple = tab_nodes(s.panes, at).len() > 1
     let name = title.clone()
     if threads {
         let index = if selected { s.threads.selected } else { pane_threads(s, pane).find_index(|t| t.room == pane.room && t.id == pane.thread) }
@@ -66,7 +83,24 @@ priv fn pane_tab(s: State, mut v: ui.View<Msg>, p: Palette, at: u64, width: f32)
             name = if text.is_empty() { "Thread in $title" } else { move text }
         } else { name = "My threads" }
     }
-    let close = !multiple && (width >= 104.0 || (selected && width >= 70.0))
+    .Some(TabText { title, name, account: slot_label(s, slot), threads })
+}
+
+/// The tab's name, conversation and account, without repeating any of them.
+priv fn tab_hint(s: State, at: u64) -> Vec<str> {
+    if at >= std.num.max(1u64, s.panes.tabs.len()) { return [] }
+    let .Some(t) = tab_text(s, at) else { return [] }
+    let parts: Vec<str> = [t.name.clone()]
+    for part in [t.title, t.account] { if !parts.contains(part) { parts.push(part.clone()) } }
+    move parts
+}
+
+priv fn pane_tab(s: State, mut v: ui.View<Msg>, p: Palette, at: u64, width: f32) {
+    let selected = at == s.panes.tab
+    let id = tab_active(s.panes, at)
+    let .Some(TabText { title, name, account, threads }) = tab_text(s, at) else { return }
+    let multiple = tab_nodes(s.panes, at).len() > 1
+    let close = !multiple && width >= TAB_CLOSE_MIN
     let icon = (multiple || threads) && width >= 84.0
     let style = v.style(ui.Style { bg: if selected { .Some(ink(p.selected)) } else { .None }, radius: 8.0,
         hover_bg: .Some(ink(if selected { p.selected } else { p.panel })), clip_children: true })
@@ -74,7 +108,7 @@ priv fn pane_tab(s: State, mut v: ui.View<Msg>, p: Palette, at: u64, width: f32)
         v.row("select", ui.Box { align: .Center, h: .Fill, gap: 6.0, pad: ui.Insets { left: 9.0, right: 3.0 } }) { mut v =>
             v.on_click(.Pane(.Tab(at)))
             let context = if threads { "Thread in $title: $name" } else { name.clone() }
-            v.describe_label("Tab ${at + 1}: $context, ${slot_label(s, slot)}")
+            v.describe_label("Tab ${at + 1}: $context, $account")
             v.describe_radio(selected)
             let tone = if selected { p.text } else { p.soft }
             if icon {
@@ -82,7 +116,8 @@ priv fn pane_tab(s: State, mut v: ui.View<Msg>, p: Palette, at: u64, width: f32)
                     ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(tone)) })
             }
             let room = width - 16.0 - (if close { 21.0 } else { 0.0 }) - (if icon { 20.0 } else { 0.0 })
-            v.text("name", if room < 32.0 { "${at + 1}" } else { fit_line(mut v, name, 12.0, selected, room) }, type_style(mut v, 12.0, tone, selected))
+            let shown = if room < 28.0 { "${at + 1}" } else { fit_line(mut v, name, 12.0, selected, room) }
+            v.text(if shown == name { "name" } else { HINT_MARK }, shown, type_style(mut v, 12.0, tone, selected))
         }
         if close {
             icon_action(mut v, p, IconAction { key: "close", label: "Close tab ${at + 1}", symbol: "xmark", size: 21.0, icon: 9.0, tint: p.muted, pressed: p.border },
@@ -148,7 +183,7 @@ priv fn pane_header(s: State, mut v: ui.View<Msg>, p: Palette, title: str) {
                 .Huddle => ("headphones", "Open Huddle", .Huddle(false))
                 .Browser => ("safari", "Open Huddle in browser", .Huddle(true))
                 .Refresh => ("arrow.clockwise", "Refresh messages", .Refresh)
-                .Threads => ("bubble.left.and.bubble.right", "Browse threads", .Thread(.Inbox))
+                .Threads => ("bubble.left.and.bubble.right", "My threads", .Thread(.Inbox))
                 .NewTab => ("plus.square.on.square", "New tab", .Pane(.NewTab))
                 .Right => ("rectangle.split.2x1", "Split right", .Pane(.Split { down: false }))
                 .Down => ("rectangle.split.1x2", "Split down", .Pane(.Split { down: true }))
@@ -244,7 +279,7 @@ priv fn pane_idle(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, rect: u
                         v.text_box("note", fit_line(mut v, note, 12.0, false, main - 40.0), .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))
                     }
                 }
-                if known.is_some() { pane_field(s, mut v, p, pane.id, draft, files, "Message $title", false, main - 32.0, limit) }
+                if known.is_some() { pane_field(s, mut v, p, pane.id, draft, files, room_prompt(title), false, main - 32.0, limit) }
             }
         }
         if thread is .Some(i) {
@@ -332,12 +367,12 @@ priv fn pane_replies(s: State, mut v: ui.View<Msg>, p: Palette, pane: Pane, t: T
         v.spacer("under", .Fill, .Fixed(10.0))
         v.scroll("feed$key", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 11.0, bottom: PANE_BOTTOM } }) { mut v =>
             let names = RichNames { foreign: reader == .Foreign }
-            thread_post(s, mut v, mut names, p, t, 0, width, reader)
-            v.row("replies", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(8.0, 7.0) }) { mut v =>
+            thread_parent(s, mut v, mut names, p, t, width, reader, false, false)
+            if !thread_unknown(t) || !t.replies.is_empty() { v.row("replies", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(8.0, 7.0) }) { mut v =>
                 thread_rule(mut v, "left", p)
                 v.text_box("count", thread_replies(std.num.max(t.count, t.replies.len())), .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))
                 thread_rule(mut v, "right", p)
-            }
+            } }
             thread_replies_view(s, mut v, mut names, p, t, width, reader, pane.viewport)
         }
         v.spacer("above", .Fill, .Fixed(8.0))
@@ -499,6 +534,8 @@ priv fn pane_settled(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
         if s.switching { switch_resize(mut s, covered != was_covered) }
         if s.search.open { search_reveal(mut s) }
         if emoji_open(s) { s.picker.view = emoji_view(size.h); emoji_reveal(mut s.picker) }
+        let due = was_covered && !covered && s.inbox.visit.due
+        if due { inbox_watch(mut s) }
         if closed || s.inbox.open || s.switching || s.search.open || emoji_open(s) { scene.invalidate(); return true }
         // Blood drops focus when the field disappears. Restore it only if
         // the user hasn't started working in the thread or another control.
@@ -507,6 +544,7 @@ priv fn pane_settled(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
             scene.invalidate()
             return true
         }
+        if due && !s.inbox.visit.due { scene.invalidate(); return true }
     }
     if !pane_split(s) { return false }
     // The host can release capture silently when a divider disappears.
@@ -571,8 +609,7 @@ priv fn pane_keys(s: State, mut v: ui.View<Msg>) {
     if tabbed(s) {
         key_bind(s, mut v, .NextTab, .Pane(.CycleTab(true)))
         key_bind(s, mut v, .PreviousTab, .Pane(.CycleTab(false)))
-        let keys: [KeyAct; 6] = [.Tab1, .Tab2, .Tab3, .Tab4, .Tab5, .Tab6]
-        for at in 0..s.panes.tabs.len() { key_bind(s, mut v, keys[at], .Pane(.Tab(at))) }
+        for at in 0..s.panes.tabs.len() { key_bind(s, mut v, TAB_KEYS[at], .Pane(.Tab(at))) }
     }
     if s.inbox.open { key_bind(s, mut v, .ClosePane, .Inbox(.Close)); return }
     key_bind(s, mut v, .SplitRight, .Pane(.Split { down: false }))

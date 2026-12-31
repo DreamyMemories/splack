@@ -8,9 +8,15 @@ priv struct Room {
     active: str = "", seen: str = ""
     /// Where Google says reading stopped, comparable with `active`.
     read: str = ""
+    /// Microseconds since 1970 of the last message known here, anyone's. 0 is unknown. See `room_recent`.
+    recent: u64 = 0
     /// Missing from the last complete list. It only stays for what is unsent in it, or until its
     /// account opens.
     gone: bool = false
+    /// Added after the last full list, or named from messages, so its place in `rooms` says nothing about its name.
+    late: bool = false
+    /// Whose messages named this Google direct message while Google doesn't. See `sender_apply`.
+    sender: str = ""
 }
 @derive(Eq, std.Json)
 priv struct Reaction { name: str, count: u64, glyph: str = "", mine: bool = false }
@@ -34,14 +40,26 @@ priv struct Post {
     /// A Slack thread reply also shown in the parent conversation.
     broadcast: bool = false
 }
+/// A message that Google itself lists as unread. Its text is only an excerpt.
+@derive(std.Json)
+priv struct GoogleUnread { room: str, post: Post }
 @derive(std.Json)
 priv struct Profile {
     id: str, name: str, title: str, pronouns: str, status: str, emoji: str
     glyph: str, presence: str, photo: str
 }
+/// When a Slack direct message was last active, from `sync`. It says nothing about what was read.
+@derive(std.Json)
+priv struct DMRecent { room: str, recent: u64 }
+/// Counts changes to `recent`, `unread` and names from messages in the open account's rooms, so the
+/// sidebar knows when its order may be out of date without looking at every room.
+@derive(Copy, Eq)
+priv struct RoomMoves { recent: u64 = 0, unread: u64 = 0, names: u64 = 0 }
 @derive(std.Json)
 priv struct Reply {
     error: str = "", rooms: Vec<Room> = [], messages: Vec<Post> = []
+    /// From Google's `history`: the newest replies of some of its threads, oldest first.
+    googleReplies: Vec<Post> = []
     sent: Option<Receipt> = .None
     profile: Option<Profile> = .None, emoji: Vec<Emoji> = []
     art: Vec<Art> = []
@@ -58,6 +76,9 @@ priv struct Reply {
     stateConflict: bool = false
     /// From `sync`: messages after each cursor, the time of the first pass, and whether search worked.
     pages: Vec<SyncPage> = [], clock: str = "", hintsFailed: bool = false
+    dmRecent: Vec<DMRecent> = []
+    /// Only a complete list says that a message missing from it was read.
+    googleUnread: Vec<GoogleUnread> = [], googleUnreadComplete: bool = false
     shots: Vec<Shot> = []
 }
 priv struct Request {
@@ -73,12 +94,20 @@ priv struct Request {
     prefetch: bool = false
     /// Load the two local documents after this list confirms the account.
     restore: bool = false
+    /// The settings path under which `resume-slot` finds which rooms are hidden. Never given to a helper.
+    nav: str = ""
     /// How the draft changed since a message or reply was sent.
     trail: Vec<DraftStep> = []
     /// Attachments sent with a message, or the files being attached.
     files: Vec<str> = []
     /// A pasted picture for the helper. Moved to the worker, never copied.
     blob: Vec<u8> = []
+    /// Threads read in full while this page of their room was on its way.
+    outread: Vec<str> = []
+    /// The latest known activity when a Google conversation read was queued.
+    known: u64 = 0
+    /// Google messages that sync brought to this room or thread while its read was running.
+    landed: Vec<str> = []
 }
 priv enum Msg {
     NoticeProblem { serial: u64, copy: bool }
@@ -88,7 +117,7 @@ priv enum Msg {
     SwitchTab(SwitchTab), SwitchPick { index: u64, revision: u64 }
     SwitchEdit(ui.FieldChange), SwitchAccept { index: u64, revision: u64 }, SwitchSave, SwitchForget { index: u64, revision: u64 }
     Inbox(InboxMsg)
-    Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str, ui.Id), ReactTo(u64)
+    Provider(str), Sync(u64), React(u64,u64), Upload, Download(str), Profile(str, ui.Id), ProfileMessage, ReactTo(u64)
     Setup(SetupMsg), Link(str), Timeline(TimelineMsg), More(u64), ThreadMore(u64), Actions(ActionMsg), Earlier, Nav(NavMsg), Panel(PanelMsg)
     Keys(KeysMsg), Card(CardMsg), Notify(NotifyMsg), Pane(PaneMsg), Shot(ShotMsg), Viewer(ViewerMsg)
     Updates(UpdateMsg), Zoom(ZoomMsg), ZoomRestore, SettingsStep(SettingsSection), Guide(GuideMsg)
@@ -117,8 +146,12 @@ priv struct State {
     art: ArtCache = ArtCache {}
     account: str = ""
     timeline: Timeline = Timeline {}
+    /// Text selected in a message. Never saved.
+    pick: Pick = Pick {}
     nav: RoomNav = RoomNav {}
     nav_file: str = ""
+    /// Whether `nav_file` could be read, or did not exist yet. If not, hidden rooms are unknown.
+    nav_known: bool = false
     nav_saved: u64 = 0
     more: Map<str, bool> = Map.new()
     context: str = ""
@@ -135,6 +168,7 @@ priv struct State {
     profile: Option<Profile> = .None
     profile_button: ui.Id = ui.Id.none()
     profile_panel: Popover = Popover {}
+    profile_people: Vec<ProfileButton> = []
     emoji_loaded: bool = false
     action_ts: str = ""
     action_name: str = ""
@@ -194,6 +228,7 @@ priv struct State {
     /// How far the switcher's results are scrolled.
     switch_scroll: f32 = 0.0
     rooms: Vec<Room> = []
+    moves: RoomMoves = RoomMoves {}
     active: u64 = 0
     drafts: Map<str, str> = Map.new()
     failures: Map<str, SendFailure> = Map.new()
@@ -290,7 +325,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
     }
     if s.pending == "list" && !reply.rooms.is_empty() {
         art_clear(mut s.art)
-        s.prefetch = Prefetch {}
+        s.prefetch = Prefetch { now: s.prefetch.now }
         s.work.retain { r => !r.prefetch }
     }
     art_queue(mut s.art, std.mem.take(mut reply.art))
@@ -318,10 +353,7 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         return
     }
     if verb == "profile" {
-        if reply.profile is .Some(person) && !person.photo.is_empty() {
-            art_queue(mut s.art, [Art { key: "user:${person.id}", path: person.photo.clone() }])
-        }
-        s.profile = move reply.profile
+        if reply.profile is .Some(person) { profile_receive(mut s, person) }
         return
     }
     if s.error == "upload cancelled" || s.error == "download cancelled" { s.error = ""; return }
@@ -422,23 +454,28 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
 
 priv fn jump_to_message(mut s: State, move post: Post, reply: bool) {
     let .Some(room) = s.rooms.find_index(|r| r.id == post.room) else { return }
-    open_room(mut s, room)
+    // Even a first message can open its thread, including one just discovered on a warmed page.
+    open_room(mut s, room, true)
     if current(s) != post.room { return }
     let root = thread_id(post)
     if thread_find(s, post.room, root) is .Some(i) {
         thread_select(mut s, i)
+    } else if s.live && s.host == "google" && reply && !post.thread.is_empty() {
+        if pane_thread(mut s, post.room, root) is .Some(at) { thread_select(mut s, at) }
     } else if s.live && reply && !post.thread.is_empty() && post.thread != post.ts {
-        let parent = Post { author: post.author.clone(), time: post.time.clone(), text: "Loading original message…", ts: root.clone(), thread: root.clone() }
+        let parent = Post { author: post.author.clone(), time: post.time.clone(), ..thread_stand_in(s.host, root) }
         let at = thread_add(mut s, Thread { id: root, room: post.room.clone(), root: parent })
         thread_select(mut s, at)
     }
+    if s.inbox.visit.due { inbox_watch(mut s, true) }
     thread_seek(mut s, post)
     s.found = .Some(move post)
     reveal_match(mut s)
+    if reply { thread_hurry(mut s) }
     if s.live && s.host == "slack" && s.found is .Some(hit) && !hit.ts.is_empty() {
         s.context = if hit.thread.is_empty() { hit.ts.clone() } else { hit.thread.clone() }
         let here = current(s)
-        s.work.retain { r => r.id != here || r.verb != "history" }
+        s.work.retain { r => r.id != here || r.verb != "history" || prefetch_foreign(s.account, r) }
         s.pending = "around"
     }
 }
@@ -461,7 +498,7 @@ priv fn reveal_match(mut s: State) {
     if found is .Some(i) { timeline_update(mut s, .Show(i)); s.found = .None }
 }
 
-priv fn open_room(mut s: State, i: u64) {
+priv fn open_room(mut s: State, i: u64, thread: bool = false) {
     if i >= s.rooms.len() { return }
     if !s.pending.is_empty() && s.pending != "history" {
         if i != s.active { pane_refused(mut s) }
@@ -473,21 +510,24 @@ priv fn open_room(mut s: State, i: u64) {
     if emoji_open(s) { emoji_close(mut s) }
     history_resume(mut s)
     s.background_sync = false
-    let latest = s.rooms[i].active.clone()
-    roster_seen(mut s, i, latest)
     s.found = .None
     s.active = i
     s.inbox.open = false
-    inbox_enter(mut s)
-    s.editor = .Default
-    s.vim = Vim {}
     s.settings = false
     s.switching = false
+    s.inbox.opening_thread = thread
+    defer { s.inbox.opening_thread = false }
+    inbox_enter(mut s)
+    let latest = s.rooms[i].active.clone()
+    roster_opened(mut s, i, latest)
+    s.editor = .Default
+    s.vim = Vim {}
     s.filter = ""
     timeline_update(mut s, .Latest)
     restore_position(mut s)
     s.timeline.hover = .None
     s.work.retain { r => r.verb != "profile" }
+    s.profile = .None
     if s.live {
         s.pending = if prefetch_open(mut s) { "" } else { "history" }
         if s.pending.is_empty() { s.inbox.visit.fresh = false }
@@ -524,6 +564,7 @@ priv fn update(mut s: State, move msg: Msg) {
        msg is .Compose(.Change { .. }) || msg is .Edit(_) || msg is .Thread(.Edit(_)) ||
        msg is .AccountMenu || msg is .Nav(.Menu { .. }) || msg is .Thread(.Jump(_)) {
         s.work.retain { r => r.verb != "profile" }
+        s.profile = .None
     }
     if !s.vim.key.is_empty() && vim_leaves_row(s, msg) { s.vim = Vim {} }
     // What was sent is the newest message, so Escape should not go back to an older one.
@@ -608,12 +649,15 @@ priv fn update(mut s: State, move msg: Msg) {
         }
         .Download(file) => if s.live && s.pending.is_empty() { s.pending = "download"; s.action_ts = move file }
         .Viewer(action) => viewer_update(mut s, move action)
-        .Profile(user, button) => if s.live && s.pending.is_empty() {
-            s.profile_button = button
-            s.profile_panel = Popover {}
-            s.pending = "profile"
-            s.action_ts = move user
+        .Profile(user, button) => if s.live && profile_opens(s, user) {
+            profile_open(mut s, user, button)
+            // Google has nothing to add to what is known here, so it is never asked.
+            if s.host == "slack" && s.pending.is_empty() {
+                s.pending = "profile"
+                s.action_ts = move user
+            }
         }
+        .ProfileMessage => profile_message(mut s)
         .React(i, j) => if s.pending.is_empty() {
             if s.history.get_view(id) is .Some(posts) && i < posts.len() && j < posts[i].reactions.len() {
                 let reaction = posts[i].reactions[j]
@@ -784,6 +828,9 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         if !viewer_open(s) { cmds.focus(editor_focus(s)) }
         return move cmds
     }
+    // A press on the backdrop took the keyboard from the panel.
+    if msg is .Profile(user, button) && profile_kept(s, user, button) { cmds.focus(profile_focus()); return move cmds }
+    let picked = msg is .Profile(_, _)
     let moves = s.actions.moves
     let was_layered = focus_layered(s)
     let was_switching = s.switching
@@ -832,6 +879,8 @@ priv fn interact(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         cmds.focus(target)
     } else if (moves != s.actions.moves || (was_layered && actions_modal(s))) && !focus_layered(s) && !s.settings && !setup_visible(s) {
         cmds.focus(actions_focus(s))
+    } else if s.profile.is_some() && (!was_profile || picked) {
+        cmds.focus(profile_focus())
     } else if viewer_open(s) {
         cmds.focus(viewer_focus())
     } else if s.shots.editor.is_some() {
@@ -879,7 +928,10 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     hint_dismiss(mut s.hint, msg)
     if waiting(s, "logout", "") { return move cmds }
     cmds = interact(mut s, move msg, move cmds)
+    let profile = s.profile.is_some()
     capture_request(mut s)
+    // A full queue refused it. The panel that was to take the keyboard is gone.
+    if profile && s.profile.is_none() { cmds.focus(editor_focus(s)) }
     move cmds
 }
 
@@ -1012,21 +1064,31 @@ priv fn sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
             v.spacer("traffic", .Fixed(taken), .Fixed(1.0))
             sidebar_toggle(s, mut v, p)
             v.spacer("beside", .Fixed(4.0), .Fixed(1.0))
-            let short = width - taken < 149.0
-            let menu = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(if short { 3.0 } else { 6.0 }, 5.0), hover_bg: .Some(ink(p.selected)) })
+            // Between the button that toggles the rail and the search button. The padding can give up 6 pt.
+            let left = width - taken - 108.0
+            let font = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+            let label = slot_label(s, active_slot(s))
+            let provider = label == provider_name(s.host)
+            let full = if provider && s.host == "google" { "Chat" } else { label }
+            let name = if left < 7.0 { "" }
+                else if v.measure_text(full, font) <= left + 6.0 { full }
+                else if left >= 41.0 { fit_line(mut v, full, 13.0, true, left) }
+                else if provider { match s.host { "google" => "G", "slack" => "S", _ => "D" } }
+                else { slot_initials(s, active_slot(s)) }
+            let size = v.measure_text(name, font)
+            if !name.is_empty() && size > left + 12.0 {
+                // Two wide initials. One is better than a clipped pair, and the chevron alone better than a clipped one.
+                name = name[0..rich_next(name, 0)].clone()
+                size = v.measure_text(name, font)
+                if size > left + 12.0 { name = "" }
+            }
+            // The chevron alone keeps enough padding to be easy to click.
+            let pad = if name.is_empty() { std.num.clamp((left + 18.0) * 0.5, 3.0, 6.0) } else { std.num.clamp((left + 12.0 - size) * 0.5, 0.0, 6.0) }
+            let menu = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(pad, 5.0), hover_bg: .Some(ink(p.selected)) })
             v.row("account", ui.Box { w: .Hug, align: .Center, style: menu, gap: 4.0 }) { mut v =>
                 v.on_click(.AccountMenu)
                 v.describe_label("${slot_title(s, active_slot(s))} account menu")
-                let label = slot_label(s, active_slot(s))
-                let name = if label == provider_name(s.host) {
-                    if short { match s.host { "google" => "G", "slack" => "S", _ => "D" } }
-                    else if s.host == "google" { "Chat" } else { label }
-                } else if short { slot_initials(s, active_slot(s)) }
-                else {
-                    // Between the button that toggles the rail and the search button.
-                    fit_line(mut v, label, 13.0, true, std.num.max(24.0f32, width - taken - 108.0))
-                }
-                if width - taken >= 115.0 { v.text("name", name, title) }
+                if !name.is_empty() { v.text("name", name, title) }
                 v.icon("menu", "chevron.down", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             }
             v.space()
@@ -1172,6 +1234,10 @@ priv fn room_label(room: Room, host: str) -> str {
     if room.dm || host == "google" { room.name.clone() } else { "# ${room.name}" }
 }
 
+priv fn room_prompt(title: str) -> str {
+    if title == "Direct message" || title == "Group chat" || title.is_empty() { "Write a message" } else { "Message $title" }
+}
+
 priv fn workspace(s: State, mut v: ui.View<Msg>) {
     let id = current(s)
     let p = palette(s.theme)
@@ -1258,7 +1324,7 @@ priv fn main_header(s: State, mut v: ui.View<Msg>, p: Palette, title: str, focus
             icon_button(mut v, p, "arrow.clockwise", "Refresh messages", .Refresh, TOOLBAR_BUTTON)
         } else if s.host == "demo" && !thread_open(s) { v.text("mode", "Local demo", type_style(mut v, 11.0, p.muted, false)) }
         if !id.is_empty() {
-            icon_button(mut v, p, "bubble.left.and.bubble.right", "Browse threads", .Thread(.Inbox), TOOLBAR_BUTTON)
+            icon_button(mut v, p, "bubble.left.and.bubble.right", "My threads", .Thread(.Inbox), TOOLBAR_BUTTON)
             icon_button(mut v, p, "plus.square.on.square", "New tab", .Pane(.NewTab), TOOLBAR_BUTTON)
             icon_button(mut v, p, "rectangle.split.2x1", "Split right", .Pane(.Split { down: false }), TOOLBAR_BUTTON)
         }
@@ -1295,7 +1361,8 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
                 icon_button(mut v, p, "xmark", "Dismiss match", .Close)
             }
         }
-        conversation(s, mut v, id, p, focus)
+        let status = room_status(s, id)
+        if status { room_status_view(s, mut v, p) } else { conversation(s, mut v, id, p, focus) }
         notice_failure_view(s, mut v, p)
         if s.locked || s.expired {
             v.row("paused", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
@@ -1310,9 +1377,13 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
                 v.text_box("reason", "$what: ${thread_cut(failure.reason, 180)}", .Fill, .Hug, hint)
                 control(mut v, p, "Dismiss", false, .DismissFailure(key.clone()))
             }
-        } else if s.paused && s.retry.failures > 0 && (s.error.is_empty() || s.error == s.history_error) {
+        } else if !status && s.paused && s.retry.failures > 0 && (s.error.is_empty() || s.error == s.history_error) {
             v.text("retry", if s.retry.limited { "Refresh limit reached. Splack will retry automatically." } else { "Couldn’t refresh. Splack will retry automatically." }, hint)
-        } else if !s.error.is_empty() { v.text_box("error", s.error, .Fill, .Hug, hint) }
+        } else if !s.error.is_empty() && (!status || s.error != s.history_error) {
+            v.text_box("error", s.error, .Fill, .Hug, hint)
+        } else if !status && s.paused && s.history_error == HISTORY_REPLIES && s.history.contains(id) {
+            v.text_box("recent", ROOM_REPLIES, .Fill, .Hug, hint)
+        }
         let notice = local_notice(s)
         if !notice.is_empty() { v.text_box("storage", notice, .Fill, .Hug, hint) }
         let busy = activity(s, id)
@@ -1323,7 +1394,7 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
             let width = panel_sizes(s, v.width()).main - 32.0
             let key = compose_key(s, false)
             shot_tray(s, mut v, p, key, false, width)
-            compose_field(s, mut v, p, key, "Message $title", false)
+            compose_field(s, mut v, p, key, room_prompt(title), false)
         }
     }
 }
@@ -1392,7 +1463,7 @@ pub fn main() -> u8 {
             if args.contains("--notifications") { update(mut state, .Notify(.Show)) }
             if args.contains("--sounds") { update(mut state, .Notify(.Show)); update(mut state, .Notify(.Menu(.Mention))) }
             if args.contains("--shortcuts") { update(mut state, .Shortcuts(true)) }
-            if args.contains("--update-ready") { state.updates.reply = UpdateReply { current: "0.2.0", version: "0.3.0", build: 5, ready: true } }
+            if args.contains("--update-ready") { state.updates.reply = UpdateReply { version: "0.3.0", build: 6, ready: true } }
             if args.contains("--updates") { update(mut state, .Updates(.Show)) }
             if args.contains("--version-page") { update(mut state, .Updates(.Version)) }
             if args.contains("--vim") { state.layout.vim = true }

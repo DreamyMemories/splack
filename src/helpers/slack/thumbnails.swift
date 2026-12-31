@@ -3,6 +3,12 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+private let previewImageTypes = [UTType.png, .jpeg, .gif, .webP].map(\.identifier)
+private let previewSourceOptions = [
+    kCGImageSourceShouldCache: false,
+    kCGImageSourceShouldCacheImmediately: false,
+] as CFDictionary
+
 enum ThumbnailLimit {
     static let bytes = 2 * 1024 * 1024
     static let originalBytes = 1024 * 1024  // originals are only for small images without thumbnails
@@ -192,40 +198,31 @@ func thumbnail(_ id: String, _ size: ThumbnailSize, token: String) async throws 
 /// Held in memory only. `url` must already be trusted, because the token goes with it.
 private func fetchImage(_ url: URL, maxBytes: Int, token: String) async throws -> Data {
     let method = "file preview"
-    let session = transferSession(idle: 10, total: 20)
-    defer { session.invalidateAndCancel() }
+    let loader = BoundedHTTP(configuration: transferConfiguration(idle: 10, total: 20))
     var request = URLRequest(url: url)
     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    let (bytes, response) = try await transfer(method) {
-        try await session.bytes(for: request, delegate: NoRedirects())
+    let (data, response) = try await transfer(method) { () async throws -> (Data?, URLResponse) in
+        do {
+            let (body, response) = try await loader.data(for: request, limit: maxBytes)
+            return (body, response)
+        } catch BoundedHTTP.Failure.tooLarge(let response?) {
+            return (nil, response)
+        }
     }
     // Without access, Slack can answer 200 with a sign-in page.
     guard response.mimeType != "text/html" else {
         throw SlackError.usage("Slack sent a web page instead of the preview; check that files:read is granted")
     }
-    guard response.expectedContentLength <= maxBytes else { throw SlackError.tooLarge(method: method) }
-    var data: [UInt8] = []
-    data.reserveCapacity(max(0, Int(response.expectedContentLength)))
-    do {
-        for try await byte in bytes {
-            guard data.count < maxBytes else { throw SlackError.tooLarge(method: method) }
-            data.append(byte)
-        }
-    } catch let error as SlackError {
-        throw error
-    } catch {
-        throw SlackError.network(method: method, reason: "transfer failed")
-    }
-    return Data(data)
+    guard let data else { throw SlackError.tooLarge(method: method) }
+    return data
 }
 
 /// Draws the first frame again, so the app only ever opens a plain, small PNG without metadata.
 func previewPNG(
     _ data: Data, fitting box: (width: Int, height: Int), maxPixels: Int = ThumbnailLimit.pixels
 ) -> Data? {
-    let types = [UTType.png, .jpeg, .gif, .webP].map(\.identifier)
-    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-          let type = CGImageSourceGetType(source) as String?, types.contains(type),
+    guard let source = CGImageSourceCreateWithData(data as CFData, previewSourceOptions),
+          let type = CGImageSourceGetType(source) as String?, previewImageTypes.contains(type),
           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
           let stored = PixelSize(
             properties[kCGImagePropertyPixelWidth] as? Int, properties[kCGImagePropertyPixelHeight] as? Int),
@@ -234,6 +231,8 @@ func previewPNG(
     let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCache: false,
+        kCGImageSourceShouldCacheImmediately: false,
         kCGImageSourceThumbnailMaxPixelSize: max(box.width, box.height) * 2,
     ]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),

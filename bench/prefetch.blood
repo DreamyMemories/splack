@@ -1,7 +1,9 @@
 /// How long a click takes to show the right messages, with and without prefetching.
 /// Offline: it uses made-up rooms, starts no helper and draws to an offscreen Metal surface.
 ///
-///   blood build splack.bench.prefetch.main -o "$TMPDIR/splack-prefetch" && "$TMPDIR/splack-prefetch" [--iters N]
+///   blood build splack.bench.prefetch.main -o "$TMPDIR/splack-prefetch" && "$TMPDIR/splack-prefetch" [--google] [--iters N]
+///
+/// `--google` runs the same cases in a second Google Chat account instead of a Slack workspace.
 ///
 /// Waiting is modeled and work is measured, and the two are reported apart. The clock is a
 /// number: every helper call answers exactly 400 ms after it starts and nothing sleeps. Work is
@@ -10,7 +12,7 @@
 /// JSON decoding. `instant_turn` follows `run_window`; keep the two in step.
 ///
 /// Every presented frame is checked outside the timed region. A wrong room, an empty
-/// conversation, a late post or an extra helper call prints no timings and exits 1. Tooltips,
+/// conversation, a late post, an extra helper call or one for another account prints no timings and exits 1. Tooltips,
 /// pictures and saving are left out. "idle" counts reads of other rooms, made while the pointer rests.
 namespace splack
 
@@ -20,6 +22,7 @@ priv const INSTANT_ROOMS: u64 = 300
 /// Rooms to open, all on screen. Room 0 is where each sample starts.
 priv const INSTANT_TARGETS: u64 = 10
 priv const INSTANT_WARMUP: u64 = 20
+priv const INSTANT_ACCOUNT: str = "11112222333344445555666677778888"
 
 priv struct InstantCase {
     name: str
@@ -34,17 +37,23 @@ priv struct InstantCase {
 
 priv struct InstantJob { serial: u64, id: str, version: u64, due: u64 }
 
+/// The room of a history read, or the verb of any other call, and whether it was a guess.
+priv struct InstantCall { id: str, guess: bool }
+
 priv struct InstantRig {
     s: State
     scene: ui.Scene<Msg>
+    /// What a room's number follows in its ID.
+    prefix: str = "C"
     caret: Caret = Caret { window: .Active }
     now: u64 = 1_000_000_000
     /// The next deadline of `prefetch_scan`, or 0.
     wake: u64 = 0
     jobs: Vec<InstantJob> = []
-    /// The room of every helper call so far, or the verb of a call that isn't a room read.
-    /// Each reply carries its own number, so old and new pages differ.
-    calls: Vec<str> = []
+    /// Every helper call so far. Each reply carries its own number, so old and new pages differ.
+    calls: Vec<InstantCall> = []
+    /// The first call with the wrong verb, helper, sign-in or account.
+    stray: str = ""
     frames: u64 = 0
 }
 
@@ -59,27 +68,48 @@ priv struct InstantRow { cpu: Vec<u64> = [], click: Vec<u64> = [], reply: Vec<u6
 
 priv fn instant_tag(room: u64, version: u64) -> str { "r$room.v$version." }
 
-priv fn instant_page(room: u64, version: u64) -> Vec<Post> {
+priv fn instant_prefix(google: bool) -> str { if google { "spaces/AAA" } else { "C" } }
+
+/// When a Google message was sent, as the helper pads it. It agrees with `bench_post`, and later rooms are newer.
+priv fn instant_sent(room: u64, i: u64) -> str { "2026-01-05T09:${10 + i}:00.${100 + room}" }
+
+priv fn instant_page(google: bool, room: u64, version: u64) -> Vec<Post> {
     let posts: Vec<Post> = []
-    for i in 0..BENCH_POSTS { posts.push(bench_post("${instant_tag(room, version)}$i", i, "${1000 + room}.${100 + i}")) }
+    for i in 0..BENCH_POSTS {
+        let post = bench_post("${instant_tag(room, version)}$i", i, "${1000 + room}.${100 + i}")
+        if google {
+            let space = "${instant_prefix(true)}$room"
+            post.ts = "$space/messages/t$i.t$i"
+            post.thread = "$space/threads/t$i"
+            post.user = "users/${1000 + i % 4}"
+            post.created = instant_sent(room, i)
+            post.createTime = "${post.created}456Z"
+        }
+        posts.push(move post)
+    }
     move posts
 }
 
-/// What the conversation on screen says, read from the visible text and never from `State`.
+priv fn instant_reply(google: bool, room: u64, version: u64) -> Reply {
+    Reply { messages: instant_page(google, room, version), active: if google { instant_sent(room, BENCH_POSTS - 1) } else { "" } }
+}
+
+/// What the conversation on screen says, read from the visible text and loading dots and never from `State`.
 priv fn instant_look(scene: ui.Scene<Msg>, room: u64, version: u64) -> InstantLook {
     let look = InstantLook {}
     let decl = scene.slab.v.decl
     let .Some(top) = decl.find(bench_pane("main")) else { return look }
     let newest = "${instant_tag(room, version)}${BENCH_POSTS - 1}"
+    look.loading = bench_seen(scene, bench_pane("main").child("timeline").child("loading"))
     for i in top.to_u64()..decl.end[top.to_u64()].to_u64() {
         let len = decl.text_len[i].to_u64()
         if len == 0 { continue }
         let at = decl.text_at[i].to_u64()
         let text = std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
         let post = text.starts_with("r") && text.contains(".v")
-        if !post && !text.starts_with("No messages") && !text.starts_with("Loading messages") { continue }
+        if !post && !text.starts_with("No messages") { continue }
         if !bench_visible(scene, i) { continue }
-        if !post { if text.starts_with("No") { look.empty = true } else { look.loading = true } }
+        if !post { look.empty = true }
         else if !text.starts_with(instant_tag(room, version)) { look.wrong = true }
         else if text.starts_with(newest) { look.right = true }
     }
@@ -88,11 +118,12 @@ priv fn instant_look(scene: ui.Scene<Msg>, room: u64, version: u64) -> InstantLo
 
 /// One pass of `run_window`: deliver and start work, build and present a frame, then scan.
 priv fn instant_turn(mut rig: InstantRig, mut window: ui.Window, input: Option<ui.Input> = .None) -> InstantCost needs { ui.WindowHost, std.sys.Clock } {
+    let google = rig.s.host == "google"
     let ready: Vec<(u64, Reply)> = []
     for job in rig.jobs {
         if job.due > rig.now { continue }
-        let room: Option<u64> = try std.num.parse_u64(job.id[1..job.id.len()])
-        ready.push((job.serial, Reply { messages: instant_page(room ?? 0, job.version) }))
+        let room: Option<u64> = try std.num.parse_u64(job.id[rig.prefix.len()..job.id.len()])
+        ready.push((job.serial, instant_reply(google, room ?? 0, job.version)))
     }
     let now = rig.now
     rig.jobs.retain { job => job.due > now }
@@ -105,7 +136,11 @@ priv fn instant_turn(mut rig: InstantRig, mut window: ui.Window, input: Option<u
     while next_work(rig.s, rig.jobs.len()) is .Some(i) {
         rig.s.work[i].started = true
         let r = rig.s.work[i]
-        rig.calls.push(if r.verb == "history" { r.id.clone() } else { r.verb.clone() })
+        let (helper, slot) = if google { ("/offline/google", "google:2") } else { ("/offline/slack", "") }
+        if rig.stray.is_empty() && (r.verb != "history" || r.helper != helper || r.slot != slot || r.account != INSTANT_ACCOUNT) {
+            rig.stray = "${r.verb} used ${r.helper}, slot “${r.slot}” and account “${r.account}”"
+        }
+        rig.calls.push(InstantCall { id: if r.verb == "history" { r.id.clone() } else { r.verb.clone() }, guess: r.prefetch })
         rig.jobs.push(InstantJob { serial: r.serial, id: r.id.clone(), version: rig.calls.len(), due: now + INSTANT_LATENCY })
     }
     nav_reveal(mut rig.s)
@@ -140,7 +175,7 @@ priv fn instant_next(rig: InstantRig) -> u64 {
 priv fn instant_calls(rig: InstantRig, from: u64, id: str) -> (u64, u64) {
     let n: u64 = 0
     let last: u64 = 0
-    for i in from..rig.calls.len() { if rig.calls[i] == id { n += 1; last = i + 1 } }
+    for i in from..rig.calls.len() { if rig.calls[i].id == id { n += 1; last = i + 1 } }
     (n, last)
 }
 
@@ -157,20 +192,29 @@ priv fn instant_idle(mut rig: InstantRig, mut window: ui.Window, until: u64, roo
     rig.now = until
 }
 
-priv fn instant_open_rig(mut window: ui.Window) -> InstantRig needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
-    let s = State { host: "slack", pending: "list" }
-    apply_reply(mut s, Reply { account: "11112222333344445555666677778888", rooms: bench_rooms(INSTANT_ROOMS) })
+priv fn instant_open_rig(mut window: ui.Window, google: bool) -> InstantRig needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
+    let s = State { host: if google { "google" } else { "slack" }, slot: if google { 2 } else { 1 }, helper: "/offline/slack", pending: "list" }
+    let prefix = instant_prefix(google)
+    let rooms = bench_rooms(INSTANT_ROOMS)
+    if google {
+        for i in 0..rooms.len() {
+            rooms[i].id = "$prefix$i"
+            rooms[i].active = instant_sent(i, BENCH_POSTS - 1)
+            if rooms[i].dm { rooms[i].user = "users/${2000 + i}" }
+        }
+    }
+    apply_reply(mut s, Reply { account: INSTANT_ACCOUNT.clone(), rooms: move rooms })
     s.pending = ""
     s.work = []
-    history_page(mut s, "C0", instant_page(0, 0), false)
-    let rig = InstantRig { s: move s, scene: ui.Scene.open<Msg>(256, BENCH_WIDTH, BENCH_HEIGHT) }
+    history_page(mut s, "${prefix}0", instant_page(google, 0, 0), false)
+    let rig = InstantRig { s: move s, prefix: move prefix, scene: ui.Scene.open<Msg>(256, BENCH_WIDTH, BENCH_HEIGHT) }
     let _ = instant_turn(mut rig, mut window)
     bench_check(rig.s.live && local_account(rig.s.account) && instant_look(rig.scene, 0, 0).right, "the first frame shows no messages")?
     move rig
 }
 
 priv fn instant_row_at(rig: InstantRig, room: u64) -> (f32, f32) fails { BenchFault } {
-    let id = nav_row_id("C$room")
+    let id = nav_row_id("${rig.prefix}$room")
     bench_check(bench_seen(rig.scene, id), "room $room is not in the sidebar")?
     let box = rig.scene.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     (box.x + 60.0, box.y + box.h / 2.0)
@@ -179,9 +223,12 @@ priv fn instant_row_at(rig: InstantRig, room: u64) -> (f32, f32) fails { BenchFa
 /// Point at a room, wait, open it, and follow every frame until its messages have settled.
 priv fn instant_sample(mut rig: InstantRig, mut window: ui.Window, c: InstantCase, switcher: bool, to: u64, mut row: InstantRow) needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
     let why = "${if switcher { "switcher" } else { "sidebar" }}, ${c.name}"
-    let id = "C$to"
-    // Three minutes later, back in room 0, with quotas and old pages expired.
-    let rested = rig.now + 3 * PREFETCH_MINUTE
+    let google = rig.s.host == "google"
+    let home_id = "${rig.prefix}0"
+    let id = "${rig.prefix}$to"
+    // Back in room 0 once quotas and old pages have expired: three minutes later, or 18 for Google,
+    // which keeps pages for 15 and spreads its idle reads over two.
+    let rested = rig.now + (if google { PREFETCH_GOOGLE_KEEP + 3 * PREFETCH_MINUTE } else { 3 * PREFETCH_MINUTE })
     while instant_next(rig) < rested {
         rig.now = instant_next(rig)
         let _ = instant_turn(mut rig, mut window)
@@ -196,9 +243,9 @@ priv fn instant_sample(mut rig: InstantRig, mut window: ui.Window, c: InstantCas
     let _ = instant_turn(mut rig, mut window)
     let _ = rig.s.history.shift_remove(id)
     let known = 1_000_000_000 + rig.calls.len()
-    if c.visited { history_page(mut rig.s, id, instant_page(to, known), false) }
+    if c.visited { history_page(mut rig.s, id, instant_page(google, to, known), false) }
     rig.s.rooms[to].unread = true
-    bench_check(current(rig.s) == "C0" && rig.s.work.is_empty() && rig.jobs.is_empty() && rig.s.prefetch.pages.is_empty(), "$why: the sample did not start clean")?
+    bench_check(current(rig.s) == home_id && rig.s.work.is_empty() && rig.jobs.is_empty() && rig.s.prefetch.pages.is_empty(), "$why: the sample did not start clean")?
     let calls = rig.calls.len()
 
     let (x, y) = instant_row_at(rig, to)?
@@ -218,13 +265,14 @@ priv fn instant_sample(mut rig: InstantRig, mut window: ui.Window, c: InstantCas
     // The page to expect: the one already here, or else the first answer.
     let version = if c.visited { known } else if before > 0 { first } else { rig.calls.len() + 1 }
     let old = instant_look(rig.scene, to, version)
-    bench_check(current(rig.s) == "C0" && !old.right && old.wrong && rig.s.rooms[to].unread, "$why: the check cannot tell the rooms apart")?
+    bench_check(current(rig.s) == home_id && !old.right && old.wrong && rig.s.rooms[to].unread, "$why: the check cannot tell the rooms apart")?
 
     let opened = rig.now
+    let guessed = rig.calls.len()
     let frames = rig.frames
     let cost = instant_turn(mut rig, mut window, .Some(if switcher { .Key { key: .Enter } } else { .Up { x, y } }))
     bench_check(rig.frames == frames + 1 && current(rig.s) == id && !rig.s.switching && !rig.s.rooms[to].unread, "$why: the click did not open the room")?
-    bench_check(bench_shows(rig.scene, bench_pane("main").child("top"), "# ${bench_name(to)}"), "$why: the title is not the new room’s")?
+    bench_check(bench_shows(rig.scene, bench_pane("main").child("top"), "${if google { "" } else { "# " }}${bench_name(to)}"), "$why: the title is not the new room’s")?
     row.cpu.push(cost.cpu)
     row.click.push(cost.done)
     let look = instant_look(rig.scene, to, version)
@@ -253,7 +301,13 @@ priv fn instant_sample(mut rig: InstantRig, mut window: ui.Window, c: InstantCas
     let (settled, _) = instant_calls(rig, calls, id)
     bench_check(total == c.calls && settled == total, "$why: $settled helper calls for the room, expected ${c.calls}")?
     let idle = rig.calls.len() - calls - total
-    for i in calls..rig.calls.len() { bench_check(rig.calls[i].starts_with("C"), "$why: an unexpected ${rig.calls[i]} call")? }
+    bench_check(rig.stray.is_empty(), "$why: ${rig.stray}")?
+    for i in calls..rig.calls.len() {
+        let call = rig.calls[i]
+        bench_check(call.id.starts_with(rig.prefix), "$why: an unexpected ${call.id} call")?
+        // Only the click itself may read as the user, and only the room it opened.
+        bench_check(call.guess == (i < guessed || call.id != id), "$why: ${call.id} was read ${if call.guess { "as a guess after" } else { "in the foreground without" }} the click")?
+    }
     bench_check(idle <= 2, "$why: $idle idle reads")?
     row.before += before
     row.after += total - before
@@ -267,7 +321,7 @@ priv fn instant_time(mut line: str, mut samples: Vec<u64>, width: u64) {
     bench_cell(mut line, if samples.is_empty() { "-" } else { "${bench_rank(samples, 50) / 1000} / ${bench_rank(samples, 95) / 1000}" }, width)
 }
 
-priv fn instant_report(mut window: ui.Window, iters: u64) -> str needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
+priv fn instant_report(mut window: ui.Window, iters: u64, google: bool) -> str needs { ui.WindowHost, std.sys.Clock } fails { BenchFault } {
     let dwell = PREFETCH_DWELL
     let landed = dwell + INSTANT_LATENCY
     let half = INSTANT_LATENCY / 2
@@ -279,12 +333,12 @@ priv fn instant_report(mut window: ui.Window, iters: u64) -> str needs { ui.Wind
         InstantCase { name: "prefetched 15 s ago", lead: landed + 15_000 * INSTANT_MS, wait: 0, calls: 2 }
         InstantCase { name: "opened before", lead: landed, wait: 0, visited: true }
     ]
-    let out = "modeled: ${INSTANT_LATENCY / INSTANT_MS} ms per helper call, ${dwell / INSTANT_MS} ms dwell; measured: median / p95 µs until the GPU is done\n"
+    let out = "${if google { "Google Chat, second account\n" } else { "" }}modeled: ${INSTANT_LATENCY / INSTANT_MS} ms per helper call, ${dwell / INSTANT_MS} ms dwell; measured: median / p95 µs until the GPU is done\n"
     out.push_pad_end("route and case", 30, std.text.Char(32u32))
     for title in ["samples", "lead ms", "calls", "idle", "wait ms"] { bench_cell(mut out, title, 9) }
     for title in ["click CPU", "click frame", "reply frame"] { bench_cell(mut out, title, 15) }
     out.push("\n")
-    let rig = instant_open_rig(mut window)?
+    let rig = instant_open_rig(mut window, google)?
     for switcher in [false, true] {
         for c in cases {
             if switcher && c.hold > 0 { continue }
@@ -305,8 +359,8 @@ priv fn instant_report(mut window: ui.Window, iters: u64) -> str needs { ui.Wind
 }
 
 /// The report, or why there is none.
-priv fn instant_run(mut window: ui.Window, iters: u64) -> (bool, str) needs { ui.WindowHost, std.sys.Clock } {
-    let report = instant_report(mut window, iters) catch { BenchFault { why } => return (false, why) }
+priv fn instant_run(mut window: ui.Window, iters: u64, google: bool) -> (bool, str) needs { ui.WindowHost, std.sys.Clock } {
+    let report = instant_report(mut window, iters, google) catch { BenchFault { why } => return (false, why) }
     (true, report)
 }
 
@@ -315,17 +369,20 @@ namespace splack.bench.prefetch
 /// Exits 1 when a check fails and 2 for bad arguments or without a GPU.
 pub fn main() -> u8 {
     let iters: u64 = 100
+    let google = false
     let args = provide { std.sys.Host } { std.os.args() }
-    if !args.is_empty() {
-        let given: Option<u64> = if args.len() == 2 && args[0] == "--iters" { try std.num.parse_u64(args[1]) } else { .None }
-        if given is .Some(n) && n >= 20 && n <= 100_000 { iters = n }
-        else { provide { std.sys.Host } { std.sys.Stdio.eprintln("usage: splack-prefetch [--iters 20..100000]") }; return 2 }
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--google" { google = true; i += 1; continue }
+        let given: Option<u64> = if args[i] == "--iters" && i + 1 < args.len() { try std.num.parse_u64(args[i + 1]) } else { .None }
+        if given is .Some(n) && n >= 10 && n <= 100_000 { iters = n; i += 2 }
+        else { provide { std.sys.Host } { std.sys.Stdio.eprintln("usage: splack-prefetch [--google] [--iters 10..100000]") }; return 2 }
     }
     provide { std.sys.Host, ui.WindowHost } {
         let window = ui.Window.open(1100.0, 760.0, "Splack benchmark", .Dark, .Headless {})
         if !window.is_open() { std.sys.Stdio.eprintln("no offscreen Metal surface"); return 2 }
         defer window.close()
-        let (ok, text) = splack.instant_run(mut window, iters)
+        let (ok, text) = splack.instant_run(mut window, iters, google)
         if !ok { std.sys.Stdio.eprintln("benchmark invalid: $text"); return 1 }
         std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
         0

@@ -243,6 +243,13 @@ for count in [12_000, 12_001] {
 }
 check(ChatFormatting.display("*Ready* `*literal*` **also**\n* item\n2 * 3 * 4\n```\n*raw*\n```") ==
       "**Ready** `*literal*` **also**\n* item\n2 * 3 * 4\n```\n*raw*\n```", "display Slack bold without changing math, lists or code")
+check(ChatFormatting.hasBarePipe("A | B") && !ChatFormatting.hasBarePipe("`c | d`")
+      && !ChatFormatting.hasBarePipe("```\nA | B\n```") && ChatFormatting.hasBarePipe("`c`\nA | B"),
+      "bare pipes outside code only")
+check(ChatFormatting.mapProse("a `b` c\n```\nd\n``") { $0.uppercased() } == "A `b` C\n```\nd\n``",
+      "unclosed fences stay literal")
+check(ChatFormatting.chat("see https://example.org/**x** and **bold** `**code**`") ==
+      "see https://example.org/**x** and *bold* `**code**`", "chat conversion keeps URLs and code")
 Stub.answer { _ in ok(#"{"ok":true,"channel":"C1","ts":"1712345690.000200","message":{"user":"UME","text":"private"}}"#) }
 output = await slack("send", "C1", text: "private")
 check(output.sent?.ts == "1712345690.000200" && output.sent?.thread == output.sent?.ts && output.sent?.room == "C1",
@@ -611,6 +618,39 @@ check(Stub.calls.filter { $0.method == "users.info" }.compactMap { $0.fields["us
 check((object(output)["people"] as? [[String: String]])?.first == ["id": "U2", "name": "Name U2"], "people as JSON")
 check(Set(object(Output()).keys) == ["error", "rooms", "messages"], "optional fields are left out: \(object(Output()).keys)")
 
+// When a direct message was last active, only if Slack happens to say so.
+for (text, expected) in [
+    ("1712345678.000100", 1_712_345_678_000_100), ("1712345678.999999", 1_712_345_678_999_999), ("0.000001", 1),
+    ("9007199254.740993", 9_007_199_254_740_993), ("18446744073709.551615", UInt64.max), ("18446744073709.551616", nil),
+    ("9999999999999999.999999", nil), ("0.000000", nil), ("", nil), ("1712345678", nil), ("1712345678.0001", nil),
+    ("1712345678.0001000", nil), ("-1.000000", nil), ("+1.000000", nil), ("1e9.000000", nil), ("1.000000 ", nil), ("١.000000", nil),
+] as [(String, UInt64?)] {
+    check(microseconds(text) == expected, "microseconds of \(text): \(String(describing: microseconds(text)))")
+}
+do {
+    let shapes: [(String, UInt64?)] = [
+        (#""latest":{"ts":"\#(ts)","text":"private words","user":"U2"}"#, 1_712_345_678_000_100), (#""latest":null"#, nil),
+        (#""latest":"\#(ts)""#, nil), (#""latest":[{"ts":"\#(ts)"}]"#, nil), (#""latest":{}"#, nil), (#""latest":false"#, nil),
+        (#""latest":{"ts":null}"#, nil), (#""latest":{"ts":1712345678.0001}"#, nil), (#""latest":{"ts":"soon"}"#, nil),
+        (#""latest":{"ts":"9999999999999999.000000"}"#, nil),
+        (#""created":1712345678,"updated":1712345678000,"last_read":"\#(ts)""#, nil),
+    ]
+    let direct = shapes.enumerated().map { #"{"id":"D\#($0)","user":"U2","is_im":true,\#($1.0)}"# }
+    let others = [#"{"id":"C1","name":"alpha","latest":{"ts":"\#(ts)"}}"#, #"{"id":"G3","name":"mpdm-ann--bob-1","is_mpim":true,"latest":{"ts":"\#(ts)"}}"#]
+    Stub.answer { call in
+        call.method == "users.conversations" ? ok(#"{"ok":true,"channels":[\#((direct + others).joined(separator: ","))]}"#) : workspace(call)
+    }
+    output = await slack("list", "--resume")
+    check(output.error.isEmpty && output.rooms.count == shapes.count + 2 && Stub.methods == ["users.conversations"], "no shape costs the list: \(output.error) \(Stub.methods)")
+    for (index, shape) in shapes.enumerated() {
+        check(output.rooms.first { $0.id == "D\(index)" }?.recent == shape.1, "recent from \(shape.0)")
+    }
+    check(output.rooms.filter { !$0.id.hasPrefix("D") }.allSatisfy { $0.recent == nil }, "only one-to-one conversations")
+    let json = String(decoding: (try? JSONEncoder().encode(output)) ?? Data(), as: UTF8.self)
+    check(json.contains(#""recent":1712345678000100"#) && json.components(separatedBy: #""recent""#).count == 2, "a whole number, or left out")
+    check(!json.contains("private words"), "the latest message itself is dropped")
+}
+
 // A refresh never pages the directory, and names only a few new people per run.
 check(!isRefused("list", "--refresh") && isRefused("list", "--all"), "refresh option")
 setenv("SLACK_TOKEN", "xoxp-refresh", 1)
@@ -648,6 +688,20 @@ do {
     }
 }
 setenv("SLACK_TOKEN", "xoxp-test", 1)
+
+do {
+    let key = "noop-\(UUID().uuidString)"
+    let file = TestHooks.folder.appendingPathComponent("\(key).people.json")
+    try? FileManager.default.createDirectory(at: TestHooks.folder, withIntermediateDirectories: true)
+    try! JSONEncoder().encode(Cache.People()).write(to: file)
+    let before = try! FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as! Date
+    Thread.sleep(forTimeInterval: 0.05)
+    var cache = Cache(key: key)
+    cache.save()
+    let after = try! FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as! Date
+    check(before == after, "an unchanged cache does not rewrite its file")
+    try? FileManager.default.removeItem(at: file)
+}
 
 Stub.answer { $0.method == "users.conversations" ? nil : workspace($0) }
 output = await slack("list")
@@ -1014,6 +1068,89 @@ check(output.error.hasPrefix("network error") && Stub.calls.filter { $0.method.h
 Stub.answer { $0.method == "search.messages" ? refused("missing_scope") : $0.method == "auth.test" ? ok(syncMe) : syncAnswer("") }
 output = await syncRun(#"{"epoch":"1.000000","take":1,"hints":true,\#(three)}"#)
 check(output.error.isEmpty && output.hintsFailed == true && output.pages?.count == 1, "search is optional")
+check(output.dmRecent == nil && object(output)["dmRecent"] == nil, "no search, no times")
+
+// Search also says when known direct messages were last active. That changes nothing about what is read.
+do {
+    func hit(_ room: String, _ ts: String, user: String = "U2", more: String = "") -> String {
+        #"{"channel":{"id":"\#(room)"},"ts":"\#(ts)","user":"\#(user)","text":"private words"\#(more)}"#
+    }
+    func searched(_ toMe: [String], mentions: [String] = [], gone: String = "") -> (Stub.Call) -> Stub.Answer? {
+        { call in
+            switch call.method {
+            case "auth.test": return ok(syncMe)
+            case "users.conversations":
+                return ok(#"{"ok":true,"channels":[{"id":"D8","user":"U2","is_im":true,"latest":{"ts":"400.000001"}}]}"#)
+            case "users.info": return ok(#"{"ok":true,"user":{"id":"U2","name":"Ana"}}"#)
+            case "search.messages":
+                let hits = call.fields["query"] == "to:me" ? toMe : mentions
+                return ok(#"{"ok":true,"messages":{"matches":[\#(hits.joined(separator: ","))]}}"#)
+            case "conversations.history": return call.fields["channel"] == gone ? refused("channel_not_found") : syncAnswer("")
+            default: return refused("unexpected")
+            }
+        }
+    }
+    func plan(_ ids: [String], take: Int = 1, more: String = "") -> String {
+        let rooms = ids.map { #"{"id":"\#($0)","after":"100.000000","active":""}"# }.joined(separator: ",")
+        return #"{"epoch":"100.000000","take":\#(take),"hints":true,"rooms":[\#(rooms)]\#(more)}"#
+    }
+    func times(_ output: Output) -> [String] { (output.dmRecent ?? []).map { "\($0.room)=\($0.recent)" } }
+
+    // All older than the epoch or the cursor, so no conversation is read because of them.
+    let cold = [
+        hit("D1", "90.000001"), hit("D1", "90.000002"), hit("D1", "80.000000"), hit("D3", "70.000000", user: "U1"),
+        hit("D4", "60.000000", more: #","thread_ts":"50.000000""#), hit("D4", "55.000000", more: #","thread_ts":"55.000000""#),
+        hit("D5", "95.000000", more: #","permalink":"https://x.slack.com/archives/D5/p1?thread_ts=50.000000""#),
+        hit("D7", "95.000000"), hit("C1", "95.000000"), hit("G1", "95.000000"), hit("D1&x", "95.000000"), hit("d1", "95.000000"),
+        hit("D6", "bad"), hit("D6", "0.000000"), hit("D6", "9999999999999999.000000", user: "U1"),
+        #"{"ts":"95.000000","user":"U2"}"#, #"{"channel":{},"ts":"95.000000"}"#, #"{"channel":{"id":"D6"}}"#,
+    ]
+    let known = ["C2", "D1", "D2", "D3", "D4", "D5", "D6", "C1", "G1"]
+    Stub.answer(searched(cold, mentions: [hit("D1", "90.000003")]))
+    output = await syncRun(plan(known))
+    check(times(output) == ["D5=95000000", "D1=90000003", "D3=70000000", "D4=60000000"], "newest of each known direct message, replies at their own time: \(times(output))")
+    check(output.error.isEmpty && output.hintsFailed == nil && output.rooms.isEmpty && output.messages.isEmpty, "nothing else is reported: \(output)")
+    check(output.pages?.map(\.room) == ["C2"], "no page for a conversation that was not read")
+    check(Stub.methods == ["conversations.history", "search.messages", "search.messages"], "no extra requests: \(Stub.methods)")
+    let json = String(decoding: (try? JSONEncoder().encode(output)) ?? Data(), as: UTF8.self)
+    check(json.contains(#""recent":90000003"#) && !json.contains("private words"), "times only: \(json)")
+    check(Set((object(output)["pages"] as? [[String: Any]])?.first?.keys.map { $0 } ?? []) == ["room", "thread", "messages", "more", "gone"], "pages keep their shape")
+
+    // Your own message moves the conversation, but is still no reason to read it.
+    Stub.answer(searched([hit("D1", "300.000000", user: "U1")]))
+    output = await syncRun(plan(["C2", "D1"]))
+    check(times(output) == ["D1=300000000"] && output.pages?.map(\.room) == ["C2"], "own message: \(times(output))")
+
+    // Your own reply does too, and does not get its thread read. Someone else's is read as before.
+    for (user, read) in [("U1", ["C2/"]), ("U2", ["C2/", "D1/50.000000"])] {
+        Stub.answer { call in
+            call.method == "conversations.replies" ? syncAnswer("")
+                : searched([hit("D1", "300.000000", user: user, more: #","thread_ts":"50.000000""#), hit("D1", "200.000000", user: "U1")])(call)
+        }
+        output = await syncRun(plan(["C2", "D1"]))
+        check(times(output) == ["D1=300000000"] && output.pages?.map { "\($0.room)/\($0.thread)" } == read, "reply by \(user): \(output)")
+    }
+
+    // The same reads as before, however many conversations search names.
+    let busy = (1...6).map { "D\($0)" }
+    Stub.answer(searched(busy.map { hit($0, "300.000000") }))
+    output = await syncRun(plan(["C2"] + busy))
+    check(output.pages?.map(\.room) == ["C2", "D1", "D2", "D3", "D4"] && times(output) == busy.map { "\($0)=300000000" }, "read budget: \(times(output))")
+
+    // A conversation that turns out to be lost has no time. A new one brings its own from the list.
+    Stub.answer(searched([hit("D1", "300.000000"), hit("D2", "90.000000"), hit("D8", "300.000000")], gone: "D1"))
+    output = await syncRun(plan(["D1", "D2"], more: #","discover":true"#))
+    check(output.pages?.first { $0.room == "D1" }?.gone == true && times(output) == ["D2=90000000"], "lost: \(times(output))")
+    check(output.rooms.map(\.id) == ["D8"] && output.rooms.first?.recent == 400_000_001, "new conversation")
+
+    // Without search in the plan there is nothing to say, and an empty answer is left out.
+    Stub.answer(searched([hit("D1", "90.000000")]))
+    output = await syncRun(#"{"epoch":"100.000000","take":1,\#(three)}"#)
+    check(output.dmRecent == nil && !Stub.methods.contains("search.messages"), "only when search was going to run")
+    Stub.answer(searched([hit("D7", "90.000000")]))
+    output = await syncRun(plan(["C2", "D1"]))
+    check(object(output)["dmRecent"] == nil && output.hintsFailed == nil, "nothing known, nothing sent")
+}
 check(!KeychainPolicy.interactive(["sync"]) && !KeychainPolicy.interactive(["--account=\(String(repeating: "a", count: 32))", "sync"]), "never asks for access")
 Stub.answer { _ in ok(syncMe) }
 output = await slack("--account=" + String(repeating: "a", count: 32), "sync", text: #"{"epoch":"1.000000","take":1,\#(three)}"#)

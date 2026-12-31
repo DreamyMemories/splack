@@ -1,0 +1,509 @@
+namespace splack
+
+priv const GU: str = "spaces/G"
+
+/// Message `name` of a thread at a time on the 30th. The first message of a thread has its name.
+priv fn gu_post(name: str, thread: str, clock: str, reply: bool = false) -> Post {
+    Post { author: "Ana Lee", user: "users/2", time: clock[0..5].clone(), date: "2026-12-30", text: "text $name", ts: "$GU/messages/$name", thread: "$GU/threads/$thread"
+        created: "2026-12-30T$clock.000", createTime: "2026-12-30T${clock}Z", reply }
+}
+
+/// The 14:33 reply below a conversation that was read up to 17:11.
+priv fn gu_old() -> GoogleUnread { GoogleUnread { room: GU, post: gu_post("T.R", "T", "14:33:00", true) } }
+
+priv fn gu_list(items: Vec<GoogleUnread>, complete: bool = true) -> Reply {
+    Reply { account: SYNC_OTHER, googleUnread: items.clone(), googleUnreadComplete: complete }
+}
+
+priv fn gu_room() -> Room {
+    Room { id: GU, name: "Trip", dm: true, group: true, active: "2026-12-30T17:11:00.000", read: "2026-12-30T17:11:00.000" }
+}
+
+/// Google open at another conversation, past its first pass, with Slack behind it.
+priv fn gu_state() -> State {
+    let s = sync_two()
+    s.rooms.push(gu_room())
+    s.work = []
+    s.pending = ""
+    s.storage.history.changed = false
+    move s
+}
+
+/// Merge a list as the next pass would. Returns whether that needs a frame.
+priv fn gu_pass(mut s: State, reply: Reply, slot: str = "google") -> bool {
+    let r = Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_OTHER, slot: slot.clone(), background: true }
+    sync_receive(mut s, r, reply.clone(), T0 + 90 * SYNC_SECOND)
+}
+
+priv fn gu_place(s: State) -> u64 { nav_find(s, GU) ?? 99 }
+priv fn gu_dot(s: State) -> bool { s.rooms[gu_place(s)].unread }
+priv fn gu_key(name: str) -> str { "$GU/$GU/messages/$name" }
+
+/// Open a conversation and load `posts` there.
+priv fn gu_open(mut s: State, id: str, posts: Vec<Post>) {
+    update(mut s, .Open(nav_find(s, id) ?? 99))
+    s.pending = ""
+    s.work = []
+    history_page(mut s, id, posts.clone(), false)
+    thread_sync(mut s, true)
+    s.inbox.visit.fresh = false
+    // As the next frame does.
+    inbox_watch(mut s)
+}
+
+/// The open thread's own page arrives, with its first message and `replies`.
+priv fn gu_answer(mut s: State, thread: str, replies: Vec<Post>) {
+    s.pending = "replies"
+    s.threads.target = "$GU/threads/$thread"
+    s.threads.target_room = GU
+    let page = Reply { messages: [gu_post(thread, thread, "09:00:00")] }
+    for post in replies { page.messages.push(post.clone()) }
+    thread_reply(mut s, page)
+    s.pending = ""
+    s.work = []
+}
+
+test "an old reply in a group that was read since is unread everywhere, without being news" {
+    let s = gu_state()
+    let before = if s.sync.slots.get_view("google") is .Some(rec) { (rec.epoch.clone(), rec.marks.len(), rec.seen.len()) } else { ("", 9u64, 9u64) }
+    assert gu_pass(mut s, gu_list([gu_old()]))
+    assert gu_dot(s) && inbox_badge(s) == 1 && s.storage.history.changed
+    assert s.inbox.rows[0].reply && s.inbox.rows[0].unread && s.inbox.rows[0].excerpt == "text T.R"
+    let .Some(i) = thread_find(s, GU, "$GU/threads/T") else { assert false; return }
+    let t = s.threads.items[i]
+    assert t.fresh && !t.ping && !thread_involved(t) && thread_listed(s, t) && t.replies.is_empty()
+    assert thread_title(t) == "Reply from Ana Lee" && thread_summary(s, i).text == "text T.R"
+    // Nothing was announced, and no cursor moved.
+    let after = if s.sync.slots.get_view("google") is .Some(rec) { (rec.epoch.clone(), rec.marks.len(), rec.seen.len()) } else { ("", 0u64, 0u64) }
+    assert before.0 == after.0 && before.1 == after.1 && before.2 == after.2 && s.arrivals.recent.is_empty()
+    // The same list again needs no frame and no save.
+    s.storage.history.changed = false
+    assert !gu_pass(mut s, gu_list([gu_old()])) && !s.storage.history.changed && inbox_badge(s) == 1
+}
+
+test "reading the conversation leaves the thread unread until it is opened" {
+    let s = gu_state()
+    // The list comes before anything of the conversation was ever loaded.
+    assert if s.inbox.books.get_view("google") is .Some(book) { !book.marks.contains(GU) } else { true }
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    // Its first page has no replies, neither the thread nor as a count.
+    gu_open(mut s, GU, [gu_post("T", "T", "09:00:00"), gu_post("N", "N", "17:11:00")])
+    assert gu_dot(s) && inbox_badge(s) == 1 && s.inbox.rows.len() >= 1
+    let .Some(i) = thread_find(s, GU, "$GU/threads/T") else { assert false; return }
+    assert s.threads.items[i].fresh && s.threads.items[i].root.text == "text T"
+    let (near, _) = thread_nearby(s)
+    assert near.contains(i)
+    // Another thread, a newer message, a refreshed list and a later read time change nothing.
+    let j = thread_add(mut s, Thread { id: "$GU/threads/N", room: GU, root: gu_post("N", "N", "17:11:00"), replies: [gu_post("N.R", "N", "18:00:00", true)], count: 1, following: true })
+    thread_select(mut s, j)
+    s.pending = ""
+    thread_update(mut s, .Close)
+    history_page(mut s, GU, [gu_post("T", "T", "09:00:00"), gu_post("N", "N", "17:11:00"), gu_post("M", "M", "19:00:00")], false)
+    let listed = gu_room()
+    listed.active = "2026-12-30T19:00:00.000"
+    listed.read = "2026-12-30T19:00:00.000"
+    s.roster = .Some(Reply { account: SYNC_OTHER, rooms: [Room { id: "spaces/A", name: "a" }, listed] })
+    assert roster_apply(mut s)
+    assert gu_dot(s) && inbox_badge(s) == 1 && !gu_pass(mut s, gu_list([gu_old()]))
+    update(mut s, .Open(0))
+    s.pending = ""
+    assert gu_dot(s) && inbox_badge(s) == 1
+    // Opening the thread reads it once the reply is there, whatever Google goes on listing.
+    let .Some(k) = thread_find(s, GU, "$GU/threads/T") else { assert false; return }
+    thread_update(mut s, .Jump(k))
+    s.pending = ""
+    assert s.threads.selected == .Some(k) && s.threads.items[k].fresh && inbox_badge(s) == 1 && gu_dot(s)
+    gu_answer(mut s, "T", [gu_old().post])
+    assert !s.threads.items[k].fresh && inbox_badge(s) == 0 && !gu_dot(s)
+    for _ in 0..3u64 { assert !gu_pass(mut s, gu_list([gu_old()])) }
+    assert inbox_badge(s) == 0 && !gu_dot(s)
+}
+
+test "opening it from the inbox reads it for good" {
+    let s = gu_state()
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    inbox_update(mut s, .Show(.Unread))
+    inbox_update(mut s, .Choose)
+    assert current(s) == GU && s.threads.selected is .Some(i) && s.threads.items[i].id == "$GU/threads/T"
+    assert inbox_badge(s) == 1 && gu_dot(s) && s.error.is_empty()
+    gu_answer(mut s, "T", [gu_old().post])
+    assert inbox_badge(s) == 0 && !gu_dot(s)
+    s.pending = ""
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    assert inbox_badge(s) == 0 && !gu_dot(s)
+    // A newer reply that the open thread shows is being read. One to a closed thread is not.
+    let newer = GoogleUnread { room: GU, post: gu_post("T.S", "T", "20:00:00", true) }
+    let .Some(i) = s.threads.selected else { assert false; return }
+    s.threads.items[i].replies = [gu_old().post, newer.post.clone()]
+    let _ = gu_pass(mut s, gu_list([newer.clone(), gu_old()]))
+    assert inbox_badge(s) == 0
+    thread_update(mut s, .Close)
+    newer.post = gu_post("T.U", "T", "21:00:00", true)
+    assert gu_pass(mut s, gu_list([newer, gu_old()])) && inbox_badge(s) == 1 && gu_dot(s)
+}
+
+test "choices made here outlast stale lists and a relaunch" {
+    for all in [true, false] {
+        let s = gu_state()
+        s.prefs = "/prefs/theme"
+        s.storage.drafts.revision = "empty"
+        s.storage.history.revision = "empty"
+        let second = GoogleUnread { room: GU, post: gu_post("V.R", "V", "15:00:00", true) }
+        let list = gu_list([second, gu_old()])
+        let _ = gu_pass(mut s, list)
+        assert inbox_badge(s) == 2
+        if all { inbox_update(mut s, .Clear { all: true }) } else { inbox_update(mut s, .Room { room: GU, unread: false }) }
+        for t in s.threads.items { assert !t.fresh }
+        assert inbox_badge(s) == 0 && !gu_dot(s)
+        let _ = gu_pass(mut s, list)
+        gu_open(mut s, GU, [gu_post("N", "N", "17:11:00")])
+        let _ = gu_pass(mut s, list)
+        assert inbox_badge(s) == 0 && !gu_dot(s)
+        let files = storage_read(mut s)
+        let again = storage_reopen(s, move files)
+        again.pending = ""
+        again.sync.slots.insert("google", SyncSlot { account: SYNC_OTHER, epoch: "2026-01-02T09:00:00Z" })
+        let _ = gu_pass(mut again, list)
+        assert inbox_badge(again) == 0 && !gu_dot(again)
+    }
+    // Read, then marked unread by hand: only a choice here changes it back.
+    let s = gu_state()
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    for unread in [false, true] { inbox_update(mut s, .Mark { slot: "google", key: gu_key("T.R"), unread }) }
+    let _ = gu_pass(mut s, gu_list([]))
+    assert inbox_badge(s) == 1
+    inbox_update(mut s, .Mark { slot: "google", key: gu_key("T.R"), unread: false })
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    assert inbox_badge(s) == 0
+}
+
+test "an unread thread is still unread after a relaunch" {
+    let s = gu_state()
+    s.prefs = "/prefs/theme"
+    s.storage.drafts.revision = "empty"
+    s.storage.history.revision = "empty"
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    s.rooms[gu_place(s)].unread = false
+    let files = storage_read(mut s)
+    let again = storage_reopen(s, move files)
+    assert inbox_badge(again) == 1 && gu_dot(again)
+}
+
+test "only a complete list says that something was read elsewhere" {
+    let s = gu_state()
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    let failed = gu_list([])
+    failed.hintsFailed = true
+    let broken = gu_list([])
+    broken.error = "network error (spaces.list): timed out"
+    let other = gu_list([])
+    other.account = SYNC_ME
+    for reply in [gu_list([], false), failed, broken, other] {
+        let _ = gu_pass(mut s, reply)
+        assert inbox_badge(s) == 1 && gu_dot(s) && s.threads.items[0].fresh
+    }
+    assert gu_pass(mut s, gu_list([]))
+    assert inbox_badge(s) == 0 && !gu_dot(s) && !s.threads.items[0].fresh && !gu_pass(mut s, gu_list([]))
+    assert if s.inbox.books.get_view("google") is .Some(book) { book.flags.is_empty() } else { false }
+    // Part of a list still adds what it has.
+    let part = gu_list([gu_old()], false)
+    part.hintsFailed = true
+    assert gu_pass(mut s, part) && inbox_badge(s) == 1
+}
+
+test "an account in the background keeps its own unread threads, and late answers are dropped" {
+    let s = gu_state()
+    switch_provider(mut s, "slack")
+    s.work = []
+    s.pending = ""
+    let mine = s.threads.items.len()
+    assert gu_pass(mut s, gu_list([gu_old()]))
+    assert s.threads.items.len() == mine && inbox_badge(s) == 1
+    let .Some(a) = s.accounts.get_view("google") else { assert false; return }
+    assert a.threads.items[0].fresh && a.rooms[a.rooms.len() - 1].unread && a.storage.history.changed
+    assert !gu_pass(mut s, gu_list([gu_old()]))
+    inbox_update(mut s, .Mark { slot: "google", key: gu_key("T.R"), unread: false })
+    assert if s.accounts.get_view("google") is .Some(b) { !b.threads.items[0].fresh && !b.rooms[b.rooms.len() - 1].unread } else { false }
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    assert inbox_badge(s) == 0
+    // Slack never has such a list, and a locked or replaced account takes none.
+    let newer = gu_list([GoogleUnread { room: GU, post: gu_post("X.R", "X", "20:00:00", true) }])
+    assert !google_unread(mut s, "slack", s.account.clone(), newer)
+    let _ = s.accounts.modify("google", { mut b => b.locked = true })
+    assert !gu_pass(mut s, newer) && inbox_badge(s) == 0
+    let _ = s.accounts.modify("google", { mut b => b.locked = false; b.account = SYNC_ME })
+    assert !gu_pass(mut s, newer) && inbox_badge(s) == 0
+}
+
+test "only what belongs in the inbox is taken over" {
+    let s = gu_state()
+    let mine = gu_old()
+    mine.post.mine = true
+    let nowhere = gu_old()
+    nowhere.room = "spaces/GONE"
+    let lost = gu_old()
+    lost.post.thread = ""
+    let chatter = GoogleUnread { room: "spaces/A", post: Post { author: "Bo", time: "", text: "talk", ts: "spaces/A/messages/1", thread: "spaces/A/threads/1", created: "2026-12-30T10:00:00.000" } }
+    assert !gu_pass(mut s, gu_list([mine, nowhere, lost])) && s.inbox.rows.is_empty()
+    // A regular space message newer than the open page changes the sidebar only.
+    assert gu_pass(mut s, gu_list([chatter])) && s.rooms[0].unread && s.inbox.rows.is_empty() && inbox_badge(s) == 0
+    // Read here up to 17:11, so an older message of the conversation itself is not unread again.
+    gu_open(mut s, GU, [gu_post("N", "N", "17:11:00")])
+    update(mut s, .Open(0))
+    s.pending = ""
+    let _ = gu_pass(mut s, gu_list([GoogleUnread { room: GU, post: gu_post("N", "N", "17:11:00") }]))
+    assert inbox_badge(s) == 0 && !gu_dot(s)
+    assert gu_pass(mut s, gu_list([GoogleUnread { room: GU, post: gu_post("P", "P", "18:00:00") }])) && inbox_badge(s) == 1
+    gu_open(mut s, GU, [gu_post("N", "N", "17:11:00"), gu_post("P", "P", "18:00:00")])
+    assert inbox_badge(s) == 0 && !gu_dot(s)
+}
+
+test "a busy account stays bounded and keeps its oldest unread thread" {
+    let s = gu_state()
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    for i in 0..300u64 {
+        let post = gu_post("B$i", "B$i", "15:${10 + i / 60}:${10 + i % 50}")
+        inbox_arrived(mut s, "google", SYNC_OTHER, gu_room(), "", post, false)
+    }
+    inbox_index(mut s)
+    let .Some(book) = s.inbox.books.get_view("google") else { assert false; return }
+    assert book.items.len() == INBOX_KEPT && inbox_named(book.items[INBOX_KEPT - 1], gu_key("T.R"))
+    let many: Vec<GoogleUnread> = []
+    for i in 0..200u64 { many.push(GoogleUnread { room: GU, post: gu_post("C$i.R", "C$i", "16:${10 + i / 50}:${10 + i % 50}", true) }) }
+    let list = gu_list(many, false)
+    let _ = gu_pass(mut s, list)
+    assert !gu_pass(mut s, list) && s.threads.items.len() <= THREADS_KEPT
+    let .Some(full) = s.inbox.books.get_view("google") else { assert false; return }
+    assert full.items.len() == INBOX_KEPT && full.flags.len() == GOOGLE_UNREAD
+}
+
+test "Google is asked at most once a minute, from the first pass on, and less after a refusal" {
+    let s = queue_live()
+    s.host = "google"
+    s.account = SYNC_OTHER
+    let _ = sync_look(mut s, T0)
+    let now = T0 + 5 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let first = sync_answer(mut s, "google", now, Reply { account: SYNC_OTHER, clock: "2026-12-30T09:00:00Z" })
+    assert first.epoch.is_empty() && first.hints && !first.discover
+    let last = now
+    for _ in 0..12u64 {
+        now += SYNC_INTERVAL
+        let _ = sync_look(mut s, now)
+        let ask = sync_answer(mut s, "google", now, Reply { account: SYNC_OTHER })
+        if ask.hints { assert now >= last + SYNC_HINTS; last = now }
+    }
+    assert last > T0 + 180 * SYNC_SECOND
+    let refused = false
+    for _ in 0..20u64 {
+        now += SYNC_INTERVAL
+        let _ = sync_look(mut s, now)
+        let asked = s.work[0].body.contains("\"hints\":true")
+        let _ = sync_answer(mut s, "google", now, Reply { account: SYNC_OTHER, hintsFailed: asked })
+        assert !(refused && asked)
+        refused = refused || asked
+    }
+    assert refused
+}
+
+test "an unread thread in the open conversation costs no frames while nothing changes" {
+    let s = gu_state()
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    gu_open(mut s, GU, [gu_post("N", "N", "17:11:00")])
+    let r = Request { helper: "", verb: "history", id: GU, body: "", account: SYNC_OTHER, background: true }
+    s.error = ""
+    s.history_error = ""
+    s.paused = false
+    assert gu_dot(s) && quiet_read(s, r, Reply { messages: [gu_post("N", "N", "17:11:00")] })
+    s.rooms[gu_place(s)].unread = false
+    assert !quiet_read(s, r, Reply { messages: [gu_post("N", "N", "17:11:00")] })
+}
+
+priv fn gu_item(room: str, name: str, clock: str) -> GoogleUnread {
+    let post = gu_post(name, name, clock)
+    post.ts = "$room/messages/$name"
+    post.thread = "$room/threads/$name"
+    GoogleUnread { room: room.clone(), post }
+}
+
+priv fn gu_saving(mut s: State) {
+    s.prefs = "/prefs/theme"
+    s.storage.drafts.revision = "empty"
+    s.storage.history.revision = "empty"
+}
+
+priv fn gu_flags(s: State) -> u64 { if s.inbox.books.get_view("google") is .Some(book) { book.flags.len() } else { 0 } }
+
+test "a new message makes its conversation bold at once, also after a relaunch and in the background" {
+    let mention = gu_item("spaces/A", "Q", "18:00:00")
+    mention.post.mentioned = true
+    for (id, item) in [("spaces/D", gu_item("spaces/D", "P", "18:00:00")), (GU, gu_item(GU, "P", "18:00:00")), ("spaces/A", mention)] {
+        for away in [false, true] {
+            let s = gu_state()
+            gu_saving(mut s)
+            // The mention is in the first room, so another one is open.
+            s.rooms.push(Room { id: "spaces/Z", name: "z" })
+            update(mut s, .Open(nav_find(s, "spaces/Z") ?? 99))
+            s.pending = ""
+            s.work = []
+            if away { switch_provider(mut s, "slack"); s.pending = ""; s.work = [] }
+            assert gu_pass(mut s, gu_list([item.clone()])) && inbox_badge(s) == 1 && !gu_pass(mut s, gu_list([item.clone()]))
+            if away {
+                let .Some(a) = s.accounts.get_view("google") else { assert false; return }
+                let .Some(i) = a.rooms.find_index(|r| r.id == id) else { assert false; return }
+                assert a.rooms[i].unread
+                switch_provider(mut s, "google")
+                s.pending = ""
+            }
+            let .Some(at) = nav_find(s, id) else { assert false; return }
+            assert s.rooms[at].unread
+            s.rooms[at].unread = false
+            let files = storage_read(mut s)
+            let again = storage_reopen(s, move files)
+            assert again.rooms[at].unread && inbox_badge(again) == 1
+            s.rooms[at].unread = true
+            // Read elsewhere, or by opening it.
+            let elsewhere = again
+            elsewhere.sync.slots.insert("google", SyncSlot { account: SYNC_OTHER, epoch: "2026-01-02T09:00:00Z" })
+            assert gu_pass(mut elsewhere, gu_list([])) && !elsewhere.rooms[at].unread && inbox_badge(elsewhere) == 0
+            gu_open(mut s, id, [item.post.clone()])
+            update(mut s, .Open(nav_find(s, "spaces/Z") ?? 99))
+            s.pending = ""
+            assert !s.rooms[at].unread && !gu_pass(mut s, gu_list([item.clone()])) && !s.rooms[at].unread
+        }
+    }
+}
+
+test "a message behind settings is read when the conversation shows it again" {
+    let s = gu_state()
+    gu_open(mut s, GU, [gu_post("N", "N", "17:11:00")])
+    s.settings = true
+    assert gu_pass(mut s, gu_list([gu_item(GU, "P", "18:00:00")])) && gu_dot(s) && s.inbox.visit.due
+    s.settings = false
+    inbox_watch(mut s)
+    // Google only listed it. The page still has to bring it.
+    assert gu_dot(s) && inbox_badge(s) == 1
+    history_page(mut s, GU, [gu_post("N", "N", "17:11:00"), gu_item(GU, "P", "18:00:00").post], false)
+    inbox_watch(mut s)
+    assert !gu_dot(s) && inbox_badge(s) == 0
+}
+
+test "other talk in a space makes it bold but stays out of the inbox" {
+    let s = gu_state()
+    s.rooms.push(Room { id: "spaces/S", name: "space", active: "2026-12-30T09:00:00.000" })
+    let at = s.rooms.len() - 1
+    let list = gu_list([gu_item("spaces/S", "P", "18:00:00")])
+    assert gu_pass(mut s, list) && s.rooms[at].unread && s.inbox.rows.is_empty() && !gu_pass(mut s, list)
+    inbox_update(mut s, .Room { room: "spaces/S", unread: false })
+    assert !s.rooms[at].unread && !gu_pass(mut s, list) && !s.rooms[at].unread
+    assert gu_pass(mut s, gu_list([gu_item("spaces/S", "Q", "18:30:00")])) && s.rooms[at].unread
+}
+
+test "a full list makes room for newer messages and then settles" {
+    let s = gu_state()
+    let old: Vec<GoogleUnread> = []
+    for i in 0..GOOGLE_UNREAD { old.push(GoogleUnread { room: GU, post: gu_post("O$i.R", "O$i", "10:${10 + i / 50}:${10 + i % 50}", true) }) }
+    // One was marked by hand, which no list may push out.
+    let _ = gu_pass(mut s, gu_list(old))
+    for unread in [false, true] { inbox_update(mut s, .Mark { slot: "google", key: gu_key("O0.R"), unread }) }
+    let new: Vec<GoogleUnread> = [gu_item("spaces/D", "P", "18:00:00")]
+    for i in 0..60u64 { new.push(GoogleUnread { room: GU, post: gu_post("W$i.R", "W$i", "12:10:${10 + i % 50}", true) }) }
+    // Part of a list pushes out the oldest, and a complete one makes room at once.
+    for complete in [false, true] {
+        let t = if complete { gu_list(new) } else {
+            let both = new.clone()
+            for item in old { both.push(item.clone()) }
+            gu_list(both, false)
+        }
+        assert gu_pass(mut s, t)
+        for _ in 0..3u64 { assert !gu_pass(mut s, t) }
+        assert inbox_unread(s, "google", "spaces/D", "", new[0].post) && s.rooms[nav_find(s, "spaces/D") ?? 99].unread
+        for item in new { assert inbox_unread(s, "google", item.room, if item.post.reply { item.post.thread } else { "" }, item.post) }
+        assert inbox_unread(s, "google", GU, old[0].post.thread, old[0].post)
+        assert gu_flags(s) == (if complete { new.len() } else { GOOGLE_UNREAD }) + 1
+        assert !complete || inbox_badge(s) == new.len() + 1
+    }
+}
+
+test "a thread marked unread by hand stays bold, and other threads keep their own state" {
+    let s = gu_state()
+    gu_saving(mut s)
+    let other = GoogleUnread { room: GU, post: gu_post("V.R", "V", "15:00:00", true) }
+    let list = gu_list([other.clone(), gu_old()])
+    let _ = gu_pass(mut s, list)
+    for unread in [false, true] { inbox_update(mut s, .Mark { slot: "google", key: gu_key("T.R"), unread }) }
+    inbox_update(mut s, .Mark { slot: "google", key: gu_key("V.R"), unread: false })
+    assert inbox_badge(s) == 1 && gu_dot(s)
+    for reply in [list, gu_list([])] {
+        gu_open(mut s, GU, [gu_post("N", "N", "17:11:00")])
+        let _ = gu_pass(mut s, reply)
+        update(mut s, .Open(0))
+        s.pending = ""
+        s.work = []
+        let .Some(i) = thread_find(s, GU, "$GU/threads/T") else { assert false; return }
+        let .Some(j) = thread_find(s, GU, "$GU/threads/V") else { assert false; return }
+        assert s.threads.items[i].fresh && thread_listed(s, s.threads.items[i]) && !s.threads.items[j].fresh
+        assert gu_dot(s) && inbox_badge(s) == 1 && inbox_unread(s, "google", GU, "$GU/threads/T", gu_old().post)
+        assert s.inbox.rows.find_index(|row| row.key == gu_key("T.R") && row.unread).is_some()
+    }
+    let files = storage_read(mut s)
+    let again = storage_reopen(s, move files)
+    assert gu_dot(again) && inbox_badge(again) == 1
+    // Reading one thread leaves the one marked by hand alone.
+    let j = thread_find(s, GU, "$GU/threads/V") ?? 99
+    thread_update(mut s, .Jump(j))
+    s.pending = ""
+    assert inbox_badge(s) == 1 && gu_dot(s)
+    let i = thread_find(s, GU, "$GU/threads/T") ?? 99
+    thread_update(mut s, .Jump(i))
+    s.pending = ""
+    assert inbox_badge(s) == 1 && gu_dot(s)
+    gu_answer(mut s, "T", [gu_old().post])
+    assert inbox_badge(s) == 0 && !gu_dot(s)
+}
+
+test "the dot clears when the rest was read elsewhere and only a dismissed message is still listed" {
+    let s = gu_state()
+    let other = GoogleUnread { room: GU, post: gu_post("V.R", "V", "15:00:00", true) }
+    let _ = gu_pass(mut s, gu_list([other.clone(), gu_old()]))
+    inbox_update(mut s, .Mark { slot: "google", key: gu_key("T.R"), unread: false })
+    assert gu_dot(s) && inbox_badge(s) == 1
+    assert gu_pass(mut s, gu_list([gu_old()]))
+    assert !gu_dot(s) && inbox_badge(s) == 0 && !gu_pass(mut s, gu_list([gu_old()]))
+}
+
+test "a dismissed reply stays read when lists drop it and bring it back" {
+    let s = gu_state()
+    gu_open(mut s, GU, [gu_post("N", "N", "17:11:00")])
+    update(mut s, .Open(0))
+    s.pending = ""
+    let _ = gu_pass(mut s, gu_list([gu_old()]))
+    inbox_update(mut s, .Mark { slot: "google", key: gu_key("T.R"), unread: false })
+    for _ in 0..2u64 {
+        let _ = gu_pass(mut s, gu_list([]))
+        let _ = gu_pass(mut s, gu_list([gu_old()]))
+        // The choice covers this reply alone. It can't advance the entire thread.
+        assert inbox_badge(s) == 0 && !gu_dot(s) && gu_flags(s) == 1
+        let .Some(book) = s.inbox.books.get_view("google") else { assert false; return }
+        let .Some(flag) = book.flags.get_view(gu_key("T.R")) else { assert false; return }
+        assert flag.chosen && !flag.unread && !book.marks.contains(inbox_thread_key(GU, flag.root))
+    }
+    // One that was read elsewhere can become unread there again.
+    let other = GoogleUnread { room: GU, post: gu_post("V.R", "V", "15:00:00", true) }
+    for _ in 0..2u64 {
+        assert gu_pass(mut s, gu_list([other.clone()])) && inbox_badge(s) == 1 && gu_dot(s)
+        assert gu_pass(mut s, gu_list([])) && inbox_badge(s) == 0 && !gu_dot(s)
+    }
+}
+
+test "opening a conversation reads no further than what it shows" {
+    let s = gu_state()
+    let late = GoogleUnread { room: GU, post: gu_post("T.L", "T", "20:00:00", true) }
+    let _ = gu_pass(mut s, gu_list([late.clone()]))
+    gu_open(mut s, GU, [gu_post("N", "N", "17:11:00")])
+    update(mut s, .Open(0))
+    s.pending = ""
+    assert if s.inbox.books.get_view("google") is .Some(book) { book.marks.get_cloned(GU) == .Some(inbox_moment("2026-12-30T17:11:00")) } else { false }
+    // A message that no page had yet is still unread.
+    assert gu_pass(mut s, gu_list([late.clone(), gu_item(GU, "P", "18:00:00")])) && inbox_badge(s) == 2
+}

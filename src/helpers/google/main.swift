@@ -5,11 +5,21 @@ import Foundation
 import Security
 import UniformTypeIdentifiers
 
+private let sharedDecoder = JSONDecoder()
+private let sharedEncoder = JSONEncoder()
+private let formCharacters = CharacterSet(
+    charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+private let shortcodeRegex = #/(?i:https?):\/\/\S+|:([a-z_]+):/#
+private let mentionMarkup = #/<\s*(?:users\/|chat-user)[^<>]*>?/#.ignoresCase().matchingSemantics(.unicodeScalar)
+
 // MARK: - Limits
 
 enum Limit {
     static let messages = 40
     static let threadMessages = 200
+    static let recentReplies = 4  // of one thread, with `history`
+    static let recentRepliesTotal = 24
+    static let recentRepliesBytes = 64 * 1024  // as JSON
     static let messagePageSize = 100
     static let messagePages = 6
     static let rooms = 1_000
@@ -100,15 +110,19 @@ struct Output: Encodable, Sendable {
     var accountChanged: Bool?
     var active: String?  // only from `history`: when the newest message was posted, as in Room
     var hasMore: Bool?
+    var googleReplies: [Message]?  // only from the latest `history`: the newest replies of its threads, oldest first
     var pages: [SyncPage]?  // only from `sync`
     var clock: String?  // only from the first `sync`: messages after this time are new
+    var googleUnread: [GoogleUnread]?  // only from `sync` with hints: what Google itself lists as unread, newest first
+    var googleUnreadComplete: Bool?  // all pages of Google's searchable unread messages were checked
+    var hintsFailed: Bool?  // only from `sync`: the unread search is unavailable or failed this time
     var savedDrafts: String?  // from `state-load` or a conflicting draft save
     var savedHistory: String?
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
     var historyRevision: String?
     var stateConflict: Bool?  // `state-save` changed nothing, because the saved copy is not the expected one
     var shots: [Shot]?  // only from `shots`: attachments waiting in the composer
-    var thumbnail: String?  // only from `preview`: one PNG in base64
+    var thumbnail: String?  // `thumbnail` or `preview`: one PNG in base64
 }
 
 // MARK: - Errors
@@ -388,8 +402,41 @@ func firstNonEmpty(_ candidates: String?...) -> String? {
     return nil
 }
 
+@inline(__always) func firstNonEmpty(_ a: String?, _ b: String?) -> String? {
+    if let a, !a.isEmpty { return a }
+    if let b, !b.isEmpty { return b }
+    return nil
+}
+
+@inline(__always) func firstNonEmpty(_ a: String?, _ b: String?, _ c: String?) -> String? {
+    if let a, !a.isEmpty { return a }
+    if let b, !b.isEmpty { return b }
+    if let c, !c.isEmpty { return c }
+    return nil
+}
+
+@inline(__always) func firstNonEmpty(_ a: String?, _ b: String?, _ c: String?, _ d: String?) -> String? {
+    if let a, !a.isEmpty { return a }
+    if let b, !b.isEmpty { return b }
+    if let c, !c.isEmpty { return c }
+    if let d, !d.isEmpty { return d }
+    return nil
+}
+
+@inline(__always) func firstNonEmpty(_ a: String?, _ b: String?, _ c: String?, _ d: String?, _ e: String?) -> String? {
+    if let a, !a.isEmpty { return a }
+    if let b, !b.isEmpty { return b }
+    if let c, !c.isEmpty { return c }
+    if let d, !d.isEmpty { return d }
+    if let e, !e.isEmpty { return e }
+    return nil
+}
+
 /// Drops control characters (terminal escapes and the like) and caps the length.
 func clean(_ text: String, limit: Int, keepLines: Bool = false) -> String {
+    if text.utf8.count <= limit, text.utf8.allSatisfy({
+        ($0 >= 32 && $0 < 127) || (keepLines && ($0 == 10 || $0 == 9))
+    }) { return text }
     var scalars = String.UnicodeScalarView()
     for scalar in text.unicodeScalars {
         if scalar.properties.generalCategory != .control || (keepLines && (scalar == "\n" || scalar == "\t")) {
@@ -426,7 +473,7 @@ func body(of message: RawMessage) -> String {
 func fileInfo(_ file: RawMessage.Attachment) -> FileInfo? {
     guard let id = file.name, messageID(ofFile: id) != nil, file.source != "DRIVE_FILE",
           firstNonEmpty(file.attachmentDataRef?.resourceName) != nil else { return nil }
-    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0, image: Shots.supportsPreview(file.contentType) ? true : nil)
+    return FileInfo(id: id, name: safeFileName(file.contentName), size: 0, image: PictureKind(file) == nil ? nil : true)
 }
 
 /// One path component without control characters, hidden-file dots, or marks that disguise an extension.
@@ -454,13 +501,16 @@ let shortcodes: KeyValuePairs<String, String> = [
     "wave": "👋", "clap": "👏", "pray": "🙏", "smile": "😄", "thinking_face": "🤔",
 ]
 
-func withoutVariation(_ text: String) -> String { text.replacingOccurrences(of: "\u{FE0F}", with: "") }
+func withoutVariation(_ text: String) -> String {
+    guard text.unicodeScalars.contains(where: { $0.value == 0xFE0F }) else { return text }
+    return text.replacingOccurrences(of: "\u{FE0F}", with: "")
+}
 
 func expandShortcodes(_ text: String) -> String {
     guard text.contains(":") else { return text }
     return ChatFormatting.mapProse(text) { prose in
         var after = prose.startIndex
-        return prose.replacing(#/(?i:https?):\/\/\S+|:([a-z_]+):/#) { match in
+        return prose.replacing(shortcodeRegex) { match in
             guard let name = match.1, let glyph = shortcodes.first(where: { $0.key == name }) else { return String(match.0) }
             if match.range.lowerBound > after {
                 let previous = prose[prose.index(before: match.range.lowerBound)]
@@ -532,9 +582,8 @@ func resolveMentions(in text: String, members: [User]) -> (text: String, unresol
 /// Anything else that Google might read as a mention is refused, in either of its syntaxes and in code too.
 /// Matches Unicode scalars, because a neighbouring mark can hide a bracket from ordinary string searches.
 func checkMentions(in text: String, chosen: [String]) throws {
-    let markup = #/<\s*(?:users\/|chat-user)[^<>]*>?/#.ignoresCase().matchingSemantics(.unicodeScalar)
     let tokens = Set(chosen.map { "<\($0)>" })
-    let found = text.matches(of: markup).map(\.range)
+    let found = text.matches(of: mentionMarkup).map(\.range)
     guard found.allSatisfy({ tokens.contains(String(text[$0])) }) else {
         throw GoogleError.usage(
             "the message contains mention markup for someone who was not chosen, so nothing was sent; "
@@ -547,7 +596,7 @@ func checkMentions(in text: String, chosen: [String]) throws {
     if !found.isEmpty {
         var outside = 0
         _ = ChatFormatting.mapProse(text) { part in
-            outside += part.matches(of: markup).count
+            outside += part.matches(of: mentionMarkup).count
             return ""
         }
         guard outside == found.count else {
@@ -558,9 +607,11 @@ func checkMentions(in text: String, chosen: [String]) throws {
 
 /// Makes Google's timestamps comparable as text, to the millisecond.
 func sortable(_ timestamp: String) -> String {
-    let parts = timestamp.dropLast(timestamp.hasSuffix("Z") ? 1 : 0).split(separator: ".", maxSplits: 1)
-    let fraction = parts.count > 1 ? parts[1] : ""
-    return (parts.first ?? "") + "." + fraction.padding(toLength: 3, withPad: "0", startingAt: 0)
+    let trimmed = timestamp.hasSuffix("Z") ? timestamp.dropLast() : timestamp[...]
+    guard let dot = trimmed.firstIndex(of: ".") else { return trimmed + ".000" }
+    let fraction = trimmed[trimmed.index(after: dot)...]
+    if fraction.count >= 3 { return trimmed[..<dot] + "." + fraction.prefix(3) }
+    return trimmed[..<dot] + "." + fraction + String(repeating: "0", count: 3 - fraction.count)
 }
 
 extension Clock {
@@ -577,9 +628,8 @@ extension Clock {
 }
 
 func formEncode(_ fields: [(String, String)]) -> String {
-    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-    return fields.map { key, value in
-        "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+    fields.map { key, value in
+        "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: formCharacters) ?? "")"
     }.joined(separator: "&")
 }
 
@@ -601,18 +651,18 @@ struct Client: Sendable {
     private static let upload = "https://chat.googleapis.com/upload/v1/"
     private static let oauth = "https://oauth2.googleapis.com/"
     private let token: String?
-    private let session: URLSession
+    private let session: BoundedHTTP
     private let transfers: URLSession  // for file contents, which take longer
 
     /// Pass nil only for the OAuth endpoints, which take no bearer token.
     /// `protocols` lets the offline tests answer requests.
     init(token: String?, protocols: [AnyClass]? = nil) {
         self.token = token
-        session = Self.session(idle: 15, total: 30, protocols)
-        transfers = Self.session(idle: 60, total: Limit.transferSeconds, protocols)
+        session = BoundedHTTP(configuration: Self.configuration(idle: 15, total: 30, protocols))
+        transfers = URLSession(configuration: Self.configuration(idle: 60, total: Limit.transferSeconds, protocols))
     }
 
-    private static func session(idle: TimeInterval, total: TimeInterval, _ protocols: [AnyClass]?) -> URLSession {
+    private static func configuration(idle: TimeInterval, total: TimeInterval, _ protocols: [AnyClass]?) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
@@ -627,7 +677,7 @@ struct Client: Sendable {
         #else
         if let protocols { configuration.protocolClasses = protocols }
         #endif
-        return URLSession(configuration: configuration)
+        return configuration
     }
 
     /// `method` is only a label for errors. `path` must be a validated resource name.
@@ -641,7 +691,7 @@ struct Client: Sendable {
         var request = try request(method, Self.chat + path + "?" + formEncode(query))
         request.httpMethod = verb
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(body)
+        request.httpBody = try sharedEncoder.encode(body)
         return try await perform(method, request)
     }
 
@@ -672,30 +722,17 @@ struct Client: Sendable {
     }
 
     private func read(_ method: String, _ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
-        var data: [UInt8] = []  // much cheaper than Data to grow one byte at a time
-        let http: HTTPURLResponse
         do {
-            let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
-            guard let response = response as? HTTPURLResponse else { throw GoogleError.badResponse(method: method) }
-            http = response
-            guard http.expectedContentLength <= limit else {
-                bytes.task.cancel()
-                throw GoogleError.tooLarge(method: method)
-            }
-            for try await byte in bytes {
-                guard data.count < limit else {
-                    bytes.task.cancel()
-                    throw GoogleError.tooLarge(method: method)
-                }
-                data.append(byte)
-            }
+            let (data, response) = try await session.data(for: request, limit: limit)
+            guard let http = response as? HTTPURLResponse else { throw GoogleError.badResponse(method: method) }
+            return (data, http)
+        } catch BoundedHTTP.Failure.tooLarge {
+            throw GoogleError.tooLarge(method: method)
         } catch let error as GoogleError {
             throw error
         } catch {
             throw GoogleError.network(method: method, reason: Self.reason(error))
         }
-
-        return (Data(data), http)
     }
 
     /// Sends a file from disk, so its contents are never held in memory.
@@ -714,16 +751,13 @@ struct Client: Sendable {
         return try authorized(method, Self.chat + "media/" + path + "?alt=media")
     }
 
-    /// Keep an explicitly opened image in memory, even while it is being transferred.
-    func preview(media: String) async throws -> Output {
+    /// Keeps an image in memory, even while it is being transferred. A larger one is given up as soon as that is known.
+    func picture(media: String, limit: Int) async throws -> Data {
         let method = "media.download"
-        let request = try mediaRequest(method, media)
-        let (data, http) = try await read(method, request, limit: Shots.Limit.previewBytes)
+        let (data, http) = try await read(method, try mediaRequest(method, media), limit: limit)
         guard http.statusCode == 200 else { throw Self.failure(method, http, data) }
-        guard http.mimeType != "text/html", let png = Shots.preview(data) else {
-            throw GoogleError.usage("the preview of this file cannot be shown")
-        }
-        return Output(thumbnail: png)
+        guard http.mimeType != "text/html" else { throw GoogleError.usage("Google sent a web page instead of the image") }
+        return data
     }
 
     /// Saves a file to a temporary place on disk, which the caller must remove.
@@ -743,9 +777,8 @@ struct Client: Sendable {
     /// The media name is opaque. Encoding everything but "/" keeps it inside the path of the fixed host.
     static func mediaPath(_ name: String) -> String? {
         let parts = name.split(separator: "/", omittingEmptySubsequences: false)
-        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
         guard name.utf8.count <= 4_096, !parts.contains(where: { ["", ".", ".."].contains($0) }) else { return nil }
-        let encoded = parts.compactMap { $0.addingPercentEncoding(withAllowedCharacters: allowed) }
+        let encoded = parts.compactMap { $0.addingPercentEncoding(withAllowedCharacters: formCharacters) }
         return encoded.count == parts.count ? encoded.joined(separator: "/") : nil
     }
 
@@ -770,7 +803,7 @@ struct Client: Sendable {
 
     private static func decode<Reply: Decodable>(_ method: String, _ http: HTTPURLResponse, _ data: Data) throws -> Reply {
         guard http.statusCode == 200 else { throw failure(method, http, data) }
-        guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else {
+        guard let reply = try? sharedDecoder.decode(Reply.self, from: data) else {
             throw GoogleError.badResponse(method: method)
         }
         return reply
@@ -781,7 +814,7 @@ struct Client: Sendable {
             let seconds = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
             return .rateLimited(method: method, retryAfter: seconds)
         }
-        if let failure = try? JSONDecoder().decode(Failure.self, from: data), let code = identifier(failure.code) {
+        if let failure = try? sharedDecoder.decode(Failure.self, from: data), let code = identifier(failure.code) {
             return .api(method: method, code: code, reason: identifier(failure.reason))
         }
         if http.statusCode == 401, method != "token", method != "revoke" {
@@ -855,8 +888,8 @@ struct Cache: Codable, Equatable {
 
     /// Another account's names are never used.
     static func load(account: String, from file: URL = file) -> Cache {
-        guard let data = try? Data(contentsOf: file),
-              let cache = try? JSONDecoder().decode(Cache.self, from: data),
+        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              let cache = try? sharedDecoder.decode(Cache.self, from: data),
               cache.account == account else { return Cache(account: account) }
         return cache
     }
@@ -868,7 +901,7 @@ struct Cache: Codable, Equatable {
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
         let temporary = file.appendingPathExtension("\(getpid())")
-        guard let data = try? JSONEncoder().encode(self),
+        guard let data = try? sharedEncoder.encode(self),
               files.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600])
         else { return }
         if rename(temporary.path, file.path) != 0 { try? files.removeItem(at: temporary) }
@@ -876,6 +909,7 @@ struct Cache: Codable, Equatable {
 
     mutating func prune() {
         func trim<Value>(_ values: inout [String: Value], to limit: Int, _ date: (Value) -> Date) {
+            guard values.count > limit else { return }
             for (key, _) in values.sorted(by: { date($0.value) > date($1.value) }).dropFirst(limit) { values[key] = nil }
         }
         trim(&rosters, to: Limit.cachedRosters, \.at)
@@ -1144,6 +1178,8 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
     // bounded prefix and locate the exact root, even when timestamps tie.
     var boundary = before
     var seen = Set<String>()
+    var recent: [RawMessage] = []
+    var kept: [String: Int] = [:]
     var token = ""
     var needsMore: Bool { !token.isEmpty && newestFirst.count < Limit.messages }
     func addPage() async throws {
@@ -1151,7 +1187,13 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
         for message in page.messages ?? [] {
             guard let id = message.name, seen.insert(id).inserted else { continue }
             if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
-            guard message.threadReply != true else { continue }
+            guard message.threadReply != true else {
+                if before == nil, let thread = message.thread?.name, kept[thread, default: 0] < Limit.recentReplies {
+                    kept[thread, default: 0] += 1
+                    recent.append(message)
+                }
+                continue
+            }
             if let cursor = boundary {
                 if let time = message.createTime, cursor == "\(time),\(id)" { boundary = nil }
                 continue
@@ -1183,18 +1225,42 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
         await findMyReactions(shown, me: me, limit: Limit.reactionLookups - early.count, client: client, cache: &cache)
     }
     output.messages = render(shown.reversed(), threads: threads, me: me, cache: &cache)
+    output.googleReplies = recentReplies(recent, to: shown, me: me, cache: &cache)
     return output
+}
+
+/// The newest replies that came along with `shown`, oldest first. They cost no requests, not even for
+/// reactions. A reply is never cut short to fit: it is left out with the older ones of its thread, so
+/// what remains of a thread is always its end, without gaps.
+func recentReplies(_ newestFirst: [RawMessage], to shown: [RawMessage], me: String, cache: inout Cache) -> [Message]? {
+    let parents = Set(shown.compactMap { $0.thread?.name })
+    let chosen = newestFirst.lazy.filter { $0.thread?.name.map(parents.contains) == true }.prefix(Limit.recentRepliesTotal)
+    var bytes = 0
+    var full = Set<String>()
+    var kept: [Message] = []
+    for reply in render(Array(chosen), threads: [:], me: me, cache: &cache) where !full.contains(reply.thread) {
+        let size = (try? JSONEncoder().encode(reply).count) ?? .max
+        guard size <= Limit.recentRepliesBytes - bytes else {
+            full.insert(reply.thread)
+            continue
+        }
+        bytes += size
+        kept.append(reply)
+    }
+    return kept.isEmpty ? nil : kept.reversed()
 }
 
 /// The first message of the thread, then its replies, oldest first.
 func replies(room: String, thread: String, me: String, client: Client, cache: inout Cache) async -> Output {
     var output = Output()
     var newestFirst: [RawMessage] = []
+    var seen = Set<String>()
     var token = ""
     do {
         for _ in 0..<Limit.messagePages {
             let page = try await conversationPage(room, thread: thread, token: token, client: client)
-            newestFirst += page.messages ?? []
+            // Pages can overlap. The cap, the counts and the lookups are for distinct messages.
+            newestFirst += (page.messages ?? []).filter { $0.name.map { seen.insert($0).inserted } ?? false }
             token = page.nextPageToken ?? ""
             if token.isEmpty || newestFirst.count >= Limit.threadMessages { break }
         }
@@ -1494,7 +1560,7 @@ func multipart(_ file: URL, name: String, boundary: String) throws -> URL {
     let name = safeFileName(name.precomposedStringWithCanonicalMapping)
     let type = UTType(filenameExtension: (name as NSString).pathExtension)?.preferredMIMEType ?? "application/octet-stream"
     let head = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
-        + (try JSONEncoder().encode(["filename": name]))
+        + (try sharedEncoder.encode(["filename": name]))
         + Data("\r\n--\(boundary)\r\nContent-Type: \(type)\r\n\r\n".utf8)
 
     let files = FileManager.default
@@ -1529,7 +1595,8 @@ func multipart(_ file: URL, name: String, boundary: String) throws -> URL {
     return package
 }
 
-private func attachment(_ id: String, client: Client) async throws -> (RawMessage.Attachment, String) {
+/// Looks the file up on its own message, so an ID only ever leads to media that message really has.
+func attachment(_ id: String, client: Client) async throws -> (RawMessage.Attachment, String) {
     guard let message = messageID(ofFile: id) else { throw GoogleError.badResponse(method: "messages.get") }
     let raw: RawMessage = try await client.get(
         "messages.get", message, [("fields", RawMessage.Attachment.fields)])
@@ -1541,12 +1608,6 @@ private func attachment(_ id: String, client: Client) async throws -> (RawMessag
     }
 
     return (file, media)
-}
-
-func previewFile(_ id: String, client: Client) async throws -> Output {
-    let (file, media) = try await attachment(id, client: client)
-    guard Shots.supportsPreview(file.contentType) else { throw GoogleError.usage("this file has no image preview") }
-    return try await client.preview(media: media)
 }
 
 func download(
@@ -1656,7 +1717,7 @@ struct Installed: Codable, Equatable, Sendable {
                 "cannot read ~/Library/Application Support/Splack/google.json; see GOOGLE.md for setup")
         }
         guard let data = try? handle.read(upToCount: 65_536),
-              let content = try? JSONDecoder().decode(File.self, from: data) else {
+              let content = try? sharedDecoder.decode(File.self, from: data) else {
             throw GoogleError.usage("google.json is not an OAuth client file from Google Cloud")
         }
         guard let installed = content.installed else {
@@ -1706,7 +1767,7 @@ enum Keychain {
 
     static func load() throws -> Session? {
         guard let data = try read() else { return nil }
-        guard let session = try? JSONDecoder().decode(Session.self, from: data) else {
+        guard let session = try? sharedDecoder.decode(Session.self, from: data) else {
             throw GoogleError.usage("saved Google session is unreadable; run `google logout`, then `google login`")
         }
         return session
@@ -1714,7 +1775,7 @@ enum Keychain {
 
     #if GOOGLE_TESTS
     static func read() throws -> Data? { TestHooks.keychain }
-    static func save(_ session: Session) throws { TestHooks.keychain = try JSONEncoder().encode(session) }
+    static func save(_ session: Session) throws { TestHooks.keychain = try sharedEncoder.encode(session) }
     static func delete() throws { TestHooks.keychain = nil }
     #else
     static func read() throws -> Data? {
@@ -1730,7 +1791,7 @@ enum Keychain {
     }
 
     static func save(_ session: Session) throws {
-        let value: [CFString: Any] = [kSecValueData: try JSONEncoder().encode(session)]
+        let value: [CFString: Any] = [kSecValueData: try sharedEncoder.encode(session)]
         var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
         if status == errSecItemNotFound {
             let new = item.merging(value) { $1 }.merging([kSecAttrLabel: "Splack Google session" + (AccountSlot.number == 1 ? "" : " \(AccountSlot.number)")]) { $1 }
@@ -1884,7 +1945,7 @@ struct TokenReply: Decodable {
     private func claims(clientID: String) throws -> Claims {
         let parts = (id_token ?? "").split(separator: ".")
         guard parts.count == 3, let data = OAuth.decodeBase64URL(parts[1]),
-              let claims = try? JSONDecoder().decode(Claims.self, from: data), claims.aud == clientID,
+              let claims = try? sharedDecoder.decode(Claims.self, from: data), claims.aud == clientID,
               claims.sub.wholeMatch(of: #/[0-9]{1,255}/#) != nil else {
             throw GoogleError.usage("Google did not identify the account")
         }
@@ -2167,11 +2228,12 @@ enum Command {
     case upload(String, thread: String?)
     case download(String)
     case preview(String)
+    case thumbnail(String)
 
     private static let usage = """
         usage: google login | logout | forget | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
-        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID
+        upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID | thumbnail FILE_ID display
         """
 
     init(_ arguments: [String]) throws {
@@ -2259,6 +2321,11 @@ enum Command {
                 throw GoogleError.usage("FILE_ID must be the `id` of a file from `google history`")
             }
             self = arguments[0] == "preview" ? .preview(arguments[1]) : .download(arguments[1])
+        case ("thumbnail", 3):
+            guard messageID(ofFile: arguments[1]) != nil, arguments[2] == "display" else {
+                throw GoogleError.usage("usage: google thumbnail FILE_ID display")
+            }
+            self = .thumbnail(arguments[1])
         default: throw GoogleError.usage(Self.usage)
         }
     }
@@ -2369,6 +2436,8 @@ private func runInSlot(_ input: [String]) async -> Output {
             return try await download(id, client: request.signedIn, choose: chooseDestination)
         case .preview(let id):
             return try await previewFile(id, client: request.signedIn())
+        case .thumbnail(let id):
+            return try await thumbnail(id, client: request.signedIn())
         case .send, .reply, .edit:
             text = try readMessage()
         default:
@@ -2404,12 +2473,12 @@ func perform(
     _ command: Command, text: String, plan: SyncRequest = SyncRequest(), me: String, unread: Bool, client: Client, cache: inout Cache
 ) async throws -> Output {
     switch command {
-    case .login, .logout, .forget, .upload, .download, .preview:
+    case .login, .logout, .forget, .upload, .download, .preview, .thumbnail:
         break  // handled by run
     case .list(let mode):
         return await list(me: me, unread: unread, mode, client: client, cache: &cache)
     case .sync:
-        return await sync(plan, me: me, client: client, cache: &cache)
+        return await sync(plan, me: me, readState: unread, client: client, cache: &cache)
     case .history(let room, let before):
         return await history(room: room, before: before, me: me, client: client, cache: &cache)
     case .replies(let room, let thread):

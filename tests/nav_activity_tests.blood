@@ -1,0 +1,160 @@
+namespace splack
+
+// Sidebar order across whole flows: Google's separate unread list, marks, saved choices and menus.
+
+/// Google open at a space, with three dated people, one of them pinned later, and a hidden one.
+priv fn flow_google() -> State {
+    let s = sync_two()
+    s.rooms = [Room { id: "spaces/A", name: "a" }]
+    for (id, hour) in [("P", "15"), ("Q", "14"), ("R", "13"), ("PIN", "10"), ("HID", "09")] {
+        s.rooms.push(Room { id: "spaces/$id", name: "Person $id", dm: true, active: "2026-12-30T$hour:00:00.000", read: "2026-12-30T$hour:00:00.000" })
+    }
+    s.nav.prefs.pins = ["spaces/PIN"]
+    s.nav.prefs.hidden = ["spaces/HID"]
+    s.nav.built = .None
+    s.work = []
+    s.pending = ""
+    nav_reveal(mut s)
+    move s
+}
+
+/// An unread reply that only Google's own list of unread messages brings.
+priv fn flow_reply(room: str, name: str, clock: str) -> GoogleUnread {
+    let post = gu_post("$name.R", name, clock, true)
+    post.ts = "spaces/$room/messages/$name.R"
+    post.thread = "spaces/$room/threads/$name"
+    GoogleUnread { room: "spaces/$room", post }
+}
+
+priv fn flow_pass(mut s: State, items: Vec<GoogleUnread>) {
+    let _ = recent_pass(mut s, gu_list(items), "google")
+}
+
+test "an unread Google reply dates its conversation without waiting for its page" {
+    let s = flow_google()
+    assert recent_rows(s) == "spaces/PIN spaces/P spaces/Q spaces/R"
+    flow_pass(mut s, [flow_reply("R", "T", "16:00:00")])
+    assert s.rooms[3].unread && recent_rows(s) == "spaces/PIN spaces/R spaces/P spaces/Q"
+    // An older one is unread as well, but says nothing about recency. The same list again is no news.
+    flow_pass(mut s, [flow_reply("Q", "T", "11:00:00"), flow_reply("R", "T", "16:00:00")])
+    let built = s.nav.arranged
+    s.storage.history.changed = false
+    flow_pass(mut s, [flow_reply("Q", "T", "11:00:00"), flow_reply("R", "T", "16:00:00")])
+    assert s.rooms[2].unread && recent_rows(s) == "spaces/PIN spaces/R spaces/P spaces/Q"
+    assert s.nav.arranged == built && !s.storage.history.changed
+    // Reading takes no date back.
+    inbox_mark_room(mut s, "spaces/R", false)
+    flow_pass(mut s, [])
+    assert !s.rooms[3].unread && recent_rows(s) == "spaces/PIN spaces/R spaces/P spaces/Q"
+}
+
+test "an unread Google reply dates a background account too, and never another account" {
+    let s = flow_google()
+    switch_provider(mut s, "slack")
+    let moves = s.moves
+    let wrong = gu_list([flow_reply("R", "T", "16:00:00")])
+    wrong.account = SYNC_ME
+    let _ = recent_pass(mut s, wrong, "google")
+    assert if s.accounts.get_view("google") is .Some(a) { room_recent(a.rooms[3]) == inbox_moment("2026-12-30T13:00:00.000") } else { false }
+    flow_pass(mut s, [flow_reply("R", "T", "16:00:00")])
+    assert s.moves == moves
+    s.work = []
+    s.pending = ""
+    switch_provider(mut s, "google")
+    nav_reveal(mut s)
+    assert s.rooms[3].unread && nav_order(s, .Direct) == "spaces/R spaces/P spaces/Q spaces/PIN spaces/HID"
+}
+
+test "unread first follows Google's list and marks, leaving pinned and hidden people alone" {
+    let s = flow_google()
+    room_nav_update(mut s, .Sort { section: .Direct, by: .Unread, view: 600.0 })
+    let all: Vec<GoogleUnread> = [flow_reply("R", "T", "08:00:00"), flow_reply("PIN", "T", "08:00:00"), flow_reply("HID", "T", "08:00:00")]
+    flow_pass(mut s, all)
+    assert s.rooms[4].unread && s.rooms[5].unread
+    assert nav_order(s, .Direct) == "spaces/R spaces/P spaces/Q" && nav_order(s, .Pinned) == "spaces/PIN" && nav_order(s, .Hidden) == "spaces/HID"
+    assert recent_rows(s) == "spaces/PIN spaces/R spaces/P spaces/Q"
+    // Read here, it goes back to its date, and a stale list doesn't bring it up again.
+    room_nav_update(mut s, .Mark { room: "spaces/R", unread: false })
+    nav_reveal(mut s)
+    assert recent_rows(s) == "spaces/PIN spaces/P spaces/Q spaces/R"
+    flow_pass(mut s, all)
+    assert recent_rows(s) == "spaces/PIN spaces/P spaces/Q spaces/R"
+    // Read elsewhere: a complete list without it settles the order as well.
+    flow_pass(mut s, [flow_reply("Q", "T", "08:00:00")])
+    assert recent_rows(s) == "spaces/PIN spaces/Q spaces/P spaces/R"
+    flow_pass(mut s, [])
+    assert recent_rows(s) == "spaces/PIN spaces/P spaces/Q spaces/R"
+}
+
+test "Google's list moves nothing under an open sort menu, a room menu or a drag" {
+    for kind in 0..3u64 {
+        let s = flow_google()
+        s.nav.prefs.sorts.insert("direct", "unread")
+        let b = nav_bench(move s, 1100.0, 760.0)
+        let (x, y) = nav_middle(b, "spaces/Q")
+        match kind {
+            0 => nav_click(mut b, nav_sort_id(.Direct))
+            1 => nav_right_click(mut b, x, y)
+            _ => nav_drag(mut b, "spaces/Q", 10.0)
+        }
+        flow_pass(mut b.s, [flow_reply("R", "T", "16:00:00")])
+        nav_frame(mut b)
+        assert b.s.rooms[3].unread && recent_rows(b.s) == "spaces/PIN spaces/P spaces/Q spaces/R"
+        if kind == 1 {
+            // The menu still acts on the room it was opened for.
+            room_nav_update(mut b.s, .Mark { room: "spaces/Q", unread: true })
+            nav_reveal(mut b.s)
+            assert recent_rows(b.s) == "spaces/PIN spaces/R spaces/Q spaces/P"
+            continue
+        }
+        nav_input(mut b, .Key { key: .Escape })
+        b.s.nav.pressed = false
+        nav_reveal(mut b.s)
+        assert recent_rows(b.s) == "spaces/PIN spaces/R spaces/P spaces/Q" && nav_sort(b.s.nav.prefs, .Direct) == .Unread
+    }
+}
+
+test "a drop keeps what was on screen, not what arrived during the drag" {
+    let b = nav_bench(flow_google(), 1100.0, 760.0)
+    nav_drag(mut b, "spaces/P", 40.0)
+    flow_pass(mut b.s, [flow_reply("R", "T", "16:00:00")])
+    nav_frame(mut b)
+    let (x, y) = nav_middle(b, "spaces/P")
+    nav_input(mut b, .Up { x, y })
+    assert nav_order(b.s, .Direct) == "spaces/Q spaces/P spaces/R" && nav_sort(b.s.nav.prefs, .Direct) == .Custom
+    assert nav_order(b.s, .Pinned) == "spaces/PIN" && nav_order(b.s, .Hidden) == "spaces/HID"
+}
+
+test "each account saves its own sort choices, and new ones start with the newest people" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let s = flow_google()
+        s.prefs = "/prefs/theme"
+        sidebar_sync(mut s)
+        assert nav_sort(s.nav.prefs, .Direct) == .Recent
+        room_nav_update(mut s, .Sort { section: .Direct, by: .Unread, view: 600.0 })
+        sidebar_sync(mut s)
+        switch_provider(mut s, "slack")
+        s.pending = ""
+        s.work = []
+        sidebar_sync(mut s)
+        assert nav_sort(s.nav.prefs, .Direct) == .Recent && nav_sort(s.nav.prefs, .Channels) == .Name
+        room_nav_update(mut s, .Sort { section: .Channels, by: .Recent, view: 600.0 })
+        sidebar_sync(mut s)
+        switch_provider(mut s, "google")
+        s.pending = ""
+        s.work = []
+        sidebar_sync(mut s)
+        assert nav_sort(s.nav.prefs, .Direct) == .Unread && nav_sort(s.nav.prefs, .Channels) == .Name
+        // A relaunch reads the same files.
+        let again = flow_google()
+        again.prefs = "/prefs/theme"
+        again.nav = RoomNav {}
+        sidebar_sync(mut again)
+        assert nav_sort(again.nav.prefs, .Direct) == .Unread && nav_sort(again.nav.prefs, .Channels) == .Name && again.nav.revision == 0
+        let slack = recent_live()
+        slack.prefs = "/prefs/theme"
+        sidebar_sync(mut slack)
+        assert nav_sort(slack.nav.prefs, .Direct) == .Recent && nav_sort(slack.nav.prefs, .Channels) == .Recent
+    }
+}

@@ -107,6 +107,95 @@ priv fn md_ticks(text: str, minimum: u64) -> str {
     "`".repeat(n)
 }
 
+/// Lines to compare while looking for the code in one message. Beyond it, the text stays as it is.
+priv const MD_SEEK: u64 = 20000
+
+/// The text of a message as it is shown. Google takes the fences off code and puts four spaces
+/// before each line instead, also for an aligned table. Only what is drawn gets its fences back:
+/// edits, copies and requests keep using the post itself.
+priv fn md_display(post: Post) -> str {
+    if post.formatted.is_empty() { return post.text.clone() }
+    if !post.ts.starts_with("spaces/") { return post.formatted.clone() }
+    md_refence(post.formatted, post.text)
+}
+
+/// `text` with fences around its indented code. `raw` is the same message without formatting,
+/// and proves that the provider added the four spaces: they are missing there.
+priv fn md_refence(text: str, raw: str) -> str {
+    if !text.starts_with("    ") && !text.contains("\n    ") { return text.clone() }
+    let lines = text.split_views("\n")
+    let source = raw.split_views("\n")
+    let budget = MD_SEEK
+    let out = ""
+    let from: u64 = 0
+    let fence = MdFence {}
+    let blank = true
+    // Indented text after a list can belong to its last item. The two look the same.
+    let list = false
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { out.push("\n") }
+        if fence.count == 0 && blank && !list {
+            if md_unfenced(lines, i, source, from, mut budget) is .Some((end, next)) {
+                let code = ""
+                for k in i..end { code.push(if lines[k].len() > 4 { lines[k][4..lines[k].len()] } else { "" }); code.push("\n") }
+                let marks = md_ticks(code, 3)
+                out.push("$marks\n$code$marks")
+                from = next
+                i = end
+                blank = false
+                continue
+            }
+        }
+        let line = lines[i]
+        out.push(line)
+        let empty = md_indent(line) == line.len()
+        if fence.count == 0 && !empty {
+            let kind = md_prefix("$line ").kind
+            if kind == .Bullet || kind == .Number { list = true } else if blank && md_indent(line) == 0 { list = false }
+        }
+        fence = md_fence(line, fence)
+        blank = empty
+        i += 1
+    }
+    out
+}
+
+/// The end of the code that starts at `lines[at]`, and of the same lines without the four spaces
+/// in `source`, from `from` on. All of them have to be there, in one piece.
+priv fn md_unfenced(lines: Vec<view str>, at: u64, source: Vec<view str>, from: u64, mut budget: u64) -> Option<(u64, u64)> {
+    let first = lines[at]
+    if !first.starts_with("    ") || md_indent(first) == first.len() { return .None }
+    // Someone typed these spaces.
+    for k in from..source.len() {
+        if budget == 0 || source[k] == first { return .None }
+        budget -= 1
+    }
+    for start in from..source.len() {
+        let i = at
+        let k = start
+        let found: Option<(u64, u64)> = .None
+        while i < lines.len() {
+            if budget == 0 { return .None }
+            budget -= 1
+            let line = lines[i]
+            let there = k < source.len()
+            if md_indent(line) == line.len() {
+                // Between two blocks, and not in one.
+                if !there || md_indent(source[k]) != source[k].len() { break }
+            } else {
+                if !line.starts_with("    ") { break }
+                if !there || source[k] != line[4..line.len()] { found = .None; break }
+                found = .Some((i + 1, k + 1))
+            }
+            i += 1
+            k += 1
+        }
+        if found.is_some() { return found }
+    }
+    .None
+}
+
 @derive(Copy, Eq)
 priv struct MdStyle {
     bold: bool = false
@@ -114,32 +203,47 @@ priv struct MdStyle {
     strike: bool = false
     heading: u64 = 0
     block: bool = false
+    /// Last visual line before a closing fence, even when another block follows.
+    block_end: bool = false
     quote: bool = false
     rule: bool = false
+    tone: CodeTone = .Plain
 }
 
 /// Leave everyday chat on the existing fast path. In particular, underscore
 /// IDs, email addresses, and a hyphen in a word don't enter the block parser.
 priv fn md_possible(text: str) -> bool {
-    if text.contains("`") || text.contains("**") || text.contains("~~") || text.contains("](") ||
-        text.contains("___") || text.contains("---") || text.contains("<http") { return true }
-    if text.contains("\\") {
-        let i: u64 = 0
-        while i + 1 < text.len() {
-            if text.byte(i) == '\\' && md_escapable(text.byte(i + 1)) { return true }
-            i += 1
-        }
-    }
+    let b: [u8] = text
+    let len = b.len()
+    if len == 0 { return false }
+    if std.bytes.find_byte(b, 0, len, '`') < len { return true }
     let at: u64 = 0
-    while at < text.len() {
-        let end = text.find_from("\n", at) ?? text.len()
+    while at < len {
+        let end = std.bytes.find_byte(b, at, len, '\n')
         if md_prefix(text[at..end]).kind != .Text { return true }
         at = end + 1
     }
-    for symbol in ["*", "_", "~"] {
-        let i = text.find(symbol) ?? text.len()
-        if i < text.len() && (text.find_from(symbol, i + 1) ?? text.len()) < text.len() { return true }
+    let raw = false
+    let i = std.bytes.find_byte(b, 0, len, '\\')
+    while i < len {
+        if i + 1 < len && md_escapable(b[i + 1]) { raw = true; break }
+        i = std.bytes.find_byte(b, i + 1, len, '\\')
     }
+    if raw { return true }
+    let stars: u64 = 0
+    let underscores: u64 = 0
+    let tildes: u64 = 0
+    let k = std.bytes.find_byte3(b, 0, len, '*', '_', '~')
+    let seen = false
+    while k < len {
+        let c = b[k]
+        if c == '*' { stars += 1; if stars >= 2 { seen = true; break } }
+        else if c == '_' { underscores += 1; if underscores >= 2 { seen = true; break } }
+        else { tildes += 1; if tildes >= 2 { seen = true; break } }
+        k = std.bytes.find_byte3(b, k + 1, len, '*', '_', '~')
+    }
+    if seen { return true }
+    if text.contains("](") || text.contains("---") || text.contains("<http") { return true }
     false
 }
 
@@ -289,7 +393,7 @@ priv fn md_inline(mut out: Vec<RichRun>, text: str, style: MdStyle, depth: u64, 
 }
 
 priv fn md_runs(text: str, style: MdStyle = MdStyle {}) -> Vec<RichRun> {
-    let out: Vec<RichRun> = []
+    let out: Vec<RichRun> = Vec.with_capacity(4)
     let budget = text.len() * 8 + 64
     md_inline(mut out, text, style, 0, mut budget)
     move out
