@@ -1,0 +1,142 @@
+namespace splack
+
+/// What to tell someone about a helper's error. The helpers write for a terminal, and other code matches
+/// those words, so they stay as they are in the state. Only the views ask here what to show instead.
+priv const ADVICE_KEPT: u64 = 64
+
+priv struct AdviceNote { slot: str, error: str, code: str }
+
+priv struct Advice {
+    /// Newest last. The code came with exactly this error.
+    notes: Vec<AdviceNote> = []
+    /// Sign-ins that lack a permission something here needed. The rest of the account still works.
+    lacking: Vec<str> = []
+}
+
+/// Failures of these are shown to someone. The others are optional extras that fail quietly.
+priv fn advice_shown(r: Request) -> bool {
+    if r.prefetch { return false }
+    match r.verb {
+        "list" | "history" | "earlier" | "around" | "replies" | "send" | "reply" | "react" | "unreact" => true
+        "emoji" => !r.background
+        "edit" | "delete" | "upload" | "download" | "preview" | "search" | "profile" => true
+        _ => inline_write(r.verb)
+    }
+}
+
+/// Call it for every answer, before anything stores its error.
+priv fn advice_note(mut s: State, r: Request, reply: Reply) {
+    let slot = if r.slot.is_empty() { s.host.clone() } else { r.slot.clone() }
+    // A stopped account still shows why its last changes failed.
+    if !r.account.is_empty() && account_owner(s, slot) != r.account { return }
+    if reply.accountChanged || (!r.account.is_empty() && !reply.account.is_empty() && r.account != reply.account) { return }
+    if r.verb == "list" && !reply.rooms.is_empty() && slot == active_slot(s) && s.live && local_account(reply.account) &&
+       (s.expired || reply.account != s.account) { advice_forget(mut s, slot) }
+    // Only a new sign-in, or none, can change what an account may do.
+    if r.verb == "login" && reply.error.is_empty() && !reply.needsApproval { advice_forget(mut s, slot) }
+    if reply.error.is_empty() || reply.errorCode.is_empty() { return }
+    s.advice.notes.retain { note => note.slot != slot || note.error != reply.error }
+    if s.advice.notes.len() >= ADVICE_KEPT { let _ = s.advice.notes.try_remove(0) }
+    s.advice.notes.push(AdviceNote { slot: slot.clone(), error: reply.error.clone(), code: reply.errorCode.clone() })
+    if reply.errorCode == "permission_missing" && advice_shown(r) && !s.advice.lacking.contains(slot) { s.advice.lacking.push(move slot) }
+}
+
+priv fn advice_forget(mut s: State, slot: str) { s.advice.lacking.retain { item => item != slot } }
+
+/// What the helper said this error means, or nothing.
+priv fn advice_code(s: State, error: str) -> str {
+    if error.is_empty() { return "" }
+    let slot = active_slot(s)
+    for note in s.advice.notes {
+        if note.slot == slot && note.error == error { return note.code.clone() }
+    }
+    ""
+}
+
+/// Whether to offer "Sign in again" beside this error. An uncertain change is checked first.
+priv fn advice_signs_in(s: State, error: str) -> bool {
+    s.live && !s.locked && !s.expired && s.advice.lacking.contains(active_slot(s)) &&
+        advice_code(s, error) == "permission_missing" && !shot_doubtful(error)
+}
+
+/// The scope Slack named. The helper has already reduced it to a safe word.
+priv fn advice_scope(error: str) -> str {
+    let parts = error.split("; needs scope ")
+    if parts.len() != 2 { return "" }
+    let scope = parts[1].split(";")[0].trim()
+    if scope.is_empty() || scope.len() > 40 { "" } else { move scope }
+}
+
+/// `button` says whether "Sign in again" is right beside the text. Otherwise it says where to find it.
+priv fn advice(s: State, error: str, button: bool = false) -> str {
+    let code = advice_code(s, error)
+    if code.is_empty() { return error.clone() }
+    // Never suggest repeating something that may already have happened.
+    if shot_doubtful(error) { return "Couldn’t confirm whether this went through. Check the conversation before trying again." }
+    let google = s.host == "google"
+    match code {
+        "sign_in_timeout" => if google { "Sign-in timed out. Choose Continue in browser to try again." }
+            else { "Sign-in timed out. If you requested approval, try again after your admin approves the app." }
+        "sign_in_denied" => "${provider_name(s.host)} sign-in didn’t finish. If you requested approval, try again after your admin approves the app."
+        "signed_out" => if s.live && !s.expired { "Your sign-in had expired. You’re connected again, so try once more." }
+            else { "Your sign-in expired. Reconnect in Settings → Accounts." }
+        "permission_missing" => {
+            if s.live && !s.advice.lacking.contains(active_slot(s)) { return "Splack didn’t have permission for this. Try again now that you’ve signed in." }
+            let again = if button { "sign in again" } else { "sign in again in Settings → Accounts" }
+            if google { return "Splack needs another Google permission. To allow it, $again." }
+            let scope = advice_scope(error)
+            let needs = if scope.is_empty() { "is missing a permission" } else { "needs $scope" }
+            "Splack’s Slack app $needs. Ask its owner to add it, then $again."
+        }
+        _ => error.clone()
+    }
+}
+
+/// The same on the setup pages, where the way to sign in is already on screen.
+priv fn advice_setup(s: State) -> str {
+    let code = advice_code(s, s.error)
+    if (s.setup.page == .Google || s.setup.page == .Slack || s.setup.page == .Review) && !shot_doubtful(s.error) {
+        let name = provider_name(s.host)
+        if code == "signed_out" { return "$name couldn’t finish signing you in. Choose Continue in browser to try again." }
+        if code == "permission_missing" && s.host == "google" { return "Choose Continue in browser and allow the required permissions. Read state is optional." }
+    }
+    let text = advice(s, s.error, true)
+    if text == s.error { thread_cut(text, if s.setup.page == .Review { 240 } else { 125 }) } else { move text }
+}
+
+/// An undelivered message or file. The draft is still there.
+priv fn advice_failure(s: State, reason: str) -> str {
+    let text = advice(s, reason, advice_signs_in(s, reason))
+    if text == reason { return thread_cut(text, 180) }
+    if shot_doubtful(reason) { text } else { "Not sent. $text" }
+}
+
+priv fn advice_button(s: State, mut v: ui.View<Msg>, p: Palette, error: str) {
+    if advice_signs_in(s, error) { control(mut v, p, "Sign in again", false, .Setup(.Again(active_slot(s)))) }
+}
+
+/// Open the sign-in form of an account that still works. Nothing is signed out: its session is only
+/// replaced once a new sign-in succeeds, and the browser waits for the form's own button.
+priv fn setup_again(mut s: State, slot: str) {
+    if !slot_connects(slot) || changing_account(s) { return }
+    let (locked, expired) = account_stopped(s, slot)
+    if locked || expired || (!setup_connected(s, slot) && !google_check_again(s, slot)) { setup_connect(mut s, slot); return }
+    if writes_pending(s) {
+        if viewer_open(s) { viewer_close(mut s) }
+        s.search.open = false
+        s.error = "Please wait for your changes to finish."
+        return
+    }
+    let origin = setup_origin(mut s, slot)
+    if active_slot(s) != slot { switch_provider(mut s, slot, "", true) }
+    if active_slot(s) != slot { return }
+    if viewer_open(s) { viewer_close(mut s) }
+    s.switching = false
+    s.search.open = false
+    s.profile = .None
+    s.work.retain { r => r.verb != "profile" }
+    s.settings = true
+    s.setup = Setup { again: true, ..origin }
+    s.error = ""
+    setup_show_form(mut s)
+}

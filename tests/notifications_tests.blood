@@ -177,7 +177,7 @@ test "an account in the background keeps its notifications until it is signed ou
     notify_arrive(mut s, "M", "", notify_post("1.0"))
     notification_retire(mut s)
     assert s.notify.targets.len() == 1
-    reset_demo(mut s)
+    reset_account(mut s)
     assert s.notify.targets.len() == 1 && s.notify.prefs.enabled
     let _ = s.accounts.remove("slack")
     notification_retire(mut s)
@@ -328,4 +328,225 @@ test "notification settings are saved without messages and read back" {
         notification_load(mut next)
         assert next.notify.prefs == s.notify.prefs
     }
+}
+
+priv fn badge_post(ts: str, personal: bool) -> Post { Post { mentioned: true, personal, ..inbox_post_at(ts, "text $ts") } }
+
+test "the Dock badge counts mentions by name and shows a dot for anything else unread" {
+    let s = inbox_pair()
+    let direct = s.rooms[3].clone()
+    let channel = s.rooms[1].clone()
+    assert notify_badge(s).is_empty()
+    // A direct message, a reply in a followed thread and a mention of everyone are not numbers.
+    inbox_arrived(mut s, "slack", INBOX_SLACK, direct, "", inbox_post_at("100.000001", "hi"))
+    assert notify_badge(s) == NOTIFY_DOT
+    inbox_arrived(mut s, "slack", INBOX_SLACK, channel, "90.000001", Post { participating: true, ..inbox_post_at("101.000001", "reply") })
+    inbox_arrived(mut s, "slack", INBOX_SLACK, channel, "", badge_post("102.000001", false))
+    assert inbox_badge(s) == 3 && notify_badge(s) == NOTIFY_DOT
+    // Only the mention counts, also when it is repeated.
+    inbox_arrived(mut s, "slack", INBOX_SLACK, channel, "", badge_post("103.000001", true))
+    inbox_arrived(mut s, "slack", INBOX_SLACK, channel, "", badge_post("103.000001", true))
+    assert inbox_badge(s) == 4 && notify_badge(s) == "1"
+    inbox_arrived(mut s, "slack", INBOX_SLACK, direct, "", badge_post("104.000001", true))
+    assert notify_badge(s) == "2"
+    // Reading the last mention leaves the dot, and marking one unread brings the number back.
+    inbox_update(mut s, .Mark { slot: "slack", key: "${channel.id}/103.000001", unread: false })
+    inbox_update(mut s, .Mark { slot: "slack", key: "D1/104.000001", unread: false })
+    assert inbox_badge(s) == 3 && notify_badge(s) == NOTIFY_DOT
+    inbox_update(mut s, .Mark { slot: "slack", key: "D1/104.000001", unread: true })
+    assert notify_badge(s) == "1"
+    s.inbox.books.modify("slack", { mut book => book.changed = true })
+    inbox_index(mut s)
+    assert inbox_badge(s) == 4 && notify_badge(s) == "1"
+    inbox_update(mut s, .Clear { all: true })
+    assert inbox_badge(s) == 0 && notify_badge(s).is_empty()
+}
+
+test "mentions alone are a number up to 99" {
+    let s = inbox_pair()
+    let channel = s.rooms[1].clone()
+    for i in 100..199u64 { inbox_arrived(mut s, "slack", INBOX_SLACK, channel, "", badge_post("$i.000001", true)) }
+    assert inbox_badge(s) == 99 && notify_badge(s) == "99"
+    inbox_arrived(mut s, "slack", INBOX_SLACK, channel, "", badge_post("199.000001", true))
+    assert notify_badge(s) == "99+"
+}
+
+test "a Slack mention sent to both a thread and its channel counts once across refreshes" {
+    let s = inbox_pair()
+    let room = s.rooms[0].clone()
+    let root = inbox_post_at("100.000001", "before")
+    history_page(mut s, room.id, [root.clone()], false)
+    let _ = inbox_attend(mut s, true)
+    let post = Post { thread: root.ts.clone(), broadcast: true, ..badge_post("200.000001", true) }
+    inbox_arrived(mut s, "slack", INBOX_SLACK, room, root.ts, post)
+    assert notify_badge(s) == "1"
+    history_page(mut s, room.id, [root.clone(), post.clone()], false)
+    assert notify_badge(s) == "1" && s.inbox.rows.len() == 1
+    // Slack can leave off the broadcast subtype on the thread's own page.
+    let i = thread_add(mut s, Thread { id: root.ts.clone(), room: room.id.clone(), root: root.clone(), replies: [Post { broadcast: false, ..post.clone() }] })
+    inbox_scan_thread(mut s, i)
+    assert inbox_badge(s) == 1 && notify_badge(s) == "1" && s.inbox.rows.len() == 1
+    inbox_update(mut s, .Mark { slot: "slack", key: "${room.id}/${post.ts}", unread: false })
+    history_page(mut s, room.id, [root.clone(), post.clone()], false)
+    assert notify_badge(s).is_empty() && s.inbox.rows.len() == 1
+}
+
+test "loading the other copy of an unread Slack reply preserves its badge without counting old history" {
+    for named in [true, false] {
+        let s = inbox_pair()
+        let room = s.rooms[1].clone()
+        let reply = Post { thread: "90.0", broadcast: true, participating: true, mentioned: named, personal: named, ..inbox_post_at("101.0", "shared") }
+        inbox_arrived(mut s, "slack", INBOX_SLACK, room, reply.thread, reply)
+        let badge = if named { "1" } else { NOTIFY_DOT.clone() }
+        assert notify_badge(s) == badge
+        // The first page for this channel is in the background. It also brings
+        // an older page's worth of history that was never announced as new.
+        history_page(mut s, room.id, [Post { participating: false, ..reply.clone() }, badge_post("102.0", true)], false)
+        assert notify_badge(s) == badge && inbox_badge(s) == 1
+        inbox_mark_room(mut s, room.id, false)
+        assert notify_badge(s).is_empty()
+    }
+}
+
+test "a Slack thread page keeps a shared mention unread until it is seen in either place" {
+    for read_first in [false, true] {
+        let s = inbox_pair()
+        let room = current(s)
+        let root = inbox_post_at("90.0", "start")
+        let reply = Post { thread: root.ts.clone(), broadcast: true, ..badge_post("101.0", true) }
+        let i = thread_add(mut s, Thread { id: root.ts.clone(), room: room.clone(), root: root.clone(), replies: [inbox_post_at("95.0", "older")] })
+        if read_first { inbox_scan_thread(mut s, i) }
+        history_page(mut s, room, [root.clone()], false)
+        let _ = inbox_attend(mut s, !read_first)
+        history_page(mut s, room, [root.clone(), reply.clone()], false)
+        assert notify_badge(s).is_empty() == read_first
+        s.threads.items[i].replies.push(Post { broadcast: false, ..reply.clone() })
+        inbox_scan_thread(mut s, i)
+        assert s.inbox.rows.len() == 1 && notify_badge(s).is_empty() == read_first
+        let _ = inbox_attend(mut s, false)
+        assert notify_badge(s).is_empty()
+    }
+}
+
+test "a later arrival on the other side of a shared Slack reply leaves its mention unread" {
+    for channel in [true, false] {
+        let s = inbox_pair()
+        let room = s.rooms[1].clone()
+        let shared = Post { thread: "90.0", broadcast: true, ..badge_post("101.0", true) }
+        if channel {
+            inbox_arrived(mut s, "slack", INBOX_SLACK, room, shared.thread, shared)
+            inbox_arrived(mut s, "slack", INBOX_SLACK, room, "", inbox_post_at("102.0", "chatter"))
+        } else {
+            history_page(mut s, room.id, [inbox_post_at("100.0", "before")], false)
+            history_page(mut s, room.id, [shared.clone()], false)
+            let reply = Post { thread: shared.thread.clone(), participating: true, ..inbox_post_at("102.0", "thread only") }
+            inbox_arrived(mut s, "slack", INBOX_SLACK, room, reply.thread, reply)
+        }
+        assert notify_badge(s) == "1" && inbox_badge(s) == (if channel { 1 } else { 2 })
+        inbox_mark_room(mut s, room.id, false)
+        assert notify_badge(s) == (if channel { "" } else { NOTIFY_DOT.clone() })
+    }
+}
+
+test "a shared reply seen in Slack history stays read if its thread omits the broadcast subtype" {
+    for following in [false, true] {
+        let s = inbox_pair()
+        let room = current(s)
+        let root = inbox_post_at("90.0", "start")
+        let i = thread_add(mut s, Thread { id: root.ts.clone(), room: room.clone(), root: root.clone(), following, replies: [inbox_post_at("95.0", "earlier")] })
+        inbox_scan_thread(mut s, i)
+        let shared = Post { thread: root.ts.clone(), broadcast: true, ..inbox_post_at("101.0", "shared") }
+        history_page(mut s, room, [root.clone(), shared.clone()], false)
+        s.threads.items[i].replies.push(Post { broadcast: false, ..shared.clone() })
+        inbox_scan_thread(mut s, i)
+        assert notify_badge(s).is_empty() && s.inbox.rows.len() == (if following { 2 } else { 0 })
+    }
+}
+
+test "a shared Slack reply marked unread by hand waits for the thread to reach it" {
+    let s = inbox_pair()
+    let room = current(s)
+    let root = inbox_post_at("90.0", "root")
+    let shared = Post { thread: root.ts.clone(), broadcast: true, ..badge_post("102.0", true) }
+    history_page(mut s, room, [root.clone(), shared.clone()], false)
+    let i = thread_add(mut s, Thread { room: room.clone(), id: root.ts.clone(), root, replies: [inbox_post_at("95.0", "earlier")] })
+    inbox_update(mut s, .Mark { slot: "slack", key: "$room/${shared.ts}", unread: true })
+    assert notify_badge(s) == "1"
+    s.threads.selected = .Some(i)
+    inbox_scan_thread(mut s, i)
+    assert notify_badge(s) == "1"
+    s.threads.items[i].replies.push(shared)
+    inbox_scan_thread(mut s, i)
+    assert notify_badge(s).is_empty()
+}
+
+test "the Dock badge adds up accounts and leaves out locked, expired and switched off ones" {
+    let s = inbox_pair()
+    let google = Room { id: "spaces/A", name: "Bo", dm: true }
+    inbox_arrived(mut s, "slack", INBOX_SLACK, s.rooms[1].clone(), "", badge_post("100.000001", true))
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, google, "", Post { mentioned: true, personal: true, ..inbox_google("you", "x", "2026-12-30T00:00:05") })
+    inbox_arrived(mut s, "google", INBOX_GOOGLE, google, "", inbox_google("hi", "y", "2026-12-30T00:00:06"))
+    // Someone else's account never counts.
+    inbox_arrived(mut s, "google", INBOX_SLACK, google, "", Post { mentioned: true, personal: true, ..inbox_google("no", "z", "2026-12-30T00:00:07") })
+    assert inbox_badge(s) == 3 && notify_badge(s) == "2"
+    s.accounts.with_value_mut(0) { mut a => a.locked = true }
+    inbox_index(mut s)
+    assert notify_badge(s) == "1"
+    s.accounts.with_value_mut(0) { mut a => a.locked = false }
+    s.expired = true
+    inbox_index(mut s)
+    assert inbox_badge(s) == 2 && notify_badge(s) == "1"
+    s.expired = false
+    inbox_index(mut s)
+    assert notify_badge(s) == "2"
+    update(mut s, .Notify(.Badge))
+    assert notify_badge(s).is_empty() && inbox_badge(s) == 3
+    update(mut s, .Notify(.Badge))
+    // Signing out of one leaves the other's mention.
+    inbox_drop(mut s, "google")
+    assert notify_badge(s) == "1"
+    s.live = false
+    assert notify_badge(s).is_empty()
+}
+
+test "the Dock keeps counting arrivals in parked accounts while another sign-in is open" {
+    let s = inbox_pair()
+    let direct = s.rooms[3].clone()
+    let google = Room { id: "spaces/A", name: "Bo", dm: true }
+    activity_arrived(mut s, "slack", INBOX_SLACK, direct, "", inbox_post_at("100.000001", "hello"))
+    assert notify_badge(s) == NOTIFY_DOT
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Add("slack")))
+    assert !s.live && s.accounts.contains("slack") && notify_badge(s) == NOTIFY_DOT
+    activity_arrived(mut s, "slack", INBOX_SLACK, direct, "", badge_post("101.000001", true))
+    assert notify_badge(s) == "1"
+    activity_arrived(mut s, "google", INBOX_GOOGLE, google, "", Post { mentioned: true, personal: true, ..inbox_google("you", "x", "2026-12-30T00:00:05") })
+    assert notify_badge(s) == "2"
+    activity_arrived(mut s, "slack", INBOX_GOOGLE, direct, "", badge_post("102.000001", true))
+    assert notify_badge(s) == "2"
+    queue_do(mut s, .Setup(.Back))
+    assert s.live && active_slot(s) == "slack" && notify_badge(s) == "2" && !writes_pending(s)
+}
+
+test "a mention from before a relaunch counts, and an older file's shows a dot until its page loads" {
+    let first = inbox_pair()
+    history_page(mut first, "C2", [inbox_post_at("100.000001", "before")], false)
+    inbox_arrived(mut first, "slack", INBOX_SLACK, Room { id: "C2", name: "two" }, "", badge_post("200.000001", true))
+    assert notify_badge(first) == "1"
+    let files = storage_read(mut first)
+    let s = storage_reopen(first, move files)
+    assert inbox_badge(s) == 1 && notify_badge(s) == "1"
+    // What a version without the field would have written.
+    let json = std.json.encode(badge_post("200.000001", true))
+    assert json.contains("\"personal\":true")
+    let .Ok(old) = (try std.json.decode<Post>(json.replace("\"personal\":true,", ""))) else { assert false; return }
+    assert old.mentioned && !old.personal
+    let _ = s.inbox.books.modify("slack", { mut book =>
+        for i in 0..book.items.len() { if book.items[i].post.ts == old.ts { book.items[i].post = inbox_post(old, "C2") } }
+        book.changed = true
+    })
+    inbox_index(mut s)
+    assert inbox_badge(s) == 1 && notify_badge(s) == NOTIFY_DOT
+    history_page(mut s, "C2", [inbox_post_at("100.000001", "before"), badge_post("200.000001", true)], false)
+    assert inbox_badge(s) == 1 && notify_badge(s) == "1"
 }

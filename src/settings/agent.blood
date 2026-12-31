@@ -1,0 +1,182 @@
+namespace splack
+
+/// The optional server is a separate build. This page only prepares text for a person to copy.
+@derive(Eq)
+priv struct AgentScope { slot: str, account: str, room: str }
+
+@derive(Copy, Eq)
+priv enum AgentClient { OpenCode, Claude }
+
+priv struct AgentSetup {
+    scope: Option<AgentScope> = .None
+    confirmed: bool = false
+    path: str = ""
+    copied: Option<AgentClient> = .None
+}
+
+priv enum AgentMsg { Open(AgentScope), Confirm, Path(str), Copy(AgentClient) }
+
+/// Use the conversation the person opened in Splack. An Inbox, stale account or removed room
+/// must never silently choose another conversation, even in the same workspace.
+priv fn agent_current(s: State) -> Option<AgentScope> {
+    if !s.live || s.demo_only || s.host != "slack" || s.locked || s.expired || s.inbox.open || changing_account(s) ||
+       s.active >= s.rooms.len() || s.rooms[s.active].gone || !local_account(s.account) || std.text.ascii_lower_str(s.account) != s.account { return .None }
+    let slot = active_slot(s)
+    if slot_number(slot) != s.slot || (s.rosters.get_view(slot) is .Some(clock) && clock.stopped) { return .None }
+    let .Some(at) = saved_account(s, slot) else { return .None }
+    if s.book.items[at].account != s.account { return .None }
+    let room = current(s)
+    if room.len() < 3 || room.len() > 64 || !(room.starts_with("C") || room.starts_with("D") || room.starts_with("G")) { return .None }
+    for c in room.chars() { if !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') { return .None } }
+    .Some(AgentScope { slot, account: s.account.clone(), room })
+}
+
+/// Never interpolate a path as a command or an OpenCode substitution. The app never runs it.
+priv fn agent_path(path: str) -> bool {
+    if path.len() > 1024 || !path.starts_with("/") || !path.ends_with("/splack-mcp") || path.contains("/../") { return false }
+    for c in path.chars() {
+        let n: u32 = c
+        if c == '{' || c == '}' || n < 32 || (n >= 127 && n < 160) || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069) { return false }
+    }
+    true
+}
+
+/// Only validated IDs cross into the arguments. Workspace names and message contents stay out.
+priv fn agent_config(scope: AgentScope, path: str, client: AgentClient) -> str {
+    let args: Vec<str> = ["--read-only", "--slot=${scope.slot}", "--account=${scope.account}", "--allow", "slack:${scope.room}"]
+    if client == .Claude {
+        let quoted = path.replace("'", "'\\''")
+        return "claude mcp add --scope local --transport stdio splack-read -- '$quoted' ${std.text.join(args, " ")}"
+    }
+    args.insert(0, path.clone()) catch { std.NotFound { .. } => return "" }
+    "{\n  \"$$schema\": \"https://opencode.ai/config.json\",\n  \"mcp\": {\n    \"servers\": {\n      \"splack-read\": {\n        \"type\": \"local\",\n        \"command\": ${std.json.encode(args)},\n        \"protocol\": \"2026-07-28\",\n        \"disabled\": true\n      }\n    }\n  }\n}"
+}
+
+priv fn agent_back(mut s: State) {
+    let page = shortcut_page().child("agent")
+    if s.setup.agent.confirmed {
+        s.setup.agent.confirmed = false
+        s.setup.agent.copied = .None
+        s.keys.focus = .Some(page.child("actions").child("use"))
+    } else {
+        s.setup.agent = AgentSetup {}
+        s.setup.page = .Welcome
+        s.keys.focus = .Some(shortcut_page().child("onboarding").child(setup_heading(s).0).child("actions").child("agent"))
+    }
+    s.error = ""
+}
+
+priv fn agent_update(mut s: State, move msg: AgentMsg) {
+    let page = shortcut_page().child("agent")
+    if msg is .Open(scope) {
+        if s.setup.page != .Welcome || agent_current(s) != .Some(scope.clone()) { return }
+        s.setup.agent = AgentSetup { scope: .Some(scope.clone()) }
+        s.setup.page = .Agent
+        s.error = ""
+        s.keys.focus = .Some(page.child("actions").child("use"))
+        return
+    }
+    if s.setup.page != .Agent { return }
+    let .Some(scope) = agent_current(s) else { return }
+    if s.setup.agent.scope != .Some(scope.clone()) { return }
+    match move msg {
+        .Open(_) => {}
+        .Confirm => if !s.setup.agent.confirmed {
+            s.setup.agent.confirmed = true
+            s.keys.focus = .Some(page.child("path"))
+            s.error = ""
+        }
+        .Path(path) => if s.setup.agent.confirmed {
+            s.setup.agent.copied = .None
+            let long = path.len() > 1024
+            s.setup.agent.path = if long { "" } else { move path }
+            s.error = if long { "That path is too long." } else { "" }
+        }
+        .Copy(client) => if s.setup.agent.confirmed {
+            let path = s.setup.agent.path
+            if !agent_path(path) {
+                s.error = "Enter the full path to your copy of splack-mcp."
+                s.keys.focus = .Some(page.child("path"))
+                return
+            }
+            s.clipboard = agent_config(scope, path, client)
+            s.setup.agent.copied = .Some(client)
+            s.error = ""
+        }
+    }
+}
+
+priv fn agent_view(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let compact = v.height() < 520.0
+    let ready = s.setup.agent.confirmed
+    let muted = type_style(mut v, 13.0, p.muted, false)
+    let name = type_style(mut v, 14.0, p.text, true)
+    let width = std.num.min(settings_width(v.width()), 560.0f32)
+    v.col("agent", ui.Box { h: .Fill, align: .Center, gap: if compact { 7.0 } else { 16.0 } }) { mut v =>
+        v.row("bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon_button(mut v, p, "chevron.left", if ready { "Review conversation" } else { "Back to accounts" }, .Setup(.Back))
+            v.text("heading", "Set up an agent", type_style(mut v, 16.0, p.text, true))
+            v.describe_heading()
+            v.space()
+            control(mut v, p, "Setup guide", false, .Link("https://github.com/DreamyMemories/splack/blob/main/src/agent/AGENT.md#build"))
+        }
+        if !compact { v.space() }
+        if s.setup.agent.scope.is_none() || s.setup.agent.scope != agent_current(s) {
+            v.text_box("lost", "Reopen the Slack conversation you want to use, then return to Accounts.", .Fixed(width), .Hug, muted)
+        } else {
+            let slot = active_slot(s)
+            let account = slot_name(s, slot)
+            let label = if account.is_empty() || slot_shared(s, "slack") { slot_label(s, slot) } else { account }
+            let title = room_title(s)
+            let space = width - 28.0
+            let style = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 11.0, pad: ui.Insets.xy(14.0, if compact { 7.0 } else { 12.0 }) })
+            v.col("room", ui.Box { style, w: .Fixed(width), gap: 3.0 }) { mut v =>
+                v.text("title", fit_line(mut v, title, 14.0, true, space), name)
+                v.describe_label(title)
+                let id = current(s)
+                let left = space - v.measure_text(" · $id", ui.Font.sized(13.0, ui.FACE_REGULAR))
+                if left >= 65.0 {
+                    let short = setup_name(mut v, label, slot, left, 13.0, false)
+                    v.text("account", "$short · $id", muted)
+                } else {
+                    v.text("account", setup_name(mut v, label, slot, space, 13.0, false), muted)
+                    v.text_box("id", id, .Fill, .Hug, muted)
+                }
+                v.describe_label("$label · $id")
+            }
+            if ready {
+                let field = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 9.0, border: .Some(ink(p.border)), border_w: 1.0,
+                    pad: ui.Insets.xy(12.0, 8.0), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)) })
+                v.text_box("help", "Build the read-only server separately. Paste the full path to a copy you trust.", .Fixed(width), .Hug, muted)
+                v.field("path", "/path/to/splack/.build/agent/splack-mcp", s.setup.agent.path, ui.FieldSpec { style: field, w: .Fixed(width), h: .Fixed(38.0) }, |move path| .Setup(.Agent(.Path(move path))))
+                v.describe_label("Path to splack-mcp")
+                ignore_held(mut v)
+            } else {
+                v.text_box("help", "Once connected, the agent can read this conversation and its threads without asking again. Messages it reads go to its model provider. This connection can’t send messages.", .Fixed(width), .Hug, muted)
+                v.text_box("privacy", "Only use conversations your workspace allows you to share. Splack won’t install or connect anything.", .Fixed(width), .Hug, muted)
+            }
+            v.row("actions", ui.Box { w: .Fixed(width), gap: 8.0, justify: .Center }) { mut v =>
+                if ready {
+                    setup_button(mut v, p, "opencode", "Copy OpenCode config", false, .Agent(.Copy(.OpenCode)))
+                    ignore_held(mut v)
+                    setup_button(mut v, p, "claude", "Copy Claude Code command", false, .Agent(.Copy(.Claude)))
+                    ignore_held(mut v)
+                } else {
+                    setup_button(mut v, p, "change", "Find another…", false, .Find)
+                    setup_button(mut v, p, "use", "Use this conversation", true, .Agent(.Confirm))
+                    ignore_held(mut v)
+                }
+            }
+        }
+        if !s.error.is_empty() {
+            v.text_box("error", thread_cut(s.error, 125), .Fixed(width), .Hug, type_style(mut v, 13.0, p.link, false))
+            v.describe_live_polite()
+        } else if ready && s.setup.agent.copied is .Some(client) {
+            let text = if client == .OpenCode { "Copied. Merge into your private OpenCode config. Remove disabled when ready." }
+                else { "Copied. Review the command before running it in your project." }
+            v.text_box("copied", text, .Fixed(width), .Hug, muted)
+            v.describe_live_polite()
+        }
+        if !compact { v.space() }
+    }
+}

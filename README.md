@@ -19,7 +19,7 @@ Early preview for **Apple silicon · macOS 15 or later**. [DMG checksum](https:/
 
 1. Open the DMG or unzip the ZIP, then drag **Splack** to **Applications**.
 2. Open Splack. This preview is ad-hoc signed and unnotarized. If macOS blocks it, verify the download and follow [Apple’s first-open instructions](https://support.apple.com/en-us/102445#openanyway).
-3. Choose **Try the local demo** or sign in with your team’s [Slack Client ID](docs/SLACK.md#setup) or [Google Chat OAuth JSON](docs/GOOGLE.md#setup).
+3. Choose **Connect** next to [Slack](docs/SLACK.md#setup) or [Google Chat](docs/GOOGLE.md#setup) and follow the sign-in steps for your workspace.
 
 Tokens stay in Keychain. Signing out clears that account’s saved drafts and history. [Storage and recovery](docs/STORAGE.md) · [Feature coverage and limits](docs/PARITY.md)
 

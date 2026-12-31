@@ -103,6 +103,37 @@ for (arguments, asks) in [(["unlock"], true), (["login"], true), (["logout"], tr
     check(split.number == 2 && split.arguments == arguments, "splits \(arguments)")
     check(KeychainPolicy.interactive(split.arguments) == asks, "Keychain policy of \(arguments) in a second slot")
 }
+
+// Signing in again names the account it is for, and may ask for the Keychain as any sign-in does.
+let again = "--reconnect=" + key("1")
+for slot in [[], [second]] {
+    for login in [["login"], ["login", "1.2"], ["login", "--config-stdin"], ["login", "--client-id-stdin"]] {
+        let request = try AccountCommand([again.uppercased().replacingOccurrences(of: "--RECONNECT", with: "--reconnect")] + login)
+        check(request.reconnect == key("1") && request.account == nil && request.arguments == login, "reconnects with \(login)")
+        let arguments = AccountSlot.processArguments(slot + [again] + login, provider: provider)
+        check(arguments == login && KeychainPolicy.interactive(arguments), "Keychain policy of a reconnect: \(slot + login)")
+    }
+}
+check(try AccountCommand(["login"]).reconnect == nil && AccountCommand(["--account=" + key("1"), "list"]).reconnect == nil, "only when asked")
+check(!KeychainPolicy.interactive(AccountSlot.processArguments([second, "--account=" + key("1"), "list"], provider: provider)), "reads stay silent")
+let mine = "--account=" + key("1")
+let malformed: [String] = ["--reconnect=", "--reconnect", "--reconnect=" + String(key("1").dropLast()), again + "0", again + " ",
+                           "--reconnect=" + String(repeating: "g", count: 32), "--reconnect=" + String(repeating: "٢", count: 16)]
+let misplaced: [[String]] = [
+    [again], [again, "logout"], [again, "forget"], [again, "unlock"], [again, "setup"], [again, "list"], [again, "history", room], [again, "state-load"],
+    [again, again, "login"], [again, mine, "login"], [mine, again, "login"], [mine, "login"],
+    [again, second, "login"], [again, "login", again], ["login", again], ["login", "1.2", again],
+    [again, "login", "1.2", "--new"], [again, "login", "1.2", "--team=T1"], [again, "login", "--team=T1"], [again, "login", "--new"], [again, "login", "1.2", "--team"],
+]
+for bad in misplaced + malformed.map({ [$0, "login"] }) {
+    for slot in [[], [second]] {
+        let output = await run(slot + bad)
+        check(!output.error.isEmpty && !output.error.contains(key("1")), "accepted \(slot + bad)")
+        if bad[0].hasPrefix("--") {
+            check(!KeychainPolicy.interactive(AccountSlot.processArguments(slot + bad, provider: provider)), "a refused command is silent: \(bad)")
+        }
+    }
+}
 check(Stub.paths.isEmpty && TestHooks.keychains.isEmpty, "none of that did anything")
 
 // The same room in two accounts goes out with each account's own token.

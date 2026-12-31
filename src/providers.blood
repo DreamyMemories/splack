@@ -32,7 +32,7 @@ priv fn last_place(s: State) -> Place {
     for host in ["slack", "google"] {
         if s.recent.get_cloned(host) is .Some(room) { return Place { host: host.clone(), room } }
     }
-    Place { host: "demo", room: "" }
+    Place { host: "", room: "" }
 }
 
 /// What to open at launch. The account book knows about every slot, but the place decides between the
@@ -78,7 +78,8 @@ priv fn provider_name(host: str) -> str {
     match host {
         "google" => "Google Chat"
         "slack" => "Slack"
-        _ => "Demo"
+        "demo" => "Demo"
+        _ => "Splack"
     }
 }
 
@@ -86,8 +87,10 @@ priv fn room_group(room: Room) -> u64 {
     if room.group { 1 } else if room.dm { 2 } else { 0 }
 }
 
-priv fn reset_demo(mut s: State) {
-    let next = demo()
+/// Close the open account and keep what belongs to the window. Only a preview goes back to its
+/// sample conversations.
+priv fn reset_account(mut s: State) {
+    let next = if s.demo_only { demo() } else { State {} }
     next.helper = s.helper.clone()
     next.demo_only = s.demo_only
     next.prefs = s.prefs.clone()
@@ -99,6 +102,7 @@ priv fn reset_demo(mut s: State) {
     next.keys.focus = .None
     next.mark = s.mark
     next.google_config = s.google_config
+    next.google_client = s.google_client.clone()
     next.slack_client = s.slack_client.clone()
     art_clear(mut s.art)
     next.art = std.mem.replace(mut s.art, ArtCache {})
@@ -107,6 +111,7 @@ priv fn reset_demo(mut s: State) {
     // The age of a warmed page is measured from here until the next frame.
     next.prefetch.now = s.prefetch.now
     next.book = std.mem.replace(mut s.book, Accounts {})
+    next.advice = std.mem.replace(mut s.advice, Advice {})
     next.accounts = std.mem.take(mut s.accounts)
     next.recent = std.mem.take(mut s.recent)
     next.rosters = std.mem.take(mut s.rosters)
@@ -139,8 +144,28 @@ priv fn reset_demo(mut s: State) {
 /// cap a very large cache so several open accounts do not multiply history forever.
 priv const PARKED_POSTS: u64 = 400
 
+/// Keep the tail of each parked thread, and reload it on return. A failed read still waits for a manual retry.
+priv fn threads_rest(mut threads: Threads) {
+    for i in 0..threads.items.len() {
+        let n = threads.items[i].replies.len()
+        if n <= REPLIES_RESTING { continue }
+        threads.items[i].replies = threads.items[i].replies.slice(n - REPLIES_RESTING, n)
+        if threads.items[i].loaded { threads.items[i].asked = false }
+        threads.items[i].loaded = false
+    }
+}
+
+/// Cancelling restores the whole thread. Taking another way out, such as opening a notification,
+/// puts the previous account back under the usual limit.
+priv fn accounts_rest(mut s: State) {
+    if s.book.full_threads.is_empty() || setup_visiting(s) { return }
+    let slot = std.mem.take(mut s.book.full_threads)
+    let _ = s.accounts.modify(slot, { mut a => threads_rest(mut a.threads) })
+    s.setup.composer = Composer {}
+}
+
 /// Park an account without copying any of its history or draft text.
-priv fn park_account(mut s: State) -> Account {
+priv fn park_account(mut s: State, temporary: bool = false) -> Account {
     // Puts an open edit with the others.
     actions_hide(mut s)
     // A list that waited behind Settings is not kept, but the access it found to have ended is.
@@ -164,17 +189,7 @@ priv fn park_account(mut s: State) -> Account {
             let _ = storage.positions.remove(id)
         }
     }
-    // The open thread of a parked account behaves like a closed one: keep its tail and
-    // reload when the account comes back, so every parked thread is bounded to a resting page.
-    for i in 0..threads.items.len() {
-        let n = threads.items[i].replies.len()
-        if n > REPLIES_RESTING {
-            threads.items[i].replies = threads.items[i].replies.slice(n - REPLIES_RESTING, n)
-            // A successful read had set both flags. A failed read still waits for a manual retry.
-            if threads.items[i].loaded { threads.items[i].asked = false }
-            threads.items[i].loaded = false
-        }
-    }
+    if !temporary { threads_rest(mut threads) }
     Account {
         account: s.account.clone(), locked: s.locked, expired: s.expired
         retry: s.retry
@@ -194,8 +209,8 @@ priv fn park_account(mut s: State) -> Account {
 
 /// Open another slot, such as "google" or "slack:2". Each keeps its own drafts, history and place.
 /// `next` is the room the caller opens right after, so the one last open there isn't read.
-priv fn switch_provider(mut s: State, slot: str, next: str = "") {
-    if !s.pending.is_empty() || slot_number(slot) == 0 { return }
+priv fn switch_provider(mut s: State, slot: str, next: str = "", form: bool = false) {
+    if !s.pending.is_empty() || !slot_connects(slot) { return }
     let from = active_slot(s)
     if slot == from { return }
     if writes_pending(s) {
@@ -212,20 +227,21 @@ priv fn switch_provider(mut s: State, slot: str, next: str = "") {
             if s.threads.items[i].asked && thread_waiting(s, s.threads.items[i], "replies") { s.threads.items[i].asked = false }
         }
         if !s.rooms.is_empty() { s.recent.insert(from.clone(), current(s)) }
-        let previous = park_account(mut s)
+        let temporary = form && !setup_visiting(s)
+        if temporary { s.book.full_threads = from.clone() }
+        let previous = park_account(mut s, temporary)
         s.accounts.insert(move from, move previous)
     }
     let ahead = prefetch_adopt(mut s, slot)
-    reset_demo(mut s)
-    if slot == "demo" { inbox_enter(mut s); return }
+    reset_account(mut s)
     s.host = slot_host(slot)
     s.slot = slot_number(slot)
     if s.accounts.remove(slot) is .Some(account) {
         let Account { rooms, active, drafts, history, threads, account: key, more, locked, expired, retry, mentions, failures, storage, pace, warmed, hidden: _, edits } = move account
         s.locked = locked
         s.expired = expired
-        s.retry = retry
-        s.paused = locked || expired || retry.limited
+        s.retry = history_returned(retry, s.sync.now)
+        s.paused = locked || expired || s.retry.limited
         s.more = move more
         s.account = move key
         s.rooms = move rooms
@@ -242,6 +258,11 @@ priv fn switch_provider(mut s: State, slot: str, next: str = "") {
         s.actions.kept = move edits
         s.live = true
         restore_position(mut s)
+        // Looking at the sign-in form must not read the conversation behind it.
+        if form {
+            s.inbox.visit = InboxVisit { slot: slot.clone(), room: current(s), due: true }
+            return
+        }
         s.background_sync = true
         s.pending = if s.rooms.is_empty() { "list" } else { "history" }
         // A tab or pane switch is about to restore its own room. The account's
@@ -253,10 +274,10 @@ priv fn switch_provider(mut s: State, slot: str, next: str = "") {
         s.mentions = Mentions {}
         s.history = Map.new()
         s.threads = Threads {}
-        // The demo seeds threads through the normal history path. Its dirty
+        // A preview's demo seeds threads through the normal history path. Its dirty
         // flag must not cause a newly restored file to be written back.
         s.storage = LocalStorage {}
-        s.pending = "list"
+        if !form { s.pending = "list" }
     }
 }
 
@@ -286,18 +307,32 @@ priv fn request_for(s: State) -> Request {
     if !s.prefs.is_empty() && (s.host == "slack" || s.host == "google") {
         req.restore = s.pending == "list" || (s.pending == "history" && !s.background_sync && local_unavailable(s.storage))
     }
-    // A saved place can open with remembered names. After signing in, look everything up.
-    if s.pending == "list" && !s.live && !s.destination.is_empty() && !s.setup.signed_in { req.argument = LIST_RESUME.clone() }
     match s.pending {
-        "login" | "unlock" | "logout" | "setup" | "list" => {}
+        "login" | "list" => {
+            // A reconnect must prove whose grant it is before replacing the saved session.
+            // Bind a command-line draft from the first list, even if another window changed this slot.
+            if s.pending == "login" || s.setup.signed_in || (s.live && s.expired) || !s.prefill.is_empty() {
+                let owner = account_owner(s, active_slot(s))
+                if local_account(owner) { req.account = move owner }
+            }
+            // Only an unbound list can resume with remembered names.
+            if s.pending == "list" && !s.live && !s.destination.is_empty() && req.account.is_empty() &&
+               !s.setup.signed_in && !(s.setup.retrying && !s.prefill.is_empty()) { req.argument = LIST_RESUME.clone() }
+        }
+        "unlock" | "logout" | "setup" => {}
         _ => if s.live { req.account = s.account.clone() }
     }
     match s.pending {
         "login" => {
-            if s.host == "slack" { req.id = slack_client_choice(s) }
-            if s.host == "google" && !s.setup.google_file.is_empty() {
-                req.id = "--config-stdin"
-                req.body = s.setup.google_file.clone()
+            if s.host == "slack" { req.id = slack_client_choice(s); req.argument = team_argument(s) }
+            if s.host == "google" {
+                if !s.setup.google_file.is_empty() {
+                    req.id = "--config-stdin"
+                    req.body = s.setup.google_file.clone()
+                } else {
+                    req.body = google_client_choice(s)
+                    if !req.body.is_empty() { req.id = "--client-id-stdin" }
+                }
             }
         }
         "send" => { req.id = current(s); req.body = s.submitted.clone() }

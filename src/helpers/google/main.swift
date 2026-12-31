@@ -20,7 +20,10 @@ enum Limit {
     static let recentReplies = 4  // of one thread, with `history`
     static let recentRepliesTotal = 24
     static let recentRepliesBytes = 64 * 1024  // as JSON
-    static let messagePageSize = 100
+    static let messagePageSize = 100  // of an open conversation, which is read often
+    static let threadPageSize = 200
+    static let syncPageSize = 200  // the app ignores a longer page
+    static let unreadPageSize = 1_000  // Google's maximum, with only the few fields the check needs
     static let messagePages = 6
     static let rooms = 1_000
     static let roomPages = 10
@@ -38,7 +41,11 @@ enum Limit {
     static let cachedReactions = 500
     static let nameLifetime: TimeInterval = 7 * 24 * 3600
     static let cachedUsers = 10_000
+    static let cacheBytes = 32 * 1024 * 1024
     static let responseBytes = 8 * 1024 * 1024
+    static let retrySeconds = 24 * 3600  // the longest wait passed on
+    static let retryDefault = 60  // for a rate limit that does not say
+    static let retryJitter = 0...3  // added to every wait, so that clients do not all return at once
     static let sendBytes = 32_000  // Google Chat's maximum message size
     static let mentions = 50  // people chosen with --mentions
     static let userIDDigits = 64
@@ -90,6 +97,7 @@ struct Message: Encodable, Sendable {
     var formatted: String?
     var editing: String?
     var reply: Bool? = nil  // true for a reply in a thread
+    var personal: Bool? = nil  // true when `mentioned` is about you and not only "@all"
 }
 
 struct FileInfo: Encodable, Sendable {
@@ -102,12 +110,16 @@ struct FileInfo: Encodable, Sendable {
 struct Output: Encodable, Sendable {
     var error = ""
     var rooms: [Room] = []
+    var roomsTruncated: Bool?  // only from `list`, when there are more pages than the app can show
     var messages: [Message] = []
     var sent: Receipt?
     var account: String?
     var accountName: String?  // only from `list`: the organization or person, to tell several sign-ins apart
     var needsApproval: Bool?
     var accountChanged: Bool?
+    var errorCode: ErrorCode?  // what `error` means, when the app has better advice than a command to run
+    var clientRefused: Bool?  // only from `login` by client ID: Google wants the client file instead
+    var check: String?  // only from `check`: a ConnectionCheck
     var active: String?  // only from `history`: when the newest message was posted, as in Room
     var hasMore: Bool?
     var googleReplies: [Message]?  // only from the latest `history`: the newest replies of its threads, oldest first
@@ -116,6 +128,7 @@ struct Output: Encodable, Sendable {
     var googleUnread: [GoogleUnread]?  // only from `sync` with hints: what Google itself lists as unread, newest first
     var googleUnreadComplete: Bool?  // all pages of Google's searchable unread messages were checked
     var hintsFailed: Bool?  // only from `sync`: the unread search is unavailable or failed this time
+    var hintsRetryAfter: Int?  // seconds before another unread search, independent of ordinary messages
     var savedDrafts: String?  // from `state-load` or a conflicting draft save
     var savedHistory: String?
     var draftsRevision: String?  // from `state-load` and `state-save`: see SavedState.Item
@@ -130,7 +143,10 @@ struct Output: Encodable, Sendable {
 /// Descriptions never include tokens, message bodies or request URLs.
 enum GoogleError: Error {
     case usage(String)
-    case rateLimited(method: String, retryAfter: Int?)
+    case known(String, ErrorCode)
+    case rateLimited(method: String, retryAfter: Int)
+    /// HTTP 503 with a time to come back. Unlike a rate limit, the request may have been carried out.
+    case unavailable(method: String, code: String?, retryAfter: Int)
     case api(method: String, code: String, reason: String?)
     case http(method: String, status: Int)
     case network(method: String, reason: String)
@@ -139,11 +155,12 @@ enum GoogleError: Error {
 
     var text: String {
         switch self {
-        case .usage(let message):
+        case .usage(let message), .known(let message, _):
             return message
         case .rateLimited(let method, let seconds):
-            let wait = seconds.map { "retry after \($0)s" } ?? "retry in a minute"
-            return "rate limited by Google (\(method)); \(wait)"
+            return "rate limited by Google (\(method)); retry after \(seconds)s"
+        case .unavailable(_, _, let seconds):
+            return withoutDelay.text + "; retry after \(seconds)s"
         case .api(let method, let code, let reason):
             return "Google error (\(method)): \(code)" + (reason.map { " \($0)" } ?? "") + hint
         case .http(let method, let status):
@@ -157,10 +174,39 @@ enum GoogleError: Error {
         }
     }
 
+    /// The same failure without advice to try again, for a message that may already have been posted.
+    var withoutDelay: GoogleError {
+        switch self {
+        case .unavailable(let method, let code, _):
+            return code.map { .api(method: method, code: $0, reason: nil) } ?? .http(method: method, status: 503)
+        case .rateLimited(let method, _):
+            return .usage("The second request was rate limited by Google (\(method))")
+        default: return self
+        }
+    }
+
+    var delay: Int? {
+        switch self {
+        case .rateLimited(_, let seconds), .unavailable(_, _, let seconds): return seconds
+        default: return nil
+        }
+    }
+
+    /// Several lookups can be in flight together. A revoked sign-in stops all of them;
+    /// otherwise keep the longest wait, even when the shorter one finished first.
+    static func combining(_ first: GoogleError?, _ second: GoogleError?) -> GoogleError? {
+        guard let first else { return second }
+        guard let second else { return first }
+        if first.isSignedOut { return first }
+        if second.isSignedOut { return second }
+        if first.delay != second.delay { return (first.delay ?? -1) > (second.delay ?? -1) ? first : second }
+        return first.code == nil && second.code != nil ? second : first
+    }
+
     private var hint: String {
         guard case .api(let method, let code, let reason) = self else { return "" }
         if reason == "SERVICE_DISABLED" { return "; enable the Google Chat API in your Google Cloud project" }
-        if isSignedOut || reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" { return "; run `google login`" }
+        if self.code != nil { return "; run `google login`" }
         if method == "messages.delete", ["FAILED_PRECONDITION", "INVALID_ARGUMENT"].contains(code) {
             return "; a message with thread replies cannot be deleted from here"
         }
@@ -170,19 +216,33 @@ enum GoogleError: Error {
         return ""
     }
 
+    var code: ErrorCode? {
+        switch self {
+        case .known(_, let code): return code
+        case .api(_, _, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") where !isSignedOut: return .permissionMissing
+        default: return isSignedOut ? .signedOut : nil
+        }
+    }
+
     /// Google no longer accepts the token.
     var isSignedOut: Bool {
         guard case .api(_, let code, _) = self else { return false }
         return ["UNAUTHENTICATED", "invalid_grant", "invalid_token"].contains(code)
     }
 
+    /// Google did not accept the OAuth client itself, rather than the person or the code.
+    var isClientRefusal: Bool {
+        guard case .api("token", let code, let reason) = self else { return false }
+        return ["invalid_client", "unauthorized_client"].contains(code) || reason == Failure.missingSecret
+    }
+
     /// The server may have acted on the request even though we saw no valid reply.
     var isAmbiguous: Bool {
         switch self {
-        case .network, .tooLarge, .badResponse: return true
+        case .network, .tooLarge, .badResponse, .unavailable: return true
         case .http(_, let status): return status >= 500
         case .api(_, let code, _): return ["INTERNAL", "UNAVAILABLE", "DEADLINE_EXCEEDED", "UNKNOWN"].contains(code)
-        case .usage, .rateLimited: return false
+        case .usage, .known, .rateLimited: return false
         }
     }
 }
@@ -191,6 +251,8 @@ func describe(_ error: any Error) -> String {
     (error as? GoogleError)?.text ?? (error as? SavedState.Failure)?.text ?? (error as? Shots.Failure)?.text
         ?? "internal error"
 }
+
+func errorCodeOf(_ error: any Error) -> ErrorCode? { (error as? GoogleError)?.code }
 
 // MARK: - Google payloads
 
@@ -202,21 +264,66 @@ struct Failure: Decodable {
         var details: [Detail]?
     }
 
+    /// The older form of `details`, which some Google APIs still send.
+    private struct Legacy: Decodable { var errors: [Detail]? }
+
     var code: String?
     var reason: String?
+    private var reasons: [String] = []
 
-    private enum Key: String, CodingKey { case error }
+    /// Whether a 403 is a rate limit. Most say that access was denied, so only known codes count.
+    var isRateLimit: Bool {
+        code == "RESOURCE_EXHAUSTED"
+            || reasons.contains { ["RATE_LIMIT_EXCEEDED", "rateLimitExceeded", "userRateLimitExceeded"].contains($0) }
+    }
+
+    /// Google reports a missing client secret as a plain `invalid_request`; only the description tells.
+    static let missingSecret = "client_secret_missing"
+
+    private enum Key: String, CodingKey { case error, error_description }
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Key.self)
         if let text = try? container.decode(String.self, forKey: .error) {
             code = text
+            // The description itself is never kept or shown.
+            if text == "invalid_request",
+               let description = try? container.decode(String.self, forKey: .error_description),
+               description.hasPrefix("client_secret is missing") {
+                reason = Self.missingSecret
+            }
         } else {
             let body = try container.decode(Body.self, forKey: .error)
             code = body.status
-            reason = body.details?.compactMap(\.reason).first
+            let details = body.details?.compactMap(\.reason) ?? []
+            reason = details.first
+            let legacy = try? container.decode(Legacy.self, forKey: .error)
+            reasons = details + (legacy?.errors?.compactMap(\.reason) ?? [])
         }
     }
+}
+
+/// Google omits an empty array. Only the requested fields can stand for a successful page:
+/// an error object or a null list must never clear the Inbox or mark conversations as gone.
+private struct PageField: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { nil }
+}
+
+func readPage<Item: Decodable>(
+    _ type: Item.Type, named name: String, from decoder: any Decoder, paged: Bool = true
+) throws -> ([Item], String?) {
+    let page = try decoder.container(keyedBy: PageField.self)
+    var items: [Item] = []
+    var token: String?
+    for field in page.allKeys {
+        if field.stringValue == name { items = try page.decode([Item].self, forKey: field) }
+        else if paged && field.stringValue == "nextPageToken" { token = try page.decode(String.self, forKey: field) }
+        else { throw DecodingError.dataCorruptedError(forKey: field, in: page, debugDescription: "unexpected list field") }
+    }
+    return (items, token)
 }
 
 struct Space: Decodable, Sendable {
@@ -228,8 +335,12 @@ struct Space: Decodable, Sendable {
 
 struct SpacePage: Decodable {
     static let fields = "nextPageToken,spaces(name,spaceType,displayName,lastActiveTime)"
-    var spaces: [Space]?
+    var spaces: [Space]
     var nextPageToken: String?
+
+    init(from decoder: any Decoder) throws {
+        (spaces, nextPageToken) = try readPage(Space.self, named: "spaces", from: decoder)
+    }
 }
 
 struct User: Decodable, Sendable {
@@ -343,8 +454,12 @@ struct ThreadSummary {
 struct MessagePage: Decodable {
     static let fields = "nextPageToken,messages(\(RawMessage.fields))"
     static let unreadFields = "messages(sender/name,threadReply,annotations/userMention/user/name)"
-    var messages: [RawMessage]?
+    var messages: [RawMessage]
     var nextPageToken: String?
+
+    init(from decoder: any Decoder) throws {
+        (messages, nextPageToken) = try readPage(RawMessage.self, named: "messages", from: decoder)
+    }
 }
 
 /// The reply to an upload, passed back unchanged to attach the file to a message.
@@ -810,17 +925,34 @@ struct Client: Sendable {
     }
 
     private static func failure(_ method: String, _ http: HTTPURLResponse, _ data: Data) -> GoogleError {
-        if http.statusCode == 429 {
-            let seconds = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
-            return .rateLimited(method: method, retryAfter: seconds)
+        let failure = try? sharedDecoder.decode(Failure.self, from: data)
+        if http.statusCode == 429 || http.statusCode == 403 && failure?.isRateLimit == true {
+            return .rateLimited(method: method, retryAfter: (retryAfter(http) ?? Limit.retryDefault) + .random(in: Limit.retryJitter))
         }
-        if let failure = try? sharedDecoder.decode(Failure.self, from: data), let code = identifier(failure.code) {
-            return .api(method: method, code: code, reason: identifier(failure.reason))
+        let code = identifier(failure?.code)
+        if http.statusCode == 503, let seconds = retryAfter(http) {
+            // Zero (including an HTTP date in the past) permits the one immediate, idempotent retry.
+            return .unavailable(method: method, code: code, retryAfter: seconds == 0 ? 0 : seconds + .random(in: Limit.retryJitter))
         }
+        if let code { return .api(method: method, code: code, reason: identifier(failure?.reason)) }
         if http.statusCode == 401, method != "token", method != "revoke" {
             return .api(method: method, code: "UNAUTHENTICATED", reason: nil)
         }
         return .http(method: method, status: http.statusCode)
+    }
+
+    /// The wait the server asked for, as seconds or as a date. A date in the past means now, and
+    /// anything else counts as not asking.
+    static func retryAfter(_ http: HTTPURLResponse) -> Int? {
+        guard let header = http.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces),
+              !header.isEmpty else { return nil }
+        if header.utf8.allSatisfy({ (48...57).contains($0) }) {
+            return min(Int(header) ?? Limit.retrySeconds, Limit.retrySeconds)
+        }
+        guard let date = serverDate(header) else { return nil }
+        // Against the server's own clock when it is given, because the local one can be wrong.
+        let now = serverDate(http.value(forHTTPHeaderField: "Date")) ?? Date()
+        return Int(min(max(date.timeIntervalSince(now).rounded(.up), 0), Double(Limit.retrySeconds)))
     }
 
     /// Accepts only identifier-like server strings, so a reply cannot smuggle data into `error`.
@@ -877,6 +1009,7 @@ struct Cache: Codable, Equatable {
     var unread: [String: Unread] = [:]
     var rosters: [String: Roster] = [:]
     var reactions: [String: Reactions] = [:]
+    var reactionsAfter: Date?
 
     init(account: String) { self.account = account }
 
@@ -888,23 +1021,30 @@ struct Cache: Codable, Equatable {
 
     /// Another account's names are never used.
     static func load(account: String, from file: URL = file) -> Cache {
-        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-              let cache = try? sharedDecoder.decode(Cache.self, from: data),
+        let folder = CacheFolder(directory: file.deletingLastPathComponent())
+        guard var cache: Cache = folder.read(file.lastPathComponent),
               cache.account == account else { return Cache(account: account) }
+        cache.reactionsAfter = validWait(cache.reactionsAfter)
         return cache
     }
 
-    /// Best effort. The rename is atomic, so parallel runs cannot corrupt the file.
+    private struct Wait: Decodable { var account: String; var reactionsAfter: Date? }
+
+    /// Ignore stale dates and a clock that has moved backwards.
+    private static func validWait(_ date: Date?) -> Date? {
+        guard let date, (0...Double(Limit.retrySeconds)).contains(date.timeIntervalSinceNow) else { return nil }
+        return date
+    }
+
+    /// A slower refresh must not erase a wait found by another helper in the same account.
     func save(to file: URL = file) {
-        let files = FileManager.default
-        try? files.createDirectory(
-            at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        let temporary = file.appendingPathExtension("\(getpid())")
-        guard let data = try? sharedEncoder.encode(self),
-              files.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600])
-        else { return }
-        if rename(temporary.path, file.path) != 0 { try? files.removeItem(at: temporary) }
+        let folder = CacheFolder(directory: file.deletingLastPathComponent())
+        folder.update(file.lastPathComponent) { (saved: Wait?) in
+            var next = self
+            let prior = saved?.account == account ? saved?.reactionsAfter : nil
+            next.reactionsAfter = [prior, reactionsAfter].compactMap(Self.validWait).max()
+            return next
+        }
     }
 
     mutating func prune() {
@@ -916,7 +1056,9 @@ struct Cache: Codable, Equatable {
         trim(&reactions, to: Limit.cachedReactions, \.at)
     }
 
-    static func delete(_ file: URL = file) { try? FileManager.default.removeItem(at: file) }
+    static func delete(_ file: URL = file) {
+        CacheFolder(directory: file.deletingLastPathComponent()).remove(file.lastPathComponent)
+    }
 
     mutating func learn(_ user: User?) {
         guard let id = user?.name, let name = firstNonEmpty(user?.displayName) else { return }
@@ -928,6 +1070,13 @@ struct Cache: Codable, Equatable {
         for (message, mine) in found {
             reactions[message.id] = Reactions(summary: message.summary, mine: mine.compactMap { $0.emoji?.key }, at: Date())
         }
+    }
+
+    /// A wait on reaction lookups leaves message reads alone.
+    mutating func holdReactions(_ error: GoogleError?) {
+        guard let seconds = error?.delay, seconds > 0 else { return }
+        let until = Date().addingTimeInterval(Double(min(seconds, Limit.retrySeconds)))
+        reactionsAfter = max(reactionsAfter ?? .distantPast, until)
     }
 
     func label(_ user: User?) -> String {
@@ -963,7 +1112,7 @@ func fanOut<Item: Sendable, Value: Sendable>(
                 values.append((item, value))
                 if failure == nil { startNext() }
             case .failure(let error):
-                if failure == nil { failure = error }
+                failure = GoogleError.combining(failure, error)
             }
         }
     }
@@ -980,14 +1129,13 @@ func accountKey(_ me: String) -> String? {
 /// up: unread states and old names are the remembered ones until the app asks for a full list.
 func list(me: String, unread: Bool = true, _ mode: ListMode = .full, client: Client, cache: inout Cache) async -> Output {
     var output = Output(account: accountKey(me))
-    let (spaces, problem) = await allSpaces(client: client)
-    output.error = problem
+    let (spaces, truncated, failure) = await allSpaces(client: client)
 
-    // Independent lookups, so run them side by side.
-    let nameless = roomsToName(
+    // A failed page can still leave useful rooms. Don't follow it with more requests.
+    let nameless = failure != nil ? [] : roomsToName(
         spaces, cache: cache, limit: mode == .refresh ? Limit.refreshMemberLookups : Limit.memberLookups,
         stale: mode == .resume ? 0 : Limit.staleLookups)
-    let active = unread && mode != .resume
+    let active = failure == nil && unread && mode != .resume
         ? roomsToCheck(spaces, cache: cache, limit: mode == .refresh ? Limit.refreshUnreadLookups : Limit.unreadLookups) : []
     let known = cache.unread
     async let named = fanOut(nameless) { try await members(of: $0, pages: 1, client: client) }
@@ -998,7 +1146,11 @@ func list(me: String, unread: Bool = true, _ mode: ListMode = .full, client: Cli
         if let name = roomName(users, me: me, cache: cache) { cache.rooms[id] = Cache.Entry(name: name, user: otherPerson(users, me: me), at: Date()) }
     }
     for (space, state) in states.values { cache.unread[space.name] = state }
-    if output.error.isEmpty, let error = names.error ?? states.error { output.error = error.text }
+    if let error = failure ?? GoogleError.combining(names.error, states.error) { output.fail(error) }
+    else if truncated {
+        output.roomsTruncated = true
+        output.error = "room list truncated at \(spaces.count)"
+    }
 
     output.rooms = spaces.map { room($0, unread: unread, cache: cache) }
     // Finder order. Copying each name into Foundation's own storage once makes it compare faster.
@@ -1011,26 +1163,29 @@ func list(me: String, unread: Bool = true, _ mode: ListMode = .full, client: Cli
 }
 
 /// Every conversation, or as many as could be read along with what went wrong.
-func allSpaces(client: Client) async -> (spaces: [Space], error: String) {
+func allSpaces(client: Client) async -> (spaces: [Space], truncated: Bool, failure: GoogleError?) {
     var spaces: [Space] = []
     var token = ""
-    var problem = ""
+    var tokens = Set<String>()
+    var failure: GoogleError?
     do {
         for _ in 0..<Limit.roomPages {
             var query = [("pageSize", "1000"), ("fields", SpacePage.fields)]
             if !token.isEmpty { query.append(("pageToken", token)) }
             let page: SpacePage = try await client.get("spaces.list", "spaces", query)
-            spaces += page.spaces ?? []
+            spaces += page.spaces
             token = page.nextPageToken ?? ""
-            if token.isEmpty || spaces.count >= Limit.rooms { break }
-        }
-        if !token.isEmpty || spaces.count > Limit.rooms {
-            problem = "room list truncated at \(min(spaces.count, Limit.rooms))"
+            if token.isEmpty || spaces.count >= Limit.rooms || !tokens.insert(token).inserted { break }
         }
     } catch {
-        problem = describe(error)
+        failure = error as? GoogleError ?? .badResponse(method: "spaces.list")
     }
-    return (Array(spaces.filter { isSpace($0.name) }.prefix(Limit.rooms)), problem)
+    let truncated = !token.isEmpty || spaces.count > Limit.rooms
+    var seen = Set<String>()
+    let valid = spaces.filter { isSpace($0.name) && seen.insert($0.name).inserted }
+    // An overlapping, truncated list still supplies useful rooms. It can never confirm a removal.
+    if valid.count != spaces.count && !truncated && failure == nil { failure = .badResponse(method: "spaces.list") }
+    return (Array(valid.prefix(Limit.rooms)), truncated, failure)
 }
 
 func room(_ space: Space, unread: Bool, cache: Cache) -> Room {
@@ -1089,8 +1244,10 @@ func checkUnread(_ space: Space, known: Cache.Unread?, me: String, client: Clien
     if let known, known.active == active, known.read == read { return known }
 
     let filter = firstNonEmpty(state.lastReadTime).map { "createTime > \"\($0)\"" }
-    let page = try await messagePage(space.name, filter: filter, token: "", fields: MessagePage.unreadFields, client: client)
-    let unread = (page.messages ?? []).contains { message in
+    let page = try await shrinking(from: Limit.unreadPageSize) { size in
+        try await messagePage(space.name, filter: filter, token: "", size: size, fields: MessagePage.unreadFields, client: client)
+    }
+    let unread = page.messages.contains { message in
         message.sender?.name != me && (message.threadReply != true || message.mentions.contains(me))
     }
     return Cache.Unread(active: active, read: read, unread: unread)
@@ -1134,11 +1291,19 @@ func roomName(_ users: [User], me: String, cache: Cache) -> String? {
     return clean(names.joined(separator: ", "), limit: Limit.nameCharacters)
 }
 
+/// A large page of long messages can exceed the limit on a response. Then read a smaller one instead.
+/// Only for the first page: Google wants the later ones to have the same size.
+func shrinking<Page>(from size: Int, _ read: (Int) async throws -> Page) async throws -> Page {
+    do { return try await read(size) } catch GoogleError.tooLarge where size > Limit.messagePageSize {
+        return try await read(Limit.messagePageSize)
+    }
+}
+
 func messagePage(
-    _ room: String, filter: String?, token: String, fields: String = MessagePage.fields, client: Client
+    _ room: String, filter: String?, token: String, size: Int, fields: String = MessagePage.fields, client: Client
 ) async throws -> MessagePage {
     var query = [
-        ("pageSize", String(Limit.messagePageSize)), ("orderBy", "createTime DESC"), ("fields", fields),
+        ("pageSize", String(size)), ("orderBy", "createTime DESC"), ("fields", fields),
     ]
     // Ask explicitly: the project's default can be either Chat or Markdown.
     if fields == MessagePage.fields { query.append(("markupSyntax", markdownMarkup)) }
@@ -1149,22 +1314,20 @@ func messagePage(
 
 /// Verify full message pages before using any returned resource names for further requests.
 func conversationPage(
-    _ room: String, thread: String? = nil, after: String? = nil, token: String, client: Client
+    _ room: String, thread: String? = nil, after: String? = nil, token: String, size: Int = Limit.messagePageSize, client: Client
 ) async throws -> MessagePage {
     let filter = thread.map { "thread.name = \($0)" } ?? after.map { "createTime > \"\($0)\"" }
-    var page = try await messagePage(room, filter: filter, token: token, client: client)
-    guard var messages = page.messages else { return page }
-    for index in messages.indices {
-        let root = messages[index].thread?.name
-        guard let id = messages[index].name, isChild(id, "messages", of: room),
+    var page = try await messagePage(room, filter: filter, token: token, size: size, client: client)
+    for index in page.messages.indices {
+        let root = page.messages[index].thread?.name
+        guard let id = page.messages[index].name, isChild(id, "messages", of: room),
               root.map({ isChild($0, "threads", of: room) }) ?? true,
               thread == nil || root == thread else { throw GoogleError.badResponse(method: "messages.list") }
-        messages[index].attachment?.removeAll { file in
+        page.messages[index].attachment?.removeAll { file in
             guard let name = file.name, let parent = messageID(ofFile: name) else { return false }
             return parent != id
         }
     }
-    page.messages = messages
     return page
 }
 
@@ -1184,7 +1347,7 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
     var needsMore: Bool { !token.isEmpty && newestFirst.count < Limit.messages }
     func addPage() async throws {
         let page = try await conversationPage(room, token: token, client: client)
-        for message in page.messages ?? [] {
+        for message in page.messages {
             guard let id = message.name, seen.insert(id).inserted else { continue }
             if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
             guard message.threadReply != true else {
@@ -1200,10 +1363,10 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
             }
             newestFirst.append(message)
         }
-        if output.active == nil { output.active = firstNonEmpty(page.messages?.first?.createTime).map(sortable) }
+        if output.active == nil { output.active = firstNonEmpty(page.messages.first?.createTime).map(sortable) }
         token = page.nextPageToken ?? ""
     }
-    do { try await addPage() } catch { output.error = describe(error) }
+    do { try await addPage() } catch { output.fail(error) }
 
     // When there are more pages to wait for, everything on the first is sure to be shown, and first in line for a lookup.
     let early = needsMore ? changedReactions(newestFirst, cache: cache, limit: Limit.earlyReactionLookups) : []
@@ -1215,13 +1378,14 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
                 : "Couldn’t reach earlier messages in recent Google Chat history. Refresh and try again."
         }
     } catch {
-        output.error = describe(error)
+        output.fail(error)
     }
     let shown = Array(newestFirst.prefix(Limit.messages))
     if newestFirst.count > shown.count || !token.isEmpty { output.hasMore = true }
     let (reactions, failure) = await found
     cache.learn(reactions)
-    if failure == nil {
+    cache.holdReactions(failure)
+    if failure == nil && output.error.isEmpty {
         await findMyReactions(shown, me: me, limit: Limit.reactionLookups - early.count, client: client, cache: &cache)
     }
     output.messages = render(shown.reversed(), threads: threads, me: me, cache: &cache)
@@ -1256,11 +1420,19 @@ func replies(room: String, thread: String, me: String, client: Client, cache: in
     var newestFirst: [RawMessage] = []
     var seen = Set<String>()
     var token = ""
+    var size = Limit.threadPageSize
+    var stopped = false
     do {
         for _ in 0..<Limit.messagePages {
-            let page = try await conversationPage(room, thread: thread, token: token, client: client)
+            let page: MessagePage
+            do {
+                page = try await conversationPage(room, thread: thread, token: token, size: size, client: client)
+            } catch GoogleError.tooLarge where token.isEmpty && size > Limit.messagePageSize {
+                size = Limit.messagePageSize  // as in `shrinking`, for every page
+                continue
+            }
             // Pages can overlap. The cap, the counts and the lookups are for distinct messages.
-            newestFirst += (page.messages ?? []).filter { $0.name.map { seen.insert($0).inserted } ?? false }
+            newestFirst += page.messages.filter { $0.name.map { seen.insert($0).inserted } ?? false }
             token = page.nextPageToken ?? ""
             if token.isEmpty || newestFirst.count >= Limit.threadMessages { break }
         }
@@ -1268,12 +1440,13 @@ func replies(room: String, thread: String, me: String, client: Client, cache: in
             output.error = "thread truncated to the latest \(min(newestFirst.count, Limit.threadMessages)) messages"
         }
     } catch {
-        output.error = describe(error)
+        output.fail(error)
+        stopped = true
     }
     var summary = ThreadSummary()
     newestFirst.forEach { summary.add($0, me: me) }
     let shown = Array(newestFirst.prefix(Limit.threadMessages))
-    await findMyReactions(shown, me: me, client: client, cache: &cache)
+    if !stopped { await findMyReactions(shown, me: me, client: client, cache: &cache) }
     output.messages = render(shown.reversed(), threads: [thread: summary], me: me, cache: &cache)
     return output
 }
@@ -1284,7 +1457,9 @@ func findMyReactions(
     _ newestFirst: [RawMessage], me: String, limit: Int = Limit.reactionLookups, client: Client, cache: inout Cache
 ) async {
     let changed = changedReactions(newestFirst, cache: cache, limit: limit)
-    cache.learn(await fanOut(changed) { try await myReactions(on: $0.id, me: me, client: client) }.values)
+    let (found, failure) = await fanOut(changed) { try await myReactions(on: $0.id, me: me, client: client) }
+    cache.learn(found)
+    cache.holdReactions(failure)
 }
 
 /// A message whose reactions are not the ones last looked up.
@@ -1294,7 +1469,8 @@ struct ChangedReactions: Sendable {
 }
 
 func changedReactions(_ newestFirst: [RawMessage], cache: Cache, limit: Int) -> [ChangedReactions] {
-    Array(newestFirst.lazy.compactMap { message -> ChangedReactions? in
+    if let until = cache.reactionsAfter, until > Date() { return [] }
+    return Array(newestFirst.lazy.compactMap { message -> ChangedReactions? in
         guard let id = message.name, let summary = message.reactionSummary,
               cache.reactions[id]?.summary != summary else { return nil }
         return ChangedReactions(id: id, summary: summary)
@@ -1317,6 +1493,8 @@ func render(
         let thread = message.thread?.name ?? ""
         let summary = message.threadReply == true ? ThreadSummary() : threads[thread] ?? ThreadSummary()
         let mine = message.sender?.name == me
+        let mentions = mine ? [] : message.mentions
+        let personal = mentions.contains(me)
         let sent = clock.read(message.createTime)
         // Counts can return to their previous values with different people reacting.
         if let id = message.name, let known = cache.reactions[id], known.summary != message.reactionSummary {
@@ -1351,10 +1529,11 @@ func render(
                     glyph: clean(emoji.unicode ?? "", limit: Limit.nameCharacters), mine: myReactions.contains(key))
             },
             replies: summary.replies, mine: mine,
-            mentioned: !mine && message.mentions.contains { $0 == me || $0 == "users/all" },
+            mentioned: personal || mentions.contains("users/all"),
             participating: summary.involvesMe, edited: message.lastUpdateTime?.isEmpty == false ? true : nil,
             formatted: formatted, editing: mine && markup != nil && markup != message.text ? "flattens" : nil,
-            reply: message.threadReply == true ? true : nil)
+            reply: message.threadReply == true ? true : nil,
+            personal: personal ? true : nil)
     }
 }
 
@@ -1364,7 +1543,8 @@ func roster(of room: String, client: Client, cache: inout Cache) async throws ->
     do {
         users = try await members(of: room, pages: Limit.memberPages, client: client)
     } catch {
-        throw GoogleError.usage("cannot look up mentions, so nothing was sent: \(describe(error))")
+        let message = "cannot look up mentions, so nothing was sent: \(describe(error))"
+        throw errorCodeOf(error).map { GoogleError.known(message, $0) } ?? .usage(message)
     }
     users.forEach { cache.learn($0) }
     cache.rosters[room] = Cache.Roster(users: users.compactMap(\.name), at: Date())
@@ -1465,6 +1645,8 @@ func send(
             posted = try await client.write("messages.create", "POST", room + "/messages", query, body)
         } catch let error as GoogleError where error.isAmbiguous {
             ambiguous = true
+            // Repeating it now would ignore the wait, and a later one would need this request ID.
+            if case .unavailable(_, _, let delay) = error, delay > 0 { throw error }
             posted = try await client.write("messages.create", "POST", room + "/messages", query, body)
         }
         if let thread, posted.thread?.name != thread {
@@ -1486,7 +1668,8 @@ func send(
         return output
     } catch {
         // Once an attempt is ambiguous it may have worked, whatever the retry says.
-        return Output(error: describe(error) + (ambiguous ? "; message may have been sent, check before retrying" : ""))
+        let error = ambiguous ? (error as? GoogleError)?.withoutDelay ?? error : error
+        return Output(failure: error, suffix: ambiguous ? "; message may have been sent, check before retrying" : "")
     }
 }
 
@@ -1731,9 +1914,36 @@ struct Installed: Codable, Equatable, Sendable {
         return installed
     }
 
+    /// Reads a public client ID that is preconfigured by the publisher or a team. It has no secret.
+    /// The input must be exactly the ID, so nothing else can reach the sign-in link.
+    static func readID(from input: FileHandle = .standardInput) throws -> Installed {
+        let limit = 200 + ".apps.googleusercontent.com".utf8.count
+        // Checking for ASCII first keeps Unicode equivalents of a letter from matching it.
+        guard let data = try readSignIn(from: input, limit: limit), let id = String(validating: data, as: Unicode.ASCII.self),
+              id.wholeMatch(of: #/[A-Za-z0-9_\-]{1,200}\.apps\.googleusercontent\.com/#) != nil else {
+            throw GoogleError.usage("the Google client ID is not valid; it must end in .apps.googleusercontent.com")
+        }
+        return Installed(client_id: id, client_secret: nil)
+    }
+
     var fields: [(String, String)] {
         [("client_id", client_id)] + (firstNonEmpty(client_secret).map { [("client_secret", $0)] } ?? [])
     }
+}
+
+/// Everything on stdin, or nil when it is longer than `limit`. A failed read is an error, never the end of
+/// the input, so sign-in cannot act on part of what was sent.
+func readSignIn(from input: FileHandle = .standardInput, limit: Int) throws -> Data? {
+    var data = Data()
+    do {
+        while let chunk = try input.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
+            data.append(chunk)
+            guard data.count <= limit else { return nil }
+        }
+    } catch {
+        throw GoogleError.usage("cannot read the sign-in details from stdin")
+    }
+    return data
 }
 
 // MARK: - Stored session
@@ -1756,6 +1966,14 @@ extension SavedState { static let provider = "google" }
 extension Session {
     /// From the ID token at sign-in.
     var account: String? { accountKey(me) }
+    /// Tells one sign-in from another when `account` is unknown.
+    var signInID: String { refreshToken }
+}
+
+/// Whose session it is, even when the rest of it is damaged.
+struct SessionOwner: Decodable {
+    var me: String?
+    var account: String? { me.flatMap(accountKey) }
 }
 
 /// One generic password in the login keychain holds the whole session.
@@ -1768,7 +1986,7 @@ enum Keychain {
     static func load() throws -> Session? {
         guard let data = try read() else { return nil }
         guard let session = try? sharedDecoder.decode(Session.self, from: data) else {
-            throw GoogleError.usage("saved Google session is unreadable; run `google logout`, then `google login`")
+            throw GoogleError.known("saved Google session is unreadable; run `google logout`, then `google login`", .signedOut)
         }
         return session
     }
@@ -1839,7 +2057,7 @@ func currentSession() async throws -> Session {
     // Re-read under the lock: another process may have just refreshed or signed out.
     let lock = try lockSession()
     defer { close(lock) }
-    guard let session = try Keychain.load() else { throw GoogleError.usage("not signed in; run `google login`") }
+    guard let session = try Keychain.load() else { throw GoogleError.known("not signed in; run `google login`", .signedOut) }
     guard session.needsRefresh else { return session }
     let refreshed = try await refresh(session, client: Client(token: nil))
     try Keychain.save(refreshed)
@@ -1927,8 +2145,9 @@ struct TokenReply: Decodable {
         let granted = Set((scope ?? "").split(separator: " ").map(String.init))
         let missing = OAuth.scopes.filter { !granted.contains($0) }.map { $0.split(separator: "/").last ?? "" }
         guard missing.isEmpty else {
-            throw GoogleError.usage(
-                "Google did not grant \(missing.joined(separator: ", ")); sign in again and allow every permission")
+            throw GoogleError.known(
+                "Google did not grant \(missing.joined(separator: ", ")); sign in again and allow the required permissions",
+                .permissionMissing)
         }
         guard let refresh = firstNonEmpty(refresh_token) else {
             throw GoogleError.usage("Google did not return a refresh token")
@@ -1953,8 +2172,13 @@ struct TokenReply: Decodable {
     }
 }
 
-func login(from config: URL = Installed.file) async throws {
-    let installed = try Installed.load(from: config)
+func login(from config: URL = Installed.file, reconnect account: String? = nil) async throws {
+    try await login(with: Installed.load(from: config), reconnect: account)
+}
+
+/// With an account to `reconnect`, saves only a sign-in to that account. Anything else leaves this Mac as it was.
+func login(with installed: Installed, reconnect account: String? = nil) async throws {
+    let reconnect = try account.map(Reconnect.init)
     let state = try OAuth.randomToken()
     let verifier = try OAuth.randomToken()
     let manual = OAuth.isManual
@@ -1975,8 +2199,10 @@ func login(from config: URL = Installed.file) async throws {
         ("redirect_uri", server.redirect),
     ])
     let session = try reply.session(client: installed)
+    try reconnect?.check(granted: session.account)
     let lock = try lockSession()
     defer { close(lock) }
+    try reconnect?.checkSlot()
     try SavedState.saveSignIn(session)
 }
 
@@ -2108,7 +2334,7 @@ final class CallbackServer {
                 connections.append(Connection(descriptor: descriptor))
             }
         }
-        throw GoogleError.usage("sign-in timed out; run `google login` to try again")
+        throw GoogleError.known("sign-in timed out; run `google login` to try again", .signInTimeout)
     }
 
     /// Returns nil for anything that is not our redirect, so stray requests cannot end the sign-in.
@@ -2134,8 +2360,20 @@ final class CallbackServer {
             return .success(code)
         }
         reply(on: descriptor, status: "200 OK", text: "Google sign-in was not completed. You can close this tab.")
-        let denied = value("error") == "access_denied"
-        return .failure(.usage(denied ? "sign-in cancelled in Google" : "Google did not approve the sign-in"))
+        return .failure(.usage(Self.refusal(value("error"))))
+    }
+
+    /// Fixed text for each code, so nothing from the callback is repeated. Google shows most policy
+    /// refusals on its own page instead, and then never calls back.
+    private static func refusal(_ code: String?) -> String {
+        switch code {
+        case "access_denied": "sign-in cancelled in Google"
+        case "admin_policy_enforced":
+            "your Google Workspace administrator does not allow this app; ask them to approve it, then sign in again"
+        case "org_internal":
+            "this Google client only accepts accounts from its own organization; sign in with your work account"
+        default: "Google did not approve the sign-in"
+        }
     }
 
     private func reply(on descriptor: Int32, status: String, text: String, location: URL? = nil) {
@@ -2231,7 +2469,7 @@ enum Command {
     case thumbnail(String)
 
     private static let usage = """
-        usage: google login | logout | forget | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
+        usage: google login | logout | forget | check | list [--refresh or --resume] | sync | history ROOM [--before=CREATE_TIME,MESSAGE] | replies ROOM THREAD | \
         send ROOM [--mentions=ID,ID] | reply ROOM THREAD [--mentions=ID,ID] | edit ROOM TS [--mentions=] | delete ROOM TS | react ROOM TS EMOJI | unreact ROOM TS EMOJI | \
         upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID | thumbnail FILE_ID display
         """
@@ -2371,12 +2609,12 @@ private func runInSlot(_ input: [String]) async -> Output {
         let restore = try KeychainPolicy.begin(arguments)
         defer { KeychainPolicy.end(restore) }
         if arguments == ["unlock"] {
-            guard try Keychain.load() != nil else { throw GoogleError.usage("not signed in; run `google login`") }
+            guard try Keychain.load() != nil else { throw GoogleError.known("not signed in; run `google login`", .signedOut) }
             return Output()
         }
         if let command = try SavedState.Command(request) { return try SavedState.run(command, request) }
         if arguments == ["login", "--config-stdin"] {
-            guard let data = try FileHandle.standardInput.read(upToCount: 8193), data.count <= 8192,
+            guard let data = try readSignIn(limit: 8192),
                   let path = String(data: data, encoding: .utf8), path.hasPrefix("/"),
                   !path.contains("\0"), path.lowercased().hasSuffix(".json") else {
                 throw GoogleError.usage("Choose the desktop client JSON file downloaded from Google Cloud.")
@@ -2386,7 +2624,17 @@ private func runInSlot(_ input: [String]) async -> Output {
             guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size <= 65_536 else {
                 throw GoogleError.usage("Choose a desktop client JSON file smaller than 64 KB.")
             }
-            try await login(from: file)
+            try await login(from: file, reconnect: request.reconnect)
+            return Output()
+        }
+        if arguments == ["login", "--client-id-stdin"] {
+            do {
+                try await login(with: Installed.readID(), reconnect: request.reconnect)
+            } catch let error as GoogleError where error.isClientRefusal {
+                return Output(
+                    error: "Google couldn’t use this client ID alone. Choose the desktop client JSON file from Google Cloud.",
+                    clientRefused: true)
+            }
             return Output()
         }
         if let share = try ShareCommand(arguments) {
@@ -2411,6 +2659,7 @@ private func runInSlot(_ input: [String]) async -> Output {
             return try await shareFiles(
                 files, room: room, thread: thread, caption: caption, mentions: mentions, cache: &cache, client: request.signedIn)
         }
+        if arguments == ["check"] { return try await checkConnection(request) }
         let command = try Command(arguments)
         var text = ""
         var plan = SyncRequest()
@@ -2421,7 +2670,7 @@ private func runInSlot(_ input: [String]) async -> Output {
             else { throw GoogleError.usage("sync takes its plan as JSON on stdin") }
             plan = request
         case .login:
-            try await login()
+            try await login(reconnect: request.reconnect)
             return Output()
         case .logout:
             try await logout()
@@ -2464,7 +2713,7 @@ private func runInSlot(_ input: [String]) async -> Output {
     } catch is KeychainPolicy.ApprovalRequired {
         return Output(error: "Google Chat needs Keychain access. Open Settings → Accounts to reconnect.", needsApproval: true)
     } catch {
-        return Output(error: describe(error))
+        return Output(failure: error)
     }
 }
 

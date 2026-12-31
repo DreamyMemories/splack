@@ -1,6 +1,6 @@
-# What Splack 0.2.1 supports
+# What Splack 0.2.2 supports
 
-For the previous version, see [Splack 0.2.0](https://github.com/DreamyMemories/splack/blob/v0.2.0/docs/PARITY.md).
+For the previous version, see [Splack 0.2.1](https://github.com/DreamyMemories/splack/blob/v0.2.1/docs/PARITY.md).
 
 Splack connects up to eight accounts: any mix of Slack workspaces and Google Chat accounts. Switch from the workspace rail or **⌘K**, or view several side by side. Manage sign-ins under **Settings → Accounts**.
 
@@ -21,6 +21,12 @@ Splack connects up to eight accounts: any mix of Slack workspaces and Google Cha
 | Calls | Open a Huddle in Slack or a browser | No calling controls |
 
 ## Getting started
+
+For [Slack](SLACK.md#setup), paste a teammate’s setup message or create one app for your workspace. Everyone signs in individually. For [Google Chat](GOOGLE.md#setup), use your team’s Google Desktop client ID or select its private client file. Workspace policies can require admin approval.
+
+In **Settings → Accounts**, [Test connection](GOOGLE.md#test-a-connection) checks one Google sign-in and whether it can list conversations. It sends no message. Use **Reconnect** or **Sign in again** to restore access to the same account and keep its drafts.
+
+After opening a Slack conversation, choose **Settings → Accounts → Set up an agent…** to copy a configuration for that conversation and its threads. The [optional tools](../src/agent/AGENT.md) are built separately. Splack doesn’t install them or connect an agent. This read-only setup is unavailable for Google Chat.
 
 Choose **Customize Splack** before signing in, or pick your preferences after connecting your first account. You can go straight to your messages with **Open Splack**. The welcome screen offers Mocha, Blood Red and Latte, app zoom, notifications and two independent keyboard options. Both keyboard options and notifications start off. In a short window, **More options** takes you to the controls below the previews.
 
@@ -77,11 +83,14 @@ Type a person’s name to find their direct messages across accounts. Strong nam
 - While Splack runs, it also checks other conversations and followed threads of every connected account in the background: about every 20 seconds for the open account, every minute for the others, and less often when the window is in the background. It stops for an account that needs you to reconnect, and never asks by itself.
 - Open **Inbox** with **⇧⌘A**. Keys **1–5** select All, Unread, Mentions, Direct messages or Thread replies. Press **j** or **k** to move, **u** to mark an item read or unread and **Return** to open it. **⌘J** jumps to the first unread message in a conversation. Your read markers stay local.
 - Splack normally refreshes the active conversation every 20 seconds, the open thread about every minute and the conversation list about every five minutes. Provider limits and connection failures can extend those intervals. Splack checks periodically while running; quitting stops notifications and sync.
-- **Settings → Version** checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Install & Restart**. If you’re using 0.1.0 or earlier, install the latest release by hand.
+- **Settings → Version** shows what changed in each release and checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Update now** to restart. If you’re using 0.1.0 or earlier, install the latest release by hand.
+- The [Dock badge](NOTIFICATIONS.md#dock-badge) counts unread personal mentions across connected accounts. Other unread Inbox activity shows a white dot on red. A Slack thread reply shared in a channel counts once. Reading either copy clears it.
 
 ## Verification
 
 Live checks covered browser sign-in, returning to a saved conversation, channels or spaces, DMs, groups, earlier messages and threads on both providers. Slack checks also covered self-DM delivery with Markdown, search, presence, avatars, workspace emoji and image previews. In Google Chat, we exchanged messages in a one-to-one DM and verified that replies stayed in the same thread in both clients.
+
+The new Slack setup messages, Google client ID sign-in, connection test, reconnect checks and read-only agent setup were tested with fictional accounts and local fixtures. The public build has no bundled Google OAuth client. Test ID-only sign-in and refresh with your own Desktop client; Google may require the original client file.
 
 Offline paste checks used 32 generated responses with 31 tables, including multilingual text, escaped pipes, nested code fences and a 300-row example. Both composers preserved the text after line-ending normalization. The previews matched after local conversion to the outgoing format. These checks cover Splack’s rendering; the receiving app can still display the message differently.
 

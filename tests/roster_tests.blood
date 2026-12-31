@@ -82,7 +82,7 @@ test "a partial, empty or foreign list never removes a room or its name" {
     reply.error = "rate limited by Slack (users.conversations); retry after 30s"
     queue_answer(mut s, "roster", "", move reply)
     assert roster_ids(s) == "C1 C2 C3 C8" && s.rooms[1].name == "Ana" && s.rooms[1].unread && s.error.is_empty()
-    assert s.rosters.get_cloned("slack") == .Some(RosterClock { hold: ROSTER_HOLD_FAILED, due: ROSTER_DUE_FAILED })
+    assert s.rosters.get_cloned("slack") == .Some(RosterClock { hold: 3, due: 3 })
     // A complete list can still lack a person's name.
     s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
     queue_do(mut s, .Refresh)
@@ -106,6 +106,83 @@ test "a partial, empty or foreign list never removes a room or its name" {
     s.work = []
     for _ in 0..200u64 { queue_do(mut s, .Sync(3)); queue_do(mut s, .Refresh) }
     assert roster_count(s) == 0
+}
+
+test "a list cut off at its longest keeps everything and the usual schedule" {
+    let s = roster_live()
+    s.rooms[1] = Room { id: "C2", name: "Ana", dm: true, user: "U1", unread: true }
+    s.drafts.insert("C3", "unsent")
+    s.history.insert("C3", [queue_post("1", "kept")])
+    queue_do(mut s, .Refresh)
+    let reply = roster_reply(["C8", "C1"])
+    reply.rooms.push(Room { id: "C2", name: "U1", dm: true, user: "U1" })
+    reply.error = "room list truncated at 1000"
+    reply.roomsTruncated = true
+    queue_answer(mut s, "roster", "", move reply)
+    // Nothing goes away or moves. New names count, except where one could not be looked up.
+    assert roster_ids(s) == "C1 C2 C3 C8" && s.rooms[0].name == "new C1" && s.rooms[1].name == "Ana" && s.rooms[1].unread
+    assert !s.rooms[2].gone && s.drafts.lookup("C3") == .Some("unsent") && s.history.contains("C3") && s.error.is_empty()
+    assert s.rosters.get_cloned("slack") == .Some(RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE })
+    // Only a complete list says what is gone.
+    s.drafts = Map.new()
+    s.rosters.insert("slack", RosterClock { hold: 0, due: 0 })
+    queue_do(mut s, .Refresh)
+    queue_answer(mut s, "roster", "", roster_reply(["C1", "C2"]))
+    assert roster_ids(s) == "C1 C2" && !s.history.contains("C3")
+}
+
+test "partial lists cannot grow the sidebar beyond what a pass can name" {
+    let s = roster_live()
+    while s.rooms.len() < ROSTER_MOST - 1 { s.rooms.push(Room { id: "X${s.rooms.len()}", name: "x" }) }
+    let reply = roster_reply(["N1", "N2", "C1"])
+    reply.error = "room list truncated at 1000"
+    reply.roomsTruncated = true
+    s.roster = .Some(move reply)
+    assert roster_apply(mut s) && s.rooms.len() == ROSTER_MOST && nav_find(s, "N1").is_some() && nav_find(s, "N2").is_none() && s.rooms[0].name == "new C1"
+    s.setup.page = .Waiting
+    s.drafts.insert("N1", "keep me")
+    let next = roster_reply(["N2", "C2", "C2"])
+    next.roomsTruncated = true
+    roster_mark(mut s.rooms, next)
+    assert !s.rooms[0].gone
+    assert setup_resume(mut s, mut next)
+    assert s.rooms.len() == ROSTER_MOST && nav_find(s, "N2").is_none() && nav_find(s, "N1").is_some() && s.drafts.lookup("N1") == .Some("keep me")
+    assert s.rooms[0].name == "new C2"
+}
+
+test "signing in again with a list that is not complete keeps the other conversations and drafts" {
+    for complete in [false, true] {
+        let s = roster_live()
+        s.active = 2
+        s.drafts.insert("C3", "unsent")
+        s.setup.page = .Waiting
+        s.pending = "list"
+        let reply = roster_reply(["C9", "C1"])
+        if !complete { reply.error = "room list truncated at 1000"; reply.roomsTruncated = true }
+        assert setup_resume(mut s, mut reply)
+        assert roster_ids(s) == (if complete { "C9 C1" } else { "C9 C1 C2 C3" })
+        assert (current(s) == "C3") == !complete && s.drafts.contains("C3") == !complete && s.storage.deferred.len() == (if complete { 1u64 } else { 0u64 })
+        assert s.rosters.get_cloned("slack") == .Some(RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE })
+    }
+}
+
+test "an interrupted first Slack list follows the list limit while a name limit keeps normal timing" {
+    for method in ["users.info", "users.list", "users.conversations"] {
+        let s = setup_fixture("slack")
+        let reply = roster_reply(["C1"])
+        reply.error = "rate limited by Slack ($method); retry after 10s"
+        reply.limits = [MethodLimit { method: method.clone(), retryAfter: 10 }]
+        queue_answer(mut s, "list", "", move reply)
+        assert s.live && !s.paused && s.setup.page == .Ready
+        let wait = if method == "users.conversations" { 2u64 } else { ROSTER_DUE }
+        queue_do(mut s, .Setup(.Continue))
+        queue_answer(mut s, "history", "C1", Reply {})
+        for i in 1..wait + 1 {
+            queue_do(mut s, .Sync(s.generation))
+            assert roster_count(s) == if i == wait { 1u64 } else { 0u64 }
+            s.work = []
+        }
+    }
 }
 
 test "the list is asked for slowly, once at a time, and never sooner by switching accounts" {

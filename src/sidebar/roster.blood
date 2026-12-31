@@ -24,10 +24,36 @@ priv const ROSTER_DUE: u64 = 15
 priv const ROSTER_HOLD_FAILED: u64 = 15
 priv const ROSTER_DUE_FAILED: u64 = 90
 
-/// Start waiting again. A partial list counts as a failure: a quota may be the reason.
+/// The most conversations that partial lists may add up to: what one sync pass can name.
+priv const ROSTER_MOST: u64 = 2000
+
+/// Whether the provider answered in full, or as far as a list can go. Asking sooner or later than usual
+/// would not change either.
+priv fn roster_arrived(error: str, truncated: bool) -> bool {
+    error.is_empty() || truncated || error.starts_with("rate limited by Slack (users.info)") || error.starts_with("rate limited by Slack (users.list)")
+}
+
+/// Only a complete response can establish that a missing conversation is gone.
+priv fn roster_complete(reply: Reply) -> bool { reply.error.is_empty() && !reply.roomsTruncated }
+
+/// Start waiting again. A list that was interrupted counts as a failure: a quota may be the reason.
 priv fn roster_wait(mut s: State, ok: bool) {
     s.rosters.insert(active_slot(s), if ok { RosterClock { hold: ROSTER_HOLD, due: ROSTER_DUE } }
         else { RosterClock { hold: ROSTER_HOLD_FAILED, due: ROSTER_DUE_FAILED } })
+}
+
+/// Slack limits the room list independently of messages. Give an interrupted list its next
+/// turn once the provider's wait is over, even when the first page did arrive.
+priv fn roster_limit(reply: Reply) -> Option<RosterClock> {
+    let reason = limit_error("slack", reply, "users.conversations")
+    if !reason.contains("(users.conversations)") { return .None }
+    let ticks = retry_ticks(sync_retry(reason)) + 1
+    .Some(RosterClock { hold: ticks, due: ticks })
+}
+
+priv fn roster_answered(mut s: State, reply: Reply) {
+    if s.host == "slack" && roster_limit(reply) is .Some(wait) { s.rosters.insert(active_slot(s), wait); return }
+    roster_wait(mut s, roster_arrived(reply.error, reply.roomsTruncated) && !reply.rooms.is_empty() && !reply.account.is_empty())
 }
 
 /// After resuming with remembered Google unread states. The conversation loads first; `.Sync` asks
@@ -70,7 +96,7 @@ priv fn roster_request(mut s: State, manual: bool) {
     if !s.live || s.locked || s.expired || s.account.is_empty() || s.roster.is_some() || !s.pending.is_empty() { return }
     if changing_account(s) || waiting(s, "roster", "") || s.work.len() >= 8 { return }
     let .Some(clock) = s.rosters.get_cloned(active_slot(s)) else { return }
-    if clock.stopped || (if manual { clock.hold > 0 } else { clock.due > 0 || s.paused || roster_blocked(s) }) { return }
+    if clock.stopped || (if manual { clock.hold > 0 } else { clock.due > 0 || s.paused || google_waiting_to_read(s, s.sync.now) || roster_blocked(s) }) { return }
     // Counted from here as well, in case the request is cancelled.
     roster_wait(mut s, true)
     s.serial += 1
@@ -79,7 +105,7 @@ priv fn roster_request(mut s: State, manual: bool) {
 
 /// The answer never touches `error`, except when the account itself is no longer the same.
 priv fn roster_receive(mut s: State, move reply: Reply) {
-    roster_wait(mut s, reply.error.is_empty() && !reply.rooms.is_empty() && !reply.account.is_empty())
+    roster_answered(mut s, reply)
     if reply.account.is_empty() { return }
     if reply.account != s.account {
         s.rosters.insert(active_slot(s), RosterClock { hold: 0, due: 0, stopped: true })
@@ -149,11 +175,12 @@ priv fn roster_unnamed(room: Room) -> bool {
     room.name.is_empty() || room.name == room.id || (room.dm && (room.name == room.user || room.name == "Direct message" || room.name == "Group chat"))
 }
 
-priv fn roster_merge(old: Room, new: Room, complete: bool) -> Room {
+/// `named` means that the names can be trusted although the list is not complete.
+priv fn roster_merge(old: Room, new: Room, complete: bool, named: bool = false) -> Room {
     let room = new.clone()
     let unnamed = roster_unnamed(new)
     // A name from messages only fills in for the real one.
-    if unnamed || (!complete && !roster_unnamed(old) && old.sender.is_empty()) { room.name = old.name.clone() }
+    if unnamed || (!complete && !named && !roster_unnamed(old) && old.sender.is_empty()) { room.name = old.name.clone() }
     if unnamed && !old.sender.is_empty() {
         if new.dm && !new.group && (new.user.is_empty() || new.user == old.sender) { room.sender = old.sender.clone() } else { room.name = new.name.clone() }
     }
@@ -174,7 +201,7 @@ priv fn roster_merge(old: Room, new: Room, complete: bool) -> Room {
 /// Note which rooms a complete list leaves out, without moving or removing any. For a list that can't
 /// be taken over now. A partial or empty one says nothing.
 priv fn roster_mark(mut rooms: Vec<Room>, reply: Reply) {
-    if !reply.error.is_empty() || reply.rooms.is_empty() { return }
+    if !roster_complete(reply) || reply.rooms.is_empty() { return }
     let listed: Set<str> = Set.new()
     for room in reply.rooms { let _ = listed.insert(room.id.clone()) }
     for i in 0..rooms.len() { rooms[i].gone = !listed.contains(rooms[i].id) }
@@ -196,7 +223,7 @@ priv fn roster_keeps(s: State, id: str, attached: Vec<str>) -> bool {
 priv fn roster_apply(mut s: State) -> bool {
     if s.roster.is_none() || roster_blocked(s) { return false }
     let .Some(reply) = std.mem.replace(mut s.roster, .None) else { return false }
-    let complete = reply.error.is_empty()
+    let complete = roster_complete(reply)
     let here = current(s)
     let known: Map<str, u64> = Map.new()
     for i in 0..s.rooms.len() { known.insert(s.rooms[i].id.clone(), i) }
@@ -224,11 +251,11 @@ priv fn roster_apply(mut s: State) -> bool {
     } else {
         // Part of the list says nothing about the rest, so nothing moves or goes away.
         for room in s.rooms {
-            rooms.push(if listed.get_cloned(room.id) is .Some(at) { roster_merge(room, reply.rooms[at], false) } else { room.clone() })
+            rooms.push(if listed.get_cloned(room.id) is .Some(at) { roster_merge(room, reply.rooms[at], false, reply.roomsTruncated) } else { room.clone() })
         }
         for i in 0..reply.rooms.len() {
             let room = reply.rooms[i]
-            if !known.contains(room.id) && listed.get_cloned(room.id) == .Some(i) {
+            if rooms.len() < ROSTER_MOST && !known.contains(room.id) && listed.get_cloned(room.id) == .Some(i) {
                 let added = room.clone()
                 added.late = true
                 rooms.push(move added)

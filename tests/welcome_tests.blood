@@ -15,9 +15,9 @@ priv fn account_reply() -> Reply {
     }
 }
 
-test "first run lives in Settings and the demo does not request a login" {
+test "first run stays in Settings without sample conversations or a login request" {
     for height in [520.0f32, 760.0f32] {
-        let s = demo()
+        let s = State {}
         s.setup.page = .Welcome
         let b = nav_bench(move s, 820.0, height)
         let root = ui.key("window").child("root")
@@ -28,17 +28,132 @@ test "first run lives in Settings and the demo does not request a login" {
         assert b.scene.rect_of(root.child("side")).is_none()
         assert b.scene.rect_of(page.child("providers").child("slack")).is_some()
         assert b.scene.rect_of(page.child("providers").child("google")).is_some()
-        nav_input(mut b, .Activate { id: page.child("options").child("demo") })
-        assert !setup_visible(b.s) && !b.s.live && !b.s.settings && b.s.work.is_empty()
-        assert b.scene.rect_of(root.child("side")).is_some()
+        assert b.scene.rect_of(page.child("options").child("customize")).is_some()
+        assert b.scene.rect_of(page.child("options").child("demo")).is_none()
+        let done = settings.child("header").child("Done")
+        assert b.scene.rect_of(done).is_none()
+        nav_input(mut b, .Key { key: .Escape, mods: ui.Mods {} })
+        assert setup_empty(b.s) && b.scene.rect_of(page).is_some()
         nav_input(mut b, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } })
-        nav_input(mut b, .Activate { id: settings_item_id(.Accounts) })
-        assert setup_visible(b.s) && b.s.setup.page == .Welcome
-        nav_input(mut b, .Activate { id: settings_item_id(.Shortcuts) })
-        assert b.s.shortcuts && !setup_visible(b.s)
-        nav_input(mut b, .Activate { id: settings.child("header").child("Done") })
-        assert !b.s.settings && !setup_visible(b.s)
+        assert setup_empty(b.s) && b.scene.rect_of(page).is_some()
+        for section in [SettingsSection.Appearance, .Notifications, .Shortcuts, .Links, .Version] {
+            for escape in [false, true] {
+                nav_input(mut b, .Activate { id: settings_item_id(section) })
+                assert settings_selected(b.s) == section && !setup_visible(b.s)
+                if escape { nav_input(mut b, .Key { key: .Escape, mods: ui.Mods {} }) }
+                else { nav_input(mut b, .Activate { id: done }) }
+                assert setup_empty(b.s) && b.scene.rect_of(page).is_some()
+                assert b.scene.rect_of(root.child("side")).is_none()
+            }
+        }
     }
+}
+
+/// On the welcome screen with no account, no sample data and nothing to send.
+priv fn setup_empty(s: State) -> bool {
+    s.setup.page == .Welcome && s.settings && !s.live && active_slot(s).is_empty() && s.rooms.is_empty() &&
+        s.history.len() == 0 && s.drafts.is_empty() && s.threads.items.is_empty() && s.mentions.people.is_empty() &&
+        !s.inbox.books.contains("demo") && s.inbox.rows.is_empty() && s.work.is_empty() && s.pending.is_empty()
+}
+
+test "a cancelled or failed first sign-in returns to an empty welcome screen" {
+    for host in ["slack", "google"] {
+        for leave in [Msg.Setup(.Back), .Close, .Settings] {
+            let s = State {}
+            s.setup.page = .Welcome
+            queue_do(mut s, .Setup(.Connect(host.clone())))
+            assert waiting(s, "list", "")
+            let old = s.serial
+            // Only Cancel leaves a sign-in that is still running.
+            if leave is .Setup(_) {
+                queue_do(mut s, leave.clone())
+                assert setup_empty(s)
+                receive(mut s, old, account_reply())
+                assert setup_empty(s)
+                continue
+            }
+            receive(mut s, old, Reply { error: "not signed in" })
+            assert s.setup.page == setup_form(s) && s.host == host
+            queue_do(mut s, leave.clone())
+            assert setup_empty(s)
+            // The sign-in still works after that.
+            queue_do(mut s, .Setup(.Connect(host.clone())))
+            queue_answer(mut s, "list", "", account_reply())
+            assert s.live && s.host == host && current(s) == "D1" && s.rooms.len() == 2
+        }
+    }
+}
+
+test "signing out of the last account leaves nothing to write in and is remembered" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let s = State { prefs: "/prefs/theme" }
+        s.setup.page = .Welcome
+        queue_do(mut s, .Setup(.Connect("slack")))
+        queue_answer(mut s, "list", "", account_reply())
+        queue_do(mut s, .Setup(.Continue))
+        queue_answer(mut s, "history", "D1", Reply {})
+        queue_do(mut s, .Edit("private"))
+        save_prefs(mut s, s.theme, s.layout, false, "", "")
+        assert std.sys.Fs.read_text("/prefs/theme.place")?.contains("slack")
+        queue_do(mut s, .Setup(.Show))
+        queue_do(mut s, .Setup(.Disconnect("slack")))
+        queue_do(mut s, .Setup(.Confirm))
+        queue_answer(mut s, "logout", "", Reply {})
+        assert setup_empty(s) && known_slots(s).is_empty()
+        save_prefs(mut s, s.theme, s.layout, true, "D1", "slack")
+        let place = std.json.decode<Place>(std.sys.Fs.read_text("/prefs/theme.place")?)?
+        assert place.host.is_empty() && place.room.is_empty()
+        start_account(mut s, place, "")
+        for msg in [Msg.Close, .Settings, .Edit("hidden"), .Send, .Close] { queue_do(mut s, msg.clone()) }
+        assert setup_empty(s)
+    }
+}
+
+test "removing an unopened account updates the saved place even with no live account" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        for other in ["", "C2"] {
+            let s = State { prefs: "/prefs/theme" }
+            s.setup.page = .Welcome
+            let place = Place { host: "google", room: "D1", other: other.clone() }
+            std.sys.write_text("/prefs/theme.place", std.json.encode(place))?
+            remember_places(mut s, place)
+            queue_do(mut s, .Setup(.Disconnect("google")))
+            queue_do(mut s, .Setup(.Confirm))
+            assert !s.live && waiting(s, "logout", "")
+            save_prefs(mut s, s.theme, s.layout, false, "", "")
+            assert std.sys.Fs.read_text("/prefs/theme.place")? == std.json.encode(place)
+            queue_answer(mut s, "logout", "", Reply {})
+            save_prefs(mut s, s.theme, s.layout, false, "", "google")
+            accounts_sync(mut s)
+            let next = State { prefs: "/prefs/theme" }
+            let saved = std.json.decode<Place>(std.sys.Fs.read_text("/prefs/theme.place")?)?
+            remember_places(mut next, saved)
+            let last = accounts_load(mut next)
+            assert !known_slots(next).contains("google")
+            let .Some(open) = saved_place(next, last, .Some(saved)) else { assert false; return }
+            start_account(mut next, open, "")
+            if other.is_empty() { assert next.host.is_empty() && next.pending.is_empty() }
+            else { assert next.host == "slack" && next.destination == other && next.pending == "list" }
+        }
+    }
+}
+
+test "retrying a failed removal of a remembered account keeps the open account and its draft" {
+    let s = setup_live("slack")
+    queue_do(mut s, .Edit("still here"))
+    s.recent.insert("google", "D2")
+    queue_do(mut s, .Setup(.Show))
+    for _ in 0..2u64 {
+        queue_do(mut s, .Setup(.Disconnect("google")))
+        queue_do(mut s, .Setup(.Confirm))
+        queue_answer(mut s, "logout", "", Reply { error: "Keychain is busy" })
+        assert s.setup.page == .Welcome && s.error == "Keychain is busy" && setup_available(s, "google")
+    }
+    queue_do(mut s, .Close)
+    assert s.host == "slack" && s.live && s.drafts.lookup("D1") == .Some("still here")
+    assert !setup_visible(s) && !s.settings
 }
 
 test "command-line previews keep the onboarding flow separate from real sign-ins" {
@@ -63,14 +178,16 @@ test "command-line previews keep the onboarding flow separate from real sign-ins
         queue_do(mut s, .Setup(.Back))
         assert s.demo_only && s.host == "demo"
     }
-    queue_do(mut s, .Setup(.Demo))
-    assert !s.settings && !s.live && s.error.is_empty()
+    queue_do(mut s, .Close)
+    assert !s.settings && !setup_visible(s) && !s.live && s.error.is_empty() && current(s) == "G"
 }
 
 test "Slack setup validates only the public client ID and failure keeps it editable" {
     let s = setup_fixture("slack")
     receive(mut s, s.serial, Reply { error: "not signed in; run `slack login`" })
-    assert s.setup.page == .Slack && s.work.is_empty() && s.error.is_empty()
+    assert s.setup.page == .Paths && s.work.is_empty() && s.error.is_empty()
+    update(mut s, .Setup(.Team(.Create)))
+    assert s.setup.page == .Slack
     for bad in ["", "0", "1.2.3", "1.", ".2", "x.123", "1. 2", "111111111111111111111111111111111.2"] {
         update(mut s, .Setup(.Client(bad.clone())))
         update(mut s, .Setup(.Authorize))
@@ -94,22 +211,174 @@ test "Slack setup validates only the public client ID and failure keeps it edita
     assert s.switching && !s.settings && !setup_visible(s)
 }
 
-test "Google setup uses stdin for the chosen path, and Back discards a late reply" {
-    let s = setup_fixture("google")
-    receive(mut s, s.serial, Reply { error: "not signed in" })
-    assert s.setup.page == .Google
-    update(mut s, .Setup(.Authorize))
-    assert s.setup.choosing && s.pending.is_empty()
-    s.setup.choosing = false
-    s.setup.google_file = "/example/Desktop client.json"
-    update(mut s, .Setup(.Authorize))
+test "a configured Google sign-in checks for a session first and passes only the public ID on stdin" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/resources")?
+        let file = "/resources/GoogleClientID"
+        let id = "123-abc_DEF.apps.googleusercontent.com"
+        assert google_client_load(file).is_empty()
+        for bad in ["", "not a client", "$id\n", ".$id", "https://$id", "日$id", "$id&scope=other", "{\"client_id\":\"$id\"}"] {
+            std.sys.write_text(file, bad)?
+            assert google_client_load(file).is_empty()
+        }
+        std.sys.write_text(file, id)?
+        for legacy in [false, true] {
+            let s = State { helper: "/helpers/slack", google_config: legacy }
+            if !legacy { s.google_client = google_client_load(file) }
+            s.setup.page = .Welcome
+            queue_do(mut s, .Setup(.Connect("google")))
+            assert s.work.len() == 1 && s.work[0].verb == "list" && s.work[0].body.is_empty()
+            queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+            assert !s.setup.choosing && s.work.len() == 1 && s.setup.page == .Waiting
+            let r = s.work[0]
+            assert r.helper == "/helpers/google" && r.verb == "login"
+            if legacy { assert helper_args(r) == ["login"] && r.body.is_empty() }
+            else { assert helper_args(r) == ["login", "--client-id-stdin"] && r.body == id }
+            queue_answer(mut s, "login", if legacy { "" } else { "--client-id-stdin" }, Reply {})
+            queue_answer(mut s, "list", "", account_reply())
+            assert s.live && s.setup.page == .Ready && s.host == "google" && s.work.is_empty()
+        }
+    }
+}
+
+test "Google restore never launches a browser and a configured login remains cancellable and replaceable" {
+    let id = "123-abc.apps.googleusercontent.com"
+    let s = State { google_client: id.clone() }
+    start_account(mut s, Place { host: "google:2", room: "C2" }, "")
+    s.setup.page = .Restoring
     capture_request(mut s)
-    assert s.work.len() == 1 && s.work[0].id == "--config-stdin" && s.work[0].body == s.setup.google_file
+    queue_answer(mut s, "list", "", Reply { error: "invalid_grant" })
+    assert s.setup.page == .Google && !s.setup.choosing && s.work.is_empty()
+    queue_do(mut s, .Setup(.Authorize))
+    assert helper_args(s.work[0]) == ["--slot=google:2", "login", "--client-id-stdin"] && s.work[0].body == id
     let old = s.serial
-    update(mut s, .Setup(.Back))
-    assert s.work.is_empty() && s.setup.page == .Welcome && s.setup.google_file.is_empty()
-    receive(mut s, old, account_reply())
-    assert s.host == "demo" && !s.live && s.work.is_empty()
+    queue_do(mut s, .Setup(.SignIn))
+    assert s.setup.page == .Google && s.setup.google_options && s.work.is_empty()
+    let other = "987-zxy.apps.googleusercontent.com"
+    queue_do(mut s, .Setup(.GoogleID("  $other  ")))
+    queue_do(mut s, .Setup(.Authorize))
+    receive(mut s, old, Reply {})
+    assert s.work.len() == 1 && s.work[0].body == other && s.work[0].slot == "google:2"
+    queue_answer(mut s, "login", "--client-id-stdin", Reply { error: "sign-in cancelled in Google" })
+    assert s.work.is_empty() && s.error.contains("cancelled") && s.setup.page == .Google
+    queue_do(mut s, .Setup(.Back))
+    assert setup_empty(s) && s.google_client == id && s.setup.google_id.is_empty()
+    queue_do(mut s, .Setup(.Connect("google")))
+    queue_answer(mut s, "list", "", Reply { error: "offline" })
+    assert s.setup.page == .Problem && s.work.is_empty()
+    queue_do(mut s, .Setup(.Retry))
+    queue_answer(mut s, "list", "", account_reply())
+    assert s.live && s.setup.page == .Ready && s.work.is_empty()
+}
+
+test "Google sign-in options take keyboard input without a trip through the sidebar" {
+    for configured in [false, true] {
+        let s = setup_fixture("google")
+        if configured { s.google_client = "123-abc.apps.googleusercontent.com" }
+        let b = nav_bench(move s, 820.0, 520.0)
+        let page = shortcut_page().child("onboarding").child("Connect Google Chat")
+        let moves = b.s.actions.moves
+        queue_answer(mut b.s, "list", "", Reply { error: "not signed in" })
+        if configured {
+            queue_answer(mut b.s, "login", "--client-id-stdin", Reply { error: "sign-in cancelled in Google" })
+        }
+        if focus_due(b.s, moves) { editor_action(mut b, .Actions(.Focus)) }
+        nav_frame(mut b)
+        if configured {
+            assert b.scene.focused() == page.child("options").child("advanced")
+            map_key(mut b, ui.engine.HOST_KEY_ENTER)
+        }
+        assert b.scene.focused() == page.child("client").child("id")
+        for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] { map_key(mut b, key, ui.engine.MOD_REPEAT) }
+        assert b.s.setup.page == .Google && b.s.pending.is_empty() && b.s.setup.google_id.is_empty()
+        editor_input(mut b, .Commit { text: "321-user.apps.googleusercontent.com" })
+        map_key(mut b, ui.engine.HOST_KEY_ENTER)
+        capture_request(mut b.s)
+        assert b.s.work.len() == 1 && b.s.work[0].body == "321-user.apps.googleusercontent.com"
+        editor_action(mut b, .Setup(.SignIn))
+        assert b.s.work.is_empty() && b.scene.focused() == page.child("client").child("id")
+    }
+}
+
+test "Escape from a second Google sign-in goes back to Accounts and keeps the first draft" {
+    let s = setup_live("google")
+    let client = "123-abc.apps.googleusercontent.com"
+    s.google_client = client.clone()
+    queue_do(mut s, .Edit("first account"))
+    queue_do(mut s, .Setup(.Show))
+    queue_do(mut s, .Setup(.Add("google")))
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    let b = nav_bench(move s, 820.0, 520.0)
+    editor_action(mut b, .Setup(.SignIn))
+    assert b.scene.focused() == shortcut_page().child("onboarding").child("Add a Google account").child("client").child("id")
+    editor_input(mut b, .Commit { text: "   " })
+    map_key(mut b, ui.engine.HOST_KEY_ENTER)
+    capture_request(mut b.s)
+    assert b.s.work.len() == 1 && b.s.work[0].body == client && b.s.work[0].slot == "google:2"
+    editor_action(mut b, .Setup(.SignIn))
+    map_key(mut b, ui.engine.HOST_KEY_ESCAPE)
+    assert b.s.setup.page == .Welcome && b.s.settings && active_slot(b.s) == "google" && b.s.live
+    assert b.s.drafts.lookup("D1") == .Some("first account") && !waiting(b.s, "login", "")
+}
+
+test "a refused built-in Google client offers the file picker without retrying or loading a file" {
+    let s = setup_fixture("google")
+    s.google_client = "123-abc.apps.googleusercontent.com"
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    let refused = std.json.decode<Reply>(r#"{"error":"Choose the desktop client JSON file.","clientRefused":true}"#)?
+    queue_answer(mut s, "login", "--client-id-stdin", move refused)
+    assert s.setup.page == .Google && s.setup.google_options && s.work.is_empty() && !s.setup.choosing
+    let b = nav_bench(move s, 820.0, 520.0)
+    nav_input(mut b, .Activate { id: shortcut_page().child("onboarding").child("Connect Google Chat").child("options").child("choose") })
+    assert b.s.setup.choosing && b.s.work.is_empty()
+}
+
+test "a team can use a public Google client ID without an OAuth file or a preconfigured build" {
+    let s = setup_fixture("google")
+    queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+    for bad in ["", "1.2", "hello", ".apps.googleusercontent.com", "client apps.googleusercontent.com"] {
+        queue_do(mut s, .Setup(.GoogleID(bad.clone())))
+        queue_do(mut s, .Setup(.Authorize))
+        assert s.setup.page == .Google && !s.error.is_empty() && !s.setup.choosing && s.work.is_empty()
+    }
+    let id = "123-abc.apps.googleusercontent.com"
+    queue_do(mut s, .Setup(.GoogleID(id.clone())))
+    queue_do(mut s, .Setup(.Authorize))
+    assert s.work.len() == 1 && helper_args(s.work[0]) == ["login", "--client-id-stdin"] && s.work[0].body == id
+    queue_answer(mut s, "login", "--client-id-stdin", Reply {})
+    assert s.setup.google_id.is_empty() && s.google_client.is_empty() && waiting(s, "list", "")
+    queue_answer(mut s, "list", "", Reply { error: "invalid_grant" })
+    assert s.setup.page == .Google && s.work.is_empty()
+}
+
+test "Google setup uses stdin for the chosen path, and Back discards a late reply" {
+    provide { ui.desktop.Host.Memory } {
+        let s = setup_fixture("google")
+        s.google_client = "123-abc.apps.googleusercontent.com"
+        queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+        queue_do(mut s, .Setup(.SignIn))
+        let id = "456-other.apps.googleusercontent.com"
+        queue_do(mut s, .Setup(.GoogleID(id.clone())))
+        // Cancelling the picker leaves the typed ID alone and starts nothing.
+        queue_do(mut s, .Setup(.ChooseGoogle))
+        assert s.setup.choosing && s.pending.is_empty()
+        setup_choose(mut s)
+        assert !s.setup.choosing && s.setup.google_id == id && s.pending.is_empty() && s.work.is_empty()
+        let picker = ui.desktop.MemoryDesktopCtrl.open_calls()[0]
+        assert !picker.allows_multiple && picker.allowed_extensions == ["json"]
+        let path = "/example/Desktop client.json"
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path.clone()]))
+        queue_do(mut s, .Setup(.ChooseGoogle))
+        setup_choose(mut s)
+        capture_request(mut s)
+        assert s.setup.google_id.is_empty() && s.setup.google_file == path && s.work.len() == 1
+        assert helper_args(s.work[0]) == ["login", "--config-stdin"] && s.work[0].body == path
+        let old = s.serial
+        update(mut s, .Setup(.Back))
+        assert s.work.is_empty() && s.setup.page == .Welcome && s.setup.google_file.is_empty()
+        receive(mut s, old, account_reply())
+        assert s.host.is_empty() && !s.live && s.rooms.is_empty() && s.work.is_empty()
+    }
 }
 
 test "launch and retries do not open a browser or a Keychain prompt" {
@@ -270,7 +539,7 @@ test "Done and Escape keep a pending sign-in on screen and Cancel ends it" {
     nav_input(mut b, .Key { key: .Escape, mods: ui.Mods {} })
     nav_input(mut b, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } })
     assert waiting(b.s, "login", "1.2") && b.s.setup.page == .Waiting
-    nav_input(mut b, .Activate { id: settings.child("onboarding").child("Finish signing in").child("busy").child("cancel") })
+    nav_input(mut b, .Activate { id: settings.child("onboarding").child("toolbar").child("Cancel") })
     assert b.s.work.is_empty() && b.s.setup.page == .Welcome
 }
 
@@ -284,6 +553,7 @@ test "a Client ID is saved only after Slack accepts it and is used again" {
         let s = setup_fixture("slack")
         s.prefs = "/prefs/theme"
         receive(mut s, s.serial, Reply { error: "not signed in" })
+        update(mut s, .Setup(.Team(.Create)))
         update(mut s, .Setup(.Client(" 12.34 ")))
         update(mut s, .Setup(.Authorize))
         capture_request(mut s)
@@ -363,14 +633,37 @@ test "signing in again keeps drafts for the same account only" {
         receive(mut s, s.serial, Reply {})
         let rooms: Vec<Room> = [Room { id: "C2", name: "general" }, Room { id: "D1", name: "Sam", dm: true }]
         receive(mut s, s.serial, Reply { account: account.clone(), rooms: move rooms })
-        if account.is_empty() {
+        if account != ACCOUNT_A {
             assert s.setup.page == .Problem && s.drafts.lookup("C2") == .Some("unsent") && s.expired
+            assert s.account == ACCOUNT_A && s.nav_file == "/prefs/old.rooms" && s.work.is_empty()
             continue
         }
         assert s.setup.page == .Ready && !s.expired && s.live && s.account == account
         assert !setup_personalizing(s) && !s.notify.ask
-        if account.starts_with("1") { assert current(s) == "C2" && s.drafts.lookup("C2") == .Some("unsent") }
-        else { assert s.drafts.len() == 0 && s.nav_file.is_empty() }
+        assert current(s) == "C2" && s.drafts.lookup("C2") == .Some("unsent")
+    }
+}
+
+test "an empty or rejected list after signing in keeps the draft and explains the failure" {
+    for host in ["slack", "google"] {
+        for empty in [false, true] {
+            let s = setup_live(host)
+            s.slack_client = "1.2"
+            s.google_client = "1234-test.apps.googleusercontent.com"
+            let here = current(s)
+            queue_do(mut s, .Edit("unsent"))
+            queue_do(mut s, .Setup(.Again(host.clone())))
+            queue_do(mut s, .Setup(.Authorize))
+            receive(mut s, s.serial, Reply {})
+            let failure = if empty { Reply { account: s.account.clone() } } else { Reply { error: "not signed in", errorCode: "signed_out" } }
+            queue_answer(mut s, "list", "", move failure)
+            assert s.live && !s.error.is_empty() && s.drafts.lookup(here) == .Some("unsent") && s.work.is_empty()
+            if !empty { assert s.setup.page == setup_form(s); continue }
+            assert s.setup.page == .Problem && current(s) == here
+            queue_do(mut s, .Setup(.Retry))
+            queue_answer(mut s, "list", "", account_reply())
+            assert s.setup.page == .Ready && s.drafts.lookup(here) == .Some("unsent")
+        }
     }
 }
 
@@ -480,15 +773,72 @@ test "a compose draft for an unknown conversation does not leave Splack restorin
     }
 }
 
+test "a partial list keeps a compose draft private until the same account confirms its destination" {
+    for reason in ["room list truncated at 1000", "rate limited by Slack (users.conversations); retry after 10s", "network error: offline", ""] {
+        let s = compose_fixture("C2")
+        let partial = roster_reply(["C1"])
+        partial.error = reason.clone()
+        partial.roomsTruncated = reason.starts_with("room list") || reason.is_empty()
+        queue_answer(mut s, "list", "", move partial)
+        assert !s.live && s.setup.page == .Problem && s.error.contains("incomplete")
+        assert s.destination == "C2" && s.prefill == "from the command line" && s.drafts.is_empty() && s.work.is_empty()
+        queue_do(mut s, .Setup(.Retry))
+        assert slot_list(helper_args(s.work[0])) == "--account=$ACCOUNT_A list"
+        queue_answer(mut s, "list", "", slot_reply(ACCOUNT_B, "other"))
+        assert !s.live && s.setup.page == .Problem && s.drafts.is_empty() && s.prefill == "from the command line"
+        queue_do(mut s, .Setup(.Retry))
+        queue_answer(mut s, "list", "", account_reply())
+        assert s.setup.page == .Ready && current(s) == "C2"
+        assert s.drafts.lookup("C2") == .Some("from the command line") && s.prefill.is_empty() && !writes_pending(s)
+    }
+}
+
 test "a compose draft survives an empty list until a retry finds its conversation" {
     let s = compose_fixture("C2")
     receive(mut s, s.serial, Reply { account: "11112222333344445555666677778888" })
     assert s.setup.page == .Problem && !s.live && s.error.contains("No conversations found")
     update(mut s, .Setup(.Retry))
     capture_request(mut s)
+    assert slot_list(helper_args(s.work[0])) == "--account=$ACCOUNT_A list"
     receive(mut s, s.serial, account_reply())
     assert s.setup.page == .Ready && current(s) == "C2"
     assert s.drafts.lookup("C2") == .Some("from the command line")
+}
+
+test "an account change before the first compose list cannot redirect the draft" {
+    for slot in ["slack", "google:2"] {
+        let s = State {}
+        s.book.items.push(SavedAccount { slot: slot.clone(), account: ACCOUNT_A })
+        start_account(mut s, Place { host: slot.clone(), room: "C2" }, "only for A")
+        s.setup.page = .Restoring
+        capture_request(mut s)
+        let prefix = if slot == "slack" { "" } else { "--slot=google:2 " }
+        assert slot_list(helper_args(s.work[0])) == "${prefix}--account=$ACCOUNT_A list"
+        let other = account_reply()
+        other.account = ACCOUNT_B
+        queue_answer(mut s, "list", "", move other)
+        assert !s.live && s.setup.page == .Problem && s.prefill == "only for A" && s.drafts.is_empty()
+        assert account_owner(s, slot) == ACCOUNT_A && s.work.is_empty()
+        queue_do(mut s, .Setup(.Retry))
+        queue_answer(mut s, "list", "", account_reply())
+        assert s.drafts.lookup("C2") == .Some("only for A") && !writes_pending(s)
+    }
+}
+
+test "a compose list requires an identity even when the requested conversation is present" {
+    let s = compose_fixture("C2")
+    let unknown = account_reply()
+    unknown.account = ""
+    queue_answer(mut s, "list", "", move unknown)
+    assert !s.live && s.setup.page == .Problem && s.prefill == "from the command line" && s.drafts.is_empty()
+    queue_do(mut s, .Setup(.Retry))
+    queue_answer(mut s, "list", "", Reply { account: ACCOUNT_A, error: "network error" })
+    assert !s.live && s.setup.page == .Problem && s.work.is_empty() && !invite_allowed(s)
+    queue_do(mut s, .Setup(.Retry))
+    assert slot_list(helper_args(s.work[0])) == "--account=$ACCOUNT_A list"
+    queue_answer(mut s, "list", "", slot_reply(ACCOUNT_B, "other"))
+    queue_do(mut s, .Setup(.Back))
+    assert s.prefill.is_empty() && s.setup.draft_account.is_empty() && s.drafts.is_empty() && !writes_pending(s)
 }
 
 test "a compose draft survives Keychain approval and a new sign-in without being sent" {

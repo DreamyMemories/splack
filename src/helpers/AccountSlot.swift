@@ -27,8 +27,8 @@ enum AccountSlot {
         return (number, Array(input.dropFirst()))
     }
 
-    /// What this process was asked to do, without the slot. Empty, and so never interactive, if invalid.
-    static func processArguments(provider: String) -> [String] {
-        (try? split(Array(CommandLine.arguments.dropFirst()), provider: provider).arguments) ?? []
+    /// What this process was asked to do, without the slot and account. Empty, and so never interactive, if invalid.
+    static func processArguments(_ input: [String] = Array(CommandLine.arguments.dropFirst()), provider: String) -> [String] {
+        (try? AccountCommand(split(input, provider: provider).arguments).arguments) ?? []
     }
 }

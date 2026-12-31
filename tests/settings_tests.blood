@@ -26,8 +26,7 @@ test "Settings sidebar visits every section with arrows and keeps the draft when
 }
 
 test "onboarding lets people choose appearance and keyboard behavior before signing in" {
-    let s = demo()
-    update(mut s, .Edit("stay in this demo"))
+    let s = State {}
     s.setup.page = .Welcome
     let b = nav_bench(move s, 820.0, 520.0)
     let page = shortcut_page().child("onboarding")
@@ -43,10 +42,8 @@ test "onboarding lets people choose appearance and keyboard behavior before sign
     assert !b.s.notify.ask && b.s.notify.queue.is_empty()
     nav_click(mut b, page.child("ready").child("open"))
     assert b.s.setup.page == .Welcome
-    nav_click(mut b, welcome.child("demo"))
-    assert !b.s.live && !setup_visible(b.s) && b.s.work.is_empty()
+    assert setup_empty(b.s)
     assert b.s.layout.arrow_edit && b.s.layout.vim && b.s.theme == BLOOD_RED && b.s.layout.zoom == 110
-    assert drafted(b.s, false) == "stay in this demo"
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/prefs")?
         b.s.prefs = "/prefs/theme"
@@ -305,7 +302,7 @@ test "Version opens from a palette alias or a remapped key with no automatic che
     command_open(mut b, ">whats new")
     editor_input(mut b, .Key { key: .Enter })
     assert b.s.settings && settings_selected(b.s) == .Version && b.s.updates.queued.is_empty() && !b.s.switching
-    assert b.s.updates.phase == .Idle && b.scene.rect_of(update_id("status").child("actions").child("Install & Restart")).is_some()
+    assert b.s.updates.phase == .Idle && b.scene.rect_of(check_id("Update now")).is_some()
     nav_click(mut b, settings_item_id(.Shortcuts))
     map_record(mut b, .Version, "version")
     map_key(mut b, 'y', M_CMD | M_SHIFT)
@@ -331,21 +328,150 @@ test "Version distinguishes bundled notes from a newer signed release even acros
         assert s.updates.installed.changes.len() == 1
         s.updates.reply = UpdateReply { current: "0.2.0", configured: false }
         let offline = version_summary(s.updates)
-        assert offline.installed == "Installed: Splack 0.2.0 (build 4)" && !offline.newer && offline.local && !offline.remote
+        assert offline.installed == "Splack 0.2.0 (build 4)" && !offline.newer && offline.local && !offline.remote
         s.updates.reply = std.json.decode<UpdateReply>(r#"{"current":"0.2.0","version":"0.3.0","build":5}"#)?
         let available = version_summary(s.updates)
-        assert available.available == "0.3.0" && available.heading == "What’s new in 0.2.0" && !available.remote
+        assert available.available == "0.3.0" && available.local && !available.remote
         s.updates.reply.changes = [ReleaseChange { title: "Search", detail: "New filters." }]
         let incoming = version_summary(s.updates)
-        assert incoming.remote && incoming.heading == "What’s new in 0.3.0" && incoming.installed.contains("0.2.0")
+        assert incoming.remote && incoming.available == "0.3.0" && incoming.installed.contains("0.2.0")
         s.updates.reply.version = "0.2.0"
         let build = version_summary(s.updates)
         assert build.available.contains("build 5") && build.installed.contains("build 4")
-        reset_demo(mut s)
+        reset_account(mut s)
         assert s.updates.installed.build == 4 && s.updates.reply.build == 5 && s.updates.page == .Hidden
         s.updates.reply = UpdateReply { current: "0.4.0", version: "0.3.0/../invalid" }
         assert !version_summary(s.updates).local && !version_summary(s.updates).newer
         update(mut s, .Updates(.Releases))
         assert s.url == "https://github.com/DreamyMemories/splack/releases"
     }
+}
+
+test "the release history packaged with Splack is readable by the Version page" {
+    provide { std.sys.SystemFs } {
+        // The build inserts the build number in WhatsNew.json after these tests run.
+        let installed = std.json.decode<ReleaseNotes>(std.sys.Fs.read_text("resources/WhatsNew.json")?)?
+        assert !version_history_load("resources/ReleaseHistory.json", installed).is_empty()
+    }
+}
+
+test "bundled release history is bounded, newest first and always older than this build" {
+    provide { std.sys.MemFs } {
+        let installed = ReleaseNotes { version: "0.10.1", build: 8 }
+        let path = "/ReleaseHistory.json"
+        assert version_history_load(path, installed).is_empty()
+        let newer = ReleaseNotes { version: "0.10.0", build: 7, changes: [ReleaseChange { title: "Files", detail: "Drop a file." }] }
+        let older = ReleaseNotes { version: "0.9.0", build: 6, changes: [ReleaseChange { title: "Search", detail: "Find a message." }] }
+        let history: Vec<ReleaseNotes> = [newer.clone(), older.clone()]
+        std.sys.Fs.write_atomic(path, std.json.encode(history))?
+        assert version_history_load(path, installed) == history
+        assert version_history_load(path, newer).is_empty()
+        let a = std.json.encode(older)
+        let b = std.json.encode(newer)
+        for invalid in ["", "[", " ".repeat(131073), "[$a,$b]", "[$a,$a]", r#"[{"version":"0.9.0","build":5}]"#] {
+            std.sys.Fs.write_atomic(path, invalid)?
+            assert version_history_load(path, installed).is_empty()
+        }
+        for invalid in ["0.2", "0.2.", ".0.2", "0..2", "0.00.2", "0.2.0001", "0.2.10000", "0.2.1.1", "0.2.+1", "0.2.1/", "０.2.1"] {
+            assert release_number(invalid).is_none()
+        }
+        assert release_number("9999.9999.9999").is_some()
+    }
+}
+
+test "What’s new expands each release independently and keeps choices through a download" {
+    let s = update_live()
+    s.updates.prefs.automatic = false
+    s.updates.installed = ReleaseNotes { version: "0.2.0", build: 4, changes: [ReleaseChange { title: "Files", detail: "Drop a file." }] }
+    s.updates.history = [ReleaseNotes { version: "0.1.0", build: 3, changes: [ReleaseChange { title: "Search", detail: "Find a message." }] }]
+    s.updates.reply = UpdateReply { current: "0.2.0" }
+    let b = nav_bench(move s, 1100.0, 760.0)
+    editor_action(mut b, .Updates(.Version))
+    let list = update_id("changes")
+    let offer = list.index(0).child("header")
+    let installed = list.index(1).child("header")
+    let earlier = list.index(2).child("header")
+    assert b.scene.rect_of(offer).is_none() && nav_text(b, installed.child("version")) == "0.2.0"
+    assert nav_text(b, earlier.child("version")) == "0.1.0" && unsaved_drawn(b, "Drop a file.") && !unsaved_drawn(b, "Find a message.")
+    nav_click(mut b, earlier)
+    assert unsaved_drawn(b, "Drop a file.") && unsaved_drawn(b, "Find a message.")
+    nav_click(mut b, installed)
+    assert !unsaved_drawn(b, "Drop a file.") && unsaved_drawn(b, "Find a message.")
+    nav_click(mut b, check_id("Check for updates"))
+    let reply = UpdateReply { current: "0.2.0", version: "0.2.0", build: 5, changes: [ReleaseChange { title: "Profiles", detail: "Click a name." }] }
+    check_answer(mut b, "check", reply.clone())
+    assert nav_text(b, offer.child("version")) == "0.2.0 (build 5)" && nav_text(b, installed.child("version")) == "0.2.0 (build 4)"
+    assert unsaved_drawn(b, "Click a name.") && !unsaved_drawn(b, "Drop a file.") && unsaved_drawn(b, "Find a message.")
+    nav_click(mut b, offer)
+    nav_click(mut b, check_id("Download"))
+    reply.ready = true
+    reply.sha256 = "a".repeat(64)
+    check_answer(mut b, "download", reply.clone())
+    assert !unsaved_drawn(b, "Click a name.") && unsaved_drawn(b, "Find a message.") && update_ready(b.s)
+    reply.build = 6
+    update_receive(mut b.s, "automatic", move reply, 9)
+    nav_frame(mut b)
+    assert unsaved_drawn(b, "Click a name.") && unsaved_drawn(b, "Find a message.")
+    assert b.s.updates.queued.is_empty() && b.s.updates.phase == .Idle && b.s.url.is_empty()
+}
+
+test "the keyboard can read changes and reach older releases beyond the viewport" {
+    let s = update_live()
+    s.updates.reply = UpdateReply { current: "0.2.0", latest: true }
+    s.updates.installed = ReleaseNotes { version: "0.2.0", build: 4,
+        changes: [ReleaseChange { title: "Change $i", detail: "Messages and replies. ".repeat(5) } for i in 0..10u64] }
+    s.updates.history = [ReleaseNotes { version: "0.1.0", build: 3, changes: [ReleaseChange { title: "Early change", detail: "Find a message." }] }]
+    let b = nav_bench(move s, 546.6875, 346.6875)
+    editor_action(mut b, .Updates(.Version))
+    let page = shortcut_page().child("updates")
+    let current = update_id("changes").index(1).child("header")
+    let earlier = update_id("changes").index(2).child("header")
+    tab_to(mut b, update_id("notes").child("GitHub releases"))
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.scene.focused() == current
+    editor_input(mut b, .Key { key: .PageDown })
+    assert b.scene.scroll_of(page) > 0.0
+    editor_input(mut b, .Key { key: .PageUp })
+    assert b.scene.scroll_of(page) < 1.0
+    editor_input(mut b, .Key { key: .Tab })
+    assert b.scene.focused() == earlier && b.scene.focus_visible()
+    editor_input(mut b, .Key { key: .Right })
+    assert unsaved_drawn(b, "Find a message.") && nav_rect(b, earlier).y >= nav_rect(b, page).y
+    for key in [ui.engine.HOST_KEY_SPACE, ui.engine.HOST_KEY_ENTER] { map_key(mut b, key, ui.engine.MOD_REPEAT) }
+    assert unsaved_drawn(b, "Find a message.")
+    editor_input(mut b, .Key { key: .Space })
+    assert !unsaved_drawn(b, "Find a message.")
+    editor_input(mut b, .Key { key: .Up })
+    assert b.scene.focused() == current
+    editor_input(mut b, .Key { key: .Left })
+    assert !unsaved_drawn(b, "Change 9")
+    editor_input(mut b, .Key { key: .Enter })
+    assert unsaved_drawn(b, "Change 9") && b.s.updates.queued.is_empty()
+    editor_input(mut b, .Key { key: .PageDown })
+    editor_input(mut b, .Key { key: .Escape })
+    editor_action(mut b, .Updates(.Show))
+    assert b.scene.scroll_of(page) < 1.0 && nav_rect(b, check_id("Check for updates")).y >= nav_rect(b, page).y
+}
+
+test "a background update leaves the change being read in place" {
+    let s = update_live()
+    s.updates.reply = UpdateReply { current: "0.2.0" }
+    s.updates.installed = ReleaseNotes { version: "0.2.0", build: 4,
+        changes: [ReleaseChange { title: "Change $i", detail: "Read a thread." } for i in 0..12u64] }
+    let b = nav_bench(move s, 546.6875, 346.6875)
+    editor_action(mut b, .Updates(.Version))
+    editor_input(mut b, .Key { key: .PageDown })
+    let change = update_id("changes").index(1).child("items").index(3)
+    let before = nav_rect(b, change)
+    assert before.h > 0.0 && before.y > 0.0 && before.bottom() < 346.6875
+    let offer = UpdateReply { current: "0.2.0", version: "0.3.0", build: 5 }
+    b.s.updates.queued = "automatic"
+    check_answer(mut b, "automatic", offer.clone())
+    assert b.scene.rect_of(check_id("Download")).is_some() && b.scene.rect_of(update_id("changes").index(0)).is_none()
+    assert feed_near(nav_rect(b, change).y, before.y)
+    offer.changes = [ReleaseChange { title: "Profiles", detail: "Click a name." }]
+    b.s.updates.queued = "automatic"
+    check_answer(mut b, "automatic", move offer)
+    assert unsaved_drawn(b, "Click a name.") && nav_rect(b, change).h == before.h
+    assert feed_near(nav_rect(b, change).y, before.y)
 }

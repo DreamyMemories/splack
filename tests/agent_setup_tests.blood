@@ -1,0 +1,108 @@
+namespace splack
+
+priv fn agent_fixture(slot: u64) -> State {
+    let s = State { live: true, host: "slack", slot, account: ACCOUNT_C.clone(), settings: true,
+        rooms: [Room { id: "C123", name: "release" }, Room { id: "D987", name: "Rae", dm: true }] }
+    account_note(mut s, ACCOUNT_C, "Harbor")
+    s.drafts.insert("C123", "private draft")
+    update(mut s, .Setup(.Show))
+    move s
+}
+
+test "agent setup requires review, copies only the chosen Slack scope and preserves the draft" {
+    for slot in [1u64, 2, 8] {
+        let s = agent_fixture(slot)
+        let bound = if slot == 1 { "slack" } else { "slack:$slot" }
+        let .Some(scope) = agent_current(s) else { assert false; return }
+        update(mut s, .Setup(.Agent(.Open(scope))))
+        let path = "/tools/Dev’s Mac/splack-mcp"
+        update(mut s, .Setup(.Agent(.Path(path.clone()))))
+        update(mut s, .Setup(.Agent(.Copy(.OpenCode))))
+        assert s.setup.page == .Agent && !s.setup.agent.confirmed && s.setup.agent.path.is_empty() && s.clipboard.is_empty()
+        update(mut s, .Setup(.Agent(.Confirm)))
+        update(mut s, .Setup(.Agent(.Path(path.clone()))))
+        update(mut s, .Setup(.Agent(.Copy(.OpenCode))))
+        let json = std.mem.take(mut s.clipboard)
+        assert json.contains("\"disabled\": true") && json.contains("\"type\": \"local\"") && json.contains("\"$$schema\"")
+        let command: Vec<str> = [path.clone(), "--read-only", "--slot=$bound", "--account=$ACCOUNT_C", "--allow", "slack:C123"]
+        assert json.contains(std.json.encode(command))
+        for secret in ["D987", "Rae", "private draft", "Harbor", "release"] { assert !json.contains(secret) }
+        update(mut s, .Setup(.Agent(.Copy(.Claude))))
+        assert s.clipboard == "claude mcp add --scope local --transport stdio splack-read -- '$path' --read-only --slot=$bound --account=$ACCOUNT_C --allow slack:C123"
+        assert s.work.is_empty() && s.pending.is_empty() && s.url.is_empty()
+        s.clipboard = ""
+        update(mut s, .Close)
+        update(mut s, .Setup(.Agent(.Copy(.Claude))))
+        assert s.clipboard.is_empty() && s.setup.agent.scope.is_none() && s.setup.agent.path.is_empty()
+        assert s.drafts.lookup("C123") == .Some("private draft") && active_slot(s) == bound && current(s) == "C123"
+    }
+}
+
+test "a stale agent setup cannot follow a changed sign-in, room, or session" {
+    for change in 0..11u64 {
+        let s = agent_fixture(2)
+        let .Some(scope) = agent_current(s) else { assert false; return }
+        update(mut s, .Setup(.Agent(.Open(scope.clone()))))
+        update(mut s, .Setup(.Agent(.Confirm)))
+        update(mut s, .Setup(.Agent(.Path("/opt/splack-mcp"))))
+        match change {
+            0 => s.locked = true
+            1 => s.expired = true
+            2 => s.demo_only = true
+            3 => s.slot = 1
+            4 => s.host = "google"
+            5 => s.rooms[0].gone = true
+            6 => s.active = 1
+            7 => s.account = ACCOUNT_A.clone()
+            8 => s.book.items[0].account = ACCOUNT_A.clone()
+            9 => s.inbox.open = true
+            _ => s.rosters.insert("slack:2", RosterClock { hold: 0, due: 0, stopped: true })
+        }
+        for client in [AgentClient.OpenCode, .Claude] { update(mut s, .Setup(.Agent(.Copy(client)))) }
+        assert s.clipboard.is_empty() && s.work.is_empty()
+        update(mut s, .Setup(.Back))
+        update(mut s, .Setup(.Back))
+        update(mut s, .Setup(.Agent(.Open(scope))))
+        assert s.setup.page == .Welcome && s.setup.agent.scope.is_none()
+    }
+}
+
+test "agent setup refuses malformed arguments and quotes the executable as one path" {
+    let s = agent_fixture(1)
+    for room in ["C1;touch", "G3 --allow", "D4\n", "CéA", "spaces/123", "T123"] {
+        s.rooms[0].id = room.clone()
+        assert agent_current(s).is_none()
+    }
+    s.active = 1
+    let .Some(scope) = agent_current(s) else { assert false; return }
+    update(mut s, .Setup(.Agent(.Open(scope))))
+    update(mut s, .Setup(.Agent(.Confirm)))
+    for bad in ["", "splack-mcp", "../bin/splack-mcp", "/a/../bin/splack-mcp", "/tmp/tool", "/{env:HOME}/splack-mcp", "/a\nb/splack-mcp"] {
+        update(mut s, .Setup(.Agent(.Path(bad.clone()))))
+        update(mut s, .Setup(.Agent(.Copy(.OpenCode))))
+        assert s.clipboard.is_empty() && !s.error.is_empty() && s.setup.agent.copied.is_none()
+    }
+    update(mut s, .Setup(.Agent(.Path("/Dev team's folders/$$project/splack-mcp"))))
+    update(mut s, .Setup(.Agent(.Copy(.Claude))))
+    assert s.clipboard.contains("-- '/Dev team'\\''s folders/$$project/splack-mcp' --read-only") && s.clipboard.ends_with("--allow slack:D987")
+}
+
+test "agent setup keyboard review is separate from copying and Escape forgets the selection" {
+    for (w, h) in [(1100.0f32, 760.0f32), (546.6875, 346.6875)] {
+        let b = nav_bench(agent_fixture(2), w, h)
+        let open = shortcut_page().child("onboarding").child("Your accounts").child("actions").child("agent")
+        let page = shortcut_page().child("agent")
+        nav_input(mut b, .Activate { id: open })
+        assert b.s.setup.page == .Agent && b.scene.focused() == page.child("actions").child("use")
+        map_key(mut b, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+        assert !b.s.setup.agent.confirmed
+        nav_input(mut b, .Key { key: .Enter })
+        assert b.s.setup.agent.confirmed && b.scene.focused() == page.child("path")
+        map_key(mut b, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+        assert b.s.setup.agent.path.is_empty() && b.s.clipboard.is_empty()
+        nav_input(mut b, .Key { key: .Escape })
+        assert b.s.setup.page == .Agent && !b.s.setup.agent.confirmed
+        nav_input(mut b, .Key { key: .Escape })
+        assert b.s.setup.page == .Welcome && b.s.setup.agent.scope.is_none() && b.s.work.is_empty()
+    }
+}

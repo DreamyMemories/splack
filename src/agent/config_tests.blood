@@ -77,3 +77,97 @@ test "only a clear yes counts as sent" {
         assert verdict_of(odd).0 == .Unconfirmed
     }
 }
+
+priv const KEY: str = "0123456789abcdef0123456789abcdef"
+
+test "read-only access takes its four options in any order" {
+    let c = parse_args(["--read-only", "--slot=slack", "--account=$KEY", "--allow", "slack:C123"])?
+    assert c.mode == .ReadOnly && c.bound == Bound { slot: 1, account: KEY }
+    assert c.rooms == [Room { provider: "slack", id: "C123" }]
+    for n in 2..9u64 {
+        assert parse_args(["--allow", "slack:C123", "--account=$KEY", "--slot=slack:$n", "--read-only"])?.bound.slot == n
+    }
+    // Without it, nothing is tied to an account.
+    assert parse_args(["--allow", "slack:C123"])?.bound == Bound {}
+}
+
+test "read-only access refuses anything missing, repeated or mixed" {
+    let good: Vec<str> = ["--read-only", "--slot=slack:2", "--account=$KEY", "--allow", "slack:C123"]
+    assert !refused(good)
+    for i in 0..3u64 {
+        let less = good.clone()
+        let _ = less.try_remove(i)
+        assert refused(less)
+        let twice = good.clone()
+        twice.push(good[i].clone())
+        assert refused(twice)
+    }
+    assert refused(good[0..3].to_vec())
+    assert refused(good[0..4].to_vec())
+    for extra in [["--allow", "slack:C123"], ["--allow", "slack:C999"], ["--allow", "google:spaces/A"], ["--interval", "30"], ["--slot=slack", "--read-only"], ["--demo", "--demo"]] {
+        let more = good.clone()
+        for arg in extra { more.push(arg.clone()) }
+        assert refused(more)
+    }
+    for extra in ["--demo", "--yes", "", "slack:C123"] {
+        let more = good.clone()
+        more.push(extra.clone())
+        assert refused(more)
+        let before: Vec<str> = [extra.clone()]
+        for arg in good { before.push(arg.clone()) }
+        assert refused(before)
+    }
+    for one in ["--read-only", "--read-only=true", "--slot=slack", "--account=$KEY"] { assert refused([one.clone()]) }
+}
+
+test "read-only access takes only exact slots, keys and rooms" {
+    for slot in ["", "slack:", "slack:0", "slack:1", "slack:02", "slack:9", "slack:10", "slack:2 ", "Slack", "google", "google:2", "2"] {
+        assert refused(["--read-only", "--slot=$slot", "--account=$KEY", "--allow", "slack:C123"])
+    }
+    for key in ["", "abc", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdeg", "${KEY}0", " $KEY"] {
+        assert refused(["--read-only", "--slot=slack", "--account=$key", "--allow", "slack:C123"])
+    }
+    for room in ["google:spaces/A", "slack:general", "slack:C12c", "slack:", "slack:U123", "slack:C123,C999", "C123", "--demo"] {
+        assert refused(["--read-only", "--slot=slack", "--account=$KEY", "--allow", room.clone()])
+    }
+    // The key isn't repeated to whoever reads the client's log.
+    match try { parse_args(["--read-only", "--account=${KEY}0"])? } {
+        .Err(BadArgs { message }) => assert !message.contains(KEY)
+        .Ok(_) => assert false
+    }
+}
+
+test "the helper gets the slot first, then the account" {
+    let rest: Vec<str> = ["history", "C123"]
+    assert helper_args(Bound {}, rest) == rest
+    assert helper_args(Bound { account: KEY }, rest) == ["--account=$KEY", "history", "C123"]
+    assert helper_args(Bound { slot: 8, account: KEY }, rest) == ["--slot=slack:8", "--account=$KEY", "history", "C123"]
+}
+
+priv fn post_in(ts: str, thread: str) -> Message { Message { ts: ts.clone(), thread: thread.clone() } }
+
+test "a bound read refuses another account or conversation" {
+    let bound = Bound { account: KEY }
+    let list = Job { verb: "status", provider: "slack", room: "C123", bound: bound.clone() }
+    assert mismatch(list, Reply { error: "", account: KEY }) == ""
+    assert mismatch(list, Reply { error: "" }) == "account_changed"
+    assert mismatch(list, Reply { error: "offline" }) == ""
+    assert mismatch(list, Reply { error: "offline", account: "f" }) == "account_changed"
+    assert mismatch(list, Reply { error: "", account: KEY, accountChanged: true }) == "account_changed"
+    let history = Job { verb: "history", provider: "slack", room: "C123", bound: bound.clone() }
+    assert mismatch(history, Reply { error: "", account: KEY, readRoom: "C123" }) == ""
+    assert mismatch(history, Reply { error: "" }) == "account_changed"
+    assert mismatch(history, Reply { error: "offline", messages: [Message {}] }) == "account_changed"
+    assert mismatch(history, Reply { error: "", account: KEY }) == "bad_response"
+    assert mismatch(history, Reply { error: "", account: KEY, readRoom: "C777" }) == "bad_response"
+    assert mismatch(history, Reply { error: "", account: KEY, readRoom: "C123", roomsTruncated: true }) == "bad_response"
+    assert mismatch(history, Reply { error: "", accountChanged: true }) == "account_changed"
+    assert mismatch(history, Reply { error: "", account: KEY, readRoom: "C123", messages: [Message { room: "C999" }] }) == "bad_response"
+    assert mismatch(history, Reply { error: "", rooms: [RoomInfo { id: "C999" }] }) == "bad_response"
+    let thread = Job { verb: "replies", provider: "slack", room: "C123", thread: "1.000001", bound }
+    assert mismatch(thread, Reply { error: "", account: KEY, readRoom: "C123", messages: [post_in("1.000001", "1.000001"), post_in("2.000001", "1.000001")] }) == ""
+    assert mismatch(thread, Reply { error: "", account: KEY, readRoom: "C123", messages: [post_in("2.000001", "1.000001")] }) == "bad_response"
+    assert mismatch(thread, Reply { error: "", account: KEY, readRoom: "C123", messages: [post_in("1.000001", "1.000001"), post_in("2.000001", "2.000001")] }) == "bad_response"
+    assert mismatch(thread, Reply { error: "", account: KEY, readRoom: "C123" }) == "bad_response"
+    assert mismatch(thread, Reply { error: "offline" }) == ""
+}

@@ -195,7 +195,7 @@ priv fn prefetch_held(s: State, now: u64, focus: WindowFocus) -> bool {
     !s.live || s.rooms.is_empty() || !local_account(s.account) || s.locked || s.expired || s.paused || (!s.nav_file.is_empty() && !s.nav_known) ||
         s.retry.limited || focus == .Inactive || s.settings || setup_visible(s) || s.account_menu || s.search.open || viewer_open(s) ||
         s.profile.is_some() || emoji_open(s) || format_open(s) || actions_visible(s) || dragging || pane_dragging(s) || s.panel_drag.is_some() || s.nav.menu.is_some() ||
-        changing_account(s) || writes_pending(s) || !s.pending.is_empty() || !s.context.is_empty() || s.prefetch.pace.resume > now
+        changing_account(s) || writes_pending(s) || !s.pending.is_empty() || !s.context.is_empty() || s.prefetch.pace.resume > now || google_waiting_to_read(s, now)
 }
 
 /// One guess at a time, at most two history reads in all, and a worker left
@@ -271,6 +271,8 @@ priv fn prefetch_next(mut s: State, scene: ui.Scene<Msg>, now: u64, focus: Windo
     }
     let starts = s.prefetch.pace.starts.len()
     if starts >= 6 || !prefetch_slot(s, id, cause) { return 0 }
+    // A guess must not take the reads that are left for clicks.
+    if cause != .Press && s.host == "slack" && history_spent(s, active_slot(s), now) >= HISTORY_BUDGET { return 0 }
     let ready = s.prefetch.due
     if starts > 0 { ready = std.num.max(ready, s.prefetch.pace.starts[starts - 1] + gap) }
     if ready > now { return ready }
@@ -348,6 +350,9 @@ priv fn prefetch_adopt(mut s: State, slot: str) -> Option<Request> {
     s.work.try_remove(i)
 }
 
+/// A minute after a failure, or longer when the server asked for it.
+priv fn prefetch_wait(error: str) -> u64 { std.num.max(PREFETCH_MINUTE, (retry_delay(error) ?? 0) * SYNC_SECOND) }
+
 /// Keep a page with the account it was read for. Its rooms and unread states stay as they are.
 /// Returns whether to draw a new frame.
 priv fn prefetch_away_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> bool {
@@ -361,7 +366,8 @@ priv fn prefetch_away_receive(mut s: State, r: Request, move reply: Reply, now: 
         if !reply.error.is_empty() || reply.messages.len() > 40 {
             let limited = reply.error.starts_with("rate limited")
             if limited { a.retry = history_retry(reply.error, a.retry) }
-            a.pace.resume = std.num.max(a.pace.resume, now + (if limited { 5u64 } else { 1u64 }) * PREFETCH_MINUTE)
+            let delay = std.num.max(prefetch_wait(reply.error), if limited { 5u64 * PREFETCH_MINUTE } else { 0 })
+            a.pace.resume = std.num.max(a.pace.resume, now + delay)
         } else if !a.history.contains(r.id) && a.hidden is .Some(hidden) && !hidden.contains(r.id) && a.rooms.find_index(|room| room.id == r.id && !room.gone).is_some() {
             let _ = a.warmed.shift_remove(r.id)
             if a.warmed.len() >= PREFETCH_GOOGLE_PAGES { let _ = a.warmed.shift_remove(a.warmed.keys_view()[0].clone()) }
@@ -400,7 +406,7 @@ priv fn prefetch_receive(mut s: State, id: str, move reply: Reply, now: u64) {
         return
     }
     if !reply.error.is_empty() || reply.messages.len() > 40 {
-        s.prefetch.pace.resume = std.num.max(s.prefetch.pace.resume, now + PREFETCH_MINUTE)
+        s.prefetch.pace.resume = std.num.max(s.prefetch.pace.resume, now + prefetch_wait(reply.error))
         return
     }
     if !s.live || s.expired || s.locked || !prefetch_missing(s, id) || nav_find(s, id).is_none() { return }

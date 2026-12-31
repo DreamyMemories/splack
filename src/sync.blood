@@ -14,10 +14,14 @@ priv struct SyncAskRoom { id: str, after: str, active: str }
 priv struct SyncAskThread { room: str, id: str, after: str }
 @derive(std.Json)
 priv struct SyncAsk {
-    epoch: str, rooms: Vec<SyncAskRoom> = [], take: u64 = 0
-    threads: Vec<SyncAskThread> = [], takeThreads: u64 = 0
+    epoch: str, rooms: Vec<SyncAskRoom> = [], take: u64 = 0, historyReads: u64 = 0
+    threads: Vec<SyncAskThread> = [], takeThreads: u64 = 0, skipThreads: bool = false
     discover: bool = false, hints: bool = false
 }
+
+/// `retryAfter` is in seconds, or 0 when Slack did not say.
+@derive(std.Json)
+priv struct MethodLimit { method: str, retryAfter: u64 = 0 }
 
 @derive(std.Json)
 priv struct SyncPage {
@@ -60,6 +64,10 @@ priv struct SyncSlot {
     due: u64 = 0
     /// The end of a provider's limit. Nothing brings it forward.
     limited: u64 = 0
+    /// The end of Slack's limit on threads, which leaves conversations alone.
+    threads: u64 = 0
+    /// When Slack's history was read in the last minute, by anything in this account.
+    reads: Vec<u64> = []
     failures: u64 = 0
     /// Halves the budget and doubles the interval, once per limit reached.
     penalty: u64 = 0
@@ -68,8 +76,6 @@ priv struct SyncSlot {
     discover: u64 = 0
     hints: u64 = 0
     list: u64 = 0
-    /// An inactive account's own history limit was taken into account.
-    held: bool = false
     /// The pass being merged changed when a conversation was last active, or its unread state.
     heard: bool = false
     bold: bool = false
@@ -99,8 +105,15 @@ priv const SYNC_LIST: u64 = 1800 * SYNC_SECOND
 priv const SYNC_GONE: u64 = 1800 * SYNC_SECOND
 /// A pass this close runs with the current wakeup instead of causing another. Never before a limit ends.
 priv const SYNC_SLACK: u64 = 2 * SYNC_SECOND
-/// Requests per pass. Three passes a minute leave half of Slack's 50 for the person using the app.
+/// Requests per pass. New conversations and search results share these, so three passes a minute
+/// leave half of Slack's 50 for the person using the app.
 priv const SYNC_ROOMS: u64 = 8
+/// What a pass still reads when clicks used up the budget, so every conversation keeps getting turns.
+priv const SYNC_ROOMS_BUSY: u64 = 2
+/// History reads in a minute after which background work gives way. Slack allows at least 50.
+priv const HISTORY_BUDGET: u64 = 40
+/// The most conversations that `sync_rooms` fills a list up to, like the helpers' own lists.
+priv const SYNC_LISTED: u64 = 1000
 priv const SYNC_THREADS: u64 = 3
 priv const SYNC_SEEN: u64 = 1024
 
@@ -181,11 +194,67 @@ priv fn sync_interval(s: State, slot: str, rec: SyncSlot) -> u64 {
 
 /// Seconds a provider asked to wait, or a minute when it did not say.
 priv fn sync_retry(error: str) -> u64 {
-    let parts = error.split("retry after ")
-    if parts.len() < 2 { return 60 }
-    let end = parts[1].find("s") ?? 0
-    let seconds: Option<u64> = try std.num.parse_u64(parts[1][0..end])
-    std.num.clamp(seconds ?? 60u64, 1u64, 86_400u64)
+    std.num.max(retry_delay(error) ?? 60u64, 1u64)
+}
+
+/// A delayed Google read holds automatic reads for this account. A person may still open a room.
+priv fn google_waiting_to_read(s: State, now: u64) -> bool {
+    if s.host != "google" { return false }
+    s.sync.slots.get_view(active_slot(s)) is .Some(rec) && rec.account == s.account && rec.limited > now
+}
+
+priv fn google_read_delay(mut s: State, r: Request, reply: Reply, now: u64) {
+    if reply.error.is_empty() || !(r.verb == "history" || r.verb == "earlier" || r.verb == "replies" || r.verb == "roster") { return }
+    let slot = if r.slot.is_empty() { s.host.clone() } else { r.slot.clone() }
+    if slot_host(slot) != "google" || r.account.is_empty() || sync_account(s, slot) != r.account || reply.accountChanged ||
+       (!reply.account.is_empty() && reply.account != r.account) { return }
+    if retry_delay(reply.error) is .Some(seconds) { google_hold_reads(mut s, slot, r.account, now, seconds) }
+}
+
+/// Even the first list can come with a delay, before the account has a background schedule.
+priv fn google_hold_reads(mut s: State, slot: str, account: str, now: u64, seconds: u64) {
+    if seconds == 0 || slot_host(slot) != "google" || !local_account(account) { return }
+    let rec = s.sync.slots.remove(slot) ?? SyncSlot { account: "" }
+    if rec.account != account { rec = SyncSlot { account: account.clone(), start: now, due: now + 5 * SYNC_SECOND, list: now + SYNC_LIST } }
+    rec.limited = std.num.max(rec.limited, now + seconds * SYNC_SECOND)
+    if sync_active(s, slot) { s.prefetch.pace.resume = std.num.max(s.prefetch.pace.resume, rec.limited) }
+    s.sync.slots.insert(slot.clone(), move rec)
+}
+
+/// The limit an answer reports for one method, as an error that `history_retry` understands, or "".
+/// Slack limits each method on its own. Google's helper only reports what stopped the read itself.
+priv fn limit_error(host: str, reply: Reply, method: str) -> str {
+    for limit in reply.limits {
+        if limit.method == method { return "rate limited by Slack ($method); ${if limit.retryAfter > 0 { "retry after ${limit.retryAfter}s" } else { "retry later" }}" }
+    }
+    if !reply.error.starts_with("rate limited") || (host == "slack" && reply.error.starts_with("rate limited by Slack (") && !reply.error.contains("($method)")) { return "" }
+    reply.error.clone()
+}
+
+/// How many times this account read Slack's history in the last minute.
+priv fn history_spent(s: State, slot: str, now: u64) -> u64 {
+    if s.sync.slots.get_view(slot) is .Some(rec) { sync_spent(rec, now) } else { 0 }
+}
+
+priv fn sync_spent(rec: SyncSlot, now: u64) -> u64 {
+    let n: u64 = 0
+    for at in rec.reads { if at + SYNC_BACKGROUND > now { n += 1 } }
+    n
+}
+
+/// Count a read that is about to start. A pass is counted by its pages instead.
+priv fn history_spend(mut s: State, r: Request, now: u64) {
+    if r.verb != "history" && r.verb != "earlier" && r.verb != "around" { return }
+    let slot = if r.slot == request_slot(s) { active_slot(s) } else { r.slot.clone() }
+    if slot_host(slot) != "slack" { return }
+    // Both sides of a search result are read.
+    let reads: u64 = if r.verb == "around" { 2 } else { 1 }
+    let _ = s.sync.slots.modify(slot, { mut rec => sync_spend(mut rec, reads, now) })
+}
+
+priv fn sync_spend(mut rec: SyncSlot, reads: u64, now: u64) {
+    rec.reads.retain { at => at + SYNC_BACKGROUND > now }
+    for _ in 0..reads { rec.reads.push(now) }
 }
 
 /// Queue the passes that are due and return when to look again, or 0. It runs after every event, so it
@@ -212,7 +281,7 @@ priv fn sync_scan(mut s: State, now: u64, wall: i64, focus: WindowFocus) -> u64 
         // The network usually needs a moment after waking. Its earlier failures say nothing now.
         if slept { rec.failures = 0; rec.quiet = 0; rec.due = now + 3 * SYNC_SECOND }
         if returned { rec.quiet = 0; rec.due = std.num.min(rec.due, now + SYNC_SECOND) }
-        sync_hold(s, slot, mut rec, now)
+        sync_hold(mut s, slot, mut rec, now)
         let due = std.num.max(rec.due, rec.limited)
         if sync_waiting(s, slot) {
             // The answer sets the next time.
@@ -227,16 +296,19 @@ priv fn sync_scan(mut s: State, now: u64, wall: i64, focus: WindowFocus) -> u64 
 }
 
 /// Both kinds of reads share the provider's quota, so the limit one of them met holds for the other.
-priv fn sync_hold(s: State, slot: str, mut rec: SyncSlot, now: u64) {
+priv fn sync_hold(mut s: State, slot: str, mut rec: SyncSlot, now: u64) {
     let retry = s.retry
     if !sync_active(s, slot) {
         let .Some(a) = s.accounts.get_view(slot) else { return }
         retry = a.retry
     }
-    if !retry.limited { rec.held = false; return }
-    if rec.held { return }
-    rec.held = true
-    rec.limited = std.num.max(rec.limited, now + (retry.skip + 1) * SYNC_INTERVAL)
+    if !retry.limited { return }
+    let until = retry.until
+    if until == 0 {
+        until = now + (retry.skip + 1) * SYNC_INTERVAL
+        if sync_active(s, slot) { s.retry.until = until } else { let _ = s.accounts.modify(slot, { mut a => a.retry.until = until }) }
+    }
+    rec.limited = std.num.max(rec.limited, until)
 }
 
 priv fn sync_queue(mut s: State, slot: str, mut rec: SyncSlot, now: u64) {
@@ -249,7 +321,8 @@ priv fn sync_queue(mut s: State, slot: str, mut rec: SyncSlot, now: u64) {
     else if !rec.epoch.is_empty() {
         ask = sync_plan(s, slot, rec, now)
         if host == "slack" {
-            ask.discover = rec.discover <= now
+            // A full list has no place for a new conversation.
+            ask.discover = rec.discover <= now && ask.rooms.len() < SYNC_LISTED
             if ask.discover { rec.discover = now + SYNC_DISCOVER }
         }
     }
@@ -298,6 +371,11 @@ priv fn sync_plan(s: State, slot: str, rec: SyncSlot, now: u64) -> SyncAsk {
 
 priv fn sync_choose(host: str, rec: SyncSlot, rooms: Vec<Room>, threads: Threads, panes: Vec<str>, covered: str, prefs: RoomPrefs, now: u64) -> SyncAsk {
     let ask = SyncAsk { epoch: rec.epoch.clone(), take: std.num.max(1u64, SYNC_ROOMS >> rec.penalty) }
+    if host == "slack" {
+        let left = HISTORY_BUDGET - std.num.min(HISTORY_BUDGET, sync_spent(rec, now))
+        ask.take = std.num.min(ask.take, std.num.max(SYNC_ROOMS_BUSY, left))
+        ask.historyReads = ask.take
+    }
     let order: Vec<(u64, u64)> = []
     for i in 0..rooms.len() {
         let id = rooms[i].id
@@ -355,7 +433,10 @@ priv fn sync_choose(host: str, rec: SyncSlot, rooms: Vec<Room>, threads: Threads
         let t = threads.items[i]
         ask.threads.push(SyncAskThread { room: t.room.clone(), id: t.id.clone(), after: sync_floor(rec, thread_draft_key(t)) })
     }
-    ask.takeThreads = std.num.min(std.num.max(1u64, SYNC_THREADS >> rec.penalty), ask.threads.len())
+    // No planned threads can also mean none are known yet. During a limit even a search
+    // result has to wait, and its cursor must stay where it is.
+    ask.skipThreads = rec.threads > now
+    ask.takeThreads = if ask.skipThreads { 0u64 } else { std.num.min(std.num.max(1u64, SYNC_THREADS >> rec.penalty), ask.threads.len()) }
     move ask
 }
 
@@ -528,8 +609,14 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
             // The account opened in the meantime and asks for its own list. Access that ended counts now.
             roster_mark(mut s.rooms, reply)
         }
-        // Without any list, unread states would stay old for as long as after a good one.
-        if !reply.error.is_empty() && (reply.rooms.is_empty() || reply.error.starts_with("rate limited")) { rec.list = std.num.min(rec.list, now + (SYNC_BACKOFF << rec.penalty)) }
+        // A list interrupted by Slack can be continued on the first pass after its own limit,
+        // even if the wait is longer than a normal refresh. Missing names can wait as usual.
+        let wait = if slot_host(slot) == "slack" { limit_error("slack", reply, "users.conversations") } else { "" }
+        if wait.contains("(users.conversations)") {
+            rec.list = now + sync_retry(wait) * SYNC_SECOND
+        } else if !reply.error.is_empty() && (reply.rooms.is_empty() || !roster_arrived(reply.error, reply.roomsTruncated)) {
+            rec.list = std.num.min(rec.list, now + (SYNC_BACKOFF << rec.penalty))
+        }
     } else if rec.epoch.is_empty() {
         if sync_later(reply.clock, "") {
             rec.epoch = reply.clock.clone()
@@ -540,6 +627,11 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
         // A row under the pointer or in a menu must not move. A new conversation is found again later.
         if active && (s.nav.drag.is_some() || s.nav.menu.is_some() || s.nav.pressed) { reply.rooms = [] }
         let pages = std.mem.take(mut reply.pages)
+        if slot_host(slot) == "slack" {
+            let reads: u64 = 0
+            for page in pages { if page.thread.is_empty() { reads += 1 } }
+            sync_spend(mut rec, reads, now)
+        }
         let view = sync_view(s, slot, r.account, now)
         if posts && active { view.guesses = sync_guesses(s, slot, r.account, s.threads, pages) }
         else if posts && s.accounts.get_view(slot) is .Some(a) { view.guesses = sync_guesses(s, slot, r.account, a.threads, pages) }
@@ -573,7 +665,7 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
         if rec.bold { s.moves.unread += 1 }
         if rec.named { sender_moved(mut s) }
     } else if rec.heard { let _ = s.accounts.modify(slot, { mut a => a.storage.history.changed = true }) }
-    if reply.hintsFailed { rec.hints = now + SYNC_NO_HINTS }
+    if reply.hintsFailed { rec.hints = now + std.num.max(SYNC_NO_HINTS, std.num.min(reply.hintsRetryAfter, 86_400u64) * SYNC_SECOND) }
     let marked = r.verb == "sync" && google_unread(mut s, slot, r.account, reply)
     // Sync can deliver a reply that an earlier unread search found, even on a pass without search.
     if active && (posts || marked) && reply.account == r.account { google_look(mut s) }
@@ -660,32 +752,53 @@ priv fn sync_stop(mut s: State, slot: str, locked: bool) {
 
 priv fn sync_schedule(mut s: State, slot: str, mut rec: SyncSlot, reply: Reply, arrived: bool, now: u64) {
     if arrived { rec.quiet = 0 } else { rec.quiet += 1 }
-    if reply.error.starts_with("rate limited") {
-        let wait = sync_retry(reply.error) * SYNC_SECOND
+    let host = slot_host(slot)
+    let limited = limit_error(host, reply, "conversations.history")
+    if host == "slack" {
+        // Each of these only holds up its own kind of read.
+        let threads = limit_error(host, reply, "conversations.replies")
+        if !threads.is_empty() {
+            let wait = sync_retry(threads) * SYNC_SECOND
+            rec.threads = std.num.max(rec.threads, now + wait)
+            let ticks = retry_ticks(sync_retry(threads)) + 1
+            if sync_active(s, slot) { s.threads.limited = std.num.max(s.threads.limited, ticks) }
+            else { let _ = s.accounts.modify(slot, { mut a => a.threads.limited = std.num.max(a.threads.limited, ticks) }) }
+        }
+        let listing = limit_error(host, reply, "users.conversations")
+        if !listing.is_empty() { rec.discover = std.num.max(rec.discover, now + sync_retry(listing) * SYNC_SECOND) }
+    }
+    if !limited.is_empty() {
+        let wait = sync_retry(limited) * SYNC_SECOND
         rec.limited = std.num.max(rec.limited, now + wait)
         rec.failures = 0
         rec.clean = 0
         rec.penalty = std.num.min(3u64, rec.penalty + 1)
         // The person's own reads use the same quota, and a click before then would only extend it.
-        if sync_active(s, slot) && (reply.error.contains("conversations.history") || reply.error.contains("messages.list")) {
-            s.retry = history_retry(reply.error, s.retry)
+        if sync_active(s, slot) && (limited.contains("conversations.history") || limited.contains("messages.list")) {
+            s.retry = history_retry(limited, s.retry)
+            s.retry.until = rec.limited
             s.paused = true
             s.prefetch.pace.resume = std.num.max(s.prefetch.pace.resume, now + 5 * PREFETCH_MINUTE)
-            rec.held = true
         }
-        if sync_active(s, slot) && reply.error.contains("conversations.replies") {
-            s.threads.limited = std.num.max(s.threads.limited, wait / SYNC_INTERVAL + 1)
-        }
+    } else if reply.error.starts_with("rate limited") {
+        rec.failures = 0
+        // Without knowing whose account it is, a pass cannot read anything.
+        if reply.error.contains("(auth.test)") { rec.limited = std.num.max(rec.limited, now + sync_retry(reply.error) * SYNC_SECOND) }
     } else if !reply.error.is_empty() && !reply.error.starts_with("room list truncated") {
         rec.failures = std.num.min(rec.failures + 1, 16u64)
+        // A server that is down for a while is no quota: nothing goes slower afterwards.
+        if retry_delay(reply.error) is .Some(seconds) { rec.limited = std.num.max(rec.limited, now + seconds * SYNC_SECOND) }
     } else {
         rec.failures = 0
         rec.clean += 1
         if rec.clean >= 10 && rec.penalty > 0 { rec.penalty -= 1; rec.clean = 0 }
         if sync_active(s, slot) {
             // Back online: the open conversation need not sit out its own backoff.
-            if s.retry.failures > 0 && !s.retry.limited { s.retry.skip = 0 }
-        } else { let _ = s.accounts.modify(slot, { mut a => a.retry = HistoryRetry {} }) }
+            if s.retry.failures > 0 && !s.retry.limited && !s.retry.asked { s.retry.skip = 0 }
+        } else {
+            // A pass can work before a longer limit on history is over.
+            let _ = s.accounts.modify(slot, { mut a => if !a.retry.limited || (a.retry.until > 0 && a.retry.until <= now) { a.retry = HistoryRetry {} } })
+        }
     }
     rec.due = now + sync_interval(s, slot, rec)
     // Offline attempts never leave the Mac, so keep trying often enough to notice a new connection.
@@ -715,7 +828,7 @@ priv fn sync_unread_dates(mut rooms: Vec<Room>, list: Vec<GoogleUnread>) -> bool
 /// Conversations are only added, so indexes elsewhere stay valid.
 priv fn sync_rooms(mut rooms: Vec<Room>, found: Vec<Room>) {
     for room in found {
-        if room.id.is_empty() || rooms.len() >= 1000 || rooms.find_index(|r| r.id == room.id).is_some() { continue }
+        if room.id.is_empty() || rooms.len() >= SYNC_LISTED || rooms.find_index(|r| r.id == room.id).is_some() { continue }
         let added = room.clone()
         added.late = true
         rooms.push(move added)
@@ -731,7 +844,7 @@ priv fn sync_list(mut a: Account, reply: Reply) {
         if places.get_cloned(room.id) is .Some(i) {
             // It is not moved to where the list has it.
             let late = a.rooms[i].late
-            a.rooms[i] = roster_merge(a.rooms[i], room, reply.error.is_empty())
+            a.rooms[i] = roster_merge(a.rooms[i], room, roster_complete(reply), reply.roomsTruncated)
             a.rooms[i].late = late
         }
     }

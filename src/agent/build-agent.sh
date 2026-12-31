@@ -22,4 +22,6 @@ blood build splack_mcp.main -o "$new/splack-mcp"
 blood build splack_mcp.review.main -o "$new/splack-review"
 cp -p "$helpers/slack" "$helpers/google" "$new/"
 for program in slack google splack-review splack-mcp; do mv -f "$new/$program" "$out/$program"; done
-echo "Built in $(cd "$out" && pwd). Nothing was registered; see AGENT.md."
+echo "For Settings → Accounts → Set up an agent, copy this path:"
+printf '%s/splack-mcp\n' "$(cd "$out" && pwd)"
+echo "Nothing was registered. See src/agent/AGENT.md."

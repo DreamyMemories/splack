@@ -4,12 +4,24 @@ Splack uses the official Slack Web API to read and send messages as you. The Mac
 
 ## Setup
 
-You need a browser and permission to install an app in your workspace. Some teams require an admin to approve it. If a colleague already set up Splack, ask them for the public Client ID and skip steps 2 and 3.
+Each workspace needs one Slack app. Each person signs in to their own Slack account. Some teams require admin approval.
 
-1. In Splack, open **Settings → Accounts** and choose **Connect** next to Slack.
+### Join a workspace that uses Splack
+
+1. Ask a trusted teammate for a setup message or your team’s public Client ID.
+2. In **Settings → Accounts**, choose **Connect** next to Slack, then **My team uses Splack**. Paste the message or ID.
+3. Check the Client ID and workspace, then choose **Continue in browser**. Confirm the workspace, your own account and the permissions in Slack. If Slack asks for admin approval, request it and try again after approval.
+
+An invitation includes the expected workspace ID. Splack checks it against Slack’s response before saving the sign-in. A Client ID alone has no workspace check. Anyone can write an invitation, so confirm the source before approving an app.
+
+### Set up the first Mac
+
+1. In **Settings → Accounts**, choose **Connect** next to Slack, then **Set up Splack for my team**.
 2. Choose **Create Slack app**. Slack opens with the settings from [`manifest.json`](../resources/manifest.json). Pick your workspace, review the permissions and confirm.
 3. In **Basic Information → App Credentials**, copy the **Client ID**. Splack never needs the Client Secret.
 4. Paste the Client ID into Splack, choose **Continue in browser** and approve access. Return to Splack and choose **Open Splack**.
+
+Use **Copy setup message** after sign-in, or the copy icon beside your workspace in **Settings → Accounts**, to share the download link, workspace ID, public Client ID and instructions. Send it to teammates yourself. Never share a sign-in URL, secret or token. Record who installed the app and who can reinstall it if the [installer leaves the workspace](https://docs.slack.dev/app-management/distribution#uninstallation).
 
 If the link does not fill in the app, create it at <https://api.slack.com/apps> with **From a manifest** and paste in `manifest.json`.
 
@@ -30,13 +42,13 @@ On receipt, Splack uses supported rich text blocks to recover headings, lists an
 Reactions and emoji need scopes that earlier versions did not request:
 
 1. At <https://api.slack.com/apps>, open the app, choose **App Manifest**, paste in the current `manifest.json` and save. Your workspace may need an admin to approve the change.
-2. Save any important drafts before signing out and reconnecting in **Settings → Accounts**. A saved token does not gain scopes by itself. Signing out clears local drafts and history.
+2. Choose **Sign in again** beside the permission error or in **Settings → Accounts** and approve access with the same account. A saved token does not gain scopes by itself. Keep your account signed in while you do this: signing out clears local drafts and history.
 
 Until then, reading and sending still work, and commands that lack a scope say which one they need.
 
 ### How sign-in works
 
-`login` uses Slack's [PKCE flow](https://docs.slack.dev/authentication/using-pkce) for desktop apps. Slack returns to `http://localhost:47823/slack/callback`, where the helper listens only while you sign in, for up to five minutes. No server, client secret or browser cookies are involved.
+`login` uses Slack's [PKCE flow](https://docs.slack.dev/authentication/using-pkce) for desktop apps. Slack returns to `http://localhost:47823/slack/callback`, where the helper listens only while you sign in, for up to five minutes. Each attempt uses a fresh challenge. Splack never reads your browser cookies.
 
 Enabling PKCE marks the Slack app as a public client. Slack does not let you turn that off without contacting support.
 
@@ -44,9 +56,9 @@ Enabling PKCE marks the Slack app as a public client. Slack does not let you tur
 
 The token and Client ID are saved together in your login Keychain, under the service name `splack.slack-cli`. The token can read your private messages and post as you.
 
-After a successful sign-in, the app also saves the public Client ID in `~/Library/Preferences/local.splack.theme.slack-client`, so you can leave the field blank next time. It stays there after you sign out. Delete the file to forget it. To use another Client ID, choose **Change Client ID** while Splack waits for the browser.
+After a successful sign-in, the app saves the first workspace’s public Client ID in `~/Library/Preferences/local.splack.theme.slack-client`, so you can leave the field blank next time. It stays there after you sign out. Delete the file after signing out to forget it. Additional workspaces keep their IDs in [the account list](STORAGE.md#what-is-stored-separately). To use another Client ID, choose **Change Client ID** while Splack waits for the browser.
 
-If Slack ends the session, choose **Settings → Accounts → Reconnect**. Signing in to the same account keeps your unsent drafts. Signing in to another account removes them.
+If Slack ends the session, choose **Settings → Accounts → Reconnect**. When Splack knows which account you’re reconnecting, it checks your Slack user and workspace before saving the new sign-in. If you choose another account in the browser, you can try again with your original drafts intact. Use **Add Slack workspace** for a separate sign-in.
 
 An ad-hoc rebuild can change the helper’s identity. If access needs approval, Splack pauses sync. Choose **Settings → Accounts → Reconnect → Review Keychain access**. Only grant ongoing access if you trust the build. Background refreshes cannot open the approval dialog.
 
@@ -58,7 +70,7 @@ Choose **Settings → Accounts → Add Slack workspace**, then pick the other wo
 
 ### What is cached
 
-`~/Library/Caches/splack.slack-cli` holds people's names, your user and workspace IDs, the emoji list, and small copies of workspace emoji and profile photos. It holds no tokens or messages. The helper clears this cache on `login` and `logout`. It is safe to delete. Private image previews stay in memory. [Drafts and recent history](STORAGE.md) live in separate encrypted files.
+`~/Library/Caches/splack.slack-cli` holds people's names, your user and workspace IDs, the emoji list, small copies of workspace emoji and profile photos, and the times when rate-limited reads can resume. It holds no tokens or messages. The helper clears this cache on `login` and `logout`. It is safe to delete. Private image previews stay in memory. [Drafts and recent history](STORAGE.md) live in separate encrypted files.
 
 Names refresh after a day in `list` and after a week elsewhere, so a renamed person may show their old name until then. Images are limited to 2,000 files and 24 MB; the least recently used go first. An image that cannot be used is not requested again for a day, or for two minutes if the server or network was at fault.
 
@@ -93,7 +105,7 @@ All are user scopes, and the manifest already includes them.
 For development, run `sh build.sh`, then `cd Splack.app/Contents/MacOS`. These examples use placeholder IDs. Write commands act on the real workspace immediately.
 
 ```sh
-./slack login [CLIENT_ID]
+./slack login [CLIENT_ID [--team=T0123456789 or --new]]
 ./slack unlock
 ./slack logout
 ./slack list
@@ -125,16 +137,18 @@ printf '{"emoji":["party-parrot"],"users":["U0123456789"]}' | ./slack art
 
 Every command takes a leading `--slot=slack:N`, with N from 2 to 8, for a further workspace. It comes before `--account=KEY`. Each slot has its own Keychain item, caches and encrypted files. Without it, a command uses the first account, as always. The app picks the slot for you.
 
+With `--account=KEY`, the helper checks the account against the session before reading a conversation. `history` and `replies` then include `account` and `readRoom` so the [optional read-only agent tools](../src/agent/AGENT.md#set-up-one-slack-conversation) can also check the result. For a sign-in to the same account, use `--reconnect=KEY login CLIENT_ID`, with the `account` key from `list`. Put `--slot=slack:N` first if needed.
+
 **`forget`** removes a slot’s saved session, cache and drafts from this Mac without revoking access. The app uses it when you sign in twice as the same person, because revoking the copy could end the original.
 
 `ROOM` is an ID from `list`, not a channel name. `TS` and `THREAD` are the `ts` and `thread` values of a message. Pass them back exactly as text; converting them to numbers loses digits.
 
-- **`login`** signs you in, replacing any saved session. It waits until you finish in the browser.
+- **`login`** signs you in, replacing any saved session in that slot. It waits until you finish in the browser. Both invitation forms, `--new` with just a Client ID and `--team` with an expected workspace, require an empty slot. With `--team`, Splack asks Slack for that workspace and refuses to save a grant if Slack returns a missing, malformed or different workspace ID.
 - **`unlock`** explicitly asks macOS for access to your saved session. `needsApproval: true` on other commands means you need to reconnect.
 - **`logout`** revokes the token and removes the session and Client ID from the Keychain. If Slack cannot be reached, the local copy is still removed and `error` says so. The Slack app itself stays in your workspace. `SLACK_TOKEN` is not affected.
-- **`list`** returns the unarchived conversations you belong to: channels first, then direct messages. `dm` is true for both one-to-one and group messages. `people` contains known names and IDs for mentions. When available, `account` identifies the local sidebar preferences for this sign-in, and `accountName` is the workspace’s name.
+- **`list`** returns the unarchived conversations you belong to: channels first, then direct messages. `dm` is true for both one-to-one and group messages. `people` contains known names and IDs for mentions. When available, `account` identifies the local sidebar preferences for this sign-in, and `accountName` is the workspace’s name. `slackTeam` is the confirmed workspace ID. `slackClient` is the public Client ID for the same saved session. It is absent with `SLACK_TOKEN`.
 - **`list --resume`** fetches the current conversation list and reuses names up to seven days old. It looks up missing names. **`list --refresh`** limits individual lookups to ten for routine background refreshes. Splack binds subsequent requests to the account with a leading `--account=KEY` from `list`.
-- **`sync`** is the app's background refresh. It reads a plan from stdin and returns `pages`: the messages after each cursor in the first `take` rooms and `takeThreads` threads. With an empty `epoch` it reads no messages and returns only Slack's time as `clock`. `discover` looks for new direct messages. `hints` searches for mentions and direct messages to decide which few extra conversations to read. For known one-to-one conversations, `dmRecent` can also report the latest matching time as `{room, recent}`. It never returns search text or asks for access.
+- **`sync`** is the app's background refresh. It reads a plan from stdin and returns `pages`: the messages after each cursor in the first `take` rooms and `takeThreads` threads. With an empty `epoch` it reads no messages and returns only Slack's time as `clock`. `discover` looks for new direct messages. `hints` searches for mentions and direct messages to prioritize conversations. A positive `historyReads` caps room reads across all three sources. `skipThreads: true` also skips threads found by search while replies are rate limited. For known one-to-one conversations, `dmRecent` can report the latest matching time as `{room, recent}`. It never returns search text or asks for access.
 - **`history`** returns up to 40 top-level messages, oldest first, with local dates and times. `--before=TS` fetches earlier messages, `--around=TS` opens context for a top-level post, and `hasMore` reports whether earlier messages remain. Use the parent’s `thread` for a reply.
 - **`replies ROOM THREAD`** returns the thread's first message, then up to 199 of its newest replies, oldest first. Threads over about 1,000 messages are cut short, and `error` says so.
 - **`send`** posts UTF-8 text from stdin, up to 40,000 characters after escaping. Mentions are plain text by default. With `--mentions=U123,U456`, exact `<@U123>` and `<@U456>` tokens notify the chosen people. Both `send` and `reply` accept up to 50 IDs. Slack still applies formatting such as `*bold*`, and may split text over 4,000 characters into several messages.
@@ -171,6 +185,7 @@ In each message, `reactions` lists Slack shortcodes without colons, and may incl
 - **`thread`** is the `ts` of the thread's first message, or the message's own `ts` when it is not a reply.
 - **`mine`** is true when you wrote the message. On a reaction, it is true when you added it; Slack may leave you out of the list on messages with very many reactions.
 - **`mentioned`** is true when the text mentions you, `@here`, `@channel` or `@everyone`. User groups are not checked.
+- **`personal`** is present and true when someone else explicitly mentions your user ID. A message with both `@channel` and your own mention counts once toward the [Dock badge](NOTIFICATIONS.md#dock-badge).
 - **`glyph`** is the reaction as Unicode, or empty for workspace images. Workspace aliases of standard emoji resolve only after `emoji` has run.
 - **`user`** is the author's user ID, for `profile`. It is empty for some apps.
 - **`room`** is the conversation ID in `search` results, and empty elsewhere.
@@ -202,23 +217,31 @@ Successful sends and replies can include `sent` with the accepted room, thread a
 
 **`error` can come with data.** If a later page or a name lookup fails, the results so far are still returned, with user IDs in place of missing names.
 
+- `errorCode` can identify a sign-in timeout, refusal, expired session or missing permission. A refusal can also mean that workspace approval is pending.
+- `limits` lists the Slack methods that were rate limited, with `retryAfter` in seconds when available. A message read can succeed with a limit on name lookups.
+- `list` can return `slackTeam` and `slackClient` for the signed-in workspace. A list cut short by the room or page cap includes `roomsTruncated: true` and an `error`, and exits with status 1. An interrupted request is a separate error.
+- With `--account`, `history` and `replies` include the confirmed `account` and requested `readRoom`. The [optional read-only agent](../src/agent/AGENT.md#read-only-access) checks both before returning messages.
+
 ## Troubleshooting sign-in
 
 - **Slack shows an error page about the app or redirect URL:** check that the app was created from `manifest.json` and that the Client ID is correct. The command times out by itself.
-- **Wrong Slack app saved:** run `./slack logout`, then `./slack login`, or go straight to `./slack login CLIENT_ID`.
+- **Your team needs approval:** ask a workspace admin to approve the app, then sign in again. A timeout or cancellation alone doesn’t tell Splack whether approval was requested.
+- **Missing permission:** ask the owner of your Slack app to check the [required scopes](#scopes) and update the app. Choose **Sign in again** beside your account and authorize the same account to keep your drafts.
+- **Wrong Slack app saved:** use `./slack login CLIENT_ID` with the correct client. Signing out removes that account’s saved drafts and history.
 - **`localhost:47823 is in use`:** another sign-in is still waiting. Finish it, or wait five minutes.
 
 ## Limits
 
 - **Most recent:** Slack can omit the latest message time from its conversation list. Splack uses messages and replies it has seen, confirmed sends and the times returned by its existing background searches. Those searches require permission and can lag. A quiet DM can stay below dated conversations until Splack learns its last message time.
-- **Rate limits:** the helper reports an error such as `rate limited by Slack (users.info); retry after 30s`. Wait that long before running the command again. The Mac app pauses history requests across conversations for the affected account and retries the active conversation automatically. It never retries a send for you.
-- **Background refresh:** Slack has no request for what changed, so conversations take turns: at most about eight history and three thread reads per pass, plus up to four suggested by search. A quiet channel in a large workspace can be minutes behind. Direct messages, pinned and recently active conversations come first. If more than 100 messages (15 for unlisted apps) arrive in a channel between two reads, only the newest are announced. After a rate limit, Splack waits as long as Slack asks and then reads less for a while.
+- **Rate limits:** Splack remembers Slack’s wait time separately for each sign-in and read method. A limit on names can leave user IDs in place while messages keep loading. A limit on thread replies leaves channel history available. A history limit pauses history across conversations for that account and delays background passes. Splack never retries a send for you.
+- **Background refresh:** Slack has no single request for what changed, so conversations take turns. New DMs and conversations suggested by search share the usual eight history reads per pass. Thread reads have a separate budget. Splack reduces background history reads and speculative loading as it approaches 40 history reads per minute per account. This is an estimate: short pages can require extra requests, and other Macs and sign-ins keep their own counts.
+- **Busy workspaces:** direct messages, pinned and recently active conversations come first. A quiet channel can be minutes behind. If more than 100 messages (15 for unlisted distributed apps) arrive between reads, only the newest are announced.
 - **Uncertain changes:** if the connection fails during `send`, `reply`, `upload`, `share`, `edit`, `delete`, `react` or `unreact`, the error says the change may have happened. Check Slack before retrying.
 - **Unlisted distributed apps** get at most 15 messages per `conversations.history` or `conversations.replies` request and one request per minute, so `history` and `replies` may return partial data with a rate limit error. Internal apps, created in your own workspace as above, are not affected.
 - **File transfers** time out after an hour. File contents go only to and from `files.slack.com`, redirects are refused, and your token is never sent anywhere else. Files that an app keeps outside Slack must be opened in Slack.
 - **Avatars and emoji** come from `emoji.slack-edge.com`, `avatars.slack-edge.com` and `a.slack-edge.com`, without your token and without following redirects. For Gravatar links with a Slack-hosted default, only that validated default is fetched. Splack never contacts Gravatar. Each image may be up to 2 MB as PNG, JPEG, GIF or WebP.
 - **Cancelling** a file dialog reports `upload cancelled` or `download cancelled` in `error`.
-- **Memory caps:** 8 MB per response, 1,000 rooms, 8,000 characters per message and 200 per name. Shortened text ends in `…`; a shortened room list is reported in `error`.
+- **Memory caps:** 8 MB per response, 1,000 rooms per list, 8,000 characters per message and 200 per name. Shortened text ends in `…`. When the list reaches its cap, Splack keeps the usual refresh schedule and retains previously loaded rooms and drafts. It stops adding rooms from partial lists at 2,000. Conversations missing from every list may be unavailable.
 - **Names:** lookups are capped per run, so a very large set of direct messages may show some user IDs. Channel mentions without a label show the channel ID.
 
 ## Tests

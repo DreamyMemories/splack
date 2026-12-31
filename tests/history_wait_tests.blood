@@ -1,0 +1,177 @@
+namespace splack
+
+/// An account whose slot is open, with a 3,600-second limit on its history, met at T0.
+priv fn wait_limited(slot: str) -> State {
+    let s = queue_live()
+    s.host = slot_host(slot)
+    s.slot = slot_number(slot)
+    let _ = sync_look(mut s, T0)
+    queue_do(mut s, .Refresh)
+    let method = if s.host == "slack" { "Slack (conversations.history)" } else { "Google (messages.list)" }
+    receive(mut s, queue_serial(s, "history", "C1"), Reply { error: "rate limited by $method; retry after 3600s" }, T0)
+    let _ = sync_look(mut s, T0)
+    assert s.paused && s.retry.limited && s.retry.skip == 180
+    move s
+}
+
+priv fn wait_leave(mut s: State, slot: str) {
+    s.pending = ""
+    s.work = []
+    switch_provider(mut s, slot)
+    s.pending = ""
+}
+
+/// Let time pass without the passes that would come due.
+priv fn wait_pass(mut s: State, seconds: u64) {
+    let _ = sync_look(mut s, T0 + seconds * SYNC_SECOND)
+    s.work = []
+}
+
+test "a history limit keeps running out while another account is open, and never ends early" {
+    for (slot, other) in [("slack", "google"), ("google:2", "slack"), ("slack:2", "slack")] {
+        let s = wait_limited(slot)
+        wait_leave(mut s, other)
+        assert !s.retry.limited && !s.paused
+        wait_pass(mut s, 3500)
+        switch_provider(mut s, slot)
+        capture_request(mut s)
+        assert s.paused && s.retry.limited && !waiting(s, "history", "C1")
+        // The ticks after coming back start at any moment, so five of them can take just 80 seconds.
+        for i in 0..5u64 {
+            let _ = sync_look(mut s, T0 + 3500 * SYNC_SECOND + i * SYNC_INTERVAL)
+            queue_do(mut s, .Sync(s.generation))
+        }
+        assert s.retry.limited && !waiting(s, "history", "C1")
+        for i in 5..8u64 {
+            let _ = sync_look(mut s, T0 + 3500 * SYNC_SECOND + i * SYNC_INTERVAL)
+            queue_do(mut s, .Sync(s.generation))
+        }
+        assert !s.retry.limited && waiting(s, "history", "C1")
+    }
+}
+
+test "a history limit that ended meanwhile does not hold the account that comes back" {
+    for (slot, other) in [("slack", "google"), ("google:2", "slack")] {
+        let s = wait_limited(slot)
+        wait_leave(mut s, other)
+        wait_pass(mut s, 3619)
+        wait_leave(mut s, slot)
+        assert s.retry.limited
+        wait_leave(mut s, other)
+        wait_pass(mut s, 3620)
+        switch_provider(mut s, slot)
+        capture_request(mut s)
+        assert !s.paused && s.retry.failures == 0 && waiting(s, "history", "C1")
+    }
+}
+
+test "a replies limit keeps counting down when its workspace is parked" {
+    for ticks in [2u64, 5, 30] {
+        let s = sync_two()
+        let now = T0 + 80 * SYNC_SECOND
+        let _ = sync_look(mut s, now)
+        let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, limits: [MethodLimit { method: "conversations.replies", retryAfter: 65 }] })
+        assert s.threads.limited == 0
+        for _ in 0..ticks { queue_do(mut s, .Sync(s.generation)) }
+        wait_leave(mut s, "slack")
+        assert !s.paused && s.threads.limited == if ticks < 5 { 5 - ticks } else { 0 }
+    }
+}
+
+test "switching back and forth neither shortens nor extends a history limit" {
+    let s = wait_limited("google:2")
+    for _ in 0..3u64 { wait_leave(mut s, "slack"); wait_leave(mut s, "google:2") }
+    assert s.retry.limited && s.retry.skip == 180
+    for minute in 1..11u64 {
+        wait_leave(mut s, "slack")
+        wait_pass(mut s, minute * 60)
+        wait_leave(mut s, "google:2")
+    }
+    assert s.retry.limited && s.retry.skip == 151
+}
+
+test "a pass that works in the background keeps a longer history limit" {
+    for (at, kept) in [(600u64, true), (3620, false)] {
+        let s = wait_limited("slack")
+        wait_leave(mut s, "google")
+        let now = T0 + at * SYNC_SECOND
+        let .Some(rec) = s.sync.slots.remove("slack") else { assert false; return }
+        sync_schedule(mut s, "slack", mut rec, Reply {}, false, now)
+        s.sync.slots.insert("slack", move rec)
+        assert if s.accounts.get_view("slack") is .Some(a) { a.retry.limited == kept } else { false }
+    }
+}
+
+test "a longer limit that arrives later replaces the end of a shorter one" {
+    let s = queue_live()
+    s.retry = history_retry("rate limited by Slack (conversations.history); retry after 60s", HistoryRetry {})
+    let _ = sync_look(mut s, T0)
+    s.retry = history_retry("rate limited by Slack (conversations.history); retry after 3600s", s.retry)
+    let _ = sync_look(mut s, T0 + SYNC_SECOND)
+    // A shorter one leaves it alone.
+    s.retry = history_retry("rate limited by Slack (conversations.history); retry after 60s", s.retry)
+    wait_leave(mut s, "google")
+    wait_pass(mut s, 3500)
+    wait_leave(mut s, "slack")
+    assert s.retry.limited
+}
+
+test "a limit met by a guess for another account runs out there, and only there" {
+    for (after, held) in [(61u64, true), (81, false)] {
+        let b = warm_bench()
+        warm_type(mut b, "Bea")
+        let .Some(r) = warm_rest(mut b, b.now) else { assert false; return }
+        let _ = sync_look(mut b.s, T0)
+        receive(mut b.s, r.serial, Reply { error: "rate limited by Google (messages.list); retry after 60s" }, T0)
+        assert !b.s.retry.limited
+        wait_pass(mut b.s, 0)
+        wait_pass(mut b.s, after)
+        wait_leave(mut b.s, "google:2")
+        assert b.s.retry.limited == held && b.s.paused == held
+    }
+}
+
+test "a partial Google list can ask to wait before the first automatic read" {
+    for reason in ["rate limited by Google (members.list); retry after 3600s", "Google returned HTTP 503 (spaces.list); retry after 3600s"] {
+        let s = demo()
+        start_account(mut s, Place { host: "google", room: "spaces/A" }, "")
+        s.setup.page = .Restoring
+        capture_request(mut s)
+        receive(mut s, s.serial, Reply { account: SYNC_OTHER, error: reason.clone(), rooms: [Room { id: "spaces/A", name: "a" }] }, T0)
+        assert s.live && current(s) == "spaces/A" && s.work.is_empty()
+        assert sync_rec(s, "google").limited == T0 + 3600 * SYNC_SECOND
+        let _ = sync_look(mut s, T0 + 30 * SYNC_SECOND)
+        queue_do(mut s, .Sync(s.generation))
+        assert s.work.is_empty()
+        queue_do(mut s, .Refresh)
+        assert waiting(s, "history", "spaces/A")
+    }
+}
+
+test "a saved Google workspace obeys a wait with or without any rooms" {
+    for found in [true, false] {
+        let s = storage_live()
+        s.recent.insert("google", "spaces/B")
+        resume_workspaces(mut s, 10)
+        let files = Restored { drafts_revision: "empty", history_revision: "empty" }
+        let rooms: Vec<Room> = if found { [Room { id: "spaces/B", name: "Bea", dm: true }] } else { [] }
+        receive(mut s, s.serial, Reply { account: ARRIVAL_ACCOUNT, error: "rate limited by Google (members.list); retry after 3600s", rooms: move rooms }, T0, .None, .Some(files))
+        assert s.accounts.contains("google") == found
+        let _ = sync_look(mut s, T0)
+        let _ = sync_look(mut s, T0 + 20 * SYNC_SECOND)
+        assert sync_count(s, "google") == 0 && sync_count(s, "slack") == 1
+        if found { assert sync_rec(s, "google").limited == T0 + 3600 * SYNC_SECOND }
+        else { assert s.arrivals.retry.lookup("google") == .Some(T0 + 3600 * SYNC_SECOND) }
+    }
+}
+
+test "a delayed Google unread search leaves message refreshes running" {
+    let s = sync_two()
+    let now = T0 + 80 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let ask = sync_answer(mut s, "google", now, Reply { account: SYNC_OTHER, hintsFailed: true, hintsRetryAfter: 3600 })
+    assert ask.hints && sync_rec(s, "google").limited == 0 && sync_rec(s, "google").hints == now + 3600 * SYNC_SECOND
+    let _ = sync_look(mut s, now + SYNC_INTERVAL)
+    let next = sync_answer(mut s, "google", now + SYNC_INTERVAL, Reply { account: SYNC_OTHER })
+    assert !next.hints && next.take > 0
+}

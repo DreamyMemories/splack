@@ -167,7 +167,7 @@ func slackFeature(_ command: AccountCommand) async throws -> Output? {
     case ("search", 1):
         let query = try readQuery()
         let access = try await command.access()
-        return try await search(query, client: Client(token: access.token), cache: access.cache)
+        return try await search(query, client: Client(access), cache: access.cache)
     case ("upload", 2), ("upload", 3):
         guard isSlackID(arguments[1], kinds: "CDG") else {
             throw SlackError.usage("ROOM must be a conversation ID from `slack list`")
@@ -211,13 +211,13 @@ func slackFeature(_ command: AccountCommand) async throws -> Output? {
         guard users.count <= FeatureLimit.presenceUsers, users.allSatisfy({ isSlackID($0, kinds: "UW") }) else {
             throw SlackError.usage("presence takes up to \(FeatureLimit.presenceUsers) comma-separated user IDs")
         }
-        return await availability(Set(users), client: Client(token: try await command.access().token))
+        return await availability(Set(users), client: Client(try await command.access()))
     case ("profile", 2),
          ("profile", 3) where arguments[2] == "--no-presence":
         guard isSlackID(arguments[1], kinds: "UW") else {
             throw SlackError.usage("USER_ID must be a user ID from `slack history`")
         }
-        return try await profile(arguments[1], client: Client(token: try await command.access().token), includePresence: arguments.count == 2)
+        return try await profile(arguments[1], client: Client(try await command.access()), includePresence: arguments.count == 2)
     case ("search", _), ("upload", _), ("download", _), ("preview", _), ("thumbnail", _), ("art", _), ("profile", _), ("presence", _):
         throw SlackError.usage(
             "usage: slack search | upload ROOM [THREAD] | share ROOM [THREAD] --files=ID,ID [--mentions=ID,ID] | download FILE_ID | preview FILE_ID | thumbnail FILE_ID tiny|display | art | profile USER_ID [--no-presence] | presence USER_IDS")
@@ -379,13 +379,15 @@ private func search(_ query: String, client: Client, cache: Cache) async throws 
     var cache = cache
     let people = Set(channels.filter { $0.key.hasPrefix("D") }.compactMap(\.value.name).filter { isSlackID($0, kinds: "UW") })
     let names = await resolveNames(people, client: client, cache: &cache, maxAge: 7 * Cache.day)
-    let problem = names.error?.text ?? ""
+    let problem = names.problem
 
     var output = await present(
-        found.map(\.message), error: problem, identity: await identity, client: client, cache: cache)
+        found.map(\.message), error: problem?.text ?? "", code: problem?.code,
+        identity: await identity, client: client, cache: cache)
     for (index, result) in found.enumerated() where output.messages.indices.contains(index) {
         output.messages[index].room = result.room
     }
+    output.limits = client.limits
     output.rooms = channels.map { id, channel in
         let raw = firstNonEmpty(channel.name) ?? id
         let isDirect = id.hasPrefix("D")
@@ -619,7 +621,7 @@ private func profile(_ user: String, client: Client, includePresence: Bool) asyn
     var output = Output()
     switch await presence {
     case .success(let presence): result.presence = presence
-    case .failure(let error): output.error = error.text
+    case .failure(let error): output.fail(error)
     }
     output.profile = result
     return output
@@ -922,7 +924,7 @@ private func art(_ request: ArtRequest, access: Access) async -> Output {
     let emoji = (request.emoji ?? []).filter { seen.insert($0).inserted }
     seen = []
     let users = (request.users ?? []).filter { seen.insert($0).inserted }
-    let client = Client(token: access.token)
+    let client = Client(access)
     let cache = access.cache
     let store = ArtStore()
 

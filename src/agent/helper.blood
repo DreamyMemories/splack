@@ -4,12 +4,15 @@ namespace splack_mcp
 @derive(std.Json) priv struct Attachment { name: str = "" }
 @derive(std.Json) priv struct Message {
     author: str = "", user: str = "", ts: str = "", thread: str = "", time: str = "", date: str = "", text: str = ""
-    mine: bool = false, mentioned: bool = false, replies: u64 = 0
+    mine: bool = false, mentioned: bool = false, replies: u64 = 0, room: str = ""
     reactions: Vec<Reaction> = [], files: Vec<Attachment> = []
 }
 @derive(std.Json) priv struct RoomInfo { id: str = "", name: str = "", dm: bool = false }
 /// `error` has no default, so output that isn't a helper's reply is never read as success.
-@derive(std.Json) priv struct Reply { error: str, account: str = "", accountChanged: bool = false, messages: Vec<Message> = [], rooms: Vec<RoomInfo> = [] }
+@derive(std.Json) priv struct Reply {
+    error: str, account: str = "", accountChanged: bool = false, readRoom: str = ""
+    messages: Vec<Message> = [], rooms: Vec<RoomInfo> = [], roomsTruncated: bool = false
+}
 @derive(std.Json, Eq, Show) priv struct Reviewed { error: str, sent: bool, cancelled: bool }
 
 @derive(Copy, Eq, Show)
@@ -28,7 +31,7 @@ priv struct Outcome {
 
 priv struct Job {
     serial: u64 = 0, verb: str, provider: str = "", room: str = "", thread: str = "", text: str = ""
-    providers: Vec<str> = [], check: bool = false, home: str = "", env: Vec<str> = []
+    providers: Vec<str> = [], check: bool = false, home: str = "", env: Vec<str> = [], bound: Bound = Bound {}
 }
 
 priv struct Task { job: Job, cancelled: std.sync.Channel<bool> }
@@ -106,6 +109,55 @@ priv fn ask(job: Job, provider: str, args: Vec<str>, cancelled: std.sync.Channel
     (classify(reply.error), retry_after(reply.error), move reply)
 }
 
+/// The slot comes first and the account second, as the helper expects. The first slot is never named.
+priv fn helper_args(bound: Bound, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if bound.slot > 1 { out.push("--slot=slack:${bound.slot}") }
+    if !bound.account.is_empty() { out.push("--account=${bound.account}") }
+    for arg in rest { out.push(arg.clone()) }
+    out
+}
+
+/// Why a reply can't belong to a bound read, or nothing. The helper checks the account against the
+/// session it uses; this catches one that reports a change, or answers something else.
+priv fn mismatch(job: Job, reply: Reply) -> str {
+    if job.bound.account.is_empty() { return "" }
+    if reply.accountChanged || (!reply.account.is_empty() && reply.account != job.bound.account) { return "account_changed" }
+    if job.verb == "status" {
+        // Only a complete list can confirm the room. Preserve the reason if the helper gave one.
+        if reply.roomsTruncated && reply.error.is_empty() { return "bad_response" }
+        return if reply.account.is_empty() && reply.error.is_empty() { "account_changed" } else { "" }
+    }
+    if reply.roomsTruncated || !reply.rooms.is_empty() { return "bad_response" }
+    // An older helper can return messages without a confirmed identity or destination.
+    // Preserve a plain failure (for example, Keychain access denied) but never its data.
+    if reply.messages.is_empty() && !reply.error.is_empty() { return "" }
+    if reply.account.is_empty() { return "account_changed" }
+    if reply.readRoom != job.room { return "bad_response" }
+    for m in reply.messages {
+        if !m.room.is_empty() && m.room != job.room { return "bad_response" }
+        if job.verb == "replies" && m.thread != job.thread { return "bad_response" }
+    }
+    if job.verb == "replies" {
+        if reply.messages.is_empty() || reply.messages[0].ts != job.thread { return "bad_response" }
+    }
+    ""
+}
+
+/// `ask`, but for a bound job nothing from an unconfirmed or unrelated reply gets through.
+priv fn ask_bound(job: Job, provider: str, args: Vec<str>, cancelled: std.sync.Channel<bool>) -> (str, u64, Reply) needs { std.sys.Process } {
+    let (failure, retry, reply) = ask(job, provider, helper_args(job.bound, args), cancelled)
+    if job.bound.account.is_empty() || failure == "helper_missing" || failure == "no_response" || failure == "bad_response" { return (failure, retry, move reply) }
+    let wrong = mismatch(job, reply)
+    if !wrong.is_empty() { return (wrong, 0, Reply { error: "" }) }
+    if job.verb == "status" {
+        if !failure.is_empty() || reply.account.is_empty() { reply.rooms = [] }
+        reply.rooms.retain { r => r.id == job.room }
+        if reply.rooms.len() > 1 { return ("bad_response", 0, Reply { error: "" }) }
+    }
+    (failure, retry, move reply)
+}
+
 /// Also returns why nothing was sent, as one of the words `explain` knows.
 priv fn verdict_of(text: str) -> (Verdict, str) {
     let r = std.json.decode<Reviewed>(text) catch { std.json.Bad { .. } => return (.Unconfirmed, "") }
@@ -118,11 +170,17 @@ priv fn run_job(move task: Task) -> Outcome needs { std.sys.Process, std.sys.Fs,
     let Task { job, cancelled } = move task
     defer std.sync.Channel.release(move cancelled)
     let out = Outcome {}
+    // A bound job only ever reads. The server already refuses the rest; this is the last stop before a program starts.
+    if !job.bound.account.is_empty() && (job.provider != "slack" || !(job.verb == "history" || job.verb == "replies" || job.verb == "status")) {
+        out.failure = "read_only"
+        out.verdict = .NotSent
+        return out
+    }
     match job.verb {
         "history" | "replies" => {
             let args: Vec<str> = [job.verb.clone(), job.room.clone()]
             if job.verb == "replies" { args.push(job.thread.clone()) }
-            let (failure, retry, reply) = ask(job, job.provider, args, cancelled)
+            let (failure, retry, reply) = ask_bound(job, job.provider, args, cancelled)
             out.failure = failure
             out.retry = retry
             out.messages = move reply.messages
@@ -140,12 +198,12 @@ priv fn run_job(move task: Task) -> Outcome needs { std.sys.Process, std.sys.Fs,
             out.failure = failure
         }
         _ => {
-            out.review_installed = std.sys.Fs.exists(std.path.join(job.home, "splack-review")) catch { std.sys.IoError { .. } => false }
+            if job.bound.account.is_empty() { out.review_installed = std.sys.Fs.exists(std.path.join(job.home, "splack-review")) catch { std.sys.IoError { .. } => false } }
             for provider in job.providers {
                 let h = Health { provider: provider.clone(), helper_installed: std.sys.Fs.exists(std.path.join(job.home, provider)) catch { std.sys.IoError { .. } => false } }
                 if job.check {
                     let start = std.sys.Clock.now()
-                    let (failure, _, reply) = ask(job, provider, ["list"], cancelled)
+                    let (failure, _, reply) = ask_bound(job, provider, ["list"], cancelled)
                     h.checked = true
                     h.elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
                     h.status = if failure.is_empty() { "ok" } else { failure }

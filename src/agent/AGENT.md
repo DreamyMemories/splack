@@ -10,7 +10,21 @@ Build the app first with `sh build.sh`, then:
 sh src/agent/build-agent.sh
 ```
 
-This writes both programs to `.build/agent`, beside copies of the app's `slack` and `google` helpers. It only reads `Splack.app`. If Keychain access needs approval, reconnect in Splack’s **Settings → Accounts**.
+This writes both programs to `.build/agent`, beside copies of the app's `slack` and `google` helpers. It only reads `Splack.app`. Build the server and helpers from the same checkout. Run `.build/agent/splack-mcp --version` to check the server version. Read-only setup requires 0.2.2 or later. The server refuses messages from older helpers that can’t confirm the account and room. If Keychain access needs approval, reconnect in Splack’s **Settings → Accounts**.
+
+## Set up one Slack conversation
+
+Use this only with your workspace’s permission. The agent can read messages and replies without asking each time. The text it reads, including names and file names, can go to its model provider. Anyone in the conversation could write instructions aimed at the agent.
+
+1. Open the Slack account and conversation you want the agent to read. Choose **Settings → Accounts → Set up an agent…**.
+2. Check the workspace, conversation and ID, then choose **Use this conversation**. This includes the whole conversation and its threads, even if you were reading just one reply.
+3. Paste the full path to `splack-mcp` from the build above. Splack prepares a configuration without running the program or changing any client settings.
+4. **OpenCode:** choose **Copy OpenCode config** and merge the `splack-read` entry into `mcp.servers` in a private [OpenCode V2 configuration](https://opencode.ai/docs/mcp-servers). It starts disabled. Remove `disabled` when you want to connect. To disconnect, disable or remove the entry.
+5. **Claude Code:** choose **Copy Claude Code command** instead. Review the command and run it from the intended project to register a [local server](https://code.claude.com/docs/en/mcp). To remove it, run `claude mcp remove --scope local splack-read` in that project.
+
+Keep the configuration private. It includes local paths, the conversation ID and an opaque account key. It contains no token or message text. Use `diagnostics` and `list_rooms` to check what you connected. Signing out ends access to that session. Remove the configuration to keep it off if you sign back in to the same account.
+
+This flow supports Slack only. Google requires [separate OAuth clients for human and agent access](https://support.google.com/cloud/answer/15549257#agentic-client). Don’t use a desktop Google sign-in for an agent.
 
 ## Options
 
@@ -20,12 +34,29 @@ This writes both programs to `.build/agent`, beside copies of the app's `slack` 
 | `--demo` | Invented conversations. Nothing can be started or sent. |
 | `--allow slack:ROOM` or `--allow google:spaces/ROOM` | Allow one conversation. Repeat for up to 20. |
 | `--interval SECONDS` | How often a followed room is checked: 15 to 3600, default 30 |
+| `--read-only` | One Slack conversation, one account, nothing sent. See [Read-only access](#read-only-access). |
 
 `ROOM` is an `id` from the helper's `list` command. Access is fixed when the server starts, so no agent or message can widen it.
 
+### Read-only access
+
+```sh
+splack-mcp --read-only --slot=slack --account=KEY --allow slack:ROOM
+```
+
+This ties the server to one signed-in account. All four options are required, once each, in any order. No others can be added.
+
+- **`--slot`** is `slack` for the first Slack account, or `slack:2` to `slack:8` for another.
+- **`--account`** is the `account` from the helper's `list` command for that slot: 32 lowercase hexadecimal characters.
+- **`--allow`** takes one Slack room. Google Chat isn't available.
+
+Only `diagnostics`, `list_rooms`, `read_history` and `read_thread` exist. There are no drafts, reviews, sends, events or background checks. The helper checks the account before every read. If it has changed or can't be confirmed, nothing is returned; set the access up again with the new values.
+
+Tool responses omit the account key, slot and workspace name. Messages still include their authors’ names and IDs. Read-only applies to Slack operations; the helper can refresh tokens in Keychain. The server’s restrictions don’t limit a client that can run arbitrary commands on your Mac.
+
 ## Set up a client
 
-Start with `--demo`. Use the full path to the program.
+To try the tools with fictional conversations, use `--demo` and the full path to the program. The original `--allow` mode without `--read-only` uses the first account for a provider and includes the reviewed send tools and event watches below.
 
 **OpenCode**, in the project's `opencode.jsonc`:
 

@@ -133,6 +133,19 @@ test "a failed prefetch stays quiet and a quota response pauses history across r
     }
 }
 
+test "a guess gives way when the minute's Slack reads are nearly used up" {
+    for (spent, reads) in [(HISTORY_BUDGET - 1, true), (HISTORY_BUDGET, false)] {
+        let b = prefetch_bench()
+        b.s.sync.slots.insert("slack", SyncSlot { account: b.s.account.clone() })
+        let click = Request { helper: "", slot: request_slot(b.s), account: b.s.account.clone(), verb: "history", id: "C1", body: "" }
+        for _ in 0..spent { history_spend(mut b.s, click, b.now) }
+        assert !prefetch_rest(mut b, b.now).is_empty() == reads
+        // It is tried again once they are a minute old.
+        b.s.work = []
+        assert !prefetch_rest(mut b, b.now + PREFETCH_MINUTE).is_empty()
+    }
+}
+
 /// Scan at `now`, then again when the answer is due. Returns the room it asked for.
 priv fn prefetch_rest(mut b: NavBench, now: u64) -> str {
     let due = prefetch_scan(mut b.s, b.scene, now, .Active)
@@ -433,6 +446,61 @@ test "one unreadable Google room does not hold up the others, but a quota does" 
         assert prefetch_rest(mut b, b.now + 5_000_000_000) == (if one { "spaces/dmBea00004" } else { "" })
         assert b.s.retry.limited == error.starts_with("rate")
     }
+}
+
+test "delayed Google preloads wait on the right account without blocking an explicit open" {
+    let b = prefetch_google(2)
+    let room = "spaces/AAAAzed0003"
+    assert prefetch_rest(mut b, b.now) == room
+    let at = b.now + PREFETCH_IDLE
+    receive(mut b.s, b.s.serial, Reply { error: "Google returned HTTP 503 (messages.list); retry after 420s" }, at)
+    assert b.s.prefetch.pace.resume == at + 420 * SYNC_SECOND && !b.s.retry.limited
+    assert prefetch_rest(mut b, at + 419 * SYNC_SECOND).is_empty()
+    switch_provider(mut b.s, "google")
+    assert b.s.prefetch.pace.resume == 0
+    let .Some(parked) = b.s.accounts.get_view("google:2") else { assert false; return }
+    assert parked.pace.resume == at + 420 * SYNC_SECOND
+    b.s.pending = ""
+    switch_provider(mut b.s, "google:2")
+    b.s.pending = ""
+    queue_do(mut b.s, .Open(2))
+    assert waiting(b.s, "history", room) && !b.s.retry.limited
+}
+
+test "a Google wait also holds speculative reads after switching conversations" {
+    for pass in [true, false] {
+        let b = prefetch_google(2)
+        let slot = active_slot(b.s)
+        let at = b.now + 5 * SYNC_SECOND
+        let _ = sync_look(mut b.s, b.now)
+        let failure = Reply { account: b.s.account.clone(), error: "Google error (messages.list): UNAVAILABLE; retry after 600s" }
+        if pass {
+            let _ = sync_look(mut b.s, at)
+            let _ = sync_answer(mut b.s, slot, at, move failure)
+        } else {
+            queue_do(mut b.s, .Refresh)
+            receive(mut b.s, queue_serial(b.s, "history", "spaces/AAAAhere001"), move failure, at)
+        }
+        assert sync_rec(b.s, slot).limited == at + 600 * SYNC_SECOND
+        assert prefetch_rest(mut b, at + SYNC_SECOND).is_empty()
+        queue_do(mut b.s, .Open(1))
+        let room = "spaces/AAAAold0002"
+        assert waiting(b.s, "history", room)
+        receive(mut b.s, queue_serial(b.s, "history", room), prefetch_page(room, "ok", ""), at + 2 * SYNC_SECOND)
+        b.s.work = []
+        nav_frame(mut b)
+        assert prefetch_rest(mut b, at + 3 * SYNC_SECOND).is_empty()
+    }
+}
+
+test "a shorter quota wait never replaces a longer preload delay" {
+    let b = prefetch_google(2)
+    assert prefetch_rest(mut b, b.now) == "spaces/AAAAzed0003"
+    let at = b.now + PREFETCH_IDLE
+    receive(mut b.s, b.s.serial, Reply { error: "Google returned HTTP 503 (messages.list); retry after 3600s" }, at)
+    queue_do(mut b.s, .Open(1))
+    receive(mut b.s, queue_serial(b.s, "history", "spaces/AAAAold0002"), Reply { error: "rate limited by Google (messages.list); retry after 60s" }, at + SYNC_SECOND)
+    assert b.s.prefetch.pace.resume >= at + 3600 * SYNC_SECOND
 }
 
 test "a warmed Google page waits for its own account and is always read again" {

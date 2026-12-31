@@ -15,7 +15,15 @@ If delivery is unconfirmed, check the conversation before trying again. Splack w
 
 **Copy reply** recovers unsent or unconfirmed text in the original account. Splack keeps up to eight failed or refused replies in memory, up to 256 KiB each. Signing out or quitting clears them. An old notification from a previous run can’t be matched to its account.
 
-The **Dock badge** has its own switch. It counts unread Inbox items across connected accounts, including muted conversations. An older unread item that Google reports during sync can appear in Inbox without triggering a new alert.
+## Dock badge
+
+The Splack icon in the Dock and the Mac app switcher reflects unread Inbox items across connected accounts, including muted conversations. You can turn **Dock badge** off independently of alerts.
+
+- **Number:** how many unread messages @mention you personally, up to `99+`. With 22 unread messages and two personal mentions, the badge shows `2`.
+- **White dot:** other Inbox items are unread, with no personal mentions left. These can include DMs, thread replies and group mentions like `@here`, `@channel` or `@all`.
+- **No badge:** the Inbox is clear.
+
+Older versions saved personal and group mentions together. Those messages contribute to the dot until Slack or Google confirms who was mentioned. Google can also report older unread messages during sync without triggering a new alert.
 
 ## Sounds
 

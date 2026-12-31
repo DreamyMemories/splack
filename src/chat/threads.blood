@@ -591,6 +591,12 @@ priv fn thread_request(mut s: State, i: u64, verb: str) {
 }
 
 priv fn thread_tick(mut s: State) {
+    // A replies limit belongs to the account even while another workspace is open.
+    for slot in s.accounts.keys() {
+        if s.accounts.get_view(slot) is .Some(a) && a.threads.limited > 0 {
+            let _ = s.accounts.modify(slot, { mut parked => parked.threads.limited -= 1 })
+        }
+    }
     if s.threads.limited > 0 { s.threads.limited -= 1; return }
     if s.threads.recheck > 0 { s.threads.recheck -= 1 }
 }
@@ -608,11 +614,11 @@ priv fn thread_recheck(mut s: State) {
 
 /// Catch up with the room history and load the open thread if it still needs it.
 /// Call it after building demo state and after every applied reply.
-priv fn thread_sync(mut s: State, refresh: bool = false) {
+priv fn thread_sync(mut s: State, refresh: bool = false, load: bool = true) {
     s.viewport = ThreadWindow {}
     thread_demo(mut s)
     thread_absorb(mut s, refresh)
-    thread_load(mut s)
+    if load { thread_load(mut s) }
 }
 
 priv fn thread_load(mut s: State) {
@@ -1002,6 +1008,20 @@ priv fn thread_update(mut s: State, move action: ThreadMsg) {
     }
 }
 
+/// Slack starts a thread at the oldest reply. An interrupted read says nothing about the
+/// newer replies already on screen. Only join pages when they overlap, so a gap can't mark
+/// an unseen mention as read. A complete refresh can still remove a deleted reply.
+priv fn thread_keep_newer(s: State, mut reply: Reply) {
+    if s.host != "slack" || reply.error.is_empty() || reply.messages.is_empty() { return }
+    let .Some(i) = thread_find(s, s.threads.target_room, s.threads.target) else { return }
+    let seen = s.threads.items[i].replies
+    if seen.is_empty() { return }
+    let last = reply.messages[reply.messages.len() - 1].ts.clone()
+    if !sync_later(seen[seen.len() - 1].ts, last) { return }
+    let .Some(join) = seen.find_index(|post| post.ts == last) else { reply.messages = []; return }
+    for j in join + 1..seen.len() { reply.messages.push(seen[j].clone()) }
+}
+
 /// Apply a finished `replies` or `reply` while `s.pending` still names it.
 /// A sent reply asks for the thread again; a room without history asks for that next.
 priv fn thread_reply(mut s: State, reply: Reply) {
@@ -1010,10 +1030,14 @@ priv fn thread_reply(mut s: State, reply: Reply) {
     let room = std.mem.take(mut s.threads.target_room)
     s.threads.submitted = ""
     let background = std.mem.replace(mut s.background_sync, false)
-    if verb == "replies" && reply.error.starts_with("rate limited") {
-        let delay = history_retry(reply.error, HistoryRetry {}).skip
+    let limited = if verb == "replies" { limit_error(s.host, reply, "conversations.replies") } else { "" }
+    if !limited.is_empty() {
+        let delay = history_retry(limited, HistoryRetry {}).skip
         s.threads.limited = std.num.max(s.threads.limited, delay + 1)
         s.threads.recheck = 0
+    } else if verb == "replies" && !reply.error.starts_with("rate limited by Slack (") && retry_delay(reply.error) is .Some(seconds) {
+        // Only the quiet checks wait. Opening a thread still tries.
+        s.threads.recheck = std.num.max(s.threads.recheck, retry_ticks(seconds) + 1)
     }
     let .Some(i) = thread_find(s, room, id) else { return }
     let selected = s.threads.selected == .Some(i) && current(s) == room
@@ -1036,7 +1060,7 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         s.threads.items[i].following = true
         s.storage.history.changed = true
         thread_request(mut s, i, "replies")
-        s.background_sync = background || !selected
+        s.background_sync = !s.pending.is_empty() && (background || !selected)
         return
     }
     // Even if the thread is unchanged, an older room page can still be on the way.
@@ -1106,10 +1130,11 @@ priv fn thread_reply(mut s: State, reply: Reply) {
         if s.threads.inbox { s.viewport = ThreadWindow {} }
         return
     }
-    thread_sync(mut s)
+    let load = !google_waiting_to_read(s, s.sync.now) && (s.host != "google" || retry_delay(reply.error).is_none())
+    thread_sync(mut s, false, load)
     if selected { thread_landed(mut s) }
     // A Google room that couldn't be read is retried on its own clock, or not at all.
-    if selected && s.live && s.pending.is_empty() && !(s.paused && s.host == "google") && !s.history.contains(room) { s.pending = "history" }
+    if load && selected && s.live && s.pending.is_empty() && !(s.paused && s.host == "google") && !s.history.contains(room) { s.pending = "history" }
 }
 
 /// Put thread `i` in its place in the rows, which keep only the first `most`.
@@ -1678,8 +1703,9 @@ priv fn thread_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
         v.describe_pane_title(if s.threads.inbox { thread_list_title(s) } else { "Thread" })
         thread_header(s, mut v, p)
         if covers && !s.error.is_empty() {
-            v.row("error", ui.Box { pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>
-                v.text_box("text", s.error, .Fill, .Hug, type_style(mut v, 13.0, p.accent, false))
+            v.row("error", ui.Box { pad: ui.Insets.xy(16.0, 4.0), gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("text", advice(s, s.error, advice_signs_in(s, s.error)), .Fill, .Hug, type_style(mut v, 13.0, p.accent, false))
+                advice_button(s, mut v, p, s.error)
             }
         }
         if s.threads.selected is .Some(i) { thread_detail(s, mut v, p, i, width) }

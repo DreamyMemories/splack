@@ -199,6 +199,62 @@ check(Picture(#"<svg xmlns="http://www.w3.org/2000/svg" width="8px" height="4px"
     .map { [$0.image.width, $0.image.height] } == [40, 20], "size without a viewBox")
 check(Picture("\u{FEFF}" + svg(#"<rect width="4" height="4"/>"#)) != nil, "a byte order mark is harmless")
 
+// Older Illustrator files name two namespaces in a DTD. Only that exact DTD is understood.
+let legacy = ##"""
+    <?xml version="1.0" encoding="utf-8"?>
+    <!-- Generator: Adobe Illustrator 16.0.0, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->
+    <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [
+    \##t<!ENTITY ns_svg "http://www.w3.org/2000/svg">
+    \##t<!ENTITY ns_xlink "http://www.w3.org/1999/xlink">
+    ]>
+    <svg  version="1.1" id="Layer_1" xmlns="&ns_svg;" xmlns:xlink="&ns_xlink;" width="4" height="4"
+    \##t viewBox="0 0 4 4" overflow="visible" enable-background="new 0 0 4 4" xml:space="preserve">
+    <g><path fill="#FF0000" d="M0,0h2v2H0V0z"/></g>
+    <linearGradient id="a"><stop stop-color="#00FF00"/></linearGradient><linearGradient id="b" xlink:href="#a"/>
+    <rect x="2" y="2" fill="url(#b)" width="2" height="2"/>
+    </svg>
+    """##.replacing("\n", with: "\r\n")
+func legacy(_ old: String, _ new: String) -> String {
+    check(legacy.contains(old), "the legacy file contains \(old)")
+    return legacy.replacing(old, with: new)
+}
+for (name, source) in [
+    ("CRLF", legacy), ("LF", legacy("\r\n", "\n")), ("no comment", legacy.replacing(#/<!-- .* -->/#, with: "")),
+    ("single quotes", legacy("\"", "'")), ("other spacing", legacy("<!ENTITY ", "\n <!ENTITY\t ").replacing("\">", with: "\" >")),
+    ("no spacing", legacy("\" [\r\n\t", "\"[").replacing(">\r\n]>\r\n", with: ">]>")),
+] {
+    check(Picture(source)?.corners == [red, clear, clear, green], "legacy Illustrator, \(name): \(Picture(source)?.corners ?? ["refused"])")
+}
+for (name, source) in [
+    ("another entity", legacy("\r\n]>", "\r\n\t<!ENTITY x \"y\">\r\n]>")),
+    ("an unused external entity", legacy("\r\n]>", "\r\n\t<!ENTITY x SYSTEM \"file:///etc/passwd\">\r\n]>")),
+    ("a parameter entity", legacy("\r\n]>", "\r\n\t<!ENTITY % x SYSTEM \"https://untrusted.example/x\"> %x;\r\n]>")),
+    ("an attribute list", legacy("\r\n]>", "\r\n\t<!ATTLIST svg onload CDATA \"a()\">\r\n]>")),
+    ("a comment in the DTD", legacy("\r\n]>", "\r\n\t<!-- x -->\r\n]>")),
+    ("one entity", legacy("\t<!ENTITY ns_xlink \"http://www.w3.org/1999/xlink\">\r\n", "")),
+    ("a repeated entity", legacy("\t<!ENTITY ns_xlink \"http://www.w3.org/1999/xlink\">", "\t<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">")),
+    ("another namespace", legacy("ns_svg \"http://www.w3.org/2000/svg\"", "ns_svg \"http://www.w3.org/1999/xhtml\"")),
+    ("an external namespace", legacy("ns_svg \"http", "ns_svg SYSTEM \"http")),
+    ("another entity name", legacy("ns_svg", "ns_other")),
+    ("another DTD address", legacy("http://www.w3.org/Graphics", "https://untrusted.example/Graphics")),
+    ("another DTD name", legacy("DTD SVG 1.1", "DTD SVG 1.0")), ("a system DTD", legacy("PUBLIC \"-//W3C//DTD SVG 1.1//EN\"", "SYSTEM")),
+    ("mixed quotes", legacy("SVG 1.1//EN\"", "SVG 1.1//EN'")), ("no bindings", legacy("&ns_svg;", "http://www.w3.org/2000/svg")),
+    ("swapped bindings", legacy("xmlns=\"&ns_svg;\" xmlns:xlink=\"&ns_xlink;\"", "xmlns=\"&ns_xlink;\" xmlns:xlink=\"&ns_svg;\"")),
+    ("a repeated binding", legacy("xmlns:xlink=\"&ns_xlink;\"", "xmlns=\"&ns_svg;\"")),
+    ("a binding inside a value", legacy("xmlns=\"&ns_svg;\"", "class=' xmlns=\"&ns_svg;\"'")),
+    ("an entity in another attribute", legacy("id=\"Layer_1\"", "id=\"&ns_svg;\"")),
+    ("an entity in text", legacy("<g>", "<title>&ns_svg;</title><g>")), ("an entity in a shape", legacy("#FF0000", "&ns_svg;")),
+    ("a binding further down", legacy("<g>", "<g xmlns=\"&ns_svg;\">")),
+    ("a second DTD", legacy("]>\r\n", "]>\r\n<!DOCTYPE svg>\r\n")), ("a later DTD", legacy("<g>", "<!DOCTYPE svg><g>")),
+    ("a DTD in a comment", legacy("<!DOCTYPE", "<!-- <!DOCTYPE").replacing("]>", with: "]> -->")),
+    ("an instruction", legacy("]>\r\n", "]>\r\n<?xml-stylesheet href=\"https://untrusted.example/a.css\"?>\r\n")),
+    ("a handler", legacy("id=\"Layer_1\"", "onload=\"alert(1)\"")), ("a script", legacy("<g>", "<script>alert(1)</script><g>")),
+    ("HTML", legacy("<svg ", "<html ").replacing("</svg>", with: "</html>")), ("an endless tag", legacy("id=\"Layer_1\"", "id=\"\(String(repeating: "a", count: 5_000))\"")),
+    ("a cut tag", String(legacy.prefix(while: { $0 != "]" })) + "]><svg xmlns=\"&ns_svg;\" xmlns:xlink=\"&ns_xlink;\""),
+] {
+    check(Picture(source) == nil, "refuses legacy Illustrator with \(name)")
+}
+
 // MARK: SVG that is refused
 
 let square = #"<rect width="4" height="4"/>"#
@@ -253,7 +309,9 @@ check(StaticSVG.image(Data(svg(square).utf8) + [0], fitting: (9, 9)) == nil, "ze
 check(StaticSVG.image(svg(square).data(using: .utf16)!, fitting: (9, 9)) == nil, "UTF-16")
 check(StaticSVG.image(Data([0x1F, 0x8B, 8, 0]), fitting: (9, 9)) == nil, "compressed SVG")
 check(StaticSVG.image(Data(svg(square + String(repeating: " ", count: StaticSVG.Limit.bytes)).utf8), fitting: (9, 9)) == nil, "too many bytes")
-check(StaticSVG.image(Data(svg(square).utf8), fitting: (9, 9), seconds: 0) == nil, "a missed deadline draws nothing")
+for seconds in [0, -1, .nan, .infinity, Double.leastNormalMagnitude] {
+    check(StaticSVG.image(Data(svg(square).utf8), fitting: (9, 9), seconds: seconds) == nil, "a missed or invalid deadline draws nothing")
+}
 // Nested transparency layers can each need their own canvas; sibling groups reuse the same space.
 for depth in [StaticSVG.Limit.nestedLayers, StaticSVG.Limit.nestedLayers + 1] {
     let group = String(repeating: #"<g opacity=".9">"#, count: depth) + square + String(repeating: "</g>", count: depth)
@@ -263,6 +321,7 @@ for depth in [StaticSVG.Limit.nestedLayers, StaticSVG.Limit.nestedLayers + 1] {
 for (name, source) in [
     ("comments", svg("<style>" + String(repeating: "/*", count: 400_000) + "</style>")),
     ("markup", svg(String(repeating: "<!---->", count: 120_000) + square)),
+    ("comments before a DTD", String(repeating: "<!---->", count: 120_000) + "<!DOCTYPE svg" + String(repeating: " ", count: 100_000)),
     ("layers", svg(String(repeating: #"<g opacity=".9">"#, count: 20) + String(repeating: square, count: 3_000) + String(repeating: "</g>", count: 20))),
 ] {
     let start = Date()
@@ -318,6 +377,7 @@ for (name, changes, body, small, large) in [
     ("turned photo", ["contentType": "image/jpeg"], sample(1_200, 400, type: .jpeg, orientation: 6), [180, 540], [400, 1_200]),
     ("animation", ["contentType": "image/gif"], sample(40, 40, type: .gif, frames: 3), [40, 40], [40, 40]),
     ("logo", vector, logo, [540, 540], [1_800, 1_800]),
+    ("legacy logo", vector, Data(legacy.utf8), [540, 540], [1_800, 1_800]),
 ] as [(String, [String: Any?], Data, [Int], [Int])] {
     for (wanted, command) in [(small, thumbnail), (large, previewFile)] {
         serve(attached(changes), Stub.Answer(body: body, headers: ["Content-Type": "application/octet-stream"]))

@@ -1,16 +1,33 @@
 namespace splack
 
 @derive(Copy, Eq)
-priv enum SetupPage { Hidden, Welcome, Customize, Slack, Google, Waiting, Restoring, Ready, Problem, Disconnect, SigningOut, Keychain, Unlocking, Rename }
+priv enum SetupPage {
+    Hidden, Welcome, Customize, Paths, Join, Review, Slack, Google, Waiting, Restoring, Ready, Problem
+    Disconnect, SigningOut, Keychain, Unlocking, Rename, Agent
+}
 
 priv struct Setup {
     page: SetupPage = .Hidden
     previous: str = ""
     leaving: str = ""
     client_id: str = ""
+    /// The first sign-in to a workspace. See `invite.blood`.
+    team: TeamSetup = TeamSetup {}
     google_file: str = ""
+    google_id: str = ""
+    google_options: bool = false
     choosing: bool = false
     signed_in: bool = false
+    retrying: bool = false
+    /// Even an empty first list can identify the account for a command-line draft.
+    draft_account: str = ""
+    /// Until authorization succeeds, opening a different account's sign-in form is temporary.
+    again: bool = false
+    /// Which editor and thread layout to restore if the person goes back.
+    solo: bool = false
+    editor: Editor = .Default
+    /// The original selection and undo history. The draft itself stays with its account.
+    composer: Composer = Composer {}
     /// The Client ID that a workspace after the first one has just signed in with.
     used_client: str = ""
     /// The slot that already has the account that has just signed in.
@@ -19,12 +36,17 @@ priv struct Setup {
     jump: SetupJump = .Hidden
     reveal: SetupJump = .Hidden
     options_end: f32 = 0.0
+    agent: AgentSetup = AgentSetup {}
+    /// What had the keyboard in the last frame of Accounts. See `accounts_settle`.
+    focus: ui.Id = ui.Id.none()
 }
 
 priv enum SetupMsg {
-    Show, Back, Customize, Jump(SetupJump), Connect(str), Demo, Continue, Find, Help, CreateSlack
-    Client(str), Authorize, ChooseGoogle, Retry, Disconnect(str), Confirm, Unlock, SignIn
+    Show, Back, Customize, Jump(SetupJump), Connect(str), Continue, Find, Help, CreateSlack
+    Client(str), Authorize, Again(str), GoogleOptions, GoogleID(str), ChooseGoogle, Retry, Disconnect(str), Confirm, Unlock, SignIn
     Add(str), Move { slot: str, up: bool }, Rename(str), Title(str), SaveTitle
+    Team(TeamMsg), Agent(AgentMsg)
+    Check(str), CancelCheck(str), CopyDraft
 }
 
 /// The button on the welcome screen that opens Customize.
@@ -48,21 +70,30 @@ priv fn setup_busy(s: State) -> bool {
     }
 }
 
+/// Use the same destination as the back arrow, even with a field focused.
+priv fn setup_escape(s: State) -> Msg {
+    if setup_busy(s) { return .Close }
+    if s.setup.page == .Welcome || s.setup.page == .Ready { return if s.live { .Setup(.Continue) } else { .Close } }
+    .Setup(.Back)
+}
+
 /// Whether handling `msg` would leave account work behind. Those messages come from Done, the
 /// Settings sidebar and shortcuts, which are easy to hit when returning from the browser.
 priv fn setup_holds(mut s: State, msg: Msg) -> bool {
-    if !setup_busy(s) { return false }
+    let busy = setup_busy(s)
+    let blocked = setup_visiting(s) && writes_pending(s)
+    if !busy && !blocked { return false }
     let leaves = match msg {
         .Close | .Channels | .Settings | .Shortcuts(_) | .Switch | .Choose | .Open(_) | .Provider(_) | .Refresh => true
         .Search(.Open) | .Notify(.Show) | .Card(.Page) | .Updates(.Show) | .Updates(.Version) | .Updates(.Find) | .Setup(.Show) | .Setup(.Continue) | .Setup(.Find) => true
         _ => false
     }
     if leaves {
-        s.error = match s.setup.page {
+        s.error = if blocked { "Please wait for your changes to finish." } else { match s.setup.page {
             .SigningOut => "Splack is still signing out."
             .Unlocking => "Answer the Keychain request, or choose Cancel."
             _ => "Splack is still connecting. Choose Cancel to stop."
-        }
+        } }
     }
     leaves
 }
@@ -76,7 +107,27 @@ priv fn signed_out(reason: str) -> bool {
     false
 }
 
-priv fn setup_form(s: State) -> SetupPage { if s.host == "google" { .Google } else { .Slack } }
+priv fn setup_form(s: State) -> SetupPage { if s.host == "google" { .Google } else { team_form(s) } }
+
+/// A temporary sign-in form must not replace the place to reopen on the next launch.
+priv fn setup_visiting(s: State) -> bool {
+    !s.setup.signed_in && (!s.live || s.setup.again) && !s.setup.previous.is_empty() && !active_slot_is(s, s.setup.previous)
+}
+
+priv fn setup_origin(mut s: State, slot: str) -> Setup {
+    if !s.live {
+        return Setup { previous: s.setup.previous.clone(), solo: s.setup.solo, editor: s.setup.editor, composer: std.mem.replace(mut s.setup.composer, Composer {}) }
+    }
+    let origin = Setup { previous: active_slot(s), solo: s.panes.solo, editor: s.editor }
+    if !active_slot_is(s, slot) && s.pending.is_empty() {
+        compose_remember(mut s.composer)
+        s.composer.rows = []
+        s.composer.naming = false
+        s.composer.panel = .Closed
+        origin.composer = std.mem.replace(mut s.composer, Composer {})
+    }
+    move origin
+}
 
 priv fn setup_connected(s: State, slot: str) -> bool {
     (s.live && active_slot(s) == slot) || s.accounts.contains(slot)
@@ -92,16 +143,19 @@ priv fn setup_connect(mut s: State, slot: str) {
     if !slot_connects(slot) || changing_account(s) { return }
     if s.demo_only { s.error = DEMO_ACCOUNTS.clone(); return }
     if writes_pending(s) { s.error = "Please wait for your changes to finish."; return }
-    let previous = if s.live { active_slot(s) } else { s.setup.previous.clone() }
-    let client_id = s.setup.client_id.clone()
-    if active_slot(s) != slot { switch_provider(mut s, slot) }
+    let origin = setup_origin(mut s, slot)
+    if active_slot(s) != slot {
+        let (locked, expired) = account_stopped(s, slot)
+        switch_provider(mut s, slot, "", locked || expired || !setup_connected(s, slot))
+        origin.again = s.live && (s.locked || s.expired)
+    }
     if active_slot(s) != slot { return }
     if s.locked {
         s.pending = ""
         // What unlocking reads is for the person, and brings back saved work.
         s.background_sync = false
         s.settings = true
-        s.setup = Setup { page: .Keychain, previous, client_id }
+        s.setup = Setup { page: .Keychain, ..origin }
         return
     }
     if s.live && !s.expired {
@@ -110,7 +164,7 @@ priv fn setup_connect(mut s: State, slot: str) {
         if s.pending.is_empty() && !s.history.contains(current(s)) { s.pending = "history" }
         return
     }
-    s.setup = Setup { page: .Waiting, previous, client_id }
+    s.setup = Setup { page: .Waiting, ..origin }
     if !s.live && s.recent.get_cloned(slot) is .Some(room) {
         s.destination = move room
         s.setup.page = .Restoring
@@ -124,26 +178,57 @@ priv fn setup_connect(mut s: State, slot: str) {
 priv fn setup_back(mut s: State) {
     if s.setup.page == .SigningOut || waiting(s, "forget", "") { return }
     let previous = s.setup.previous.clone()
-    let client_id = s.setup.client_id.clone()
+    let (solo, editor) = (s.setup.solo, s.setup.editor)
+    let cancelled = s.setup.again && !s.setup.signed_in
+    let returning = (!s.live || cancelled) && !previous.is_empty() && s.accounts.contains(previous)
+    // A notification reply can start while the form is open. Don't abandon its worker.
+    if returning && writes_pending(s) {
+        if waiting(s, "login", "") {
+            s.work.retain { r => r.verb != "login" }
+            setup_show_form(mut s)
+        }
+        s.error = "Please wait for your changes to finish."
+        return
+    }
+    let unsent = !s.live && !s.prefill.is_empty()
     s.work.retain { r => r.verb != "login" && r.verb != "list" && r.verb != "setup" && r.verb != "unlock" }
     s.pending = ""
     s.error = ""
-    if !s.live && !previous.is_empty() && s.accounts.contains(previous) {
-        switch_provider(mut s, previous)
-    } else if !s.live && s.host != "demo" { reset_demo(mut s) }
+    if returning {
+        let composer = std.mem.replace(mut s.setup.composer, Composer {})
+        switch_provider(mut s, previous, "", true)
+        // Another window may have changed this draft while the form was open.
+        let draft = if composer.reply { s.threads.drafts.lookup(composer.key) } else { s.drafts.lookup(composer.key) }
+        if !composer.key.is_empty() && (draft ?? "") == composer.field.value { s.composer = move composer }
+        s.panes.solo = solo && thread_open(s)
+        s.editor = editor
+    } else if !s.live && slot_connects(s.host) { reset_account(mut s) }
     pane_sync(mut s)
-    s.setup = Setup { page: .Welcome, previous: if s.live { active_slot(s) } else { "" }, client_id }
+    // An unfinished Client ID or setup message was for this slot only.
+    s.setup = Setup { page: .Welcome, previous: if s.live { active_slot(s) } else { "" } }
     s.settings = true
+    if unsent { s.error = "The command-line draft wasn’t opened. Run the command again to bring it back." }
 }
 
 priv fn setup_leave(mut s: State) {
     s.work.retain { r => r.verb != "unlock" }
-    if !s.live && s.host != "demo" { setup_back(mut s) }
+    if (!s.live && slot_connects(s.host)) || (s.setup.again && !s.setup.signed_in) {
+        setup_back(mut s)
+        if s.setup.page != .Welcome { return }
+    }
     s.setup = Setup {}
     s.settings = false
     if s.live && !s.locked && !s.rooms.is_empty() && !s.history.contains(current(s)) && s.pending.is_empty() {
         s.pending = "history"
     }
+}
+
+/// Without an account there are no conversations to go back to, so closing Settings leads to the
+/// welcome screen.
+priv fn setup_require(mut s: State) {
+    if !s.host.is_empty() || s.settings || setup_visible(s) { return }
+    s.setup.page = .Welcome
+    s.settings = true
 }
 
 /// Whether there is something to sign out of. A remembered account need not be open for that.
@@ -156,7 +241,7 @@ priv fn setup_sign_out(mut s: State) {
         s.error = "Wait for your changes to finish before signing out."
         return
     }
-    let previous = if s.live { active_slot(s) } else { "" }
+    let previous = if s.live { active_slot(s) } else { s.setup.previous.clone() }
     // An account that is not open needs no list first: its helper can remove it as it is.
     let closed = !setup_connected(s, slot)
     if slot != active_slot(s) { switch_provider(mut s, slot) }
@@ -180,7 +265,7 @@ priv fn setup_logged_out(mut s: State, error: str) {
     inbox_drop(mut s, slot)
     account_drop(mut s, slot)
     s.saves.retain { job => job.host != slot }
-    reset_demo(mut s)
+    reset_account(mut s)
     if !s.accounts.keys_view().is_empty() {
         let next = if s.accounts.contains(previous) { previous } else { s.accounts.keys_view()[0].clone() }
         switch_provider(mut s, next)
@@ -196,7 +281,12 @@ priv fn setup_logged_out(mut s: State, error: str) {
 /// A new sign-in to the account that is already open keeps its drafts, chosen mentions and
 /// threads. Returns false when the list belongs to another account and must replace everything.
 priv fn setup_resume(mut s: State, mut reply: Reply) -> bool {
-    if !s.live || s.setup.page != .Waiting || s.account.is_empty() || reply.rooms.is_empty() { return false }
+    if !s.live || s.setup.page != .Waiting || s.account.is_empty() { return false }
+    if reply.rooms.is_empty() && (reply.account == s.account || reply.account.is_empty()) {
+        s.setup.page = .Problem
+        s.error = "No conversations found. Your drafts are still here. Check your access and try again."
+        return true
+    }
     if reply.account.is_empty() && (!s.drafts.is_empty() || !s.threads.drafts.is_empty() || !s.storage.deferred.is_empty() || !s.actions.kept.is_empty() || s.actions.stage == .Edit) {
         s.setup.page = .Problem
         s.error = "Couldn’t confirm this is the same account. Your drafts are still here."
@@ -204,17 +294,33 @@ priv fn setup_resume(mut s: State, mut reply: Reply) -> bool {
     }
     if reply.account != s.account { return false }
     let here = current(s)
-    let listed: Set<str> = Set.new()
-    for room in reply.rooms { let _ = listed.insert(room.id.clone()) }
-    let gone: Map<str, bool> = Map.new()
+    let complete = roster_complete(reply)
     let known: Map<str, u64> = Map.new()
-    for i in 0..s.rooms.len() {
-        let id = s.rooms[i].id.clone()
-        if listed.contains(id) { known.insert(move id, i) } else { gone.insert(move id, true) }
-    }
+    for i in 0..s.rooms.len() { known.insert(s.rooms[i].id.clone(), i) }
+    let listed: Set<str> = Set.new()
+    let gone: Map<str, bool> = Map.new()
     let reads = inbox_reads(s.rooms)
-    for i in 0..reply.rooms.len() {
-        if known.get_cloned(reply.rooms[i].id) is .Some(at) { reply.rooms[i] = roster_merge(s.rooms[at], reply.rooms[i], reply.error.is_empty()) }
+    let total = s.rooms.len()
+    let incoming = std.mem.take(mut reply.rooms)
+    for room in move incoming {
+        if listed.contains(room.id) { continue }
+        let _ = listed.insert(room.id.clone())
+        if known.get_cloned(room.id) is .Some(at) {
+            reply.rooms.push(roster_merge(s.rooms[at], room, complete, reply.roomsTruncated))
+        } else if complete || total < ROSTER_MOST {
+            reply.rooms.push(move room)
+            total += 1
+        }
+    }
+    for room in s.rooms {
+        if listed.contains(room.id) { continue }
+        if complete { gone.insert(room.id.clone(), true) }
+        else {
+            // Part of the list says nothing about the rest.
+            let kept = room.clone()
+            kept.late = true
+            reply.rooms.push(move kept)
+        }
     }
     s.roster = .None
     // The previous session's reads cannot repopulate a room we just lost.
@@ -228,7 +334,7 @@ priv fn setup_resume(mut s: State, mut reply: Reply) -> bool {
     s.composer = Composer {}
     s.vim = Vim {}
     s.before = ""
-    roster_wait(mut s, reply.error.is_empty())
+    roster_answered(mut s, reply)
     s.rooms = std.mem.take(mut reply.rooms)
     s.mentions.people = std.mem.take(mut reply.people)
     restore_deferred(mut s)
@@ -246,6 +352,7 @@ priv fn setup_resume(mut s: State, mut reply: Reply) -> bool {
     s.generation += 1
     s.locked = false
     s.expired = false
+    s.setup.again = false
     inbox_listed(mut s, reads)
     history_resume(mut s)
     s.setup.page = .Ready
@@ -296,19 +403,19 @@ priv fn slack_client_sync(mut s: State, saved: str) needs { std.sys.Fs } {
     std.sys.Fs.write_atomic("${s.prefs}.slack-client", s.slack_client) catch { std.sys.IoError { .. } => s.error = "Couldn’t save the Slack Client ID." }
 }
 
-/// The ID that this workspace itself signed in with. Another workspace's is only a suggestion.
+/// The ID that this workspace itself signed in with.
 priv fn slack_client_own(s: State) -> str {
     if s.slot <= 1 { return s.slack_client.clone() }
     if saved_account(s, active_slot(s)) is .Some(i) { s.book.items[i].client.clone() } else { "" }
 }
 
 priv fn slack_client_saved(s: State) -> str {
-    let own = slack_client_own(s)
-    if own.is_empty() { s.slack_client.clone() } else { own }
+    if s.setup.team.creating { "" } else { slack_client_own(s) }
 }
 
-/// What a Slack sign-in uses: the ID in the field, or else the saved one.
+/// What a Slack sign-in uses: the reviewed ID, the one in the field, or else the saved one.
 priv fn slack_client_choice(s: State) -> str {
+    if s.setup.team.invite is .Some(invite) { return invite.client.clone() }
     if slack_client_id(s.setup.client_id) { s.setup.client_id.trim() } else { slack_client_saved(s) }
 }
 
@@ -322,12 +429,49 @@ priv fn slack_client_id(text: str) -> bool {
     true
 }
 
+/// The build only supplies an ID. The helper checks it again before contacting Google.
+priv fn google_client_id(text: str) -> bool {
+    let suffix = ".apps.googleusercontent.com"
+    if text.len() <= suffix.len() || text.len() > 200 + suffix.len() || !text.ends_with(suffix) { return false }
+    for i in 0..text.len() - suffix.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn google_client_load(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 256)) else { return "" }
+    let .Ok(id) = (try data.to_str()) else { return "" }
+    if google_client_id(id) { move id } else { "" }
+}
+
+priv fn google_configured(s: State) -> bool { s.google_config || !s.google_client.is_empty() }
+
+priv fn google_options(s: State) -> bool { s.setup.google_options || !google_configured(s) }
+
+/// An empty field uses the configured client. A local google.json needs no argument.
+priv fn google_client_choice(s: State) -> str {
+    let id = s.setup.google_id.trim()
+    if id.is_empty() { s.google_client.clone() } else { move id }
+}
+
+/// Both a button and a reply from the helper can open the form. Keep the keyboard in it.
+priv fn setup_show_form(mut s: State) {
+    s.setup.page = setup_form(s)
+    if s.setup.page == .Paths || s.setup.page == .Review { team_focus(mut s) }
+    if s.setup.page != .Google { return }
+    let page = shortcut_page().child("onboarding").child(setup_heading(s).0)
+    s.keys.focus = .Some(if google_options(s) { page.child("client").child("id") } else { page.child("options").child("advanced") })
+}
+
 priv fn setup_update(mut s: State, move msg: SetupMsg) {
     // Preview flags can start on a later page, including a reconnect form.
     if s.demo_only && (msg is .Authorize || msg is .ChooseGoogle || msg is .CreateSlack ||
-        msg is .Unlock || msg is .Retry || msg is .Confirm) { s.error = DEMO_ACCOUNTS.clone(); return }
+        msg is .Unlock || msg is .Retry || msg is .Confirm || msg is .Again(_)) { s.error = DEMO_ACCOUNTS.clone(); return }
     let find = msg is .Find
     match move msg {
+        .Agent(action) => agent_update(mut s, move action)
         .Show => {
             if setup_visible(s) { setup_back(mut s); return }
             s.settings = true
@@ -346,6 +490,7 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
         }
         .Jump(to) => if setup_personalizing(s) { s.setup.reveal = to }
         .Connect(slot) => if s.setup.page == .Welcome { setup_connect(mut s, slot) }
+        .Again(slot) => setup_again(mut s, slot)
         .Add(host) => if s.setup.page == .Welcome {
             if free_slot(s, host) is .Some(slot) { setup_connect(mut s, slot) }
             else { s.error = "Splack can keep up to $ACCOUNT_LIMIT accounts. Remove one to add another." }
@@ -356,6 +501,12 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
             s.setup.leaving = move slot
             s.setup.page = .Rename
             s.error = ""
+        }
+        .Check(slot) => google_check_start(mut s, slot)
+        .CancelCheck(slot) => google_check_cancel(mut s, slot)
+        .CopyDraft => if s.setup.page == .Problem && !s.live && !s.prefill.is_empty() {
+            s.clipboard = s.prefill.clone()
+            s.error = "Draft copied. You can still try opening the conversation again."
         }
         .Title(text) => s.setup.title = move text
         .SaveTitle => if s.setup.page == .Rename {
@@ -372,17 +523,27 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
             s.pending = "unlock"
             s.error = ""
         }
+        .Team(action) => team_update(mut s, move action)
         .Back => {
+            if s.setup.page == .Agent { agent_back(mut s); return }
+            if team_back(mut s) { return }
             let customizing = s.setup.page == .Customize
+            let again = if s.setup.again && !s.setup.signed_in { active_slot(s) } else { "" }
             setup_back(mut s)
             if customizing { s.keys.focus = .Some(setup_customize_id()) }
+            if s.setup.page == .Welcome && !again.is_empty() && (google_check_again(s, again) || s.advice.lacking.contains(again)) {
+                s.keys.focus = .Some(shortcut_page().child("onboarding").child(setup_heading(s).0).child("providers").child(again).child("go"))
+            }
         }
         .SignIn => {
             // From a sign-in that is waiting for the browser, this goes back to its client.
             let signing = s.setup.page == .Waiting && waiting(s, "login", "")
-            if signing { s.work.retain { r => r.verb != "login" } }
+            if signing {
+                s.work.retain { r => r.verb != "login" }
+                if s.host == "google" { s.setup.google_options = true }
+            }
             else if changing_account(s) || !(s.setup.page == .Problem || s.setup.page == .Keychain) { return }
-            s.setup.page = setup_form(s)
+            setup_show_form(mut s)
             s.error = ""
         }
         .Disconnect(slot) => if setup_removable(s, slot) && s.setup.page == .Welcome {
@@ -390,12 +551,6 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
             s.setup.leaving = move slot
         }
         .Confirm => setup_sign_out(mut s)
-        .Demo => {
-            if !s.live && s.accounts.len() == 0 && s.setup.page == .Welcome {
-                s.error = ""
-                if s.host == "demo" { setup_leave(mut s) } else { reset_demo(mut s) }
-            }
-        }
         .Continue | .Find => {
             if !s.live { return }
             setup_leave(mut s)
@@ -404,18 +559,33 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
         .Help => s.url = if s.host == "google" { "https://github.com/DreamyMemories/splack/blob/main/docs/GOOGLE.md#setup" } else { "https://github.com/DreamyMemories/splack/blob/main/docs/SLACK.md#setup" }
         .CreateSlack => if s.host == "slack" && s.setup.page == .Slack && !waiting(s, "setup", "") { s.pending = "setup" }
         .Client(text) => {
-            s.setup.client_id = move text
+            if s.setup.client_id.is_empty() && text.is_empty() { return }
+            s.setup.client_id = invite_typed(mut s, move text)
+        }
+        .GoogleOptions => if s.setup.page == .Google {
+            s.setup.google_options = true
+            setup_show_form(mut s)
+        }
+        .GoogleID(text) => if s.setup.page == .Google {
+            if s.setup.google_id.is_empty() && text.trim().is_empty() { return }
+            s.setup.google_file = ""
+            s.setup.google_id = move text
             s.error = ""
         }
         .Authorize => {
-            if changing_account(s) || !(s.setup.page == .Slack || s.setup.page == .Google) { return }
-            if s.host == "slack" && !slack_client_id(s.setup.client_id) && (slack_client_saved(s).is_empty() || !s.setup.client_id.is_empty()) {
+            if changing_account(s) || !(s.setup.page == .Slack || s.setup.page == .Google || (s.setup.page == .Review && invite_allowed(s) && s.setup.team.invite.is_some())) { return }
+            if writes_pending(s) { s.error = "Please wait for your changes to finish."; return }
+            if s.setup.page == .Slack && team_redirect(mut s) { return }
+            if s.setup.page == .Slack && !slack_client_id(s.setup.client_id) && (slack_client_saved(s).is_empty() || !s.setup.client_id.is_empty()) {
                 s.error = "Enter the numeric Client ID from Basic Information."
                 return
             }
-            if s.host == "google" && !s.google_config && s.setup.google_file.is_empty() {
-                s.setup.choosing = true
-                return
+            if s.host == "google" && s.setup.google_file.is_empty() {
+                let id = google_client_choice(s)
+                if !(id.is_empty() && s.google_config) && !google_client_id(id) {
+                    s.error = "Enter a Google Desktop client ID ending in .apps.googleusercontent.com or choose a client file."
+                    return
+                }
             }
             s.setup.page = .Waiting
             s.pending = "login"
@@ -425,7 +595,8 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
         .Retry => {
             if changing_account(s) || s.setup.page != .Problem { return }
             s.setup.page = .Waiting
-            s.setup.signed_in = false
+            // A retry can be the first list to identify a new sign-in. Keep its duplicate check.
+            s.setup.retrying = true
             s.pending = "list"
             s.error = ""
         }
@@ -434,8 +605,9 @@ priv fn setup_update(mut s: State, move msg: SetupMsg) {
 
 /// A missing session and a network failure lead to different screens. A retry
 /// after a failed room list must never re-install the app or discard a session.
-priv fn setup_failure(mut s: State, verb: str, reason: str) {
+priv fn setup_failure(mut s: State, verb: str, reply: Reply) {
     if !setup_visible(s) { return }
+    let reason = reply.error
     let ended = signed_out(reason)
     if verb == "list" && ended && !s.live { let slot = active_slot(s); let _ = s.recent.remove(slot) }
     if verb == "list" && !ended {
@@ -443,14 +615,17 @@ priv fn setup_failure(mut s: State, verb: str, reason: str) {
         return
     }
     if verb == "login" || verb == "list" {
-        let saved = if s.host == "google" { s.google_config } else { slack_client_id(s.setup.client_id) || !slack_client_own(s).is_empty() }
-        if verb == "list" && saved && !s.setup.signed_in && s.setup.page == .Waiting {
+        let saved = if s.host == "google" { google_configured(s) } else { slack_client_id(s.setup.client_id) || !slack_client_own(s).is_empty() }
+        if verb == "list" && saved && !s.setup.signed_in && !s.setup.retrying && s.setup.page == .Waiting && !writes_pending(s) {
             s.pending = "login"
             s.error = ""
             return
         }
-        s.setup.page = setup_form(s)
-        if verb == "list" { s.error = "" }
+        if verb == "login" && s.host == "google" && reply.clientRefused { s.setup.google_options = true }
+        setup_show_form(mut s)
+        if verb == "list" { s.error = if s.setup.signed_in { "${provider_name(s.host)} didn’t accept the new sign-in. Try again." } else { "" } }
+        // Slack reports a request that waits for an admin's approval like a cancelled one.
+        if reply.errorCode == "sign_in_denied" { return }
         if reason.contains("cancelled") || reason.contains("access_denied") { s.error = "Sign-in cancelled. You can try again whenever you’re ready." }
     }
 }
@@ -465,6 +640,7 @@ priv fn setup_choose(mut s: State) needs { ui.desktop.Host } {
     match move picked {
         .Err(_) => s.error = "Couldn’t open the file picker."
         .Ok(files) => if files is .Some(paths) && paths.len() == 1 {
+            s.setup.google_id = ""
             s.setup.google_file = paths[0].clone()
             setup_update(mut s, .Authorize)
         }
@@ -475,12 +651,23 @@ priv fn setup_button(mut v: ui.View<Msg>, p: Palette, key: str, title: str, prim
     let face = v.style(ui.Style {
         bg: .Some(ink(if primary { p.accent } else { p.panel }))
         hover_bg: .Some(ink(if primary { p.accent_hover } else { p.selected }))
-        pressed_opacity: .Some(0.77), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0)
+        // Blood's light focus ring needs a contrasting edge on light themes.
+        border_w: if thread_dark(p) { 0.0 } else { 2.0 }, border: .Some(ui.Color.clear()), pressed_border: .Some(ink(p.text))
+        focus_for: v.scope_id().child(key), radius: 10.0, pad: ui.Insets.xy(16.0, 0.0)
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, justify: .Center, style: face }) { mut v =>
         v.text("title", title, type_style(mut v, 14.0, if primary { p.on_accent } else { p.text }, true))
     }
     v.on_click(.Setup(move msg))
+}
+
+/// Two workspaces can have the same name. Keep the number that tells them apart.
+priv fn setup_name(mut v: ui.View<Msg>, name: str, slot: str, width: f32, size: f32 = 15.0, bold: bool = true) -> str {
+    let suffix = " (${slot_number(slot)})"
+    if !name.ends_with(suffix) { return fit_line(mut v, name, size, bold, width) }
+    let left = width - v.measure_text(suffix, ui.Font.sized(size, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
+    let stem = fit_line(mut v, name[0..name.len() - suffix.len()].clone(), size, bold, left)
+    "$stem$suffix"
 }
 
 /// One sign-in. `tall` is the roomy row for when there are only one or two.
@@ -494,25 +681,46 @@ priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, slot: str, tal
     let (locked, expired) = account_stopped(s, slot)
     let ended = known && !available
     let stopped = locked || expired || ended
+    let failed = !stopped && google_check_failed(s, slot)
+    let lacking = !stopped && connected && s.advice.lacking.contains(slot)
+    let again = lacking || google_check_again(s, slot)
     let color = if host == "slack" { if thread_dark(p) { 0xd0b7fb } else { 0x78479d } } else { if thread_dark(p) { 0x89dfc2 } else { 0x1a745b } }
-    let bg = v.style(ui.Style { hover_bg: .Some(ink(p.selected).with_alpha(0.3)), radius: 11.0, pad: ui.Insets.xy(16.0, 0.0) })
+    let width = setup_width(s, v.width())
+    let narrow = width < 510.0 && count > 0
+    let inset: f32 = if narrow { 10.0 } else { 16.0 }
+    let gap: f32 = if narrow { 6.0 } else if tall { 14.0 } else { 10.0 }
+    let bg = v.style(ui.Style { hover_bg: .Some(ink(p.selected).with_alpha(0.3)), radius: 11.0, pad: ui.Insets.xy(inset, 0.0) })
     let icon = v.style(ui.Style { bg: .Some(ink(color).with_alpha(0.13)), radius: 11.0 })
     let side: f32 = if tall { 40.0 } else { 32.0 }
-    let detail = if count > 1 { std.num.clamp(settings_width(v.width()) - 380.0, 82.0f32, 190.0f32) } else { 190.0f32 }
-    v.row(slot, ui.Box { style: bg, align: .Center, h: .Fixed(if tall { 74.0 } else { SETUP_ROW }), gap: if tall { 14.0 } else { 10.0 } }) { mut v =>
+    let share = share_invite(s, slot).is_some()
+    let leave = if connected { "Sign out" } else { "Remove" }
+    let action = if again { "Sign in again" } else if stopped { "Reconnect" } else if available { "Open" } else { "Connect" }
+    // Keep the account controls reachable even when the name and status both need an ellipsis.
+    let used = 10.0 + 2.0 * inset + side + 3.0 * gap + 26.0 + v.measure_text(action, ui.Font.sized(13.0, ui.FACE_SEMIBOLD))
+    if known { used += gap + 20.0 + v.measure_text(leave, ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+    if share { used += gap + 24.0 }
+    if known && count > 1 { used += gap + if at > 0 && at + 1 < count { 72.0f32 } else { 48.0 } }
+    let detail = std.num.max(48.0f32, width - used)
+    v.row(slot, ui.Box { style: bg, align: .Center, h: .Fixed(if tall { 74.0 } else { SETUP_ROW }), gap }) { mut v =>
         v.on_click(.Setup(.Connect(slot.clone())))
         v.describe_label(if stopped { "Reconnect $title" } else if available { "Open $title" } else { "Connect $title" })
         v.col("icon", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: icon }) { mut v =>
             v.icon("service", slot_symbol(host), ui.Size { w: side * 0.525, h: side * 0.525 }, ui.IconSpec { tint: .Color(ink(color)) })
         }
         v.col("details", ui.Box { w: .Hug, gap: if tall { 4.0 } else { 2.0 } }) { mut v =>
-            v.text_box("name", fit_line(mut v, name, 15.0, true, detail), .Hug, .Hug, type_style(mut v, 15.0, p.text, true))
-            let line = if locked { "Sync paused" } else if expired || (ended && slot_number(slot) > 1) { "Sign-in expired" } else if connected { "Connected" } else if available { "Previously connected" } else if host == "slack" { "Channels and direct messages" } else { "Spaces and group chats" }
-            // The name may no longer say which service it is.
-            let summary = if name.starts_with(provider_name(host)) { line } else { "${provider_name(host)} · $line" }
-            v.text_box("summary", fit_line(mut v, summary, 13.0, false, detail), .Hug, .Hug, type_style(mut v, 13.0, if connected && !stopped { p.green } else { p.muted }, false))
+            v.text_box("name", setup_name(mut v, name, slot, detail), .Hug, .Hug, type_style(mut v, 15.0, p.text, true))
+            let line = if locked { "Sync paused" } else if expired || (ended && slot_number(slot) > 1) { "Sign-in expired" }
+                else if lacking { "Permission missing" } else if again { "Check sign-in" } else if failed { "Test failed" }
+                else if connected { "Connected" } else if available { "Previously connected" }
+                else if host == "slack" { "Channels and direct messages" } else { "Spaces and group chats" }
+            // The icon still identifies the service when only the warning fits.
+            let label = "${provider_name(host)} · $line"
+            let warning = stopped || again || failed
+            let summary = if name.starts_with(provider_name(host)) || (warning && v.measure_text(label, ui.Font.sized(13.0, ui.FACE_REGULAR)) > detail) { line } else { label }
+            v.text_box("summary", fit_line(mut v, summary, 13.0, false, detail), .Hug, .Hug, type_style(mut v, 13.0, if connected && !warning { p.green } else { p.muted }, false))
         }
         v.space()
+        if share { share_icon(s, mut v, p, slot) }
         if known && count > 1 {
             v.row("arrange", ui.Box { w: .Hug, align: .Center, gap: 0.0 }) { mut v =>
                 if at > 0 { icon_button(mut v, p, "chevron.up", "Move $title up", .Setup(.Move { slot: slot.clone(), up: true }), 24.0) }
@@ -520,17 +728,19 @@ priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, slot: str, tal
                 icon_button(mut v, p, "pencil", "Rename $title", .Setup(.Rename(slot.clone())), 24.0)
             }
         }
-        if connected || (known && (count > 1 || slot_number(slot) > 1)) {
+        if known {
             let signout = v.style(ui.Style { hover_bg: .Some(ink(p.selected)), radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
             v.row("signout", ui.Box { style: signout, w: .Hug, align: .Center }) { mut v =>
                 v.on_click(.Setup(.Disconnect(slot.clone())))
                 v.describe_label(if connected { "Sign out of $title" } else { "Remove $title" })
-                v.text("label", if connected { "Sign out" } else { "Remove" }, type_style(mut v, 13.0, p.text, false))
+                v.text("label", leave, type_style(mut v, 13.0, p.text, false))
             }
         }
-        let right = v.style(ui.Style { bg: .Some(ink(p.accent).with_alpha(0.08)), radius: 8.0, pad: ui.Insets.xy(13.0, 7.0) })
+        let right = v.style(ui.Style { bg: .Some(ink(p.accent).with_alpha(0.08)), hover_bg: if again { .Some(ink(p.selected)) } else { .None }, radius: 8.0, pad: ui.Insets.xy(13.0, 7.0) })
         v.row("go", ui.Box { style: right, w: .Hug, gap: 7.0, align: .Center }) { mut v =>
-            v.text("label", if stopped { "Reconnect" } else if available { "Open" } else { "Connect" }, type_style(mut v, 13.0, p.link, true))
+            // The row still opens the account, because the rest of it works.
+            if again { v.on_click(.Setup(.Again(slot.clone()))); v.describe_label("Sign in to $title again") }
+            v.text("label", action, type_style(mut v, 13.0, p.link, true))
         }
     }
 }
@@ -538,7 +748,10 @@ priv fn setup_provider(s: State, mut v: ui.View<Msg>, p: Palette, slot: str, tal
 priv const SETUP_ROW: f32 = 56.0
 
 /// More than one known account needs room for its order and names.
-priv fn setup_wide(s: State) -> bool { s.setup.page == .Welcome && known_slots(s).len() > 1 }
+priv fn setup_width(s: State, width: f32) -> f32 {
+    let wide = s.setup.page == .Welcome && known_slots(s).len() > 1
+    std.num.min(if wide { 600.0f32 } else { 452.0 }, settings_width(width))
+}
 
 priv fn setup_rows(s: State, mut v: ui.View<Msg>, p: Palette, rows: Vec<str>, tall: bool) {
     let count = known_slots(s).len()
@@ -549,6 +762,7 @@ priv fn setup_rows(s: State, mut v: ui.View<Msg>, p: Palette, rows: Vec<str>, ta
             v.row("divider$i", ui.Box { pad: ui.Insets.xy(16.0, 0.0) }) { mut v => thread_rule(mut v, "line", p) }
         }
         setup_provider(s, mut v, p, rows[i], tall, at, count)
+        google_check_row(s, mut v, p, rows[i])
         if setup_removable(s, rows[i]) { at += 1 }
     }
 }
@@ -558,16 +772,29 @@ priv fn setup_welcome(s: State, mut v: ui.View<Msg>, p: Palette) {
     let rows = account_rows(s)
     let known = known_slots(s)
     let small = v.height() < 620.0
-    let tall = rows.len() <= 2 && v.height() >= 520.0 && !(small && !known.is_empty())
-    let full = rows.len().to_f32() * (SETUP_ROW + 1.0) + 8.0
-    // What is left beside the title, the buttons and the window's own controls.
-    let most = std.num.max(SETUP_ROW * 2.0 + 10.0, v.height() - if small { 356.0f32 } else { 436.0 })
-    if v.height() >= 520.0 && !tall && full > most {
-        v.scroll("providers", ui.Box { style: shell, h: .Fixed(most) }) { mut v => setup_rows(s, mut v, p, rows, tall) }
+    let add = !known.is_empty() && known.len() < ACCOUNT_LIMIT
+    // Show whole rows. At high zoom keep actions in view while the list itself scrolls.
+    let short = v.height() < 520.0
+    // In the shortest windows allow 60 pt for Settings, 4 for the toolbar and 46 for the actions.
+    let reserve: f32 = if short { if s.live { 110.0 } else { 194.0 } } else if small { 288.0 } else { 350.0 }
+    if add { reserve += if short { 46.0f32 } else if small { 50.0 } else { 60.0 } }
+    // The Settings header gets taller at 480 pt.
+    if short && v.height() >= 480.0 { reserve += 22.0 }
+    if !s.error.is_empty() {
+        let one = short && !s.error.contains("\n") && v.measure_text(advice_setup(s), ui.Font.sized(13.0, ui.FACE_REGULAR)) <= setup_width(s, v.width())
+        reserve += if one { 24.0f32 } else { 56.0 }
+    }
+    let most = std.num.max(SETUP_ROW * 2.0 + 10.0, v.height() - reserve)
+    let checks = google_check_height(s, rows)
+    let tall = rows.len() <= 2 && !short && !(small && !known.is_empty()) && 157.0 + checks <= most
+    let full = rows.len().to_f32() * (SETUP_ROW + 1.0) + 8.0 + checks
+    if !tall && full > most {
+        let height = if checks > 0.0 { most } else { ((most - 8.0) / (SETUP_ROW + 1.0)).floor() * (SETUP_ROW + 1.0) + 8.0 }
+        v.scroll("providers", ui.Box { style: shell, h: .Fixed(height) }) { mut v => setup_rows(s, mut v, p, rows, tall) }
     } else {
         v.col("providers", ui.Box { style: shell }) { mut v => setup_rows(s, mut v, p, rows, tall) }
     }
-    if !known.is_empty() && known.len() < ACCOUNT_LIMIT {
+    if add {
         v.row("add", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
             for host in ["slack", "google"] {
                 if known.find_index(|slot| slot_host(slot) == host).is_none() { continue }
@@ -575,12 +802,18 @@ priv fn setup_welcome(s: State, mut v: ui.View<Msg>, p: Palette) {
             }
         }
     }
-    if s.live { setup_button(mut v, p, "return", "Back to messages", false, .Continue) }
-    else {
+    if s.live {
+        v.row("actions", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+            if agent_current(s) is .Some(scope) {
+                setup_button(mut v, p, "agent", "Set up an agent…", false, .Agent(.Open(scope)))
+                ignore_held(mut v)
+            }
+            setup_button(mut v, p, "return", "Back to messages", false, .Continue)
+        }
+    } else {
         v.row("options", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
             setup_button(mut v, p, "customize", "Customize Splack", false, .Customize)
             ignore_held(mut v)
-            setup_button(mut v, p, "demo", "Try the local demo", false, .Demo)
         }
     }
 }
@@ -605,30 +838,42 @@ priv fn setup_slack(s: State, mut v: ui.View<Msg>, p: Palette) {
         v.text("label", "Client ID", type_style(mut v, 12.0, p.muted, true))
         v.field("id", if !saved.is_empty() { "Use saved Client ID" } else { "Example: 1234567890.1234567890" }, s.setup.client_id, ui.FieldSpec { h: .Fixed(42.0), style: field }, |move text| .Setup(.Client(move text)))
         v.on_key(.Enter, ui.Mods {}, .Setup(.Authorize))
-        v.text("hint", if saved.is_empty() { "Find it under Basic Information → App Credentials." } else { "Saved: $saved" }, label)
+        if s.setup.team.creating { v.text_box("hint", "In your new app, copy it from Basic Information → App Credentials. Leave the secret there.", .Fill, .Hug, label) }
+        else { v.text("hint", if saved.is_empty() { "Find it under Basic Information → App Credentials." } else { "Saved: $saved" }, label) }
     }
     v.row("options", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
         setup_button(mut v, p, "create", "Create Slack app", false, .CreateSlack)
+        ignore_held(mut v)
         setup_button(mut v, p, "authorize", "Continue in browser", true, .Authorize)
     }
 }
 
 priv fn setup_google(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let file = v.style(ui.Style { bg: .Some(ink(p.sidebar)), border: .Some(ink(p.border)), border_w: 1.0, hover_bg: .Some(ink(p.selected).with_alpha(0.3)), radius: 12.0, pad: ui.Insets.all(18.0) })
-    v.row("file", ui.Box { style: file, gap: 14.0, align: .Center }) { mut v =>
-        v.on_click(.Setup(.ChooseGoogle))
-        v.describe_label("Choose Google client JSON")
-        v.icon("icon", "doc.badge.plus", ui.Size { w: 24.0, h: 26.0 }, ui.IconSpec { tint: .Color(ink(p.accent)) })
-        v.col("details", ui.Box { gap: 4.0 }) { mut v =>
-            v.text("title", "Desktop OAuth client", type_style(mut v, 15.0, p.text, true))
-            v.text("info", "Choose the JSON file from Google Cloud.", type_style(mut v, 13.0, p.muted, false))
+    let options = google_options(s)
+    if options {
+        let field = v.style(ui.Style { bg: .Some(ink(p.sidebar)), radius: 10.0, border: .Some(ink(p.border)), border_w: 1.0,
+            pad: ui.Insets.xy(12.0, 9.0), color: .Some(ink(p.text)), caret_ink: .Some(ink(p.accent)) })
+        let placeholder = if !s.setup.google_file.is_empty() { "Use the selected client file" }
+            else if google_configured(s) { "Use the configured client" } else { "Client ID ending in .apps.googleusercontent.com" }
+        v.col("client", ui.Box { gap: if v.height() < 520.0 { 6.0 } else { 9.0 } }) { mut v =>
+            v.text("label", "Google Desktop client ID", type_style(mut v, 12.0, p.muted, true))
+            v.field("id", placeholder, s.setup.google_id, ui.FieldSpec { h: .Fixed(42.0), style: field }, |move text| .Setup(.GoogleID(move text)))
+            v.describe_label("Google Desktop client ID")
+            // A key held from Sign-in options must not type in the field or start another login.
+            v.on_input_masked(ui.InputMask.of(.Key)) { move e =>
+                if e.kind is .Key { key, repeat } && e.mods == (ui.Mods {}) {
+                    if repeat && (key is .Enter || key is .Space) { return .Take }
+                    if key is .Enter { return .Send(.Setup(.Authorize)) }
+                }
+                .Pass
+            }
+            v.text_box("hint", "Ask your Workspace admin for a client ID or client file.", .Fill, .Hug, type_style(mut v, 13.0, p.muted, false))
         }
-        v.icon("arrow", "chevron.right", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
     }
     v.row("options", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
-        setup_button(mut v, p, "help", "Setup guide", false, .Help)
-        if s.google_config || !s.setup.google_file.is_empty() { setup_button(mut v, p, "authorize", "Continue in browser", true, .Authorize) }
-        else { setup_button(mut v, p, "choose", "Choose JSON file", true, .ChooseGoogle) }
+        if options { setup_button(mut v, p, "choose", "Choose client file…", false, .ChooseGoogle) }
+        else { setup_button(mut v, p, "advanced", "Sign-in options", false, .GoogleOptions); ignore_held(mut v) }
+        setup_button(mut v, p, "authorize", "Continue in browser", true, .Authorize)
     }
 }
 
@@ -639,22 +884,23 @@ priv fn setup_container(mut v: ui.View<Msg>, style: ui.StyleId, body: |mut ui.Vi
     else { v.col("onboarding", box, body) }
 }
 
-priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
-    if setup_personalizing(s) { setup_preferences(s, mut v, p); return }
+priv fn setup_heading(s: State) -> (str, str) {
     let page = s.setup.page
     let slot = if page == .Disconnect || page == .Rename { s.setup.leaving.clone() } else { active_slot(s) }
     let known = known_slots(s).contains(slot)
     let name = if known { thread_cut(slot_label(s, slot), 24) } else { provider_name(slot_host(slot)) }
-    let small = v.height() < 620.0
-    let short = v.height() < 520.0
     let signing = waiting(s, "login", "") || s.pending == "login"
     let title = match page {
         .Welcome => if s.live { "Your accounts" } else { "Welcome to Splack" }
-        .Slack => if known || s.slot <= 1 { "Connect $name" } else { "Add a Slack workspace" }
+        .Join => "Join your team"
+        .Review => "Check before you continue"
+        .Slack if s.setup.team.creating => "Set up Splack for your team"
+        .Slack | .Paths => if known || s.slot <= 1 { "Connect $name" } else { "Add a Slack workspace" }
         .Google => if known || s.slot <= 1 { "Connect $name" } else { "Add a Google account" }
         .Rename => "Rename $name"
         .Restoring => "Opening $name"
         .Waiting => if signing { "Finish signing in" } else { "Connecting to $name" }
+        .Problem if !s.live && !s.prefill.is_empty() => "Couldn’t open the draft"
         .Problem => "Couldn’t open $name"
         .Keychain => "Reconnect $name"
         .Unlocking => "Waiting for Keychain"
@@ -666,6 +912,11 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
     let detail = match page {
         .Welcome => if s.live { "Switch accounts or connect another one." } else { "Bring Slack and Google Chat together on your Mac." }
         .Slack | .Google if s.expired => "Your sign-in expired. Use the same account to keep your drafts."
+        .Slack | .Google if s.live => "Sign in with the same account to keep your drafts."
+        .Paths => "Has someone on your team set up Splack for Slack?"
+        .Join => "Use the setup message or Client ID from a teammate."
+        .Review => "Only continue if you trust the person who sent this."
+        .Slack if s.setup.team.creating => "Create the app, paste its Client ID, then approve access."
         .Slack if s.slot > 1 && !known => "A private Slack app only works in the workspace that created it."
         .Google if s.slot > 1 && !known => "Choose a different account when your browser asks."
         .Rename => "Only Splack uses this name. Leave it empty for the provider’s."
@@ -673,6 +924,7 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
         .Google => "Use a Google Workspace account with Chat enabled."
         .Restoring => "Restoring your last conversation…"
         .Waiting => if signing { "Approve Splack in your browser, then come back here." } else { "Checking your saved sign-in…" }
+        .Problem if !s.live && !s.prefill.is_empty() => "Leaving setup discards this draft. Nothing was sent."
         .Problem => "Try again, or sign in again if that doesn’t help."
         .Keychain => "macOS needs permission to use your saved sign-in."
         .Unlocking => "Review the request from the ${s.host} helper on your Mac."
@@ -681,17 +933,35 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
         .Ready => if s.rooms.len() == 1 { "Your conversation is ready." } else { "${s.rooms.len()} conversations are ready." }
         _ => ""
     }
+    (move title, move detail)
+}
+
+priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
+    if setup_personalizing(s) { setup_preferences(s, mut v, p); return }
+    if s.setup.page == .Agent { agent_view(s, mut v, p); return }
+    let page = s.setup.page
+    let (title, detail) = setup_heading(s)
+    let small = v.height() < 620.0
+    let short = v.height() < 520.0
+    // Leave room for both IDs and a sign-in error at maximum zoom.
+    let compact_review = page == .Review && v.height() < 400.0
     let bg = v.style(ui.Style { bg: .Some(ink(p.bg)), pad: ui.Insets { bottom: if small { 0.0 } else { 12.0 } } })
     let next = v.style(ui.Style { fade_enter: true, enter_dy: 6.0 })
     setup_container(mut v, bg) { mut v =>
-        v.row("toolbar", ui.Box { h: .Fixed(if short && page == .Welcome { 4.0 } else { 32.0 }), align: .Center }) { mut v =>
-            if setup_busy(s) { v.key(.Escape, ui.Mods {}, .Close) }
-            else if page != .Welcome && page != .Ready {
-                icon_button(mut v, p, "chevron.left", "Back to accounts", .Setup(.Back))
-                v.key(.Escape, ui.Mods {}, .Setup(.Back))
-            } else if s.live { v.key(.Escape, ui.Mods {}, .Setup(.Continue)) }
+        v.row("toolbar", ui.Box { h: .Fixed(if page == .Welcome { 4.0 } else { 32.0 }), align: .Center }) { mut v =>
+            if setup_busy(s) {
+                // Stay in one place throughout sign-in, clear of the account rows that return on Cancel.
+                if page != .SigningOut && !waiting(s, "forget", "") { control(mut v, p, "Cancel", false, .Setup(.Back)) }
+            } else if page != .Welcome && page != .Ready {
+                let step = page == .Join || page == .Review || s.setup.team.creating
+                icon_button(mut v, p, "chevron.left", if step { "Back" } else { "Back to accounts" }, .Setup(.Back))
+                if compact_review {
+                    v.text("review", title, type_style(mut v, 16.0, p.text, true))
+                    v.describe_heading()
+                }
+            }
             v.space()
-            if page == .Slack { control(mut v, p, "Setup guide", false, .Setup(.Help)) }
+            if page == .Slack || page == .Google || page == .Paths || page == .Join { control(mut v, p, "Setup guide", false, .Setup(.Help)) }
         }
         if !short {
             v.space()
@@ -700,15 +970,23 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
             else { v.icon("mark", "bubble.left.and.bubble.right.fill", ui.Size { w: size, h: size }, ui.IconSpec { tint: .Color(ink(p.accent)) }) }
             v.spacer("belowMark", .Fixed(1.0), .Fixed(if small { 10.0 } else { 18.0 }))
         }
-        let width = std.num.min(if setup_wide(s) { 600.0f32 } else { 452.0 }, settings_width(v.width()))
-        v.col(title, ui.Box { style: next, w: .Fixed(width), align: .Center, gap: if small { 12.0 } else { 22.0 } }) { mut v =>
-            v.col("heading", ui.Box { gap: 9.0, align: .Center }) { mut v =>
-                v.text_box("title", title, .Hug, .Hug, type_style(mut v, 26.0, p.text, true))
-                v.describe_heading()
-                v.text_box("subtitle", detail, .Hug, .Hug, type_style(mut v, 15.0, p.muted, false))
+        let width = setup_width(s, v.width())
+        let compact_accounts = short && page == .Welcome && s.live
+        v.col(title, ui.Box { style: next, w: .Fixed(width), align: .Center, gap: if short { 8.0 } else if small { 12.0 } else { 22.0 } }) { mut v =>
+            if !compact_accounts {
+                v.col("heading", ui.Box { gap: if short { 6.0 } else { 9.0 }, align: .Center }) { mut v =>
+                    if !compact_review {
+                        v.text_box("title", title, .Hug, .Hug, type_style(mut v, if short { 22.0 } else { 26.0 }, p.text, true))
+                        v.describe_heading()
+                    }
+                    v.text_box("subtitle", detail, .Hug, .Hug, type_style(mut v, 15.0, p.muted, false))
+                }
             }
             match page {
                 .Welcome => setup_welcome(s, mut v, p)
+                .Paths => team_paths(mut v, p)
+                .Join => team_join(s, mut v, p)
+                .Review => team_check(s, mut v, p)
                 .Slack => setup_slack(s, mut v, p)
                 .Google => setup_google(s, mut v, p)
                 .Rename => setup_rename(s, mut v, p)
@@ -719,10 +997,12 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
                         setup_button(mut v, p, "more", "Manage accounts", false, .Show)
                         setup_button(mut v, p, "open", "Open Splack", true, .Continue)
                     }
+                    if !short { v.row("team", ui.Box { justify: .Center }) { mut v => share_button(s, mut v, p) } }
                     let jump = key_label(s, .Palette)
                     if !jump.is_empty() { v.text_box("shortcut", "Press $jump to jump straight to a conversation.", .Hug, .Hug, type_style(mut v, 13.0, p.muted, false)) }
                 }
                 .Problem => v.row("problem", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
+                    if !s.live && !s.prefill.is_empty() { setup_button(mut v, p, "copy", "Copy draft", false, .CopyDraft) }
                     setup_button(mut v, p, "signin", "Sign in again", false, .SignIn)
                     setup_button(mut v, p, "retry", "Try again", true, .Retry)
                 }
@@ -743,17 +1023,18 @@ priv fn setup_view(s: State, mut v: ui.View<Msg>, p: Palette) {
                         setup_button(mut v, p, "disconnect", "Sign out", true, .Confirm)
                     }
                 }
-                .Waiting | .Restoring | .Unlocking => v.row("busy", ui.Box { gap: 10.0, justify: .Center }) { mut v =>
-                    if waiting(s, "login", "") { setup_button(mut v, p, "signin", if s.host == "google" { "Change JSON file" } else { "Change Client ID" }, false, .SignIn) }
-                    setup_button(mut v, p, "cancel", "Cancel", false, .Back)
+                .Waiting => if waiting(s, "login", "") {
+                    setup_button(mut v, p, "signin", if s.host == "google" { "Sign-in options" } else if s.setup.team.invite.is_some() { "Back to review" } else { "Change Client ID" }, false, .SignIn)
                 }
-                .Hidden | .Customize | .SigningOut => {}
+                .Hidden | .Customize | .SigningOut | .Restoring | .Unlocking | .Agent => {}
             }
             if !s.error.is_empty() {
-                v.text_box("error", thread_cut(s.error, 125), .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.accent)) }))
+                v.text_box("error", advice_setup(s), .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(ink(p.link)) }))
+                v.describe_live_polite()
             }
         }
-        if short { v.spacer("belowForm", .Fixed(1.0), .Fixed(12.0)) } else { v.space() }
+        if compact_accounts { return }
+        if short { v.spacer("belowForm", .Fixed(1.0), .Fixed(8.0)) } else { v.space() }
         v.row("privacy", ui.Box { justify: .Center, align: .Center, gap: 6.0, h: .Fixed(20.0) }) { mut v =>
             v.icon("lock", "lock", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec { tint: .Color(ink(p.muted)) })
             v.text_box("note", "Sign-in tokens stay in your Mac’s Keychain.", .Hug, .Hug, type_style(mut v, 12.0, p.muted, false))

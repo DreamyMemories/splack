@@ -8,44 +8,84 @@ enum SyncLimit {
     static let hintReads = 4  // conversations read because of them
 }
 
+/// The conversations one pass reads. New ones and those that search points at take places from the ones
+/// whose turn it is, but never more than half, so neither can crowd out the other.
+private struct Reads {
+    private(set) var rooms: [SyncRequest.Room]
+    private let most: Int
+    private var extras: Int
+    private var kept = Set<String>()
+
+    init(_ plan: SyncRequest) {
+        most = plan.historyReads > 0 ? plan.historyReads : .max
+        extras = max(1, most / 2)
+        rooms = Array(plan.rooms.prefix(min(plan.take, most)))
+    }
+
+    /// Whether it will be read now. Otherwise its own turn comes.
+    mutating func add(_ room: SyncRequest.Room, first: Bool = false) -> Bool {
+        guard extras > 0 else { return false }
+        if rooms.count >= most {
+            guard let last = rooms.lastIndex(where: { !kept.contains($0.id) }) else { return false }
+            rooms.remove(at: last)
+        }
+        extras -= 1
+        kept.insert(room.id)
+        if first { rooms.insert(room, at: 0) } else { rooms.append(room) }
+        return true
+    }
+
+    /// Whether its turn was coming anyway. Then it keeps its place.
+    mutating func keep(_ id: String) -> Bool {
+        guard rooms.contains(where: { $0.id == id }) else { return false }
+        kept.insert(id)
+        return true
+    }
+}
+
 /// Slack has no single request for what changed, so this reads a few conversations and threads, each
 /// from its own cursor. One request at a time: a quota stops the rest of that kind at once.
 func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
     var output = Output()
     guard !plan.epoch.isEmpty else {
-        do { output.clock = try await client.serverTime() } catch { output.error = describe(error) }
+        do { output.clock = try await client.serverTime() } catch { output.fail(error) }
         return output
     }
     let identity = await identify(client: client, cached: cache.people.identity)
     guard case .success(let me) = identity, let user = me.user_id else {
-        if case .failure(let error) = identity { output.error = error.text }
+        if case .failure(let error) = identity { output.fail(error) }
         return output
     }
     output.account = accountKey(me)
     var cache = cache
-    var rooms = Array(plan.rooms.prefix(plan.take))
-    var threads = Array(plan.threads.prefix(plan.takeThreads))
+    var reads = Reads(plan)
+    var threads = plan.skipThreads ? [] : Array(plan.threads.prefix(plan.takeThreads))
     var after = Dictionary(plan.rooms.map { ($0.id, $0.after) }) { first, _ in first }
 
-    if plan.discover {
-        do {
-            let new = try await newConversations(known: Set(after.keys), client: client)
-            let names = await resolveNames(
+    // The app cannot add conversations to a full list, so what they say would be thrown away.
+    let space = Limit.rooms - after.count
+    if plan.discover && space > 0 {
+        // What an interrupted list did bring is just as new.
+        let (new, problem) = await newConversations(known: Set(after.keys), most: min(space, SyncLimit.newRooms), client: client)
+        if let problem {
+            output.fail(problem)
+            if problem.isSignedOut { return output }
+        }
+        // Names have their own quota, but after any other failure more requests would only cost time.
+        if problem == nil || problem?.isRateLimited == true {
+            _ = await resolveNames(
                 Set(new.compactMap(\.user)), client: client, cache: &cache, maxAge: 7 * Cache.day, refresh: true)
-            output.rooms = new.map { conversation in
-                let group = conversation.is_mpim == true
-                let name = group ? groupName(firstNonEmpty(conversation.name) ?? conversation.id)
-                    : conversation.user.map { names.byID[$0] ?? $0 } ?? conversation.id
-                return Room(id: conversation.id, name: clean(name, limit: Limit.nameCharacters), dm: true,
-                            group: group, user: conversation.user ?? "", recent: conversation.recent)
-            }
-            for room in new {
-                rooms.insert(SyncRequest.Room(id: room.id, after: plan.epoch, active: ""), at: 0)
-                after[room.id] = plan.epoch
-            }
-        } catch {
-            output.error = describe(error)
-            if (error as? SlackError)?.isSignedOut == true { return output }
+        }
+        output.rooms = new.map { conversation in
+            let group = conversation.is_mpim == true
+            let name = group ? groupName(firstNonEmpty(conversation.name) ?? conversation.id)
+                : conversation.user.map { firstNonEmpty(cache.people.names[$0]?.text) ?? $0 } ?? conversation.id
+            return Room(id: conversation.id, name: clean(name, limit: Limit.nameCharacters), dm: true,
+                        group: group, user: conversation.user ?? "", recent: conversation.recent)
+        }
+        for room in new {
+            _ = reads.add(SyncRequest.Room(id: room.id, after: plan.epoch, active: ""), first: true)
+            after[room.id] = plan.epoch
         }
     }
 
@@ -56,20 +96,21 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
     if plan.hints {
         do {
             let known = Dictionary(plan.threads.map { ("\($0.room)/\($0.id)", $0.after) }) { first, _ in first }
-            var reads = 0
+            var asked = 0
             let hits = try await hints(for: user, client: client)
             recent = newestDirect(hits, in: Set(plan.rooms.map(\.id)))
-            for hit in hits where !hit.mine && reads < SyncLimit.hintReads {
+            for hit in hits where !hit.mine && asked < SyncLimit.hintReads {
                 guard let start = after[hit.room], isEarlier(plan.epoch, hit.ts) else { continue }
                 if let thread = hit.thread, thread != hit.ts {
+                    if plan.skipThreads { continue }  // its cursor stays, so a later search finds it again
                     let from = known["\(hit.room)/\(thread)"] ?? plan.epoch
                     guard isEarlier(from, hit.ts), !threads.contains(where: { $0.room == hit.room && $0.id == thread }) else { continue }
                     threads.append(SyncRequest.Thread(room: hit.room, id: thread, after: from))
                 } else {
-                    guard isEarlier(start, hit.ts), !rooms.contains(where: { $0.id == hit.room }) else { continue }
-                    rooms.append(SyncRequest.Room(id: hit.room, after: start, active: ""))
+                    guard isEarlier(start, hit.ts), !reads.keep(hit.room),
+                          reads.add(SyncRequest.Room(id: hit.room, after: start, active: "")) else { continue }
                 }
-                reads += 1
+                asked += 1
             }
         } catch {
             output.hintsFailed = true
@@ -98,8 +139,10 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
             page.gone = true
             pages.append((page, []))
         } catch {
-            // A quota says more than an earlier, smaller problem.
-            if output.error.isEmpty || !output.error.hasPrefix("rate limited") { output.error = describe(error) }
+            // Any failure to read messages says more than a quota on the list, which `limits` still has.
+            // Only a quota on messages stays, unless Slack no longer accepts the token.
+            let limited = output.error.hasPrefix("rate limited by Slack (conversations.")
+            if !limited || (error as? SlackError)?.isSignedOut == true { output.fail(error) }
             switch error as? SlackError {
             case .rateLimited, .network: break
             default:
@@ -111,7 +154,7 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
         }
         return true
     }
-    for room in rooms { guard await read("conversations.history", SyncPage(room: room.id), after: room.after) else { break } }
+    for room in reads.rooms { guard await read("conversations.history", SyncPage(room: room.id), after: room.after) else { break } }
     // The quotas are separate, but being offline or signed out is not.
     if output.error.isEmpty || output.error.hasPrefix("rate limited") {
         for thread in threads {
@@ -144,19 +187,30 @@ private func isGone(_ code: String) -> Bool {
      "channel_is_limited_access", "access_denied"].contains(code)
 }
 
-/// Direct messages the app has not listed yet. Channels can wait for the regular list.
-private func newConversations(known: Set<String>, client: Client) async throws -> [Conversation] {
+/// Direct messages the app has not listed yet, and what kept it from seeing the rest. Channels can wait for
+/// the regular list.
+private func newConversations(known: Set<String>, most: Int, client: Client) async -> ([Conversation], SlackError?) {
     var new: [Conversation] = []
+    var seen = known
     var cursor = ""
     for _ in 0..<SyncLimit.roomPages {
-        let page: ConversationPage = try await client.get("users.conversations", [
-            "types": "mpim,im", "exclude_archived": "true", "limit": "200", "cursor": cursor,
-        ])
-        new += page.channels.filter { isSlackID($0.id, kinds: "CDG") && !known.contains($0.id) }
+        let page: ConversationPage
+        do {
+            page = try await client.get("users.conversations", [
+                "types": "mpim,im", "exclude_archived": "true", "limit": "200", "cursor": cursor,
+            ])
+        } catch {
+            return (new, error as? SlackError ?? .badResponse(method: "users.conversations"))
+        }
+        // Pages may overlap. Charge a new conversation only once against the pass.
+        for room in page.channels where isSlackID(room.id, kinds: "CDG") && seen.insert(room.id).inserted {
+            new.append(room)
+            if new.count == most { return (new, nil) }
+        }
         cursor = page.response_metadata?.next_cursor ?? ""
         if cursor.isEmpty { break }
     }
-    return Array(new.prefix(SyncLimit.newRooms))
+    return (new, nil)
 }
 
 private struct Hint { var room: String; var ts: String; var thread: String?; var mine: Bool }
