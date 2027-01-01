@@ -1,0 +1,378 @@
+namespace splack
+
+// One catch-up after the Mac wakes or its connection changes. Every signal moves one deadline, and
+// `sync_scan` starts the reads once that has passed and there is a path. Automatic reads that come due
+// meanwhile wait for it too. A usable path says nothing about the provider: its limits stay, and so
+// does "reconnecting", until it answers.
+
+/// `src/native/recovery_mac.m`. Main thread only.
+extern service RecoveryHost {
+    fn start(host: u64, tick: u64) -> u64 = "splack_recovery_start"
+    /// The oldest event since the last call, or 0.
+    fn next() -> u64 = "splack_recovery_next"
+    fn stop() = "splack_recovery_stop"
+}
+
+priv const RECOVERY_WAKE: u64 = 1
+priv const RECOVERY_SLEEP: u64 = 2
+/// Any other event is a path. This bit says whether it can be used, the rest which one it is.
+priv const RECOVERY_USABLE: u64 = 1
+
+/// How long it must stay quiet after the last signal.
+priv const RECOVERY_WAIT: u64 = 2 * SYNC_SECOND
+
+@derive(Copy, Eq)
+priv enum NetPath { Unknown, Down, Up }
+
+priv struct Recovery {
+    path: NetPath = .Unknown
+    /// The last path as macOS reported it. The same one again is no signal.
+    route: u64 = 0
+    pending: bool = false
+    due: u64 = 0
+    /// A signal that `sync_scan` has not seen yet.
+    fresh: bool = false
+    /// Accounts still to catch up.
+    passes: Map<str, RecoveryJob> = Map.new()
+    /// When an account last caught up. Coming back to the window soon after needs nothing more.
+    caught: Map<str, u64> = Map.new()
+    /// What was in front, in this slot: the focused thread, then its conversation.
+    slot: str = ""
+    reads: Vec<RecoveryRead> = []
+    /// When the conversation was last queued.
+    asked: u64 = 0
+    /// A saved account that was being reopened when the catch-up started.
+    resume: u64 = 0
+}
+
+/// A read that is owed until it is answered. `serial` is its request, or 0 while there is none.
+@derive(Copy)
+priv struct RecoveryJob {
+    serial: u64 = 0
+    /// It was running before the deadline, so without a connection it has to be repeated.
+    old: bool = false
+    /// Not before this time, when the budget had no place for it.
+    at: u64 = 0
+}
+priv struct RecoveryRead { room: str, thread: str = "", job: RecoveryJob = RecoveryJob {} }
+
+/// A replacement sign-in must never inherit a previous session's queued
+/// recovery or the suppression of its next ordinary refresh.
+priv fn recovery_forget(mut s: State, slot: str) {
+    let _ = s.recovery.passes.remove(slot)
+    let _ = s.recovery.caught.remove(slot)
+    s.arrivals.offline.retain { old => old != slot }
+    if s.recovery.slot == slot {
+        s.recovery.slot = ""
+        s.recovery.reads = []
+        s.recovery.asked = 0
+    }
+}
+
+// Signals
+
+priv fn recovery_listen(mut s: State, now: u64) needs { RecoveryHost } {
+    loop {
+        let event = RecoveryHost.next()
+        if event == 0 { break }
+        recovery_event(mut s, event, now)
+    }
+}
+
+priv fn recovery_event(mut s: State, event: u64, now: u64) {
+    if event == RECOVERY_WAKE { recovery_wake(mut s, now) }
+    else if event == RECOVERY_SLEEP { fast_cancel(mut s) }
+    else if event != 0 { recovery_path(mut s, event, (event & RECOVERY_USABLE) != 0, now) }
+}
+
+priv fn recovery_wake(mut s: State, now: u64) {
+    recovery_signal(mut s, now)
+}
+
+priv fn recovery_path(mut s: State, route: u64, up: bool, now: u64) {
+    let was = s.recovery.path
+    if was != .Unknown && s.recovery.route == route { return }
+    s.recovery.route = route
+    s.recovery.path = if up { .Up } else { .Down }
+    // No automatic request will fail while the path is down. Keep the
+    // warning until the account itself answers, even after Wi-Fi returns.
+    if !up {
+        for slot in sync_slots(s) {
+            let account = sync_account(s, slot)
+            if account.is_empty() { continue }
+            let _ = s.sync.slots.modify(slot, { mut rec => if rec.account == account { rec.missed = SYNC_UNREACHABLE } })
+        }
+    }
+    if was != .Unknown { recovery_signal(mut s, now); return }
+    // The first report only says how things are. Without a connection, reads wait for one.
+    if !up {
+        s.recovery.pending = true
+        s.recovery.due = std.num.max(s.recovery.due, now)
+        fast_cancel(mut s)
+    }
+}
+
+priv fn recovery_signal(mut s: State, now: u64) {
+    s.recovery.pending = true
+    s.recovery.due = now + RECOVERY_WAIT
+    s.recovery.fresh = true
+    fast_cancel(mut s)
+}
+
+// What waits
+
+/// Whether extra reads have to stop: a catch-up is still to come, or there is no connection.
+priv fn recovery_blocked(s: State, now: u64) -> bool {
+    s.recovery.path == .Down || s.recovery.pending || now < s.recovery.due
+}
+
+/// When ordinary passes may run again, or 0.
+priv fn recovery_until(s: State) -> u64 {
+    if !s.recovery.pending { 0 }
+    else if s.recovery.path == .Down { 0 }
+    else { s.recovery.due }
+}
+
+priv fn recovery_held(s: State, now: u64) -> bool { s.recovery.path == .Down || now < recovery_until(s) }
+
+priv fn recovery_ready(s: State, now: u64) -> bool {
+    s.recovery.pending && s.recovery.path != .Down && now >= s.recovery.due
+}
+
+/// Whether a queued request has to stay queued for now. What a person asked for never does. Opening
+/// another account also reads in the background, so that only waits for things to settle.
+priv fn recovery_defers(s: State, r: Request) -> bool {
+    if !s.recovery.pending || (!r.background && !r.prefetch) { return false }
+    recovery_held(s, s.sync.now) && (sync_work(r) || r.prefetch || r.verb == "resume-slot" || r.verb == "roster" ||
+        r.verb == "history" || r.verb == "replies" || r.verb == "presence" || r.verb == "art" || r.verb == "thumbnail")
+}
+
+// The catch-up
+
+/// Every account that can be read gets one pass. One that is queued already is that pass.
+priv fn recovery_start(mut s: State) {
+    s.recovery.pending = false
+    s.recovery.passes = Map.new()
+    for slot in sync_slots(s) {
+        if sync_account(s, slot).is_empty() { continue }
+        let job = RecoveryJob {}
+        if s.work.find_index(|r| r.verb == "sync" && !r.fast && r.slot == slot) is .Some(i) {
+            job.serial = s.work[i].serial
+            job.old = s.work[i].started
+        }
+        s.recovery.passes.insert(slot.clone(), job)
+    }
+    s.recovery.slot = ""
+    s.recovery.reads = []
+    if s.live {
+        s.recovery.slot = active_slot(s)
+        if s.threads.selected is .Some(i) && !fast_thread(s).is_empty() {
+            s.recovery.reads.push(RecoveryRead { room: s.threads.items[i].room.clone(), thread: s.threads.items[i].id.clone() })
+        }
+        if !current(s).is_empty() { s.recovery.reads.push(RecoveryRead { room: current(s) }) }
+    }
+    recovery_unpause(mut s)
+    // Saved accounts that could not be reopened without a connection need not wait any longer.
+    for slot in std.mem.take(mut s.arrivals.offline) {
+        if s.arrivals.retry.lookup(slot) != .Some(std.u64.MAX) { let _ = s.arrivals.retry.remove(slot) }
+    }
+    s.recovery.resume = if s.work.find_index(|r| r.verb == "resume-slot" && r.started) is .Some(i) { s.work[i].serial } else { 0u64 }
+}
+
+/// Whether a read got no answer because of the connection. A provider that asks to wait did answer.
+priv fn recovery_broken(error: str) -> bool {
+    if error.is_empty() || error.starts_with("rate limited") || retry_delay(error).is_some() { return false }
+    connection_error(error) || error.contains("offline") || error.contains("timed out") || error.contains("didn’t respond")
+}
+
+/// End a wait that only the connection caused. One that the provider asked for stays.
+priv fn recovery_unpause(mut s: State) {
+    if !s.live || s.locked || s.expired || s.retry.failures == 0 || s.retry.limited || s.retry.asked || !recovery_broken(s.history_error) { return }
+    s.retry.failures = 1
+    s.retry.skip = 0
+    s.paused = false
+}
+
+/// The same for an account's passes. What is shown stays until the provider answers.
+priv fn recovery_forgive(mut rec: SyncSlot) {
+    if rec.missed > 0 { rec.failures = 0 }
+    if rec.missed < SYNC_UNREACHABLE { rec.missed = 0 }
+    rec.quiet = 0
+}
+
+/// When the pass an account still owes may be queued. Nothing once it is queued.
+priv fn recovery_owed(mut s: State, slot: str) -> Option<u64> {
+    let .Some(job) = s.recovery.passes.get_cloned(slot) else { return .None }
+    if job.serial == 0 { return .Some(job.at) }
+    // Dropped without an answer, for example by signing in again.
+    if s.work.find_index(|r| r.serial == job.serial).is_none() { let _ = s.recovery.passes.remove(slot) }
+    .None
+}
+
+priv fn recovery_owes(s: State, slot: str) -> bool {
+    if s.recovery.passes.get_view(slot) is .Some(job) { job.serial == 0 } else { false }
+}
+
+/// A pass was queued. If its account owes one, this is it.
+priv fn recovery_queued(mut s: State, slot: str, serial: u64) {
+    if recovery_owes(s, slot) { s.recovery.passes.insert(slot.clone(), RecoveryJob { serial }) }
+}
+
+/// The focused thread is being read on its own. The pass still sends its cursor, but leaves it out.
+priv fn recovery_spare(s: State, slot: str, mut ask: SyncAsk) {
+    if s.recovery.slot != slot { return }
+    for read in s.recovery.reads {
+        if read.thread.is_empty() || read.job.serial == 0 { continue }
+        let .Some(i) = ask.threads.find_index(|t| t.room == read.room && t.id == read.thread) else { continue }
+        let .Some(item) = ask.threads.try_remove(i) else { continue }
+        ask.threads.push(move item)
+        ask.takeThreads = std.num.min(ask.takeThreads, ask.threads.len() - 1)
+    }
+}
+
+/// Coming back to the window asks for a pass, but not right after a catch-up.
+priv fn recovery_return(s: State, slot: str, now: u64) -> u64 {
+    let caught = s.recovery.caught.get_cloned(slot) ?? 0
+    if caught == 0 { now + SYNC_SECOND } else { std.num.max(now + SYNC_SECOND, caught + SYNC_INTERVAL) }
+}
+
+/// Read what is in front before any pass, and return when to look again, or 0. Ticks of `.Sync` would
+/// also count down the provider's limits, so this asks by itself.
+priv fn recovery_focus(mut s: State, now: u64) -> u64 {
+    if s.recovery.reads.is_empty() || recovery_held(s, now) { return 0 }
+    let wake: u64 = 0
+    let kept: Vec<RecoveryRead> = []
+    for item in std.mem.take(mut s.recovery.reads) {
+        let read = item.clone()
+        let .Some(at) = recovery_read(mut s, mut read, now) else { continue }
+        if at > now { wake = if wake == 0 { at } else { std.num.min(wake, at) } }
+        kept.push(move read)
+    }
+    s.recovery.reads = move kept
+    wake
+}
+
+/// Queue one of these reads if it can start. Nothing means that it is not needed any more, a time
+/// that it has to wait for that, and 0 that something else has to happen first.
+priv fn recovery_read(mut s: State, mut read: RecoveryRead, now: u64) -> Option<u64> {
+    let slot = s.recovery.slot.clone()
+    // Whatever was opened since has its own read.
+    if !s.live || !sync_active(s, slot) || sync_account(s, slot).is_empty() { return .None }
+    let thread = !read.thread.is_empty()
+    let index: u64 = 0
+    if thread {
+        let .Some(i) = thread_find(s, read.room, read.thread) else { return .None }
+        if s.threads.selected != .Some(i) { return .None }
+        index = i
+    } else if !current_is(s, read.room) { return .None }
+    if read.job.serial != 0 {
+        let serial = read.job.serial
+        return if s.work.find_index(|r| r.serial == serial).is_some() { .Some(0) } else { .None }
+    }
+    if recovery_tag(s, slot, mut read) { return .Some(0) }
+    let until = std.num.max(read.job.at, recovery_limit(s, slot, thread, now))
+    if until > now { return .Some(until) }
+    // These are counted in ticks.
+    if s.retry.limited || s.retry.asked || (thread && s.threads.limited > 0) { return .Some(0) }
+    if !s.pending.is_empty() || s.work.len() >= 12 || changing_account(s) || (!thread && waiting(s, "earlier", read.room)) { return .Some(0) }
+    recovery_unpause(mut s)
+    // Anything that covers the conversation leaves it to the pass.
+    if thread {
+        if s.settings || setup_visible(s) || s.switching { return .None }
+        thread_request(mut s, index, "replies")
+    } else {
+        if sync_covered(s, slot).is_empty() { return .None }
+        s.pending = "history"
+        s.recovery.asked = now
+    }
+    s.background_sync = true
+    capture_request(mut s)
+    if recovery_tag(s, slot, mut read) { .Some(0) } else { .None }
+}
+
+/// Use a request for the same place that is queued or running already.
+priv fn recovery_tag(s: State, slot: str, mut read: RecoveryRead) -> bool {
+    let verb = if read.thread.is_empty() { "history" } else { "replies" }
+    for r in s.work {
+        if r.verb != verb || r.prefetch || r.id != read.room || r.account != s.account || (!r.slot.is_empty() && r.slot != slot) { continue }
+        if !read.thread.is_empty() && r.thread != read.thread { continue }
+        read.job = RecoveryJob { serial: r.serial, old: r.started }
+        return true
+    }
+    false
+}
+
+/// When the provider lets this account read messages again, or 0.
+priv fn recovery_limit(s: State, slot: str, thread: bool, now: u64) -> u64 {
+    let until: u64 = 0
+    let slack = slot_host(slot) == "slack"
+    if s.sync.slots.get_view(slot) is .Some(rec) && rec.account == s.account {
+        until = rec.limited
+        if thread && slack { until = std.num.max(until, rec.threads) }
+    }
+    if !slack { return until }
+    std.num.max(until, quota_held(s.quota, quota_key(s, slot, s.account), if thread { QUOTA_REPLIES } else { QUOTA_HISTORY }, now))
+}
+
+// Answers
+
+/// Call it for every answer, before anything in the answer changes. A read from before the deadline
+/// will do, unless it had no connection. Then it is repeated once.
+priv fn recovery_receive(mut s: State, r: Request, reply: Reply, now: u64) {
+    if r.fast || r.serial == 0 { return }
+    let broken = recovery_broken(reply.error)
+    if r.verb == "sync" {
+        let .Some(job) = s.recovery.passes.get_cloned(r.slot) else { return }
+        if job.serial != r.serial { return }
+        if broken && job.old { s.recovery.passes.insert(r.slot.clone(), RecoveryJob {}); return }
+        let _ = s.recovery.passes.remove(r.slot)
+        if reply.error.is_empty() { s.recovery.caught.insert(r.slot.clone(), now) }
+        return
+    }
+    let .Some(i) = s.recovery.reads.find_index(|read| read.job.serial == r.serial) else { return }
+    if broken && s.recovery.reads[i].job.old { s.recovery.reads[i].job = RecoveryJob {} }
+    else { let _ = s.recovery.reads.try_remove(i) }
+}
+
+/// The budget or a wait has no place for a queued request. If it belongs to a catch-up, that is owed
+/// again from the time there is one. Call it before the request is dropped or refused.
+priv fn recovery_retry(mut s: State, r: Request, now: u64) {
+    if r.fast || r.serial == 0 { return }
+    let slot = quota_slot(s, r)
+    let key = quota_key(s, slot, r.account)
+    if r.verb == "sync" {
+        let .Some(job) = s.recovery.passes.get_cloned(slot) else { return }
+        if job.serial != r.serial { return }
+        let at = recovery_free(s.quota, key, QUOTA_HISTORY, SYNC_ROOMS_BUSY, now)
+        // Threads alone are worth a pass too.
+        if (try std.json.decode<SyncAsk>(r.body)) is .Ok(ask) && ask.takeThreads > 0 {
+            at = std.num.min(at, recovery_free(s.quota, key, QUOTA_REPLIES, 1, now))
+        }
+        s.recovery.passes.insert(slot.clone(), RecoveryJob { at })
+        return
+    }
+    let .Some(i) = s.recovery.reads.find_index(|read| read.job.serial == r.serial) else { return }
+    let thread = !s.recovery.reads[i].thread.is_empty()
+    let at = if thread { recovery_free(s.quota, key, QUOTA_REPLIES, QUOTA_THREAD, now) } else { recovery_free(s.quota, key, QUOTA_HISTORY, QUOTA_PAGES, now) }
+    s.recovery.reads[i].job = RecoveryJob { at }
+    // The usual refresh was left out for this one.
+    if !thread { s.recovery.asked = 0 }
+}
+
+/// When a method has `need` calls left. Always later than now, so a refusal never repeats at once.
+priv fn recovery_free(quota: SlackQuota, key: str, method: str, need: u64, now: u64) -> u64 {
+    let at = std.num.max(now + SYNC_SECOND, quota_held(quota, key, method, now))
+    let used = quota_used(quota, key, method, now)
+    for pool in quota.pools {
+        if pool.key != key { continue }
+        // Oldest first.
+        for call in pool.calls {
+            if used + need <= QUOTA_TARGET { return at }
+            if call.method != method || call.at + QUOTA_MINUTE <= now { continue }
+            used -= std.num.min(used, call.count)
+            at = std.num.max(at, call.at + QUOTA_MINUTE)
+        }
+    }
+    // The rest is reserved by requests that are running. Their answers return what they did not use.
+    if used + need <= QUOTA_TARGET { at } else { std.num.max(at, now + 5 * SYNC_SECOND) }
+}

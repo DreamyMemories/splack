@@ -271,6 +271,57 @@ test "Slack conversations take turns: panes and direct messages first, nobody wa
     assert ask.rooms[0].id == "C1" && ask.take == SYNC_ROOMS
 }
 
+test "an ordinary Slack pass covers a paused open room and still serves the oldest room" {
+    let s = sync_ready()
+    let rec = sync_rec(s)
+    rec.penalty = 3
+    s.paused = true
+    s.retry = HistoryRetry { limited: true, failures: 3, skip: 2 }
+    let now = T0 + 3 * SYNC_QUIET
+    rec.marks.insert("C1", SyncMark { turn: SyncTurn { checked: now - SYNC_INTERVAL } })
+    rec.marks.insert("C2", SyncMark { turn: SyncTurn { checked: T0 + SYNC_INTERVAL } })
+    let ask = sync_plan(s, "slack", rec, now)
+    assert ask.take == 2 && ask.historyReads == 2 && ask.rooms[0].id == "C1" && ask.rooms[1].id == "C3"
+    assert s.retry.skip == 2 && s.paused
+}
+
+test "a quiet Slack room gets a turn after a minute alongside frequently checked DMs" {
+    let s = sync_ready()
+    let rec = sync_rec(s)
+    for i in 0..10u64 {
+        s.rooms.push(Room { id: "D$i", name: "recent", dm: true })
+        rec.marks.insert("D$i", SyncMark { turn: SyncTurn { checked: T0 + 2 * SYNC_INTERVAL, arrived: T0 } })
+    }
+    let ask = sync_plan(s, "slack", rec, T0 + SYNC_BACKGROUND)
+    assert ask.rooms[0].id == "C2" && ask.take == SYNC_ROOMS && ask.historyReads == SYNC_ROOMS
+    let now = T0 + SYNC_BACKGROUND
+    for used in [0u64, HISTORY_BUDGET] {
+        sync_spend(mut rec, used, now)
+        let plan = sync_choose("slack", rec, s.rooms, s.threads, ["D0", "D1"], "C1", RoomPrefs {}, now)
+        assert plan.rooms[0].id == "D0" && plan.rooms[1].id == "D1"
+        assert plan.take == if used == 0 { SYNC_ROOMS } else { SYNC_ROOMS_BUSY }
+    }
+}
+
+test "a reduced ordinary budget still gives turns to overdue rooms under constant pane activity" {
+    let s = sync_ready()
+    let rec = sync_rec(s)
+    rec.penalty = 3
+    for i in 0..10u64 { s.rooms.push(Room { id: "D$i", name: "busy", dm: true }) }
+    let checked: Map<str, bool> = Map.new()
+    for i in 1..=8u64 {
+        let now = T0 + i * SYNC_QUIET
+        let ask = sync_choose("slack", rec, s.rooms, s.threads, ["D0", "D1"], "C1", RoomPrefs {}, now)
+        assert ask.take == 2 && sync_interval(s, "slack", rec) == SYNC_QUIET
+        for j in 0..ask.take {
+            let id = ask.rooms[j].id.clone()
+            rec.marks.insert(id.clone(), SyncMark { turn: SyncTurn { checked: now, arrived: now } })
+            checked.insert(id, true)
+        }
+    }
+    assert checked.len() == 12 && checked.contains("C2") && checked.contains("C3")
+}
+
 test "a lost conversation is left alone for a while and does not stop the others" {
     let s = sync_ready()
     let now = T0 + 30 * SYNC_SECOND
@@ -338,9 +389,10 @@ test "being offline backs off, and waking or a working refresh ends the wait" {
     assert sync_look(mut s, now) == now + SYNC_BACKOFF && s.error.is_empty() && !s.paused
     // The Mac slept for an hour. The monotonic clock stood still meanwhile.
     let wall = (now + 3600 * SYNC_SECOND).to_i64()
-    assert sync_scan(mut s, now + SYNC_SECOND, wall, .Active) == now + 4 * SYNC_SECOND
-    assert sync_scan(mut s, now + 2 * SYNC_SECOND, wall + SYNC_SECOND.to_i64(), .Active) == 0 && sync_count(s) == 1
-    let _ = sync_answer(mut s, "slack", now + 2 * SYNC_SECOND, Reply { error: "network error (conversations.history): timed out" })
+    assert sync_scan(mut s, now + SYNC_SECOND, wall, .Active) == now + 3 * SYNC_SECOND
+    assert sync_scan(mut s, now + 2 * SYNC_SECOND, wall + SYNC_SECOND.to_i64(), .Active) == now + 3 * SYNC_SECOND && sync_count(s) == 0
+    assert sync_scan(mut s, now + 3 * SYNC_SECOND, wall + 2 * SYNC_SECOND.to_i64(), .Active) == 0 && sync_count(s) == 1
+    let _ = sync_answer(mut s, "slack", now + 3 * SYNC_SECOND, Reply { error: "network error (conversations.history): timed out" })
     let _ = sync_refresh(mut s, Reply { messages: [sync_post("101.0", "back")] })
     assert if s.sync.slots.get_view("slack") is .Some(rec) { rec.failures == 0 && rec.due == T0 } else { false }
 }
@@ -430,7 +482,8 @@ test "a quiet window behind others is refreshed less often, never in a tight loo
             next = sync_look(mut s, now, .Inactive)
         }
         assert next > now + SYNC_SLACK
-        now = next
+        // The window looks at least this often. A longer gap would count as sleep.
+        now = std.num.min(next, now + SYNC_INTERVAL)
     }
     assert passes > 30 && passes < 60
     // Coming back asks right away.

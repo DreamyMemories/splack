@@ -129,6 +129,8 @@ struct Output: Encodable, Sendable {
     var googleUnread: [GoogleUnread]?  // only from `sync` with hints: what Google itself lists as unread, newest first
     var googleUnreadComplete: Bool?  // all pages of Google's searchable unread messages were checked
     var hintsFailed: Bool?  // only from `sync`: the unread search is unavailable or failed this time
+    var partial: Bool?  // only from `sync`: `error` is about single conversations, and everything else went well
+    var fastUnavailable: Bool?  // only from a fast `sync`: nothing was asked, because ordinary sync has to go first
     var hintsRetryAfter: Int?  // seconds before another unread search, independent of ordinary messages
     var savedDrafts: String?  // from `state-load` or a conflicting draft save
     var savedHistory: String?
@@ -229,6 +231,15 @@ enum GoogleError: Error {
     var isSignedOut: Bool {
         guard case .api(_, let code, _) = self else { return false }
         return ["UNAUTHENTICATED", "invalid_grant", "invalid_token"].contains(code)
+    }
+
+    /// Whether further reads would meet the same failure: no connection, a wait, or access that ended for the whole
+    /// account. Anything else can be about a single conversation.
+    var stopsReads: Bool {
+        switch self {
+        case .network, .rateLimited, .unavailable, .api(_, _, "SERVICE_DISABLED"): return true
+        default: return code != nil
+        }
     }
 
     /// Google did not accept the OAuth client itself, rather than the person or the code.
@@ -770,6 +781,7 @@ struct Client: Sendable {
     private let recovery: ReadRecovery?
     private let session: BoundedHTTP
     private let transfers: URLSession  // for file contents, which take longer
+    private var allowance: ReadAllowance?
 
     /// For a command that only reads. When Google refuses the token early, the session is refreshed once.
     init(reading session: Session) {
@@ -783,6 +795,13 @@ struct Client: Sendable {
         self.recovery = recovery
         session = BoundedHTTP(configuration: Self.configuration(idle: 15, total: 30, protocols))
         transfers = URLSession(configuration: Self.configuration(idle: 60, total: Limit.transferSeconds, protocols))
+    }
+
+    /// The same connection, where every request must fit in `allowance`, even one repeated with a new token.
+    func limited(to allowance: ReadAllowance) -> Client {
+        var client = self
+        client.allowance = allowance
+        return client
     }
 
     private static func configuration(idle: TimeInterval, total: TimeInterval, _ protocols: [AnyClass]?) -> URLSessionConfiguration {
@@ -862,6 +881,7 @@ struct Client: Sendable {
     }
 
     private func read(_ method: String, _ request: URLRequest, limit: Int) async throws -> (Data, HTTPURLResponse) {
+        try await allowance?.spend()
         do {
             let (data, response) = try await session.data(for: request, limit: limit)
             guard let http = response as? HTTPURLResponse else { throw GoogleError.badResponse(method: method) }
@@ -1115,9 +1135,9 @@ struct Cache: Codable, Equatable {
 
 // MARK: - Commands
 
-/// Runs `work` for each item, a few at a time, and stops starting more after the first failure.
+/// Runs `work` for each item, at most `limit` at a time, and stops starting more after the first failure.
 func fanOut<Item: Sendable, Value: Sendable>(
-    _ items: [Item], _ work: @escaping @Sendable (Item) async throws -> Value
+    _ items: [Item], atMost limit: Int = Limit.concurrentLookups, _ work: @escaping @Sendable (Item) async throws -> Value
 ) async -> (values: [(Item, Value)], error: GoogleError?) {
     var queue = items[...]
     var values: [(Item, Value)] = []
@@ -1130,7 +1150,7 @@ func fanOut<Item: Sendable, Value: Sendable>(
                 catch { return (item, .failure(error as? GoogleError ?? .usage("internal error"))) }
             }
         }
-        for _ in 0..<Limit.concurrentLookups { startNext() }
+        for _ in 0..<limit { startNext() }
         while let (item, result) = await group.next() {
             switch result {
             case .success(let value):
@@ -1342,7 +1362,8 @@ func messagePage(
 func conversationPage(
     _ room: String, thread: String? = nil, after: String? = nil, token: String, size: Int = Limit.messagePageSize, client: Client
 ) async throws -> MessagePage {
-    let filter = thread.map { "thread.name = \($0)" } ?? after.map { "createTime > \"\($0)\"" }
+    let conditions = [after.map { "createTime > \"\($0)\"" }, thread.map { "thread.name = \($0)" }].compactMap(\.self)
+    let filter = conditions.isEmpty ? nil : conditions.joined(separator: " AND ")
     // Sync resumes after a timestamp and needs the first messages after it.
     // History and thread reads need the newest page.
     var page = try await messagePage(room, filter: filter, token: token, size: size, oldestFirst: after != nil, client: client)
@@ -2675,6 +2696,16 @@ extension AccountCommand {
         return session
     }
 
+    /// The saved session of the expected account as it is, or nil when an ordinary command has to see to it first.
+    /// It never uses the network or the session lock, and it never reports a sign-out.
+    func savedSession() throws -> Session? {
+        let loaded: Session?
+        do { loaded = try Keychain.load() } catch GoogleError.known(_, .signedOut) { return nil }
+        guard let saved = loaded else { return nil }
+        try check(accountKey(saved.me))
+        return saved.needsRefresh ? nil : saved
+    }
+
     func signedIn() async throws -> Client { Client(token: try await session().accessToken) }
 }
 
@@ -2796,7 +2827,14 @@ private func runInSlot(_ input: [String]) async -> Output {
             break
         }
 
-        let session = try await request.session()
+        let session: Session
+        if plan.fast {
+            // Not even a token request: renewing one is left to ordinary sync.
+            guard let saved = try request.savedSession() else { return Output(fastUnavailable: true) }
+            session = saved
+        } else {
+            session = try await request.session()
+        }
         let before = Cache.load(account: session.me)
         var cache = before
         defer {
@@ -2807,7 +2845,8 @@ private func runInSlot(_ input: [String]) async -> Output {
         }
         var output = try await perform(
             command, text: text, plan: plan, me: session.me, unread: session.readState,
-            client: command.onlyReads ? Client(reading: session) : Client(token: session.accessToken), cache: &cache)
+            // A fast read is one request. Renewing a refused token is left to the next ordinary pass.
+            client: command.onlyReads && !plan.fast ? Client(reading: session) : Client(token: session.accessToken), cache: &cache)
         // Two of someone's accounts usually share a name, but not an organization.
         if case .list = command { output.accountName = firstNonEmpty(session.domain, cache.users[session.me]) }
         return output

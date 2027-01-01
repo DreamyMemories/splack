@@ -89,6 +89,8 @@ priv struct Reply {
     dmRecent: Vec<DMRecent> = []
     /// Slack methods to leave alone, even if `error` is empty or names another problem.
     limits: Vec<MethodLimit> = []
+    attempts: Vec<MethodAttempts> = [], slackEligible: bool = false
+    fastUnavailable: bool = false, partial: bool = false
     /// A list that worked, although the provider has more conversations. `error` says so too.
     roomsTruncated: bool = false
     /// Only a complete list says that a message missing from it was read.
@@ -106,6 +108,7 @@ priv struct Request {
     slot: str = ""
     wire: str = ""
     serial: u64 = 0, started: bool = false, background: bool = false, thread: str = ""
+    fast: bool = false, fastRoom: str = "", fastRun: u64 = 0
     /// The key of the draft being sent, if it isn’t the ordinary one of its conversation.
     draft: str = ""
     broadcast: bool = false
@@ -216,6 +219,9 @@ priv struct State {
     rosters: Map<str, RosterClock> = Map.new()
     arrivals: Arrivals = Arrivals {}
     sync: SyncState = SyncState {}
+    fast: FastPoll = FastPoll {}
+    recovery: Recovery = Recovery {}
+    quota: SlackQuota = SlackQuota {}
     /// A refreshed list waits for any menu or dialog referring to the old one.
     roster: Option<Reply> = .None
     live: bool = false
@@ -307,7 +313,7 @@ priv fn current(s: State) -> str {
 }
 
 priv fn apply_reply(mut s: State, move reply: Reply) {
-    if s.pending == "forget" { s.pending = ""; account_forgotten(mut s); return }
+    if s.pending == "forget" { s.pending = ""; account_forgotten(mut s, reply.error.is_empty()); return }
     // Each answer replaces the last one. Without an observation, a sign-in can only fill an empty slot.
     if s.pending == "list" || s.pending == "unlock" { s.setup.seen = reply.signInSeen.clone() }
     if reply.needsApproval {
@@ -487,7 +493,10 @@ priv fn apply_reply(mut s: State, move reply: Reply) {
         if s.rooms.is_empty() {
             // Google confirmed the sign-in and an empty list, so permissions are not the problem.
             s.error = if s.host == "google" { "Google Chat has no conversations yet. Start one there, then try again." } else { "No conversations found. Check your account permissions." }
-            if setup_visible(s) { s.setup.page = .Problem }
+            if setup_visible(s) {
+                s.setup.reopening = s.setup.page == .Restoring
+                s.setup.page = .Problem
+            }
         } else if s.setup.page == .Waiting {
             s.setup.page = .Ready
             if setup_personalizing(s) { s.notify.refresh = true }
@@ -691,7 +700,8 @@ priv fn update(mut s: State, move msg: Msg) {
             thread_tick(mut s)
             roster_tick(mut s)
             roster_request(mut s, false)
-            if s.live && !s.locked && !s.expired && !setup_visible(s) && !s.settings && !s.switching && !s.paused && !google_waiting_to_read(s, s.sync.now) &&
+            if s.live && !s.locked && !s.expired && !setup_visible(s) && !s.settings && !s.switching && !s.paused && history_due(mut s) && !google_waiting_to_read(s, s.sync.now) &&
+               !recovery_held(s, s.sync.now) && s.recovery.asked == 0 &&
                s.pending.is_empty() && !id.is_empty() && !waiting(s, "history", id) && !waiting(s, "earlier", id) {
                 if s.context.is_empty() {
                     s.pending = "history"
@@ -1427,20 +1437,29 @@ priv fn failure_view(s: State, mut v: ui.View<Msg>, p: Palette, key: str, failur
     }
 }
 
+/// The space between the parts of a conversation. Its messages start right under the header, so the
+/// column itself has no gap.
+priv const MAIN_GAP: f32 = 10.0
+
+priv fn main_gap(mut v: ui.View<Msg>, above: str) { v.spacer("gap-$above", .Fill, .Fixed(MAIN_GAP)) }
+
 /// The active conversation: its header, messages and composer.
 priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.StyleId, focus: bool) {
     let id = current(s)
     let title = room_title(s)
     let narrow = panel_narrow(s, v.width())
     let hint = type_style(mut v, 13.0, p.accent, false)
-    v.col("main", ui.Box { style: surface, h: .Fill, gap: 10.0 }) { mut v =>
+    v.col("main", ui.Box { style: surface, h: .Fill }) { mut v =>
         if s.inbox.open {
             main_header(s, mut v, p, "Inbox", focus, narrow)
+            main_gap(mut v, "inbox")
             inbox_pane(s, mut v, p)
             return
         }
         if pane_split(s) { pane_header(s, mut v, p, title) }
         else { main_header(s, mut v, p, title, focus, narrow) }
+        let banner = !s.context.is_empty() || s.found.is_some()
+        if banner { main_gap(mut v, "banner") }
         if !s.context.is_empty() {
             v.row("context", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 v.text("status", if waiting(s, "around", id) { "Finding message…" } else { "Viewing earlier messages" }, hint)
@@ -1457,22 +1476,27 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
                 icon_button(mut v, p, "xmark", "Dismiss match", .Close)
             }
         }
+        if banner { main_gap(mut v, "timeline") }
         let status = room_status(s, id)
         let retry = if status { "" } else { retry_notice(s) }
         if status { room_status_view(s, mut v, p) } else { conversation(s, mut v, id, p, focus) }
         notice_failure_view(s, mut v, p)
         if s.locked || s.expired {
+            main_gap(mut v, "paused")
             v.row("paused", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                 v.text("note", if s.locked { "Sync paused. Keychain access is needed." } else { "Your sign-in expired. Reconnect in Settings → Accounts." }, hint)
                 v.space()
                 control(mut v, p, "Settings", false, .Setup(.Show))
             }
         } else if failure_next(s, id) is .Some(key) && s.failures.get_view(key) is .Some(failure) {
+            main_gap(mut v, "failure")
             failure_view(s, mut v, p, key, failure)
         } else if !retry.is_empty() {
+            main_gap(mut v, "retry")
             v.text_box("retry", retry, .Fill, .Hug, hint)
             v.describe_live_polite()
         } else if !s.error.is_empty() && (!status || s.error != s.history_error) && !failure_told(s) {
+            main_gap(mut v, "error")
             if advice_signs_in(s, s.error) {
                 v.row("permission", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                     v.text_box("error", advice(s, s.error, true), .Fill, .Hug, hint)
@@ -1484,17 +1508,23 @@ priv fn main_column(s: State, mut v: ui.View<Msg>, p: Palette, surface: ui.Style
                 v.describe_live_polite()
             }
         } else if !status && s.paused && s.history_error == HISTORY_REPLIES && s.history.contains(id) {
+            main_gap(mut v, "recent")
             v.text_box("recent", ROOM_REPLIES, .Fill, .Hug, hint)
         }
         let notice = local_notice(s)
-        if !notice.is_empty() { v.text_box("storage", notice, .Fill, .Hug, hint) }
+        if !notice.is_empty() {
+            main_gap(mut v, "storage")
+            v.text_box("storage", notice, .Fill, .Hug, hint)
+        }
         let busy = activity(s, id)
         if !busy.is_empty() {
+            main_gap(mut v, "pending")
             v.text("pending", busy, hint)
         }
         if !id.is_empty() {
             let width = panel_sizes(s, v.width()).main - 32.0
             let key = compose_key(s, false)
+            main_gap(mut v, "compose")
             shot_tray(s, mut v, p, key, false, width)
             compose_field(s, mut v, p, key, room_prompt(title), false)
         }
@@ -1608,7 +1638,7 @@ pub fn main() -> u8 {
         }
         (move state, resources)
     }
-    provide { ui.WindowHost, WindowInbox, NotifySys, DropHost, MotionHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { ui.WindowHost, WindowInbox, NotifySys, DropHost, MotionHost, RecoveryHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Threads.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
         if s.notify.prefs.enabled { notification_attach(mut s) }
         let window = ui.Window.open(1100.0, 760.0, "Splack", .Dark, .Standard { unified_toolbar: true, tabbed: true, min_w_pt: 820.0, min_h_pt: 520.0 })
         if window.is_open() {

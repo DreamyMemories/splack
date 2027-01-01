@@ -1,0 +1,175 @@
+namespace splack
+
+priv fn undo_press(mut b: NavBench) {
+    nav_input(mut b, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+}
+
+/// Eight channels with C3 open and its composer focused.
+priv fn undo_bench() -> NavBench {
+    let b = nav_bench(nav_many(8), 1100.0, 760.0)
+    update(mut b.s, .Open(3))
+    b.s.pending = ""
+    nav_frame(mut b)
+    nav_input(mut b, .Focus { id: main_focus(b.s) })
+    move b
+}
+
+test "Undo right after hiding the open room brings it back and leaves its draft alone" {
+    let b = undo_bench()
+    nav_input(mut b, .Commit { text: "half a thought" })
+    room_chord(mut b, 'h')
+    assert nav_order(b.s, .Hidden) == "C3"
+    undo_press(mut b)
+    assert nav_order(b.s, .Hidden) == "" && nav_order(b.s, .Channels) == "C0 C1 C2 C3 C4 C5 C6 C7"
+    assert b.s.drafts.lookup("C3") == .Some("half a thought") && current(b.s) == "C3"
+    assert b.scene.focused() == main_focus(b.s) && b.s.nav.revision == 2
+    assert b.s.pending.is_empty() && b.s.work.is_empty()
+    // With nothing left to take back in the sidebar, the key belongs to the text again.
+    undo_press(mut b)
+    assert !b.s.drafts.contains("C3") && b.s.nav.revision == 2
+}
+
+test "typing after a hide is undone before the hide, and older typing after it" {
+    let b = undo_bench()
+    nav_input(mut b, .Commit { text: "one" })
+    room_chord(mut b, 'h')
+    nav_input(mut b, .Commit { text: " two" })
+    undo_press(mut b)
+    assert b.s.drafts.lookup("C3") == .Some("one") && nav_order(b.s, .Hidden) == "C3"
+    undo_press(mut b)
+    assert b.s.drafts.lookup("C3") == .Some("one") && nav_order(b.s, .Hidden) == ""
+    undo_press(mut b)
+    assert !b.s.drafts.contains("C3") && nav_order(b.s, .Hidden) == ""
+}
+
+test "Undo takes back a hide from the menu without opening that room" {
+    let b = nav_bench(nav_many(8), 1100.0, 760.0)
+    let (x, y) = nav_middle(b, "C5")
+    nav_right_click(mut b, x, y)
+    let .Some(at) = nav_actions(b.s, b.s.nav, 5).find_index({ a => a == .Hide }) else { assert false; return }
+    nav_click(mut b, nav_item_id(at))
+    assert nav_order(b.s, .Hidden) == "C5" && b.s.nav.menu.is_none()
+    undo_press(mut b)
+    assert nav_order(b.s, .Hidden) == "" && nav_seen(b, "C5") && current(b.s) == "C0"
+}
+
+test "evicting old text edits does not move a hide behind older typing" {
+    let b = undo_bench()
+    for _ in 0..64u64 { nav_input(mut b, .Commit { text: "aa" }) }
+    assert b.s.composer.field.past.entries.len() == 64
+    room_chord(mut b, 'h')
+    nav_input(mut b, .Commit { text: "b" })
+    undo_press(mut b)
+    assert b.s.composer.field.past.entries.len() == 63 && nav_order(b.s, .Hidden) == "C3"
+    undo_press(mut b)
+    assert b.s.composer.field.value.len() == 128 && nav_order(b.s, .Hidden) == ""
+}
+
+test "Undo from a row returns keyboard focus to the room that was hidden" {
+    let b = nav_bench(nav_many(200), 1100.0, 760.0)
+    nav_input(mut b, .Focus { id: nav_row_id("C2") })
+    room_chord(mut b, 'h')
+    room_chord(mut b, 'h')
+    assert nav_order(b.s, .Hidden) == "C2 C3" && b.scene.focused() == nav_row_id("C4")
+    undo_press(mut b)
+    assert nav_order(b.s, .Hidden) == "C2" && b.scene.focused() == nav_row_id("C3")
+    undo_press(mut b)
+    assert nav_order(b.s, .Hidden) == "" && b.scene.focused() == nav_row_id("C2") && nav_seen(b, "C2")
+    assert current(b.s) == "C0"
+}
+
+test "Undo puts an unpinned or hidden pin back in its place" {
+    let s = nav_many(6)
+    room_nav_load(mut s, RoomPrefs { pins: ["C5", "C2", "C4"] })
+    let b = nav_bench(move s, 1100.0, 760.0)
+    for key in "ph".chars() {
+        nav_input(mut b, .Focus { id: nav_row_id("C2") })
+        room_chord(mut b, key)
+        assert nav_order(b.s, .Pinned) == "C5 C4"
+        undo_press(mut b)
+        assert nav_order(b.s, .Pinned) == "C5 C2 C4" && nav_order(b.s, .Hidden) == ""
+    }
+}
+
+test "the undo history is bounded and passes over rooms that are gone" {
+    let s = nav_many(40)
+    for i in 0..40u64 { update(mut s, .Nav(.Hide("C$i"))) }
+    assert s.nav.undone.len() == NAV_UNDO && s.nav.undone[0].room == "C8"
+    s.rooms.retain { r => r.id != "C39" }
+    s.generation += 1
+    update(mut s, .Nav(.Undo { follow: false, view: 600.0 }))
+    assert !s.nav.prefs.hidden.contains("C38") && s.nav.prefs.hidden.contains("C39") && s.nav.undone.len() == NAV_UNDO - 2
+    // Something else already showed this one again.
+    s.nav.prefs.hidden.retain { id => id != "C37" }
+    update(mut s, .Nav(.Undo { follow: false, view: 600.0 }))
+    assert !s.nav.prefs.hidden.contains("C36") && s.nav.undone.len() == NAV_UNDO - 4
+    assert s.work.is_empty() && s.pending.is_empty()
+}
+
+test "Undo never reaches another account" {
+    let s = queue_live()
+    queue_do(mut s, .Nav(.Hide("C2")))
+    assert s.nav.undone.len() == 1
+    switch_provider(mut s, "google")
+    assert s.host == "google" && s.nav.undone.is_empty()
+    let revision = s.nav.revision
+    update(mut s, .Nav(.Undo { follow: false, view: 600.0 }))
+    assert s.nav.revision == revision && s.nav.prefs.hidden.is_empty()
+}
+
+test "Undo stays with the image editor, dialogs and the palette's text while they are open" {
+    for k in 0..3u64 {
+        let b = nav_bench(demo(), 1100.0, 760.0)
+        update(mut b.s, .Nav(.Hide("D")))
+        match k {
+            0 => shot_sample(mut b.s, true)
+            1 => update(mut b.s, .Switch)
+            _ => update(mut b.s, .Settings)
+        }
+        nav_frame(mut b)
+        assert !nav_undo_ready(b.s)
+        undo_press(mut b)
+        assert nav_order(b.s, .Hidden) == "D"
+    }
+}
+
+test "a held key or one meant for an input method never changes the sidebar" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let b = suggest_bench(false)
+        editor_input(mut b, .Commit { text: "a" })
+        update(mut b.s, .Nav(.Hide("D")))
+        nav_frame(mut b)
+        draft_event(mut b, 122, M_CMD | ui.engine.MOD_REPEAT)
+        assert nav_order(b.s, .Hidden) == "D" && drafted(b.s, false) == "a"
+        editor_input(mut b, .Preedit { text: "にほ", cursor_start: 6, cursor_end: 6 })
+        draft_event(mut b, 122)
+        assert nav_order(b.s, .Hidden) == "D" && drafted(b.s, false) == "a"
+        editor_input(mut b, .Commit { text: "日本", composed: true })
+        draft_event(mut b, 122)
+        assert nav_order(b.s, .Hidden) == "D" && drafted(b.s, false) == "a"
+        draft_event(mut b, 122)
+        assert nav_order(b.s, .Hidden) == "" && drafted(b.s, false) == "a"
+    }
+}
+
+test "Undo can be remapped and reset, and no other action can take its key" {
+    let b = map_bench()
+    assert key_label(b.s, .Undo) == "⌘Z"
+    map_record(mut b, .Undo, "undo hide")
+    map_key(mut b, 'u', M_CMD | M_SHIFT)
+    assert key_label(b.s, .Undo) == "⇧⌘U"
+    nav_act(mut b, .Close)
+    nav_act(mut b, .Nav(.Hide("D")))
+    nav_input(mut b, .Focus { id: main_focus(b.s) })
+    // The old key only undoes text now.
+    map_key(mut b, 'z', M_CMD)
+    assert nav_order(b.s, .Hidden) == "D"
+    map_key(mut b, 'u', M_CMD | M_SHIFT)
+    assert nav_order(b.s, .Hidden) == ""
+    nav_act(mut b, .Shortcuts(true))
+    nav_act(mut b, .Keys(.Reset(.Undo)))
+    assert key_label(b.s, .Undo) == "⌘Z" && b.s.keys.prefs.is_empty()
+    map_record(mut b, .Palette, "palette")
+    map_key(mut b, 'z', M_CMD)
+    assert b.s.keys.edit is .Some(edit) && edit.refused.is_some() && key_label(b.s, .Undo) == "⌘Z"
+}

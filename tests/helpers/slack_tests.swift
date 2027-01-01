@@ -30,6 +30,7 @@ final class Stub: URLProtocol, @unchecked Sendable {
     /// Each scenario starts without the pauses that an earlier one left on disk, unless it is about them.
     static func answer(keepingPauses: Bool = false, _ new: @escaping (Call) -> Answer?) {
         if !keepingPauses {
+            try? FileManager.default.removeItem(at: TestHooks.quota)
             let files = (try? FileManager.default.contentsOfDirectory(at: TestHooks.folder, includingPropertiesForKeys: nil)) ?? []
             for file in files where file.lastPathComponent.hasSuffix(".pause.json") { try? FileManager.default.removeItem(at: file) }
         }
@@ -1883,6 +1884,318 @@ for answer in [nil, refused("invalid_refresh_token"), ok(#"{"ok":true,"access_to
     check(!output.error.contains("xox"), "no token in errors")
 }
 
+// MARK: Quotas and single reads
+
+do {
+    /// Signs in to a slot as the app would leave it: an account in the session, and the identity and names in the cache.
+    func signIn(
+        _ slot: Int = 1, client: String = "11.22", team: String = "T1", user: String = "U1", cached: Identity? = nil,
+        known: Bool = true, confirmed: Bool = true, expires: TimeInterval? = nil
+    ) throws -> String {
+        let identity = Identity(team_id: team, user_id: user, team: "Harbor")
+        let key = accountKey(identity)!
+        try AccountSlot.$number.withValue(slot) {
+            let session = Session(
+                clientID: client, accessToken: "xoxp-quota-\(slot)", refreshToken: expires == nil ? nil : "xoxe-1",
+                expiresAt: expires.map { Date(timeIntervalSinceNow: $0) }, cacheID: "quota-\(slot)", account: confirmed ? key : nil)
+            try Keychain.save(session)
+            // U3's name is long out of date, and nobody has looked up U9.
+            let names = [
+                "U1": Cache.Name(text: "Me", fetched: Date()), "U2": Cache.Name(text: "Ana", fetched: Date()),
+                "U3": Cache.Name(text: "Bo", fetched: Date(timeIntervalSinceNow: -90 * Cache.day)),
+            ]
+            try FileManager.default.createDirectory(at: TestHooks.folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(Cache.People(identity: known ? cached ?? identity : nil, names: names))
+                .write(to: TestHooks.folder.appendingPathComponent("\(Access(session).cacheKey).people.json"))
+        }
+        return "--account=" + key
+    }
+    func rows(_ range: ClosedRange<Int>, user: String = "U2") -> String {
+        range.reversed().map { #"{"ts":"\#($0).000000","user":"\#(user)","text":"m"}"# }.joined(separator: ",")
+    }
+    func spent(_ output: Output) -> [String: Int] {
+        Dictionary(uniqueKeysWithValues: (output.attempts ?? []).map { ($0.method, $0.count) })
+    }
+    /// What the stub saw, which `attempts` must always match.
+    func sent() -> [String: Int] { Dictionary(grouping: Stub.calls, by: \.method).mapValues(\.count) }
+    func fast(_ account: String, _ json: String, slot: Int = 1) async -> Output {
+        let input = Data(json.utf8)
+        return slot == 1 ? await slack(account, "sync", input: input) : await slack("--slot=slack:\(slot)", account, "sync", input: input)
+    }
+    let roomPlan = #"{"fast":true,"epoch":"100.000000","take":1,"historyReads":1,"rooms":[{"id":"C1","after":"200.000000","active":""}]}"#
+    let threadPlan = #"{"fast":true,"epoch":"100.000000","takeThreads":1,"threads":[{"room":"C1","id":"50.000000","after":"200.000000"}]}"#
+    let limited: Stub.Answer = (429, "", ["Retry-After": "40"])
+
+    // One request, from the cursor, with saved names only.
+    var me = try signIn()
+    Stub.answer { _ in
+        syncAnswer(#"{"ts":"303.000000","user":"U9","text":"<@U3>"},{"ts":"302.000000","user":"U3","text":"b"},{"ts":"301.000000","user":"U2","text":"a"},"# + rows(181...200), more: true)
+    }
+    output = await fast(me, roomPlan)
+    check(Stub.calls.count == 1 && Stub.calls.first?.fields == ["channel": "C1", "oldest": "200.000000", "limit": "100"], "one incremental request: \(Stub.methods)")
+    check(output.pages?.count == 1 && output.pages?.first?.messages.map(\.ts) == ["301.000000", "302.000000", "303.000000"], "what follows the cursor: \(output.error)")
+    check(output.pages?.first?.messages.map(\.author) == ["Ana", "Bo", "U9"] && output.pages?.first?.messages.last?.text == "@Bo", "saved names, however old, or IDs")
+    check(output.pages?.first?.more == true && output.pages?.first?.before == nil && output.pages?.first?.room == "C1", "a partial page says so")
+    check("--account=" + (output.account ?? "") == me && output.slackTeam == "T1" && output.slackClient == "11.22", "bound to the sign-in and its quota")
+    check(output.slackEligible == nil && output.fastUnavailable == nil, "a fast read is no evidence")
+    let wire = object(output)
+    check((wire["attempts"] as? [[String: Any]])?.first?["method"] as? String == "conversations.history"
+        && (wire["attempts"] as? [[String: Any]])?.first?["count"] as? Int == 1, "attempts as JSON: \(wire["attempts"] ?? "none")")
+
+    Stub.answer { _ in syncAnswer(#"{"ts":"50.000000","user":"U2","text":"root","reply_count":2},"# + rows(201...202)) }
+    output = await fast(me, threadPlan)
+    check(Stub.methods == ["conversations.replies"] && Stub.calls.first?.fields == ["channel": "C1", "ts": "50.000000", "oldest": "200.000000", "limit": "100"], "one thread request: \(Stub.methods)")
+    check(output.pages?.first?.thread == "50.000000" && output.pages?.first?.messages.map(\.ts) == ["50.000000", "201.000000", "202.000000"], "the thread, without its room")
+    check(spent(output) == ["conversations.replies": 1], "counted under its own method")
+
+    // A failure leaves no page that could move a cursor or open a gap, and still counts.
+    for (answer, error) in [
+        (nil, "network error"), ((500, "", [:]), "HTTP 500"), (limited, "rate limited by Slack (conversations.history)"),
+        (refused("not_in_channel"), "not_in_channel"), (ok(#"{"ok":true}"#), "unexpected response"),
+    ] as [(Stub.Answer?, String)] {
+        Stub.answer { _ in answer }
+        output = await fast(me, roomPlan)
+        check(output.error.contains(error) && output.pages == nil && spent(output) == ["conversations.history": 1], "\(error): \(output.error)")
+    }
+
+    // Anything but one read from a known message is refused before the network.
+    for bad in [
+        #""take":1"#, #""take":1,"rooms":[]"#, #""takeThreads":1"#,
+        #""take":1,"rooms":[{"id":"C1","after":"0.000000","active":""}]"#,
+        #""take":0,"rooms":[{"id":"C1","after":"200.000000","active":""}]"#,
+        #""take":1,"historyReads":2,"rooms":[{"id":"C1","after":"200.000000","active":""}]"#,
+        #""take":1,"hints":true,"rooms":[{"id":"C1","after":"200.000000","active":""}]"#,
+        #""take":1,"discover":true,"rooms":[{"id":"C1","after":"200.000000","active":""}]"#,
+        #""take":1,"rooms":[{"id":"C1","after":"200.000000","active":"","before":"300.000000"}]"#,
+        #""take":1,"rooms":[{"id":"C1","after":"200.000000","active":""},{"id":"C2","after":"200.000000","active":""}]"#,
+        #""take":1,"takeThreads":1,"rooms":[{"id":"C1","after":"200.000000","active":""}],"threads":[{"room":"C1","id":"50.000000","after":"200.000000"}]"#,
+        #""takeThreads":1,"skipThreads":true,"threads":[{"room":"C1","id":"50.000000","after":"200.000000"}]"#,
+    ] {
+        Stub.answer { _ in syncAnswer("") }
+        output = await fast(me, #"{"fast":true,"epoch":"100.000000",\#(bad)}"#)
+        check(!output.error.isEmpty && Stub.calls.isEmpty && output.attempts == nil, "refuses \(bad)")
+    }
+
+    // Without everything it needs, a fast read asks nothing and leaves the work to ordinary sync.
+    for (name, prepare) in [
+        ("no saved identity", { try signIn(known: false) }), ("someone else's identity", { try signIn(cached: Identity(team_id: "T2", user_id: "U1")) }),
+        ("an unconfirmed session", { try signIn(confirmed: false) }), ("an expiring token", { try signIn(expires: 10) }),
+        ("a damaged Client ID", { try signIn(client: "x") }),
+    ] as [(String, () throws -> String)] {
+        me = try prepare()
+        Stub.answer { _ in syncAnswer("") }
+        output = await fast(me, roomPlan)
+        check(output.fastUnavailable == true && output.error.isEmpty && output.pages == nil && Stub.calls.isEmpty, "\(name): \(output.error) \(Stub.methods)")
+    }
+    me = try signIn()
+    setenv("SLACK_TOKEN", "xoxp-terminal", 1)
+    output = await fast(me, roomPlan)
+    check(output.fastUnavailable == true && Stub.calls.isEmpty, "SLACK_TOKEN does not say whose quota it uses")
+    unsetenv("SLACK_TOKEN")
+    output = await fast("--account=" + String(repeating: "a", count: 32), roomPlan)
+    check(output.accountChanged == true && Stub.calls.isEmpty && output.slackTeam == nil, "another account's read")
+
+    // Evidence for fast reads: one raw page of more than 15, from an ordinary read, for a confirmed pair.
+    func history(_ answer: @escaping (Stub.Call) -> Stub.Answer?) async -> Output {
+        Stub.answer(answer)
+        return await slack(me, "history", "C1")
+    }
+    func paged(_ first: String, _ second: Stub.Answer) -> (Stub.Call) -> Stub.Answer? {
+        { $0.fields["cursor"] == "2" ? second : ok(#"{"ok":true,"messages":[\#(first)],"response_metadata":{"next_cursor":"2"}}"#) }
+    }
+    output = await history { _ in syncAnswer(rows(201...215)) }
+    check(output.slackEligible == nil && output.messages.count == 15 && object(output)["slackEligible"] == nil, "15 is what a restricted app gets")
+    output = await history(paged(rows(209...216), syncAnswer(rows(201...208))))
+    check(output.slackEligible == nil && output.messages.count == 16 && spent(output) == ["conversations.history": 2], "two pages of eight prove nothing")
+    output = await history { _ in syncAnswer(rows(201...216)) }
+    check(output.slackEligible == true && output.slackTeam == "T1" && output.slackClient == "11.22" && Stub.calls.count == 1, "one page of 16, without a probe")
+    output = await history(paged(rows(201...216), limited))
+    check(output.slackEligible == true && !output.error.isEmpty && spent(output) == ["conversations.history": 2], "a later page does not take it back")
+    output = await history { _ in (500, #"{"ok":true,"messages":[\#(rows(201...216))]}"#, [:]) }
+    check(output.slackEligible == nil, "only a successful page")
+    Stub.answer { _ in syncAnswer(rows(201...216)) }
+    output = await slack(me, "replies", "C1", "201.000000")
+    check(output.slackEligible == true && spent(output) == ["conversations.replies": 1], "replies count too")
+    let ordinary = roomPlan.replacingOccurrences(of: #""fast":true,"#, with: "")
+    Stub.answer { _ in syncAnswer(rows(101...116)) }
+    output = await fast(me, ordinary)
+    check(output.slackEligible == true && output.pages?.first?.messages.isEmpty == true, "counted before old messages are dropped")
+    setenv("SLACK_TOKEN", "xoxp-quota", 1)
+    Stub.answer { $0.method == "auth.test" ? ok(syncMe) : syncAnswer(rows(201...216)) }
+    output = await slack("history", "C1")
+    check(output.messages.count == 16 && output.slackEligible == nil && output.slackTeam == nil && output.slackClient == nil, "no pair, no evidence")
+    check(spent(output) == sent() && spent(output)["auth.test"] == 1 && spent(output)["users.info"] == 1, "the attempts still count: \(spent(output))")
+    unsetenv("SLACK_TOKEN")
+    _ = try signIn(confirmed: false)
+    Stub.answer { $0.method == "auth.test" ? ok(syncMe) : syncAnswer(rows(201...216)) }
+    output = await slack(me, "history", "C1")
+    check(output.slackEligible == true && output.slackTeam == "T1" && spent(output) == ["auth.test": 1, "conversations.history": 1], "confirmed by this very command")
+    me = try signIn()
+
+    // Every request counts: names, other features, writes and refused ones. What a hold stopped was never sent.
+    output = await history { $0.method == "users.info" ? limited : syncAnswer(rows(201...201, user: "U9")) }
+    check(spent(output) == ["conversations.history": 1, "users.info": 1] && spent(output) == sent() && output.limits?.map(\.method) == ["users.info"], "a refused name: \(spent(output))")
+    Stub.answer(keepingPauses: true) { _ in syncAnswer(rows(201...201, user: "U9")) }
+    output = await slack(me, "history", "C1")
+    check(output.error.isEmpty && spent(output) == ["conversations.history": 1] && spent(output) == sent(), "messages go on while names wait: \(spent(output))")
+    Stub.answer(keepingPauses: true) { _ in syncAnswer("") }
+    output = await fast(me, roomPlan)
+    check(Stub.calls.isEmpty && output.attempts == nil && output.pages == nil && output.limits?.map(\.method) == ["users.info"], "any hold ends the burst: \(output.error)")
+    check(output.error.hasPrefix("rate limited by Slack (users.info); retry after"), "and says which: \(output.error)")
+    Stub.answer { $0.method == "search.messages" ? ok(#"{"ok":true,"messages":{"matches":[]}}"#) : ok() }
+    output = await slack(me, "search", input: Data("x".utf8))
+    check(spent(output) == ["search.messages": 1] && output.slackTeam == "T1", "search: \(spent(output))")
+    Stub.answer { _ in nil }
+    output = await slack(me, "send", "C1", text: "x")
+    check(spent(output) == ["chat.postMessage": 1] && !output.error.isEmpty, "an uncertain send is one attempt")
+    _ = try signIn(expires: 10)
+    Stub.answer { $0.method == "oauth.v2.access" ? ok(renewed) : syncAnswer("") }
+    output = await slack(me, "history", "C1")
+    check(spent(output) == ["oauth.v2.access": 1, "conversations.history": 1], "a token refresh: \(spent(output))")
+    me = try signIn()
+
+    // Sign-ins to the same app and workspace wait together. Changing either ID makes it another quota.
+    let teammate = try signIn(2, user: "U2")
+    let otherTeam = try signIn(3, team: "T2")
+    let otherApp = try signIn(4, client: "33.44")
+    _ = await history { _ in limited }
+    for (slot, account, held) in [(2, teammate, true), (3, otherTeam, false), (4, otherApp, false)] {
+        for plan in [roomPlan, threadPlan] {
+            Stub.answer(keepingPauses: true) { _ in syncAnswer("") }
+            output = await fast(account, plan, slot: slot)
+            check(Stub.calls.isEmpty == held && output.error.isEmpty != held, "a fast read in slot \(slot): \(output.error)")
+        }
+        Stub.answer(keepingPauses: true) { _ in syncAnswer("") }
+        output = await slack("--slot=slack:\(slot)", account, "history", "C1")
+        check(Stub.calls.isEmpty == held && output.error.hasPrefix("rate limited by Slack (conversations.history)") == held, "an ordinary read in slot \(slot): \(output.error)")
+        check(!held || (1...40).contains(output.limits?.first?.retryAfter ?? 0), "the rest of the wait")
+        output = await slack("--slot=slack:\(slot)", account, "replies", "C1", ts)
+        check(output.error.isEmpty && spent(output) == ["conversations.replies": 1], "threads have their own quota in slot \(slot): \(output.error)")
+    }
+    // Signing out of one account does not shorten the other's wait.
+    Stub.answer(keepingPauses: true) { _ in ok() }
+    _ = await slack("logout")
+    Stub.answer(keepingPauses: true) { _ in syncAnswer("") }
+    output = await fast(teammate, roomPlan, slot: 2)
+    check(Stub.calls.isEmpty && !output.error.isEmpty, "still held after the first sign-out")
+    me = try signIn()
+    // A wait noted before the workspace was known, as by earlier versions
+    Stub.answer { _ in syncAnswer("") }
+    let earlier = try Keychain.load()!
+    Cooldowns(key: Access(earlier).cacheKey).start("conversations.replies", seconds: 30)
+    output = await fast(me, roomPlan)
+    check(Stub.calls.isEmpty && output.limits?.map(\.method) == ["conversations.replies"], "an earlier wait still holds: \(output.error)")
+
+    // All pairs share one small file. Writing drops the waits that are over, and never one that still counts.
+    do {
+        let file = TestHooks.quota.appendingPathComponent(Cooldowns.sharedFile)
+        let own = { (key: String) in TestHooks.folder.appendingPathComponent("\(key).users.info.pause.json") }
+        func saved() -> [String: [String: Double]] {
+            (try? JSONDecoder().decode([String: [String: Double]].self, from: Data(contentsOf: file))) ?? [:]
+        }
+        func put(_ holds: [String: [String: Double]]) throws {
+            try FileManager.default.createDirectory(at: TestHooks.quota, withIntermediateDirectories: true)
+            try JSONEncoder().encode(holds).write(to: file)
+        }
+        func hold(_ from: Double, _ until: Double) -> [String: Double] {
+            let now = Date().timeIntervalSinceReferenceDate
+            return ["from": now + from, "until": now + until]
+        }
+        func many(_ count: Int, _ from: Double, _ until: Double) -> [String: [String: Double]] {
+            Dictionary(uniqueKeysWithValues: (0..<count).map { ("pair\($0).users.info", hold(from, until)) })
+        }
+        Stub.answer { _ in syncAnswer("") }
+
+        // Signed-out pairs leave nothing behind for long.
+        try put(many(1_000, -60, -1).merging([
+            "live.users.info": hold(-10, 300), "corrected.users.info": hold(5, 300),
+            "ahead.users.info": hold(90_000, 90_060), "endless.users.info": hold(-10, 1e9),
+        ]) { first, _ in first })
+        Cooldowns(key: "a", shared: "new").start("users.info", seconds: 50)
+        check(Set(saved().keys) == ["live.users.info", "corrected.users.info", "new.users.info"], "only what can still count: \(saved().count)")
+        check((try? FileManager.default.contentsOfDirectory(atPath: TestHooks.quota.path)) == [Cooldowns.sharedFile], "one file")
+        check((299...300).contains(Cooldowns(key: "b", shared: "live").remaining("users.info") ?? 0), "another pair's wait is unchanged")
+        check(Cooldowns(key: "b", shared: "new").active.map(\.method) == ["users.info"] && Cooldowns(key: "b", shared: "ne").active.isEmpty, "whole keys only")
+        check(!FileManager.default.fileExists(atPath: own("a").path), "a shared wait needs no file of its own")
+        Cooldowns(key: "b", shared: "new").start("users.info", seconds: 5)
+        check((40...50).contains(Cooldowns(key: "a", shared: "new").remaining("users.info") ?? 0), "a shorter wait changes nothing")
+
+        Cooldowns(key: "old").start("users.info", seconds: 90)
+        Cooldowns(key: "old", shared: "new").start("users.info", seconds: 70)
+        check((60...70).contains(Cooldowns(key: "a", shared: "new").remaining("users.info") ?? 0) && (80...90).contains(Cooldowns(key: "old", shared: "new").remaining("users.info") ?? 0), "an earlier wait of one sign-in does not keep a new one from the others")
+
+        // A full file keeps every live wait. The new one still holds its own sign-in.
+        try put(many(Cooldowns.sharedHolds, -10, 300))
+        let full = saved()
+        Cooldowns(key: "late", shared: "late").start("users.info", seconds: 50)
+        check(saved() == full, "nothing live is evicted")
+        check((48...50).contains(Cooldowns(key: "late", shared: "late").remaining("users.info") ?? 0) && FileManager.default.fileExists(atPath: own("late").path), "the new wait is not lost")
+        check(Cooldowns(key: "late", shared: "late").active.map(\.method) == ["users.info"], "and ends a burst")
+        Cooldowns(key: "a", shared: "pair7").start("users.info", seconds: 900)
+        check(saved().count == Cooldowns.sharedHolds && (Cooldowns(key: "b", shared: "pair7").remaining("users.info") ?? 0) > 890, "a known wait can grow in a full file")
+        try put(many(Cooldowns.sharedHolds, -60, -1))
+        Cooldowns(key: "a", shared: "room").start("users.info", seconds: 50)
+        check(Set(saved().keys) == ["room.users.info"], "room again once they are over")
+
+        // A damaged file is replaced. Helpers that write at once lose nothing.
+        try Data("junk".utf8).write(to: file)
+        check(Cooldowns(key: "a", shared: "x").remaining("users.info") == nil, "junk holds nothing")
+        DispatchQueue.concurrentPerform(iterations: 16) { index in
+            Cooldowns(key: "writer\(index)", shared: "pair\(index % 4)").start("users.info", seconds: [500, 5, 60, 20][index / 4])
+        }
+        check(saved().count == 4 && (0..<4).allSatisfy { (Cooldowns(key: "b", shared: "pair\($0)").remaining("users.info") ?? 0) > 490 }, "the longest wait of each pair: \(saved())")
+
+        // If the shared file cannot be written, the sign-in remembers the wait itself.
+        let held = open(TestHooks.quota.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        check(flock(held, LOCK_EX) == 0, "holds the shared folder")
+        Cooldowns(key: "blocked", shared: "blocked").start("users.info", seconds: 50)
+        close(held)
+        check(saved()["blocked.users.info"] == nil && (Cooldowns(key: "blocked", shared: "blocked").remaining("users.info") ?? 0) > 40, "kept for this sign-in")
+    }
+
+    // The most a hint pass can cost, by method. Four hints at most add a read, shared by rooms and threads.
+    func pass(rooms hinted: [Int], threads: Int = 0, plan: String) async -> [String: Int] {
+        let hits = hinted.map { #"{"channel":{"id":"C\#($0)"},"ts":"300.000000","user":"U2","text":"x"}"# }
+            + (0..<threads).map { #"{"channel":{"id":"C1"},"ts":"300.000000","user":"U2","text":"x","permalink":"https://x.slack.com/archives/C1/p1?thread_ts=6\#($0).000000"}"# }
+        Stub.answer { call in
+            guard call.method == "search.messages" else { return syncAnswer("") }
+            return ok(#"{"ok":true,"messages":{"matches":[\#(call.fields["query"] == "to:me" ? "" : hits.joined(separator: ","))]}}"#)
+        }
+        let rooms = (0..<20).map { #"{"id":"C\#($0)","after":"100.000000","active":""}"# }.joined(separator: ",")
+        let known = (0..<3).map { #"{"room":"C1","id":"4\#($0).000000","after":"100.000000"}"# }.joined(separator: ",")
+        output = await slack(me, "sync", input: Data(#"{"epoch":"100.000000","hints":true,\#(plan),"rooms":[\#(rooms)],"threads":[\#(known)]}"#.utf8))
+        check(output.error.isEmpty && spent(output) == sent(), "attempts match the requests: \(spent(output)) \(sent())")
+        return spent(output)
+    }
+    func cost(_ history: Int, _ replies: Int) -> [String: Int] {
+        ["conversations.history": history, "conversations.replies": replies, "search.messages": 2].filter { $0.value > 0 }
+    }
+    var used = await pass(rooms: [], threads: 6, plan: #""take":8,"historyReads":8,"takeThreads":3"#)
+    check(used == cost(8, 7), "a full pass: \(used)")
+    used = await pass(rooms: [10, 11, 12, 13, 14], plan: #""take":8,"historyReads":8"#)
+    check(used == cost(8, 0), "room hints share the cap: \(used)")
+    used = await pass(rooms: [10, 11, 12, 13, 14], plan: #""take":8"#)
+    check(used == cost(12, 0), "without a cap they come on top: \(used)")
+    used = await pass(rooms: [10, 11], threads: 6, plan: #""take":2,"historyReads":8,"takeThreads":1"#)
+    check(used == cost(4, 3), "rooms and threads share four hints: \(used)")
+    used = await pass(rooms: [], threads: 6, plan: #""take":8,"historyReads":8,"takeThreads":0"#)
+    check(used == cost(8, 4), "hints read threads when none was planned: \(used)")
+    used = await pass(rooms: [10, 11], threads: 6, plan: #""take":2,"historyReads":8,"takeThreads":3,"skipThreads":true"#)
+    check(used == cost(4, 0), "skipping threads leaves both searches for rooms: \(used)")
+    Stub.answer { $0.method == "search.messages" ? refused("missing_scope") : syncAnswer("") }
+    output = await slack(me, "sync", input: Data(#"{"epoch":"100.000000","hints":true,"take":1,"rooms":[{"id":"C1","after":"100.000000","active":""}]}"#.utf8))
+    check(output.hintsFailed == true && spent(output) == ["conversations.history": 1, "search.messages": 1], "a failed search is not repeated, and counts: \(spent(output))")
+
+    Stub.answer { _ in ok() }
+    for slot in 2...4 {
+        AccountSlot.$number.withValue(slot) {
+            try? FileManager.default.removeItem(at: TestHooks.folder)
+            try? FileManager.default.removeItem(atPath: AccountSlot.name(TestHooks.lock))
+        }
+    }
+    TestHooks.keychains = [:]
+}
+
 // MARK: Setup and sign-in
 
 nonisolated(unsafe) var opened: [URL] = []
@@ -2000,7 +2313,7 @@ do {
     check(object(output)["slackTeam"] as? String == "TONE1" && object(output)["slackClient"] as? String == "11.22", "then from the saved confirmation")
     check(Stub.methods == ["users.conversations"] && !revealing(output), "without asking again, or naming the person")
     output = await slack("--account=" + one, "history", "C1")
-    check(object(output)["slackTeam"] == nil && object(output)["slackClient"] == nil, "only list describes the setup")
+    check(output.slackTeam == "TONE1" && output.slackClient == "11.22" && !revealing(output), "a read names the quota it used")
     let drafts = await slack("--account=" + one, "state-save", "drafts", "--if-current=empty", text: "{}")
     check(drafts.error.isEmpty, "drafts to protect: \(drafts.error)")
 
@@ -2274,6 +2587,7 @@ output = await slack("logout")
 check(output.error.isEmpty && Stub.calls.isEmpty, "sign-out when signed out")
 
 try? FileManager.default.removeItem(at: TestHooks.cache)
+try? FileManager.default.removeItem(at: TestHooks.quota)
 try? FileManager.default.removeItem(atPath: TestHooks.lock)
 print(failures == 0 ? "all \(passes) checks passed in \(String(format: "%.1f", -started.timeIntervalSinceNow))s" : "\(failures) failed, \(passes) passed")
 exit(failures == 0 ? 0 : 1)
