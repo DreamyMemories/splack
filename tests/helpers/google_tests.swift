@@ -1477,6 +1477,58 @@ do {
     large.prune()
     check(large.reactions.count == Limit.cachedReactions && large.reactions["m0"] == nil
           && large.reactions["m\(Limit.cachedReactions + 4)"] != nil, "prune keeps the newest reactions")
+
+    // Concurrent helpers save different fields without losing each other's work or overwriting newer entries.
+    let mergeFile = folder.appending(path: "merged/cache.json")
+    let old = Date(timeIntervalSince1970: 100)
+    var base = Cache(account: me)
+    base.users["users/1"] = "One"
+    base.rooms["spaces/A"] = Cache.Entry(name: "Old", user: "", at: old)
+    base.unread["spaces/A"] = Cache.Unread(active: "2026-01-02T09:00:00.000", read: "", unread: true)
+    base.rosters["spaces/A"] = Cache.Roster(users: ["users/1"], at: old)
+    base.reactions["m1"] = Cache.Reactions(summary: "👍", mine: [], at: old)
+    base.holdReactions(.rateLimited(method: "reactions.list", retryAfter: 1800))
+    base.save(to: mergeFile)
+    var first = Cache.load(account: me, from: mergeFile)
+    var second = Cache.load(account: me, from: mergeFile)
+    first.users["users/2"] = "Two"
+    first.rooms["spaces/A"] = Cache.Entry(name: "New", user: "", at: Date(timeIntervalSince1970: 200))
+    first.unread["spaces/A"] = Cache.Unread(active: "2026-01-02T10:00:00.000", read: "", unread: true)
+    first.rosters["spaces/B"] = Cache.Roster(users: ["users/2"], at: Date(timeIntervalSince1970: 200))
+    first.reactions["m1"] = Cache.Reactions(summary: "🎉", mine: ["users/1"], at: Date(timeIntervalSince1970: 200))
+    first.holdReactions(.rateLimited(method: "reactions.list", retryAfter: 3600))
+    second.users["users/3"] = "Three"
+    second.rooms["spaces/B"] = Cache.Entry(name: "Other", user: "users/3", at: Date(timeIntervalSince1970: 300))
+    second.unread["spaces/B"] = Cache.Unread(active: "2026-01-02T09:30:00.000", read: "2026-01-02T09:10:00.000", unread: false)
+    second.rosters["spaces/C"] = Cache.Roster(users: ["users/3"], at: Date(timeIntervalSince1970: 300))
+    second.reactions["m2"] = Cache.Reactions(summary: "👀", mine: [], at: Date(timeIntervalSince1970: 150))
+    first.save(to: mergeFile)
+    second.save(to: mergeFile)
+    let merged = Cache.load(account: me, from: mergeFile)
+    check(merged.users == ["users/1": "One", "users/2": "Two", "users/3": "Three"], "concurrent names merge: \(merged.users)")
+    check(merged.rooms["spaces/A"]?.name == "New" && merged.rooms["spaces/B"]?.name == "Other"
+          && merged.rooms["spaces/A"]?.at == Date(timeIntervalSince1970: 200), "concurrent rooms merge by recency")
+    check(merged.unread["spaces/A"]?.active == "2026-01-02T10:00:00.000" && merged.unread["spaces/B"]?.active == "2026-01-02T09:30:00.000",
+          "concurrent unread states merge by recency")
+    check(merged.rosters["spaces/B"]?.at == Date(timeIntervalSince1970: 200) && merged.rosters["spaces/C"]?.at == Date(timeIntervalSince1970: 300),
+          "concurrent rosters merge")
+    check(merged.reactions["m1"]?.summary == "🎉" && merged.reactions["m2"]?.summary == "👀", "concurrent reactions merge by recency")
+    check((merged.reactionsAfter?.timeIntervalSinceNow ?? 0) > 3500, "the longer reactions wait survives a concurrent save")
+
+    // Pruning also bounds rooms and unread states by recency.
+    var bounded = Cache(account: me)
+    for i in 0..<(Limit.cachedRooms + 4) {
+        bounded.rooms["spaces/R\(i)"] = Cache.Entry(name: "R", user: "", at: Date(timeIntervalSince1970: Double(i)))
+    }
+    for i in 0..<(Limit.cachedUnread + 4) {
+        let active = String(format: "2026-01-02T%02d:%02d:%02d.000", 8 + i / 3600, (i / 60) % 60, i % 60)
+        bounded.unread["spaces/U\(i)"] = Cache.Unread(active: active, read: "", unread: true)
+    }
+    bounded.prune()
+    check(bounded.rooms.count == Limit.cachedRooms && bounded.rooms["spaces/R0"] == nil
+          && bounded.rooms["spaces/R\(Limit.cachedRooms + 3)"] != nil, "prune keeps the newest rooms")
+    check(bounded.unread.count == Limit.cachedUnread && bounded.unread["spaces/U0"] == nil
+          && bounded.unread["spaces/U\(Limit.cachedUnread + 3)"] != nil, "prune keeps the newest unread states")
 }
 
 // Resource identity must match before rendering, caching or looking up reactions.

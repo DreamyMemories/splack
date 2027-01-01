@@ -39,6 +39,8 @@ enum Limit {
     static let rosterLifetime: TimeInterval = 24 * 3600
     static let cachedRosters = 100
     static let cachedReactions = 500
+    static let cachedRooms = 1_000
+    static let cachedUnread = 1_000
     static let nameLifetime: TimeInterval = 7 * 24 * 3600
     static let cachedUsers = 10_000
     static let cacheBytes = 32 * 1024 * 1024
@@ -1073,32 +1075,56 @@ struct Cache: Codable, Equatable {
         return cache
     }
 
-    private struct Wait: Decodable { var account: String; var reactionsAfter: Date? }
-
     /// Ignore stale dates and a clock that has moved backwards.
     private static func validWait(_ date: Date?) -> Date? {
         guard let date, (0...Double(Limit.retrySeconds)).contains(date.timeIntervalSinceNow) else { return nil }
         return date
     }
 
-    /// A slower refresh must not erase a wait found by another helper in the same account.
+    /// A slower refresh must not erase what another helper wrote in the same account. The saved file is read under
+    /// the cache lock, and every field is merged with it: newer timestamps win, and entries only one helper knows stay.
     func save(to file: URL = file) {
         let folder = CacheFolder(directory: file.deletingLastPathComponent())
-        folder.update(file.lastPathComponent) { (saved: Wait?) in
+        folder.update(file.lastPathComponent) { (saved: Cache?) in
             var next = self
-            let prior = saved?.account == account ? saved?.reactionsAfter : nil
-            next.reactionsAfter = [prior, reactionsAfter].compactMap(Self.validWait).max()
+            guard let saved, saved.account == account else {
+                next.reactionsAfter = Self.validWait(reactionsAfter)
+                return next
+            }
+            next.users = saved.users.merging(users) { _, incoming in incoming }
+            for (id, room) in saved.rooms where next.rooms[id].map({ room.at > $0.at }) ?? true {
+                next.rooms[id] = room
+            }
+            for (id, state) in saved.unread {
+                guard let mine = next.unread[id] else {
+                    next.unread[id] = state
+                    continue
+                }
+                if state.active > mine.active || state.active == mine.active && state.read > mine.read {
+                    next.unread[id] = state
+                }
+            }
+            for (id, roster) in saved.rosters where next.rosters[id].map({ roster.at > $0.at }) ?? true {
+                next.rosters[id] = roster
+            }
+            for (id, reaction) in saved.reactions where next.reactions[id].map({ reaction.at > $0.at }) ?? true {
+                next.reactions[id] = reaction
+            }
+            next.reactionsAfter = [saved.reactionsAfter, reactionsAfter].compactMap(Self.validWait).max()
+            next.prune()
             return next
         }
     }
 
     mutating func prune() {
-        func trim<Value>(_ values: inout [String: Value], to limit: Int, _ date: (Value) -> Date) {
+        func trim<Value, Key: Comparable>(_ values: inout [String: Value], to limit: Int, by key: (Value) -> Key) {
             guard values.count > limit else { return }
-            for (key, _) in values.sorted(by: { date($0.value) > date($1.value) }).dropFirst(limit) { values[key] = nil }
+            for (name, _) in values.sorted(by: { key($0.value) > key($1.value) }).dropFirst(limit) { values[name] = nil }
         }
-        trim(&rosters, to: Limit.cachedRosters, \.at)
-        trim(&reactions, to: Limit.cachedReactions, \.at)
+        trim(&rosters, to: Limit.cachedRosters, by: \.at)
+        trim(&reactions, to: Limit.cachedReactions, by: \.at)
+        trim(&rooms, to: Limit.cachedRooms, by: \.at)
+        trim(&unread, to: Limit.cachedUnread, by: \.active)
     }
 
     static func delete(_ file: URL = file) {
