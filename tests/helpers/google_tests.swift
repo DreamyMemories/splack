@@ -1402,6 +1402,29 @@ getrusage(RUSAGE_SELF, &usage)
 check(usage.ru_maxrss < 150 * 1024 * 1024, "copying 200 MB stays in bounded memory: \(usage.ru_maxrss >> 20) MB")
 check(leftovers() == before, "temporary files are removed")
 
+// Multipart staging lives in a private folder, and stale or dead-helper leftovers are swept before a new upload.
+do {
+    let stagingPackage = try multipart(picture, name: "pic.png", boundary: "splack-" + UUID().uuidString)
+    check(stagingPackage.deletingLastPathComponent().lastPathComponent == UploadStaging.folderName,
+          "multipart stages in its own upload folder")
+    try? FileManager.default.removeItem(at: stagingPackage)
+    let root = folder.appending(path: "upload-staging")
+    let staging = try UploadStaging.prepare(root: root)
+    let permissions = try FileManager.default.attributesOfItem(atPath: staging.path)[.posixPermissions] as? Int
+    check(permissions == 0o700, "upload staging is private: \(permissions ?? -1)")
+    let stale = staging.appending(path: "legacy-stale")
+    let crashed = staging.appending(path: "999999-1-1-dead")
+    let live = staging.appending(path: UploadStaging.fileName())
+    for item in [stale, crashed, live] { try Data("partial".utf8).write(to: item) }
+    try FileManager.default.setAttributes(
+        [.modificationDate: Date(timeIntervalSinceNow: -3 * 3600)], ofItemAtPath: stale.path)
+    _ = try UploadStaging.prepare(root: root)
+    check(!FileManager.default.fileExists(atPath: stale.path), "old upload staging files are swept")
+    check(!FileManager.default.fileExists(atPath: crashed.path), "dead helper upload staging files are swept")
+    check(FileManager.default.fileExists(atPath: live.path), "a live helper's upload staging file stays")
+    try? FileManager.default.removeItem(at: root)
+}
+
 // Several attachments and a caption are one message.
 let second = folder.appending(path: "src")
 try Data("second".utf8).write(to: second)

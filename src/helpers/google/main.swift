@@ -1801,6 +1801,56 @@ func readMessage(from input: FileHandle = .standardInput, optional: Bool = false
 
 // MARK: - Files
 
+/// Temporary request bodies for multipart uploads live in their own private folder. A helper killed before its
+/// `defer` runs leaves a file behind; the next upload sweeps files from dead helpers or older than two hours.
+enum UploadStaging {
+    static let folderName = "splack.google-uploads"
+    static let staleAfter: TimeInterval = 2 * 3600
+
+    static func prepare(root: URL = FileManager.default.temporaryDirectory, now: Date = Date()) throws -> URL {
+        let files = FileManager.default
+        let folder = root.appendingPathComponent(folderName, isDirectory: true)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var info = stat()
+        guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
+              chmod(folder.path, 0o700) == 0 else {
+            throw GoogleError.usage("cannot prepare a private folder for uploads")
+        }
+        sweep(folder, now: now)
+        return folder
+    }
+
+    static func fileName() -> String {
+        let owner = Shots.session(getpid()) ?? "\(getpid())"
+        return owner + "-" + UUID().uuidString
+    }
+
+    /// Removes leftovers from helpers that were killed or that have been running longer than any upload.
+    static func sweep(_ folder: URL, now: Date = Date()) {
+        let files = FileManager.default
+        for name in (try? files.contentsOfDirectory(atPath: folder.path)) ?? [] {
+            let item = folder.appendingPathComponent(name)
+            guard let values = try? item.resourceValues(
+                forKeys: [.isRegularFileKey, .contentModificationDateKey, .creationDateKey]),
+                  values.isRegularFile == true else { continue }
+            let changed = values.contentModificationDate ?? values.creationDate ?? .distantPast
+            if now.timeIntervalSince(changed) > staleAfter || ownerIsGone(name) {
+                try? files.removeItem(at: item)
+            }
+        }
+    }
+
+    /// Names are stamped with the helper's process and start time, as in `Shots.session`, so a reused process ID
+    /// cannot keep an old upload alive.
+    private static func ownerIsGone(_ name: String) -> Bool {
+        let parts = name.split(separator: "-", maxSplits: 3, omittingEmptySubsequences: false)
+        guard parts.count == 4, let process = pid_t(parts[0]), Int(parts[1]) != nil, Int(parts[2]) != nil else {
+            return false
+        }
+        return Shots.session(process) != parts.prefix(3).joined(separator: "-")
+    }
+}
+
 /// Google takes a file in two steps. Nobody sees it until the message is posted.
 /// `client` is asked for again after the transfer, which can outlast an access token.
 func upload(_ file: URL, room: String, thread: String?, client: () async throws -> Client) async throws -> Output {
@@ -1854,7 +1904,8 @@ func multipart(_ file: URL, name: String, boundary: String) throws -> URL {
         + Data("\r\n--\(boundary)\r\nContent-Type: \(type)\r\n\r\n".utf8)
 
     let files = FileManager.default
-    let package = files.temporaryDirectory.appending(path: boundary)
+    let staging = try UploadStaging.prepare()
+    let package = staging.appending(path: UploadStaging.fileName())
     var finished = false
     defer { if !finished { try? files.removeItem(at: package) } }
     var size = 0
