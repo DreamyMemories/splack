@@ -1,6 +1,6 @@
 # What Splack supports
 
-This page describes Splack 0.2.3.
+This page describes Splack 0.2.4.
 
 Splack connects up to eight accounts: any mix of Slack workspaces and Google Chat accounts. Switch from the workspace rail or **⌘K**, or view several side by side. Manage sign-ins under **Settings → Accounts**.
 
@@ -77,6 +77,8 @@ Type a person’s name to find their direct messages across accounts. Strong nam
 
 ## Navigation and updates
 
+- **⌘Z** undoes hiding, showing, pinning or unpinning a conversation. If you type in your draft afterward, **⌘Z** undoes that typing first. You can also use the command palette or change **Undo hide or pin** in **Settings → Keyboard shortcuts**. Splack keeps up to 32 sidebar changes in memory and clears them when you switch accounts.
+- At 100% zoom, messages start 10 points closer to the title than in 0.2.3, in single and split views, with or without the workspace rail.
 - **⌥⌘[** switches back to the previous conversation in this pane, even across accounts. Press it again to return. Change **Back to previous conversation** in **Settings → Keyboard shortcuts**.
 - **⌘+** or **⌘=** enlarges the entire interface, **⌘−** makes it smaller and **⌘0** resets it. Splack remembers your zoom from 75% to 150% across accounts. **Settings → Appearance** lets you change app zoom and message font independently. On a small window, an open thread can fill the conversation area; close it to see the conversation again.
 - Drag the dividers to resize the conversation sidebar and thread panel. Double-click a divider to restore its automatic width. With a divider focused, use **←** or **→** to move it in 16-point steps. Escape cancels a drag. **⌘K → Reset panel widths** restores both defaults after a resize. Narrow windows temporarily hide the sidebar when a thread is open.
@@ -95,7 +97,10 @@ Type a person’s name to find their direct messages across accounts. Strong nam
 - While Splack runs, it also checks other conversations and followed threads of every connected account in the background: about every 20 seconds for the open account, every minute for the others, and less often when the window is in the background. It stops for an account that needs you to reconnect, and never asks by itself.
 - Open **Inbox** with **⇧⌘A**. Keys **1–5** select All, Unread, Mentions, Direct messages or Thread replies. Press **j** or **k** to move, **u** to mark an item read or unread and **Return** to open it. **⌘J** jumps to the first unread message in a conversation. Your read markers stay local.
 - Splack normally refreshes the active conversation every 20 seconds, the open thread about every minute and the conversation list about every five minutes. Provider limits and connection failures can extend those intervals. Splack checks periodically while running; quitting stops notifications and sync.
-- If a refresh fails while you’re offline, loaded messages stay visible. Splack retries automatically. A workspace that repeatedly fails to connect shows **Reconnecting…** in **Settings → Accounts**. If you start Splack offline, choose **Try again** when you’re back online so Splack can verify your account before showing [saved messages and drafts](STORAGE.md). If the preferences screen appears, choose **Open Splack** to return to your conversation.
+- Sending or receiving a message in the focused conversation or thread can start [faster checks](SYNC-0.2.4.md). The first check comes after about three seconds, then about every five seconds during an exchange. Checks slow down when the conversation goes quiet. Slack needs to have returned more than 15 messages in a single page of history or replies first.
+- After wake or a network change, Splack waits for a usable connection and two seconds without another change before catching up. Provider waits still apply. Reconnecting never sends a saved draft.
+- If a refresh fails while you’re offline, loaded messages stay visible. Splack retries automatically. A workspace that repeatedly fails to connect shows **Reconnecting…** in **Settings → Accounts**.
+- If you start Splack offline, choose **Try again** once you’re online. Splack verifies your saved account and returns you directly to your [conversation and draft](STORAGE.md). Holding Return through the switch or using it to confirm text in an input method won’t send the draft.
 - **Settings → Version** shows what changed in each release and checks GitHub for [signed updates](UPDATES.md). Splack downloads new versions automatically by default and waits for **Update now** to restart. If you’re using 0.1.0 or earlier, install the latest release by hand.
 - The [Dock badge](NOTIFICATIONS.md#dock-badge) counts unread personal mentions across connected accounts. Other unread Inbox activity shows a white dot on red. A Slack thread reply shared in a channel counts once. Reading either copy clears it.
 
@@ -104,6 +109,8 @@ Type a person’s name to find their direct messages across accounts. Strong nam
 Live checks covered browser sign-in, returning to a saved conversation, channels or spaces, DMs, groups, earlier messages and threads on both providers. Slack checks also covered self-DM delivery with Markdown, search, presence, avatars, workspace emoji and image previews. In Google Chat, we exchanged messages in a one-to-one DM and verified that replies stayed in the same thread in both clients.
 
 Slack setup messages, Google client ID sign-in, the connection test, reconnect checks and read-only agent setup were tested with fictional accounts and local fixtures. The public build has no bundled Google OAuth client. Test ID-only sign-in and refresh with your own Desktop client; Google may require the original client file.
+
+For 0.2.4, we [compared active conversations and recovery with 0.2.3](SYNC-0.2.4.md#offline-comparison) using fictional accounts and offline helpers. Automated tests covered Return key repeats and input-method composition. On a Mac, we checked the spacing in single and split panes and used a remapped shortcut and the command palette to undo sidebar changes.
 
 For 0.2.3, we simulated connection failures on a Mac with fictional accounts. An offline launch kept saved messages and drafts hidden until the account check succeeded. Open conversations and threads refreshed automatically after the connection returned. A draft edited offline survived, and an unconfirmed reply stayed on hold through recovery and after quitting.
 

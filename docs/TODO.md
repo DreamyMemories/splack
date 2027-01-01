@@ -6,6 +6,7 @@
 - [x] **Panes.** Split, resize, rearrange and restore conversations from both services.
 - [x] **Image previews.** Show pictures together in conversations and threads. Keep filenames in the viewer, accessible labels and save dialog.
 - [x] **Performance.** Publish [reproducible macOS measurements](PERFORMANCE.md).
+- [x] **0.2.4 responsiveness.** Implemented [focused polling, reconnect recovery and Google Chat sync improvements](SYNC-0.2.4.md) and compared 0.2.4 with 0.2.3 using offline fixtures.
 - [x] **Slack messaging.** Confirm replies, edits, reactions, uploads, downloads and cleanup in a self-DM.
 - [x] **Google Chat.** Sent a reply from Splack and confirmed a two-way exchange in the same DM thread.
 - [x] **Notifications.** Check permission, sound output and delivery to Notification Center on a Mac.

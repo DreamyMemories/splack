@@ -52,7 +52,9 @@ If you start adding accounts in two windows at once, the first sign-in to finish
 | `~/Library/Preferences/local.splack.theme.notify` | [Notification settings](NOTIFICATIONS.md), names of imported sounds, and the account and conversation IDs you muted |
 | `~/Library/Sounds/Splack-*` | Copies of the sounds you chose for notifications |
 | `~/Library/Preferences/local.splack.theme.accounts` | Account order, display names, last conversation IDs, an opaque account key for each and the public Client ID of additional Slack workspaces. |
+| `~/Library/Preferences/local.splack.theme.slack-quota` | Up to eight public Slack Client ID and workspace ID pairs eligible for faster checks. Each pair needs confirmation from the signed-in helper after launch. Signing out clears its entry. |
 | `~/Library/Caches/splack.slack-cli/` | Slack user and workspace IDs, names, avatars, workspace emoji and when rate-limited API calls can resume. Additional workspaces use `splack.slack-cli-2/` and so on. |
+| `~/Library/Caches/splack.slack-cli.quota/holds.json` | Method cooldowns shared by sign-ins to the same Slack app and workspace. The helper uses a hash of the pair. These waits survive sign-out. |
 | `~/Library/Caches/Splack/google-cache.json` | Google Chat names, member lists used for mentions, read times and reaction ownership. Additional accounts use `google-cache-2.json` and so on. |
 
 These preferences and caches are outside the encrypted message files. If you choose a Google OAuth client file, it stays where you put it. Keep it private. A [preconfigured build](GOOGLE.md#build-with-google-sign-in-configured) includes only a public Google client ID. Files you download and content you copy to the clipboard are outside Splack’s storage.
