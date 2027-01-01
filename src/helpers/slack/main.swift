@@ -39,6 +39,18 @@ enum Limit {
     static let cacheBytes = 16 * 1024 * 1024
 }
 
+/// A large page can exceed a response limit. Then try the next smaller page size.
+func nextHistoryLimit(after limit: Int) -> Int? {
+    [200, 100, 50, 20].first { $0 < limit }
+}
+
+/// Page sizes to try when Slack answers that a response is too large. A smaller size stays for the later pages
+/// of the same read.
+enum SlackPageLimit {
+    static let steps = [200, 100, 50, 20]
+    static func smaller(than size: Int) -> Int? { steps.first { $0 < size } }
+}
+
 // MARK: - Output
 
 struct Room: Encodable, Sendable {
@@ -1610,20 +1622,34 @@ func olderMessages(
 ) async -> Older {
     var older = Older()
     var cursor = ""
+    var pageLimit = want
     do {
         for _ in 0..<Limit.historyPages {
-            let limit = String(want - older.newestFirst.count)
-            let page: HistoryPage
+            var page: HistoryPage
+            while true {
+                let limit = String(min(pageLimit, want - older.newestFirst.count))
+                do {
+                    if let latest {
+                        page = try await client.get("conversations.history", [
+                            "channel": channel, "latest": latest, "inclusive": String(inclusive), "limit": limit, "cursor": cursor,
+                        ])
+                    } else {
+                        page = try await client.get("conversations.history", ["channel": channel, "limit": limit, "cursor": cursor])
+                    }
+                    break
+                } catch SlackError.tooLarge(let method) {
+                    guard let smaller = SlackPageLimit.smaller(than: pageLimit) else {
+                        throw SlackError.tooLarge(method: method)
+                    }
+                    pageLimit = smaller
+                }
+            }
             if let latest {
-                page = try await client.get("conversations.history", [
-                    "channel": channel, "latest": latest, "inclusive": String(inclusive), "limit": limit, "cursor": cursor,
-                ])
                 older.newestFirst += page.messages.filter { message in
                     guard let ts = message.ts, isTimestamp(ts) else { return false }
                     return isEarlier(ts, latest) || (inclusive && ts == latest)
                 }
             } else {
-                page = try await client.get("conversations.history", ["channel": channel, "limit": limit, "cursor": cursor])
                 older.newestFirst += page.messages
             }
             cursor = page.cursor
@@ -1645,15 +1671,25 @@ func olderMessages(
 private func newerPage(
     channel: String, from ts: String, to latest: String? = nil, client: Client
 ) async -> Result<HistoryPage, SlackError> {
+    var size = latest != nil ? 200 : Limit.contextMessages + 1
     do {
-        if let latest {
-            return .success(try await client.get("conversations.history", [
-                "channel": channel, "oldest": ts, "latest": latest, "inclusive": "true", "limit": "200",
-            ]))
+        while true {
+            do {
+                if let latest {
+                    return .success(try await client.get("conversations.history", [
+                        "channel": channel, "oldest": ts, "latest": latest, "inclusive": "true", "limit": String(size),
+                    ]))
+                }
+                return .success(try await client.get("conversations.history", [
+                    "channel": channel, "oldest": ts, "inclusive": "true", "limit": String(size),
+                ]))
+            } catch SlackError.tooLarge(let method) {
+                guard let smaller = SlackPageLimit.smaller(than: size) else {
+                    throw SlackError.tooLarge(method: method)
+                }
+                size = smaller
+            }
         }
-        return .success(try await client.get("conversations.history", [
-            "channel": channel, "oldest": ts, "inclusive": "true", "limit": String(Limit.contextMessages + 1),
-        ]))
     } catch {
         return .failure(error as? SlackError ?? .badResponse(method: "conversations.history"))
     }
@@ -1712,13 +1748,25 @@ func replies(channel: String, thread: String, from: String? = nil, client: Clien
     var cursor = ""
     var cursors = Set<String>()
     var incomplete = false
+    var size = SlackPageLimit.steps[0]
     do {
         for _ in 0..<Limit.replyPages {
-            var query: KeyValuePairs = ["channel": channel, "ts": thread, "limit": "200", "cursor": cursor]
-            if let from {
-                query = ["channel": channel, "ts": thread, "limit": "200", "cursor": cursor, "oldest": from, "inclusive": "true"]
+            var page: HistoryPage
+            while true {
+                var query: KeyValuePairs = ["channel": channel, "ts": thread, "limit": String(size), "cursor": cursor]
+                if let from {
+                    query = ["channel": channel, "ts": thread, "limit": String(size), "cursor": cursor, "oldest": from, "inclusive": "true"]
+                }
+                do {
+                    page = try await client.get("conversations.replies", query)
+                    break
+                } catch SlackError.tooLarge(let method) {
+                    guard let smaller = SlackPageLimit.smaller(than: size) else {
+                        throw SlackError.tooLarge(method: method)
+                    }
+                    size = smaller
+                }
             }
-            let page: HistoryPage = try await client.get("conversations.replies", query)
             for message in page.messages {
                 guard let ts = message.ts, isTimestamp(ts) else { continue }
                 if ts != thread, let from, isEarlier(ts, from) { continue }

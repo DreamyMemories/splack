@@ -1521,6 +1521,61 @@ do {
     check(!output.error.isEmpty && Stub.calls.isEmpty, "only true or false")
 }
 
+// Oversized responses shrink the page size instead of failing, and one room never starves the rest.
+do {
+    let huge = String(repeating: " ", count: Limit.responseBytes + 1)
+    // History shrinks and keeps the smaller size for its following pages.
+    Stub.answer { call in
+        guard call.method == "conversations.history" else { return workspace(call) }
+        if call.fields["limit"] == "40" { return ok(#"{"ok":true,"messages":[],"padding":"\#(huge)"}"#) }
+        let page = call.fields["cursor"] == "" ? 0 : 1
+        let rows = ((page * 20)..<((page + 1) * 20)).reversed().map {
+            #"{"user":"UME","text":"m\#($0)","ts":"\#(base + $0 * 60).000100"}"#
+        }.joined(separator: ",")
+        return ok(#"{"ok":true,"messages":[\#(rows)],"has_more":\#(page == 0),"response_metadata":{"next_cursor":"\#(page == 0 ? "next" : "")"}}"#)
+    }
+    output = await slack("history", "C1")
+    let historyLimits = historyCalls.map { $0.fields["limit"] }
+    check(historyLimits == ["40", "20", "20"] && output.messages.count == 40 && output.error.isEmpty,
+          "history shrinks and keeps the smaller size: \(historyLimits) \(output.error)")
+
+    // Replies shrinks and keeps the smaller size too.
+    Stub.answer { call in
+        guard call.method == "conversations.replies" else { return workspace(call) }
+        if call.fields["limit"] == "200" { return ok(#"{"ok":true,"messages":[],"padding":"\#(huge)"}"#) }
+        let more = call.fields["cursor"] == ""
+        let rows = #"{"user":"UME","text":"root","ts":"\#(ts)","thread_ts":"\#(ts)"}"#
+            + (more ? "," + #"{"user":"UME","text":"r","ts":"1712345701.000000","thread_ts":"\#(ts)"}"# : "")
+        return ok(#"{"ok":true,"messages":[\#(rows)],"response_metadata":{"next_cursor":"\#(more ? "n" : "")"}}"#)
+    }
+    output = await slack("replies", "C1", ts)
+    let replyLimits = Stub.calls.filter { $0.method == "conversations.replies" }.map { $0.fields["limit"] }
+    check(replyLimits == ["200", "100", "100"] && output.error.isEmpty && output.messages.count == 2,
+          "replies shrink and keep the smaller size: \(replyLimits) \(output.error)")
+
+    // A room too large at every size keeps an empty partial page; the next rooms are still read.
+    Stub.answer { call in
+        switch call.method {
+        case "auth.test": return ok(syncMe)
+        case "conversations.history" where call.fields["channel"] == "C1":
+            return ok(#"{"ok":true,"messages":[],"padding":"\#(huge)"}"#)
+        case "conversations.history" where call.fields["channel"] == "C2" && call.fields["limit"] == "100":
+            return ok(#"{"ok":true,"messages":[],"padding":"\#(huge)"}"#)
+        case "conversations.history":
+            return syncAnswer(#"{"ts":"300.000000","user":"U2","text":"\#(call.fields["channel"]!)"}"#)
+        default: return refused("unexpected")
+        }
+    }
+    output = await syncRun(#"{"epoch":"100.000000","take":3,"rooms":[{"id":"C1","after":"100.000000","active":""},{"id":"C2","after":"100.000000","active":""},{"id":"C3","after":"100.000000","active":""}]}"#)
+    let read = Stub.calls.filter { $0.method == "conversations.history" }
+    check(output.error.contains("too large") && output.pages?.map(\.room) == ["C1", "C2", "C3"],
+          "one oversized room does not stop the pass: \(output.error) \(output.pages?.map(\.room) ?? [])")
+    check(output.pages?.first?.more == true && output.pages?.first?.messages.isEmpty == true, "it keeps its place for the next pass")
+    check(read.filter { $0.fields["channel"] == "C1" }.map { $0.fields["limit"] } == ["100", "50", "20"], "every size tried for the failed room")
+    check(read.filter { $0.fields["channel"] == "C2" }.map { $0.fields["limit"] } == ["100", "50"], "a smaller size succeeds for the next room")
+    check(output.pages?.last?.messages.map(\.text) == ["C3"], "the last room is still read")
+}
+
 // Without the directory a few people are looked up one by one, never the whole crowd.
 do {
     let count = { (method: String) in Stub.calls.filter { $0.method == method }.count }

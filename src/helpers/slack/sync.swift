@@ -120,14 +120,34 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
     var pages: [(page: SyncPage, messages: [RawMessage])] = []
     func read(_ method: String, _ page: SyncPage, after: String) async -> Bool {
         var page = page
+        var pageLimit = SyncLimit.messages
         do {
-            let found: HistoryPage = try await client.get(method, query(for: page, after: after))
+            var found: HistoryPage
+            while true {
+                do {
+                    found = try await client.get(method, query(for: page, after: after, limit: pageLimit))
+                    break
+                } catch SlackError.tooLarge(let method) {
+                    guard let smaller = SlackPageLimit.smaller(than: pageLimit) else {
+                        throw SlackError.tooLarge(method: method)
+                    }
+                    pageLimit = smaller
+                }
+            }
             let messages = news(in: found, for: page, after: after)
             page.more = found.isPartial
             pages.append((page, messages))
         } catch SlackError.api(_, let code, _) where isGone(code) {
             page.gone = true
             pages.append((page, []))
+        } catch SlackError.tooLarge(let method) {
+            // This conversation alone could not be read at any page size. Keep its place for a later pass
+            // and let the remaining rooms and threads have theirs.
+            let limited = output.error.hasPrefix("rate limited by Slack (conversations.")
+            if !limited { output.fail(SlackError.tooLarge(method: method)) }
+            page.more = true
+            pages.append((page, []))
+            return true
         } catch {
             // Any failure to read messages says more than a quota on the list, which `limits` still has.
             // Only a quota on messages stays, unless Slack no longer accepts the token.
@@ -148,7 +168,7 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
         guard await read("conversations.history", SyncPage(room: room.id, before: room.gapEnd), after: room.after) else { break }
     }
     // The quotas are separate, but being offline or signed out is not.
-    if output.error.isEmpty || output.error.hasPrefix("rate limited") {
+    if output.error.isEmpty || output.error.hasPrefix("rate limited") || output.error.hasPrefix("Slack response too large") {
         for thread in threads {
             guard await read("conversations.replies", SyncPage(room: thread.room, thread: thread.id), after: thread.after)
             else { break }
@@ -207,7 +227,19 @@ func fastRead(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output
     do {
         // Another helper may have been limited since the app planned this. A limit on any read ends the burst.
         try client.checkHolds()
-        let found: HistoryPage = try await client.get(method, query(for: page, after: after))
+        var pageLimit = SyncLimit.messages
+        var found: HistoryPage
+        while true {
+            do {
+                found = try await client.get(method, query(for: page, after: after, limit: pageLimit))
+                break
+            } catch SlackError.tooLarge(let method) {
+                guard let smaller = SlackPageLimit.smaller(than: pageLimit) else {
+                    throw SlackError.tooLarge(method: method)
+                }
+                pageLimit = smaller
+            }
+        }
         let shown = await present(
             news(in: found, for: page, after: after), error: "", identity: .success(me), client: client, cache: cache, lookUpNames: false)
         page.messages = shown.messages
@@ -219,8 +251,8 @@ func fastRead(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output
     return output
 }
 
-private func query(for page: SyncPage, after: String) -> KeyValuePairs<String, String> {
-    let limit = String(SyncLimit.messages)
+private func query(for page: SyncPage, after: String, limit: Int = SyncLimit.messages) -> KeyValuePairs<String, String> {
+    let limit = String(limit)
     if !page.thread.isEmpty { return ["channel": page.room, "ts": page.thread, "oldest": after, "limit": limit] }
     // The newest of a gap come first, so its next page ends where this one starts.
     if let before = page.before {

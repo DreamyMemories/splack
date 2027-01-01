@@ -1682,7 +1682,19 @@ do {
     check(sizes() == ["200", "100", "100"] && output.error.isEmpty && output.messages.count == 2, "a smaller size holds for every page: \(sizes()) \(output.error)")
     Stub.answer { _ in (200, huge) }
     output = await replies(room: "spaces/A", thread: thread, me: me, client: api, cache: &local)
-    check(sizes() == ["200", "100"] && output.error.contains("too large"), "and is tried once: \(sizes())")
+    check(sizes() == ["200", "100", "50", "25"] && output.error.contains("too large"), "every smaller size is tried: \(sizes())")
+
+    // History shrinks below the open-conversation page size, and keeps the smaller size for later pages.
+    Stub.answer { call in
+        let size = Int(call.query("pageSize") ?? "") ?? 0
+        if size > 25 { return (200, huge) }
+        let first = call.query("pageToken") == nil
+        return first ? (200, #"{"messages":[\#(message("2", "T"))],"nextPageToken":"n"}"#)
+            : (200, #"{"messages":[\#(message("1", "T"))]}"#)
+    }
+    output = await history(room: "spaces/A", me: me, client: api, cache: &local)
+    check(sizes() == ["100", "50", "25", "25"] && output.error.isEmpty && output.messages.map(\.ts) == ["spaces/A/messages/1", "spaces/A/messages/2"],
+          "history shrinks and keeps the smaller size: \(sizes()) \(output.error)")
 
     // Unread: one message behind more replies than the old page held
     let busy = Space(name: "spaces/A", spaceType: "SPACE", displayName: "a", lastActiveTime: "2026-01-02T10:00:00Z")

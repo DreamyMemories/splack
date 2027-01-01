@@ -1336,11 +1336,26 @@ func roomName(_ users: [User], me: String, cache: Cache) -> String? {
     return clean(names.joined(separator: ", "), limit: Limit.nameCharacters)
 }
 
+/// Page sizes to try when Google answers that a page is too large. The reduced size stays for the later pages
+/// of the same read.
+enum GooglePageLimit {
+    static let steps = [100, 50, 25]
+    static func smaller(than size: Int) -> Int? { steps.first { $0 < size } }
+}
+
 /// A large page of long messages can exceed the limit on a response. Then read a smaller one instead.
 /// Only for the first page: Google wants the later ones to have the same size.
 func shrinking<Page>(from size: Int, _ read: (Int) async throws -> Page) async throws -> Page {
-    do { return try await read(size) } catch GoogleError.tooLarge where size > Limit.messagePageSize {
-        return try await read(Limit.messagePageSize)
+    var size = size
+    while true {
+        do {
+            return try await read(size)
+        } catch GoogleError.tooLarge(let method) {
+            guard let smaller = GooglePageLimit.smaller(than: size) else {
+                throw GoogleError.tooLarge(method: method)
+            }
+            size = smaller
+        }
     }
 }
 
@@ -1393,9 +1408,21 @@ func history(room: String, before: String? = nil, me: String, client: Client, ca
     var recent: [RawMessage] = []
     var kept: [String: Int] = [:]
     var token = ""
+    var pageSize = Limit.messagePageSize
     var needsMore: Bool { !token.isEmpty && newestFirst.count < Limit.messages }
     func addPage() async throws {
-        let page = try await conversationPage(room, token: token, client: client)
+        var page: MessagePage
+        while true {
+            do {
+                page = try await conversationPage(room, token: token, size: pageSize, client: client)
+                break
+            } catch GoogleError.tooLarge(let method) {
+                guard let smaller = GooglePageLimit.smaller(than: pageSize) else {
+                    throw GoogleError.tooLarge(method: method)
+                }
+                pageSize = smaller
+            }
+        }
         for message in page.messages {
             guard let id = message.name, seen.insert(id).inserted else { continue }
             if let thread = message.thread?.name { threads[thread, default: ThreadSummary()].add(message, me: me) }
@@ -1473,12 +1500,17 @@ func replies(room: String, thread: String, me: String, client: Client, cache: in
     var stopped = false
     do {
         for _ in 0..<Limit.messagePages {
-            let page: MessagePage
-            do {
-                page = try await conversationPage(room, thread: thread, token: token, size: size, client: client)
-            } catch GoogleError.tooLarge where token.isEmpty && size > Limit.messagePageSize {
-                size = Limit.messagePageSize  // as in `shrinking`, for every page
-                continue
+            var page: MessagePage
+            while true {
+                do {
+                    page = try await conversationPage(room, thread: thread, token: token, size: size, client: client)
+                    break
+                } catch GoogleError.tooLarge(let method) where token.isEmpty {
+                    guard let smaller = GooglePageLimit.smaller(than: size) else {
+                        throw GoogleError.tooLarge(method: method)
+                    }
+                    size = smaller  // as in `shrinking`, for every page
+                }
             }
             // Pages can overlap. The cap, the counts and the lookups are for distinct messages.
             newestFirst += page.messages.filter { $0.name.map { seen.insert($0).inserted } ?? false }
