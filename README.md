@@ -11,9 +11,9 @@ Was a fun experiment to try out [Blood](https://github.com/anomalyco/blood). Ful
 
 The 40-second tour shows **Splack 0.1.0** in [Blood Red](docs/THEMES.md#blood-red) with fictional conversations. [Watch the MP4](https://raw.githubusercontent.com/DreamyMemories/splack/main/docs/media/splack.mp4) · [View a screenshot](docs/media/splack.png)
 
-**[Download Splack 0.2.3 (DMG)](https://github.com/DreamyMemories/splack/releases/download/v0.2.3/Splack-0.2.3-macos-arm64.dmg)** · [ZIP](https://github.com/DreamyMemories/splack/releases/download/v0.2.3/Splack-0.2.3-macos-arm64.zip) · [Release notes](https://github.com/DreamyMemories/splack/releases/tag/v0.2.3)
+**[Download Splack 0.2.4 (DMG)](https://github.com/DreamyMemories/splack/releases/download/v0.2.4/Splack-0.2.4-macos-arm64.dmg)** · [ZIP](https://github.com/DreamyMemories/splack/releases/download/v0.2.4/Splack-0.2.4-macos-arm64.zip) · [Release notes](https://github.com/DreamyMemories/splack/releases/tag/v0.2.4)
 
-Early preview for **Apple silicon · macOS 15 or later**. [DMG checksum](https://github.com/DreamyMemories/splack/releases/download/v0.2.3/Splack-0.2.3-macos-arm64.dmg.sha256) · [ZIP checksum](https://github.com/DreamyMemories/splack/releases/download/v0.2.3/Splack-0.2.3-macos-arm64.zip.sha256) · [Build from source](#build-from-source)
+Early preview for **Apple silicon · macOS 15 or later**. [DMG checksum](https://github.com/DreamyMemories/splack/releases/download/v0.2.4/Splack-0.2.4-macos-arm64.dmg.sha256) · [ZIP checksum](https://github.com/DreamyMemories/splack/releases/download/v0.2.4/Splack-0.2.4-macos-arm64.zip.sha256) · [Build from source](#build-from-source)
 
 ## Try it
 
@@ -25,7 +25,7 @@ Tokens stay in Keychain. Signing out clears that account’s saved drafts and hi
 
 ## Getting around
 
-These are the defaults in 0.2.3. Change them in **Settings → Keyboard shortcuts**. Choose **Preview keys** there or **Customize Splack** on the welcome screen to see arrow editing and Vim in action.
+These are the defaults in 0.2.4. Change them in **Settings → Keyboard shortcuts**. Choose **Preview keys** there or **Customize Splack** on the welcome screen to see arrow editing and Vim in action.
 
 | Shortcut | Action |
 | --- | --- |
