@@ -220,6 +220,8 @@ Successful sends and replies can include `sent` with the accepted room, thread a
 
 - `errorCode` can identify a sign-in timeout, refusal, expired session or missing permission. A refusal can also mean that workspace approval is pending.
 - `limits` lists the Slack methods that were rate limited, with `retryAfter` in seconds when available. A message read can succeed with a limit on name lookups.
+- `attempts` counts calls by method, including failed attempts. `slackTeam` and `slackClient` identify the verified workspace and app. `slackEligible` means a single ordinary history or replies page contained more than 15 messages. Splack never combines pages to qualify.
+- `sync` with `fast: true` checks just one room or thread from its last confirmed timestamp. It uses cached names and identity, without discovery, search or pagination. `fastUnavailable` leaves the next check to ordinary sync. Sign-ins using the same Slack app and workspace share method limits on this Mac.
 - `list` can return `slackTeam` and `slackClient` for the signed-in workspace. A list cut short by the room or page cap includes `roomsTruncated: true` and an `error`, and exits with status 1. An interrupted request is a separate error.
 - With `--account`, `history` and `replies` include the confirmed `account` and requested `readRoom`. The [optional read-only agent](../src/agent/AGENT.md#read-only-access) checks both before returning messages.
 

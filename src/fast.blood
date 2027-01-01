@@ -1,0 +1,160 @@
+namespace splack
+
+/// Only one exchange can be in focus, even with six panes. The run number
+/// distinguishes a return to the same room from a read that outlived it.
+priv struct FastPoll {
+    slot: str = "", account: str = "", room: str = "", thread: str = ""
+    pane: u64 = 0, run: u64 = 0, seed: u64 = 0
+    due: u64 = 0, step: u64 = 0, interval: u64 = 0
+}
+
+priv fn fast_cancel(mut s: State) {
+    if s.fast.room.is_empty() { return }
+    s.fast = FastPoll { run: s.fast.run + 1, seed: s.fast.seed }
+    s.work.retain { r => !r.fast || r.started }
+}
+
+priv fn fast_delay(mut poll: FastPoll, seconds: u64, now: u64) {
+    // Park–Miller, seeded once from the monotonic clock. Sampling only here
+    // keeps a busy window or another arrival from moving the deadline.
+    if poll.seed == 0 { poll.seed = 1 + now % 2147483646 }
+    poll.seed = (poll.seed * 48271) % 2147483647
+    poll.interval = (850 + poll.seed % 301) * 1_000_000
+    poll.due = now + seconds * poll.interval
+}
+
+priv fn fast_thread(s: State) -> str {
+    if s.threads.selected is .Some(i) && (s.editor == .Reply || (s.layout.vim && s.vim.pane == .Replies) || s.threads.inbox) {
+        return s.threads.items[i].id.clone()
+    }
+    ""
+}
+
+priv fn fast_ready(s: State, slot: str, account: str, now: u64, room: str, thread: str) -> bool {
+    if s.sync.focus != .Active || s.arrivals.window == .Inactive || !sync_active(s, slot) || account.is_empty() ||
+       s.account != account || !inbox_thread_shown(s) || s.locked || s.expired || s.paused ||
+       !s.context.is_empty() || room.is_empty() || !current_is(s, room) || fast_thread(s) != thread ||
+       s.retry.limited || s.retry.skip > 0 || s.threads.limited > 0 || recovery_blocked(s, now) { return false }
+    let .Some(rec) = s.sync.slots.get_view(slot) else { return false }
+    if rec.account != account || rec.epoch.is_empty() || rec.limited > now || rec.threads > now ||
+       rec.penalty > 0 || rec.failures > 0 || rec.missed > 0 || sync_turn(rec, room).gone > now { return false }
+    if !thread.is_empty() && sync_turn(rec, "$room/$thread").gone > now { return false }
+    s.host == "google" || (s.host == "slack" && quota_fast(s, slot, !thread.is_empty(), now))
+}
+
+priv fn fast_activity(mut s: State, slot: str, account: str, now: u64, room: str, thread: str) {
+    if now == 0 || !fast_ready(s, slot, account, now, room, thread) { return }
+    if s.fast.slot == slot && s.fast.account == account && s.fast.room == room && s.fast.thread == thread && s.fast.pane == s.panes.active {
+        s.fast.step = 0
+        if s.fast.due == 0 { fast_delay(mut s.fast, 5, now) }
+        else { s.fast.due = std.num.min(s.fast.due, now + 5 * s.fast.interval) }
+        return
+    }
+    fast_cancel(mut s)
+    s.fast = FastPoll { slot: slot.clone(), account: account.clone(), room: room.clone(), thread: thread.clone(),
+        pane: s.panes.active, run: s.fast.run + 1, seed: s.fast.seed }
+    fast_delay(mut s.fast, 3, now)
+}
+
+priv fn fast_current(s: State, now: u64) -> bool {
+    s.fast.pane == s.panes.active && fast_ready(s, s.fast.slot, s.fast.account, now, s.fast.room, s.fast.thread)
+}
+
+priv fn fast_busy(s: State) -> bool {
+    for r in s.work {
+        if r.fast || r.account != s.fast.account || (!r.slot.is_empty() && r.slot != s.fast.slot) { continue }
+        if sync_work(r) { return true }
+        if r.id != s.fast.room { continue }
+        if (r.verb == "history" && s.fast.thread.is_empty()) || (r.verb == "replies" && r.thread == s.fast.thread) { return true }
+        if changes_server(r.verb) && r.verb != "upload" && r.thread == s.fast.thread { return true }
+    }
+    false
+}
+
+priv fn fast_next(mut poll: FastPoll, now: u64) {
+    poll.step += 1
+    if poll.step > 3 { poll.due = 0; return }
+    fast_delay(mut poll, if poll.step == 1 { 5u64 } else if poll.step == 2 { 8u64 } else { 12u64 }, now)
+}
+
+/// Ordinary work always wins a collision. Never delay it to fit another
+/// poll, or issue two requests to catch up with a missed deadline.
+priv fn fast_scan(mut s: State, now: u64) -> u64 {
+    if s.fast.room.is_empty() { return 0 }
+    if !fast_current(s, now) { fast_cancel(mut s); return 0 }
+    if s.work.find_index(|r| r.fast).is_some() { return 0 }
+    if s.fast.due == 0 { fast_cancel(mut s); return 0 }
+    if now < s.fast.due { return s.fast.due }
+    // A worker completion wakes the window. A background pass may have
+    // covered other rooms only; check its actual result before skipping.
+    if fast_busy(s) || s.work.len() >= 12 || changing_account(s) { return 0 }
+    if fast_covered(mut s, now) { return s.fast.due }
+    s.serial += 1
+    s.work.push(Request {
+        helper: workspace_helper(s, s.fast.slot), verb: "sync", id: "", body: fast_plan(s)
+        slot: s.fast.slot.clone(), account: s.fast.account.clone(), serial: s.serial, background: true
+        fast: true, fastRun: s.fast.run, fastRoom: s.fast.room.clone(), thread: s.fast.thread.clone()
+    })
+    0
+}
+
+priv fn fast_covered(mut s: State, now: u64) -> bool {
+    let .Some(rec) = s.sync.slots.get_view(s.fast.slot) else { return false }
+    let room = s.fast.room.clone()
+    let key = if s.fast.thread.is_empty() { room.clone() } else { "$room/${s.fast.thread}" }
+    let checked = sync_turn(rec, key).checked
+    if s.host == "google" && rec.marks.get_view(room) is .Some(mark) {
+        checked = std.num.max(checked, mark.through)
+    }
+    // A full refresh just supplied this target. A Google room history
+    // never covers an older thread, which has a separate key.
+    if checked > 0 && checked + 2 * SYNC_SECOND > now {
+        fast_next(mut s.fast, checked)
+        return true
+    }
+    false
+}
+
+priv fn fast_plan(s: State) -> str {
+    let .Some(rec) = s.sync.slots.get_view(s.fast.slot) else { return "" }
+    let ask = SyncAsk { epoch: rec.epoch.clone(), fast: true }
+    let room = s.fast.room.clone()
+    if s.fast.thread.is_empty() {
+        ask.rooms.push(SyncAskRoom { id: room.clone(), after: sync_floor(rec, room), active: "" })
+        ask.take = 1
+        ask.historyReads = 1
+    } else {
+        let after = sync_floor(rec, "$room/${s.fast.thread}")
+        if s.host == "google" {
+            let through = sync_floor(rec, room)
+            if sync_later(through, after) { after = move through }
+        }
+        ask.threads.push(SyncAskThread { room: room.clone(), id: s.fast.thread.clone(), after })
+        ask.takeThreads = 1
+    }
+    std.json.encode(ask)
+}
+
+/// A worker can become available only after another request has advanced
+/// this cursor or changed a shared cooldown. Check both again at launch.
+priv fn fast_dispatch(mut s: State, i: u64, now: u64) -> bool {
+    if s.work[i].fastRun != s.fast.run { let _ = s.work.try_remove(i); return false }
+    if !fast_current(s, now) { fast_cancel(mut s); return false }
+    if fast_busy(s) || changing_account(s) || fast_covered(mut s, now) {
+        let _ = s.work.try_remove(i)
+        return false
+    }
+    s.work[i].body = fast_plan(s)
+    true
+}
+
+/// Keep the periodic full read for edits and deletions, waiting for any
+/// incremental read of that destination to finish first.
+priv fn fast_overlaps(s: State, r: Request) -> bool {
+    if r.verb != "history" && r.verb != "replies" { return false }
+    for read in s.work {
+        if read.fast && read.started && read.account == r.account && read.fastRoom == r.id && read.thread == r.thread &&
+           (read.slot == r.slot || (r.slot.is_empty() && active_slot_is(s, read.slot))) { return true }
+    }
+    false
+}

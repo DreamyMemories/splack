@@ -21,7 +21,7 @@ priv struct SyncAskThread { room: str, id: str, after: str }
 priv struct SyncAsk {
     epoch: str, rooms: Vec<SyncAskRoom> = [], take: u64 = 0, historyReads: u64 = 0
     threads: Vec<SyncAskThread> = [], takeThreads: u64 = 0, skipThreads: bool = false
-    discover: bool = false, hints: bool = false
+    discover: bool = false, hints: bool = false, fast: bool = false
 }
 
 /// `retryAfter` is in seconds, or 0 when Slack did not say.
@@ -69,6 +69,8 @@ priv struct SyncSpan {
 }
 priv struct SyncMark {
     after: str = "", active: str = "", turn: SyncTurn = SyncTurn {}
+    /// Only an unfiltered Google delta covers replies to older parents.
+    through: u64 = 0
     /// The loaded history reaches `after`, so later messages can be added without a gap.
     joined: bool = false
     /// The last message that history had then. Without it, the history was dropped and restored since,
@@ -100,6 +102,8 @@ priv struct SyncSlot {
     /// pass has brought them yet. Oldest first, at most `SYNC_SEEN`.
     counted: Map<str, bool> = Map.new()
     start: u64 = 0
+    /// Start of the last Slack catch-up, on the scheduler clock.
+    catchup: u64 = 0
     due: u64 = 0
     /// The end of a provider's limit. Nothing brings it forward.
     limited: u64 = 0
@@ -129,6 +133,7 @@ priv struct SyncSlot {
 priv struct SyncState {
     slots: Map<str, SyncSlot> = Map.new()
     focus: WindowFocus = .Unknown
+    idleTicks: u64 = 0
     /// The last look at both clocks, to notice that the Mac slept.
     now: u64 = 0
     wall: i64 = 0
@@ -221,7 +226,7 @@ priv fn sync_unreachable(s: State, slot: str) -> bool {
 priv fn sync_connection(mut rec: SyncSlot, r: Request, reply: Reply) -> bool {
     if !reply.account.is_empty() && reply.account != r.account { return false }
     let before = rec.missed >= SYNC_UNREACHABLE
-    let answered = reply.error.is_empty() || reply.error.starts_with("rate limited") || reply.error.starts_with("room list truncated") ||
+    let answered = reply.error.is_empty() || reply.partial || reply.error.starts_with("rate limited") || reply.error.starts_with("room list truncated") ||
         !reply.limits.is_empty() || !reply.pages.is_empty() || !reply.rooms.is_empty() || !reply.clock.is_empty() ||
         !reply.dmRecent.is_empty() || !reply.googleUnread.is_empty()
     if answered { rec.missed = 0 }
@@ -262,8 +267,24 @@ priv fn sync_interval(s: State, slot: str, rec: SyncSlot) -> u64 {
     if rec.failures > 0 {
         return std.num.min(SYNC_BACKOFF, base * (1u64 << std.num.min(rec.failures - 1, 4u64)))
     }
-    if s.sync.focus == .Inactive && rec.quiet >= 15 { base = std.num.min(SYNC_QUIET, base * (if rec.quiet >= 45 { 3u64 } else { 2u64 })) }
-    base * (1u64 << rec.penalty)
+    if base != SYNC_INTERVAL && rec.quiet >= 15 { base = std.num.min(SYNC_QUIET, base * (if rec.quiet >= 45 { 3u64 } else { 2u64 })) }
+    // Even at a reduced page budget, quieter conversations still need
+    // turns. The provider's absolute hold is checked separately.
+    std.num.min(SYNC_QUIET, base * (1u64 << rec.penalty))
+}
+
+/// The retry and roster clocks still tick every twenty seconds. Unfocused
+/// history needs only the cadence of its account's background pass.
+priv fn history_due(mut s: State) -> bool {
+    if s.sync.focus != .Inactive || s.retry.failures > 0 { s.sync.idleTicks = 0; return true }
+    let ticks = 2u64
+    if s.sync.slots.get_view(active_slot(s)) is .Some(rec) && rec.quiet >= 15 {
+        ticks = if rec.quiet >= 45 { 6u64 } else { 4u64 }
+    }
+    s.sync.idleTicks += 1
+    if s.sync.idleTicks < ticks { return false }
+    s.sync.idleTicks = 0
+    true
 }
 
 /// Seconds a provider asked to wait, or a minute when it did not say.
@@ -331,19 +352,32 @@ priv fn sync_spend(mut rec: SyncSlot, reads: u64, now: u64) {
     for _ in 0..reads { rec.reads.push(now) }
 }
 
+priv fn sync_slept(s: State, now: u64, wall: i64) -> bool {
+    let before = s.sync.now
+    // The monotonic clock may stop while the Mac sleeps, and the window loop never waits this long.
+    before > 0 && now >= before && (now > before + 90 * SYNC_SECOND || (wall > s.sync.wall && (wall - s.sync.wall).to_u64() > now - before + 30 * SYNC_SECOND))
+}
+
 /// Queue the passes that are due and return when to look again, or 0. It runs after every event, so it
 /// only looks at a few times until something is due. `wall` is in nanoseconds, like `now`.
 priv fn sync_scan(mut s: State, now: u64, wall: i64, focus: WindowFocus) -> u64 {
-    let before = s.sync.now
-    // The monotonic clock may stop while the Mac sleeps, and the window loop never waits this long.
-    let slept = before > 0 && (now > before + 90 * SYNC_SECOND || (wall > s.sync.wall && (wall - s.sync.wall).to_u64() > now - before + 30 * SYNC_SECOND))
+    let slept = sync_slept(s, now, wall)
     let returned = focus == .Active && s.sync.focus == .Inactive
+    if focus != .Active && s.sync.focus == .Active { fast_cancel(mut s) }
+    if returned { s.sync.idleTicks = 0 }
     s.sync.now = now
     s.sync.wall = wall
     s.sync.focus = focus
+    // macOS usually says so as well. Both move the same deadline.
+    if slept { recovery_wake(mut s, now) }
+    let signalled = std.mem.replace(mut s.recovery.fresh, false)
+    let recovering = recovery_ready(s, now)
+    if recovering { recovery_start(mut s) }
+    let reading = recovery_focus(mut s, now)
+    let held = recovery_held(s, now)
     let slots = sync_slots(s)
     for slot in s.sync.slots.keys() { if !slots.contains(slot) { let _ = s.sync.slots.remove(slot) } }
-    let wake: u64 = 0
+    let wake: u64 = if held { recovery_until(s) } else { reading }
     for slot in slots {
         let account = sync_account(s, slot)
         if account.is_empty() { continue }
@@ -352,16 +386,27 @@ priv fn sync_scan(mut s: State, now: u64, wall: i64, focus: WindowFocus) -> u64 
             // Let the conversation that was just opened load first.
             rec = SyncSlot { account: account.clone(), start: now, due: now + 5 * SYNC_SECOND, list: now + SYNC_LIST }
         }
-        // The network usually needs a moment after waking. Its earlier failures say nothing now.
-        if slept { rec.failures = 0; rec.quiet = 0; rec.due = now + 3 * SYNC_SECOND }
-        // What is shown stays until the provider answers.
-        if slept && rec.missed < SYNC_UNREACHABLE { rec.missed = 0 }
-        if returned { rec.quiet = 0; rec.due = std.num.min(rec.due, now + SYNC_SECOND) }
+        // Failures from before the change say nothing now.
+        if signalled || recovering { recovery_forgive(mut rec) }
+        if recovering && slot_host(slot) == "slack" { rec.catchup = now }
+        if s.recovery.path == .Down { rec.missed = SYNC_UNREACHABLE }
+        if returned {
+            rec.quiet = 0
+            // A catch-up that is still to come covers this as well.
+            if !s.recovery.pending { rec.due = std.num.min(rec.due, recovery_return(s, slot, now)) }
+        }
+        let waiting = sync_waiting(s, slot)
+        let later = false
+        if !held && !waiting && recovery_owed(mut s, slot) is .Some(at) {
+            // An earlier pass would find no budget either.
+            later = at > now
+            if later { rec.due = at } else { recovery_forgive(mut rec); rec.due = std.num.min(rec.due, now) }
+        }
         sync_hold(mut s, slot, mut rec, now)
         let due = std.num.max(rec.due, rec.limited)
-        if sync_waiting(s, slot) {
-            // The answer sets the next time.
-        } else if due > now + SYNC_SLACK || rec.limited > now {
+        if waiting || held {
+            // The answer sets the next time, or the catch-up does.
+        } else if later || due > now + SYNC_SLACK || rec.limited > now {
             wake = if wake == 0 { due } else { std.num.min(wake, due) }
         } else if !sync_yields(s, slot) {
             sync_queue(mut s, slot, mut rec, now)
@@ -391,11 +436,13 @@ priv fn sync_queue(mut s: State, slot: str, mut rec: SyncSlot, now: u64) {
     // In case the request is dropped, for example by signing in again.
     rec.due = now + sync_interval(s, slot, rec)
     let host = slot_host(slot)
-    let list = !sync_active(s, slot) && !rec.epoch.is_empty() && rec.list <= now
+    // A list brings no messages, so it waits until the account has caught up.
+    let list = !sync_active(s, slot) && !rec.epoch.is_empty() && rec.list <= now && !recovery_owes(s, slot)
     let ask = SyncAsk { epoch: rec.epoch.clone() }
     if list { rec.list = now + SYNC_LIST }
     else if !rec.epoch.is_empty() {
         ask = sync_plan(s, slot, rec, now)
+        recovery_spare(s, slot, mut ask)
         if host == "slack" {
             // A full list has no place for a new conversation.
             let listed: u64 = 0
@@ -415,6 +462,7 @@ priv fn sync_queue(mut s: State, slot: str, mut rec: SyncSlot, now: u64) {
         argument: if list { LIST_REFRESH.clone() } else { "" }
         account: rec.account.clone(), slot: slot.clone(), serial: s.serial, background: true
     })
+    if !list { recovery_queued(mut s, slot, s.serial) }
 }
 
 priv fn sync_floor(rec: SyncSlot, key: str) -> str {
@@ -440,15 +488,18 @@ priv fn sync_plan(s: State, slot: str, rec: SyncSlot, now: u64) -> SyncAsk {
     let covered = sync_covered(s, slot)
     if sync_active(s, slot) {
         let here = current(s)
-        if covered.is_empty() && !here.is_empty() { panes.push(here) }
-        return sync_choose(slot_host(slot), rec, s.rooms, s.threads, panes, covered, s.nav.prefs, now)
+        if covered.is_empty() && !here.is_empty() { panes.push(here.clone()) }
+        // A paused history refresh leaves the ordinary pass responsible for the open room
+        // once the provider hold ends. Reserve its turn even when the roster is overdue.
+        let paused = if s.host == "slack" && s.retry.limited && s.paused && s.context.is_empty() && !waiting(s, "history", here) { here } else { "" }
+        return sync_choose(slot_host(slot), rec, s.rooms, s.threads, panes, covered, s.nav.prefs, now, paused)
     }
     let .Some(a) = s.accounts.get_view(slot) else { return SyncAsk { epoch: rec.epoch.clone() } }
     sync_choose(slot_host(slot), rec, a.rooms, a.threads, panes, covered, RoomPrefs {}, now)
 }
 
-priv fn sync_choose(host: str, rec: SyncSlot, rooms: Vec<Room>, threads: Threads, panes: Vec<str>, covered: str, prefs: RoomPrefs, now: u64) -> SyncAsk {
-    let ask = SyncAsk { epoch: rec.epoch.clone(), take: std.num.max(1u64, SYNC_ROOMS >> rec.penalty) }
+priv fn sync_choose(host: str, rec: SyncSlot, rooms: Vec<Room>, threads: Threads, panes: Vec<str>, covered: str, prefs: RoomPrefs, now: u64, paused: str = "") -> SyncAsk {
+    let ask = SyncAsk { epoch: rec.epoch.clone(), take: std.num.max(SYNC_ROOMS_BUSY, SYNC_ROOMS >> rec.penalty) }
     if host == "slack" {
         let left = HISTORY_BUDGET - std.num.min(HISTORY_BUDGET, sync_spent(rec, now))
         ask.take = std.num.min(ask.take, std.num.max(SYNC_ROOMS_BUSY, left))
@@ -466,6 +517,16 @@ priv fn sync_choose(host: str, rec: SyncSlot, rooms: Vec<Room>, threads: Threads
         }
         let weight = if prefs.hidden.contains(id) { 1u64 } else if rooms[i].dm || prefs.pins.contains(id) { 16u64 } else { 4u64 }
         let owed = (if panes.contains(id) { SYNC_FIRST } else { 0u64 }) + sync_owed(rec, turn, weight, now)
+        let checked = std.num.max(rec.start, turn.checked)
+        // During the first minute after recovery, check the rest of the
+        // roster before repeating a DM. Visible panes still come first.
+        if rec.catchup > 0 && now < rec.catchup + SYNC_BACKGROUND && turn.checked < rec.catchup && weight > 1 { owed += SYNC_FIRST / 2 }
+        if rec.penalty > 0 && checked + SYNC_QUIET <= now {
+            // When only a couple of reads fit, another round of the same
+            // DMs could otherwise keep the rest of the roster waiting.
+            owed = 2 * SYNC_FIRST + (now - checked) / SYNC_SECOND
+        }
+        if id == paused { owed = 3 * SYNC_FIRST }
         // Google's replies are only in the messages, so its open conversation takes part as well.
         if host == "slack" && id == covered { owed = 0 }
         if host == "slack" && rec.marks.get_view(id) is .Some(mark) && !mark.gaps.is_empty() {
@@ -476,6 +537,29 @@ priv fn sync_choose(host: str, rec: SyncSlot, rooms: Vec<Room>, threads: Threads
         order.push((owed, i, false))
     }
     order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    // Reserve one overdue turn. When the open room already has its own
+    // refresh, a quiet room can use one place after a minute. Parked
+    // accounts and reduced passes keep their usual two-minute threshold.
+    let threshold = if host == "slack" && !covered.is_empty() && ask.take == SYNC_ROOMS { SYNC_BACKGROUND } else { SYNC_QUIET }
+    let oldest = now
+    let overdue: Option<u64> = .None
+    for j in 0..order.len() {
+        let (priority, i, gap) = order[j]
+        if priority == 0 || gap || rooms[i].id == paused { continue }
+        let checked = std.num.max(rec.start, sync_turn(rec, rooms[i].id).checked)
+        if checked + threshold <= now && checked < oldest { oldest = checked; overdue = .Some(j) }
+    }
+    let place = if !order.is_empty() && rooms[order[0].1].id == paused { 1u64 } else { 0u64 }
+    // Dispatch can trim a full plan to a single read. The earlier turn
+    // must not push visible panes out of that shorter plan.
+    if oldest + SYNC_QUIET > now {
+        while place < order.len() && order[place].0 >= SYNC_FIRST { place += 1 }
+    }
+    if overdue is .Some(j) && j > place {
+        let first = order[j]
+        for k in 0..(j - place) { order[j - k] = order[j - k - 1] }
+        order[place] = first
+    }
     // The helper reads from the front, so the ones that are gone move to the back.
     let skipped = std.mem.take(mut ask.rooms)
     let due: u64 = 0
@@ -760,10 +844,12 @@ priv fn sync_joined(mut rec: SyncSlot, room: str, reply: Reply, floor: str, olde
     true
 }
 
-priv fn sync_announce(mut s: State, slot: str, account: str, move news: Vec<SyncNews>) {
+priv fn sync_announce(mut s: State, slot: str, account: str, move news: Vec<SyncNews>, now: u64 = 0) {
     let arrived = false
     for item in move news {
         let SyncNews { room, root, post } = move item
+        let target = if post.broadcast && fast_thread(s).is_empty() { "" } else { root.clone() }
+        fast_activity(mut s, slot, account, now, room.id, target)
         let wanted = if sync_active(s, slot) { sync_wanted(s.threads, room, root, post) }
             else if s.accounts.get_view(slot) is .Some(a) { sync_wanted(a.threads, room, root, post) } else { false }
         if wanted { activity_arrived(mut s, slot, account, room, root, post, false); arrived = true }
@@ -776,6 +862,7 @@ priv fn sync_announce(mut s: State, slot: str, account: str, move news: Vec<Sync
 
 /// What the merge has to know about the screen.
 priv struct SyncView {
+    fast: bool = false
     host: str, here: str, frozen: bool, thread: str, panes: Vec<str>, now: u64
     /// Preserve the full reply history of threads in other panes, even under a different account.
     open: Vec<str> = []
@@ -822,6 +909,33 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
     let slot = r.slot.clone()
     // The account can have been closed, replaced or locked since the request was made.
     if r.account.is_empty() || sync_account(s, slot) != r.account { return false }
+    if r.fast {
+        if !reply.account.is_empty() && reply.account != r.account { return false }
+        if reply.fastUnavailable {
+            if r.fastRun == s.fast.run { fast_cancel(mut s) }
+            return false
+        }
+        if !reply.error.is_empty() || !reply.limits.is_empty() || reply.pages.len() != 1 ||
+           reply.pages[0].room != r.fastRoom || reply.pages[0].thread != r.thread || reply.pages[0].gone {
+            if r.fastRun == s.fast.run { fast_cancel(mut s) }
+            reply.pages = []
+        }
+        if slot_host(slot) == "slack" && !reply.pages.is_empty() && sync_active(s, slot) {
+            let page = reply.pages[0]
+            // Slack includes the parent even on an unchanged thread. Keep
+            // its count when it changed, but avoid reflow on an exact echo.
+            if !r.thread.is_empty() && page.messages.len() == 1 && !page.more &&
+               thread_find(s, r.fastRoom, r.thread) is .Some(i) && page.messages[0] == s.threads.items[i].root {
+                reply.pages[0].messages = []
+            }
+            for j in 0..reply.pages[0].messages.len() {
+                let post = reply.pages[0].messages[j]
+                if !post.user.is_empty() && post.author == post.user && s.mentions.people.find_index(|p| p.id == post.user) is .Some(i) {
+                    reply.pages[0].messages[j].author = s.mentions.people[i].name.clone()
+                }
+            }
+        }
+    }
     if reply.needsApproval || reply.accountChanged || signed_out(reply.error) {
         sync_stop(mut s, slot, reply.needsApproval)
         inbox_index(mut s)
@@ -872,6 +986,7 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
             sync_spend(mut rec, reads, now)
         }
         let view = sync_view(s, slot, r.account, now)
+        view.fast = r.fast
         if posts && active { view.guesses = sync_guesses(s, slot, r.account, s.threads, pages) }
         else if posts && s.accounts.get_view(slot) is .Some(a) { view.guesses = sync_guesses(s, slot, r.account, a.threads, pages) }
         if posts { pane_reflow(mut s.panes) }
@@ -909,10 +1024,17 @@ priv fn sync_receive(mut s: State, r: Request, move reply: Reply, now: u64) -> b
     // Sync can deliver a reply that an earlier unread search found, even on a pass without search.
     if active && (posts || marked) && reply.account == r.account { google_look(mut s) }
     let named = rec.named
-    sync_schedule(mut s, slot, mut rec, reply, !news.is_empty(), now)
+    if !r.fast { sync_schedule(mut s, slot, mut rec, reply, !news.is_empty(), now) }
+    else if reply.error.starts_with("rate limited") || !reply.limits.is_empty() || retry_delay(reply.error).is_some() {
+        let due = rec.due
+        let quiet = rec.quiet
+        sync_schedule(mut s, slot, mut rec, reply, false, now)
+        rec.due = due
+        rec.quiet = quiet
+    }
     s.sync.slots.insert(slot.clone(), move rec)
     if named { inbox_index(mut s) }
-    sync_announce(mut s, slot, r.account, move news)
+    sync_announce(mut s, slot, r.account, move news, if r.fast && r.fastRun != s.fast.run { 0u64 } else { now })
     posts || marked || named || reached || !reply.rooms.is_empty() || !reply.error.is_empty() || r.verb == "sync-list"
 }
 
@@ -943,7 +1065,10 @@ priv fn sync_landed(mut s: State, pages: Vec<SyncPage>) {
                         post.ts != r.thread && (page.thread == r.thread || (page.thread.is_empty() && post.broadcast && post.thread == r.thread))
                     } else { post.reply && post.thread == r.thread }
                     if !matches || thread_real(s.threads, i, post.ts) { continue }
-                } else if post.reply || (s.history.get_view(r.id) is .Some(old) && old.find_index(|p| p.ts == post.ts).is_some()) { continue }
+                } else if post.reply {
+                    // A Google thread read on its own. The room's older answer has a lower count.
+                    if slack || page.thread.is_empty() || post.thread != page.thread { continue }
+                } else if s.history.get_view(r.id) is .Some(old) && old.find_index(|p| p.ts == post.ts).is_some() { continue }
                 found.push(post.ts.clone())
             }
         }
@@ -975,6 +1100,14 @@ priv fn sync_rejoin(s: State, r: Request, mut reply: Reply) {
             if r.outread.contains(id) && thread_find(s, r.id, id) is .Some(j) {
                 reply.messages[i].replies = std.num.max(reply.messages[i].replies, s.threads.items[j].count)
             }
+        }
+    }
+    if s.host == "google" && r.verb == "history" && !r.landed.is_empty() {
+        for i in 0..reply.messages.len() {
+            if reply.messages[i].reply { continue }
+            let .Some(j) = thread_find(s, r.id, reply.messages[i].thread) else { continue }
+            if s.threads.items[j].replies.find_index(|post| r.landed.contains(post.ts)).is_none() { continue }
+            reply.messages[i].replies = std.num.max(reply.messages[i].replies, s.threads.items[j].count)
         }
     }
     if r.landed.is_empty() || (reply.messages.is_empty() && (r.verb != "history" || !reply.error.is_empty())) { return }
@@ -1048,7 +1181,7 @@ priv fn sync_schedule(mut s: State, slot: str, mut rec: SyncSlot, reply: Reply, 
         rec.failures = 0
         // Without knowing whose account it is, a pass cannot read anything.
         if reply.error.contains("(auth.test)") { rec.limited = std.num.max(rec.limited, now + sync_retry(reply.error) * SYNC_SECOND) }
-    } else if !reply.error.is_empty() && !reply.error.starts_with("room list truncated") {
+    } else if !reply.error.is_empty() && !reply.error.starts_with("room list truncated") && !(host == "google" && reply.partial) {
         rec.failures = std.num.min(rec.failures + 1, 16u64)
         // A server that is down for a while is no quota: nothing goes slower afterwards.
         if retry_delay(reply.error) is .Some(seconds) { rec.limited = std.num.max(rec.limited, now + seconds * SYNC_SECOND) }
@@ -1069,7 +1202,7 @@ priv fn sync_schedule(mut s: State, slot: str, mut rec: SyncSlot, reply: Reply, 
     if reply.error.contains("offline") || reply.error.contains("cannot resolve") { rec.due = std.num.min(rec.due, now + SYNC_BACKGROUND) }
     // Go on soon with what takes several pages, but only while that gets somewhere and a whole pass
     // still fits in the budget. Otherwise the usual interval is soon enough.
-    if (reply.hasMore || (rec.moved && sync_behind(rec))) && rec.failures == 0 && rec.penalty == 0 &&
+    if !reply.partial && (reply.hasMore || (rec.moved && sync_behind(rec))) && rec.failures == 0 && rec.penalty == 0 &&
        sync_spent(rec, now) + SYNC_ROOMS <= HISTORY_BUDGET { rec.due = std.num.min(rec.due, now + 5 * SYNC_SECOND) }
 }
 
@@ -1133,7 +1266,11 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
     let .Some(at) = rooms.find_index(|r| r.id == page.room) else { return }
     if page.messages.len() > 200 { return }
     let key = if page.thread.is_empty() { page.room.clone() } else { "${page.room}/${page.thread}" }
-    let floor = sync_floor(rec, key)
+    let google = view.host == "google"
+    // A Google thread read on its own is ahead of the room. The room's cursor covers replies too, so only
+    // the room's pages may move it, or forget what was read ahead of it.
+    let ahead = google && !page.thread.is_empty()
+    let floor = if ahead { sync_floor(rec, page.room) } else { sync_floor(rec, key) }
     let mark = sync_mark(mut rec, key)
     // A page for a gap is older than what was read since. It moves nothing but the gap.
     let filling = !page.before.is_empty()
@@ -1145,7 +1282,7 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
         opened = mark.gaps[j].read
         mark.gaps[j].filled = view.now
         floor = mark.gaps[j].after.clone()
-    } else { mark.turn.checked = view.now }
+    } else if !view.fast { mark.turn.checked = view.now }
     if page.gone {
         mark.turn.gone = view.now + SYNC_GONE
         rec.marks.insert(move key, move mark)
@@ -1165,7 +1302,18 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
     let on = page.room == view.here || view.panes.contains(page.room)
     // The page before this one can have ended at the time this one starts with.
     let start = if page.tied { rec.epoch.clone() } else { floor.clone() }
+    let span = SyncSpan { room: page.room.clone(), root: page.thread.clone(), noted: view.now }
+    if ahead {
+        for post in page.messages {
+            let stamp = sync_stamp(view.host, post)
+            if post.reply && post.thread == page.thread && !post.ts.is_empty() && sync_later(stamp, floor) { span_reach(mut span, stamp, post.ts) }
+        }
+    }
+    // Without a place to remember the read, the room's own page announces these replies instead.
+    let fits = !ahead || span.high.is_empty() || span_fits(rec, span)
     for post in page.messages {
+        // The first message belongs to the room, and another thread's replies are no part of this read.
+        if ahead && (!post.reply || post.thread != page.thread) { continue }
         let stamp = sync_stamp(view.host, post)
         let root = if !page.thread.is_empty() { page.thread.clone() } else if sync_reply(view.host, post) { post.thread.clone() } else { "" }
         if !page.thread.is_empty() && post.ts == page.thread {
@@ -1180,21 +1328,23 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
         if sync_later(stamp, newest) { newest = stamp.clone() }
         if root.is_empty() || (view.host == "slack" && page.thread.is_empty()) { top.push(post.clone()) }
         // The thread's own pages can have brought and counted a reply that was also sent to the conversation.
-        if !root.is_empty() && !(filling && !sync_later(stamp, sync_floor(rec, "${page.room}/$root"))) &&
-           !span_spent(rec, threads, page.room, root, post, stamp) {
-            let list = replies.remove(root) ?? []
-            list.push(post.clone())
-            replies.insert(root.clone(), move list)
+        if !root.is_empty() && !(filling && !sync_later(stamp, sync_floor(rec, "${page.room}/$root"))) {
+            if !span_spent(rec, threads, page.room, root, post, stamp) {
+                let list = replies.remove(root) ?? []
+                list.push(post.clone())
+                replies.insert(root.clone(), move list)
+            } else if google && !ahead && !rec.counted.is_empty() { let _ = rec.counted.shift_remove("${page.room}|${post.ts}") }
         }
         let place = if paged { "" } else { root.clone() }
-        if !span_has(rec, page.room, place, post, stamp) && sync_fresh(mut rec, view.host, page.room, post, start) && !joining {
+        if fits && !span_has(rec, page.room, place, post, stamp) && sync_fresh(mut rec, view.host, page.room, post, start) && !joining {
             mark.turn.arrived = view.now
             fresh.push(SyncNews { room: rooms[at].clone(), root, post: post.clone() })
         }
     }
     if paged { sync_gap(mut rec, mut mark, page, floor, oldest, at_gap, joining, view.now) }
+    // No pass reads a Google thread on its own, so its `rest` would never be taken up.
     else if !page.more { mark.rest = false }
-    else if !page.messages.is_empty() {
+    else if !ahead && !page.messages.is_empty() {
         // These pages start with the oldest message, so the next pass goes on from the last one.
         mark.rest = true
         if sync_later(newest, floor) { rec.moved = true }
@@ -1215,21 +1365,31 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
             // A Google page is everything from some moment on, so with a thread's first message come all its replies.
             let whole = view.host == "google" && page.thread.is_empty() && top.find_index(|p| p.thread == root).is_some()
             let counted: Vec<str> = []
-            if view.host == "google" {
+            if google {
                 if !whole { sync_settle(mut rec, view, history, mut threads, page.room, root) }
-                if !rec.counted.is_empty() { for post in posts { if rec.counted.shift_remove("${page.room}|${post.ts}").is_some() { counted.push(post.ts.clone()) } } }
+                if !rec.counted.is_empty() {
+                    for post in posts {
+                        let id = "${page.room}|${post.ts}"
+                        // The room's page still has to bring what a thread's own read has.
+                        let had = if ahead { rec.counted.contains(id) } else { rec.counted.shift_remove(id).is_some() }
+                        if had { counted.push(post.ts.clone()) }
+                    }
+                }
             }
             // A gap says nothing about the end of a thread.
             sync_thread(mut threads, mut history, view, page.room, root, posts, page.more && !filling, whole, counted)
+            if ahead && sync_thread_based(threads, history, page.room, root) { sync_thread_counted(mut rec, page.room, posts) }
         }
     }
     if !page.thread.is_empty() && thread_at(threads, page.room, page.thread) is .Some(i) {
         mark.count = if page.more { 0u64 } else { std.num.max(mark.count, threads.items[i].count) }
     }
     let before = room_recent(rooms[at])
-    if view.host == "google" && page.thread.is_empty() {
-        // Without a time the next pass reads it again, although Google reports no later activity.
-        mark.active = if page.more { "" } else { page.active.clone() }
+    if google && page.thread.is_empty() {
+        if !page.more { mark.through = view.now }
+        // Without a time the next pass reads it again, although Google reports no later activity. A read of
+        // this conversation alone doesn't know the time, and what an earlier pass learned still holds.
+        if page.more { mark.active = "" } else if !page.active.is_empty() { mark.active = page.active.clone() }
         if !top.is_empty() && top[top.len() - 1].created > rooms[at].active { rooms[at].active = top[top.len() - 1].created.clone() }
     }
     // Your own messages from elsewhere count, and so do replies.
@@ -1239,12 +1399,21 @@ priv fn sync_merge(mut rec: SyncSlot, view: SyncView, page: SyncPage, mut rooms:
     if view.host == "google" && sender_apply(mut rooms[at], page.messages) { rec.named = true }
     for item in fresh {
         if !on && !rooms[at].unread && ((item.root.is_empty() && !opened) || item.post.mentioned) { rooms[at].unread = true; rec.bold = true }
-        if sync_wanted(threads, item.room, item.root, item.post) { news.push(SyncNews { room: rooms[at].clone(), root: item.root.clone(), post: item.post.clone() }) }
+        // The thread on screen also reports what is no alert. `sync_announce` tells them apart.
+        let shown = !item.root.is_empty() && view.thread == "${page.room}/${item.root}"
+        if shown || sync_wanted(threads, item.room, item.root, item.post) { news.push(SyncNews { room: rooms[at].clone(), root: item.root.clone(), post: item.post.clone() }) }
+    }
+    if ahead {
+        // The next read starts at the room's cursor again, which also finds replies of the very same time.
+        // Only a page with more after it has to be continued from its end.
+        if page.more && fits && sync_later(newest, mark.after) { mark.after = newest.clone() }
+        if fits && !span.high.is_empty() { span_add(mut rec, move span) }
+        rec.marks.insert(move key, move mark)
+        return
     }
     if !filling { mark.after = move newest }
     // A gap can still lead back to what was read ahead.
     if !paged || mark.gaps.is_empty() {
-        let google = view.host == "google"
         let cursor = if google && !page.more && sync_later(page.active, mark.after) { page.active.clone() } else { mark.after.clone() }
         span_passed(mut rec, page.room, page.thread, google, cursor, !filling && !page.more, view.now)
     }
@@ -1337,6 +1506,22 @@ priv fn sync_settle(mut rec: SyncSlot, view: SyncView, history: Map<str, Vec<Pos
     for ts in ids {
         if rec.counted.len() >= SYNC_SEEN { let _ = rec.counted.shift_remove(rec.counted.keys_view()[0].clone()) }
         rec.counted.insert("$room|$ts", true)
+    }
+}
+
+/// Whether anything here has a count for this Google thread: the thread itself or its first message.
+priv fn sync_thread_based(threads: Threads, history: Map<str, Vec<Post>>, room: str, id: str) -> bool {
+    if thread_at(threads, room, id).is_some() { return true }
+    if history.get_view(room) is .Some(list) { list.find_index(|p| !p.reply && p.thread == id).is_some() } else { false }
+}
+
+/// Remember replies that a Google thread's own read counted, until the room's page brings them as well.
+priv fn sync_thread_counted(mut rec: SyncSlot, room: str, posts: Vec<Post>) {
+    for post in posts {
+        let id = "$room|${post.ts}"
+        if rec.counted.contains(id) { continue }
+        if rec.counted.len() >= SYNC_SEEN { let _ = rec.counted.shift_remove(rec.counted.keys_view()[0].clone()) }
+        rec.counted.insert(move id, true)
     }
 }
 

@@ -1,0 +1,172 @@
+namespace splack
+
+// A fast read of one Google thread runs ahead of the room, whose own pages bring the same replies later.
+// Whichever comes first, each reply is counted and announced once, and only the room moves its cursor.
+
+priv const OVERLAP_START: str = "2026-12-29T09:32:30Z"
+
+/// A group whose page was read up to minute 32, with six replies to T1. `known` also has T1 as a thread.
+priv fn overlap_live(known: bool = true) -> State {
+    let s = tails_live()
+    s.sync.slots.insert("google", late_slot(s, OVERLAP_START))
+    if known {
+        let root = (s.history.lookup(TAILS_ROOM) ?? [])[0].clone()
+        s.threads.items.push(Thread { id: PREVIEW_T1, room: TAILS_ROOM, root: move root, count: 6, following: true, loaded: true, replies: [tails_post(31, "T1"), tails_post(32, "T1")] })
+    }
+    move s
+}
+
+/// Merge one page, with the thread `shown` on screen, and return the news.
+priv fn overlap_merge(mut s: State, page: SyncPage, shown: str = "") -> str {
+    let .Some(rec) = s.sync.slots.remove("google") else { assert false; return "" }
+    let news: Vec<SyncNews> = []
+    let view = SyncView { host: "google", here: current(s), frozen: false, thread: shown.clone(), panes: [], now: T0 }
+    sync_merge(mut rec, view, page, mut s.rooms, mut s.history, mut s.threads, mut news)
+    s.sync.slots.insert("google", move rec)
+    sync_told(news)
+}
+
+priv fn overlap_thread(move posts: Vec<Post>, more: bool = false) -> SyncPage { SyncPage { room: TAILS_ROOM, thread: PREVIEW_T1, messages: move posts, more } }
+
+priv fn overlap_room(move posts: Vec<Post>, more: bool = false) -> SyncPage { SyncPage { room: TAILS_ROOM, messages: move posts, more } }
+
+/// A busy account announces more than `seen` holds before the room's page comes.
+priv fn overlap_forget(mut s: State) { let _ = s.sync.slots.modify("google", { mut rec => rec.seen = Map.new() }) }
+
+priv fn overlap_floor(s: State) -> str { sync_floor(sync_rec(s, "google"), TAILS_ROOM) }
+
+test "a fast Google thread read never moves the room, and the room's page repeats nothing" {
+    let s = overlap_live()
+    assert overlap_merge(mut s, overlap_thread([tails_post(33, "T1")])) == "$PREVIEW_T1:text 33;"
+    // The next one starts at the room's cursor again.
+    assert overlap_merge(mut s, overlap_thread([tails_post(33, "T1"), tails_post(34, "T1")])) == "$PREVIEW_T1:text 34;"
+    assert overlap_merge(mut s, overlap_thread([])) == ""
+    assert overlap_floor(s) == OVERLAP_START && sync_rec(s, "google").ahead.len() == 1
+    assert counts_thread(s) == 8 && counts_room(s) == 8 && s.threads.items[0].fresh
+    overlap_forget(mut s)
+    s.threads.items[0].fresh = false
+    assert overlap_merge(mut s, overlap_room([tails_post(33, "T1"), tails_post(34, "T1"), tails_post(35, "T9", false)])) == ":text 35;"
+    assert counts_thread(s) == 8 && counts_room(s) == 8 && !s.threads.items[0].fresh
+    assert tails_list(s.threads.items[0].replies) == "31,32,33,34" && overlap_floor(s) == "2026-12-29T09:35:00Z"
+    assert sync_rec(s, "google").ahead.is_empty() && sync_rec(s, "google").counted.is_empty()
+}
+
+test "a Google thread answer that comes after the room's page adds only what is later" {
+    let s = overlap_live()
+    assert overlap_merge(mut s, overlap_room([tails_post(33, "T1")])) == "$PREVIEW_T1:text 33;"
+    overlap_forget(mut s)
+    assert overlap_merge(mut s, overlap_thread([tails_post(33, "T1")])) == ""
+    assert counts_thread(s) == 7 && sync_rec(s, "google").ahead.is_empty() && sync_rec(s, "google").counted.is_empty()
+    assert overlap_merge(mut s, overlap_thread([tails_post(33, "T1"), tails_post(34, "T1")])) == "$PREVIEW_T1:text 34;"
+    assert counts_thread(s) == 8 && counts_room(s) == 8 && overlap_floor(s) == "2026-12-29T09:33:00Z"
+}
+
+test "a room that catches up over several pages keeps what its thread read ahead" {
+    let s = overlap_live()
+    assert overlap_merge(mut s, overlap_thread([tails_post(40, "T1")])) == "$PREVIEW_T1:text 40;"
+    overlap_forget(mut s)
+    // The thread's read didn't have 33 and 34, so they are still news.
+    assert overlap_merge(mut s, overlap_room([tails_post(33, "T1")], true)) == "$PREVIEW_T1:text 33;"
+    assert sync_rec(s, "google").ahead.len() == 1
+    assert overlap_merge(mut s, overlap_room([tails_post(34, "T1"), tails_post(40, "T1")])) == "$PREVIEW_T1:text 34;"
+    assert counts_thread(s) == 9 && counts_room(s) == 9 && tails_list(s.threads.items[0].replies) == "31,32,33,34,40"
+    assert sync_rec(s, "google").ahead.is_empty() && sync_rec(s, "google").counted.is_empty()
+}
+
+test "the count beside a message whose thread is not known goes up once for both reads" {
+    let s = overlap_live(false)
+    for _ in 0..2u64 {
+        let _ = overlap_merge(mut s, overlap_thread([tails_post(33, "T1")]))
+        assert counts_room(s) == 7 && s.threads.items.is_empty()
+    }
+    overlap_forget(mut s)
+    assert overlap_merge(mut s, overlap_room([tails_post(33, "T1"), tails_post(34, "T1")])) == "$PREVIEW_T1:text 34;"
+    assert counts_room(s) == 8 && sync_rec(s, "google").counted.is_empty()
+}
+
+test "a reply that a closed Google thread let go of is neither counted nor unread again" {
+    let s = overlap_live()
+    let _ = overlap_merge(mut s, overlap_thread([tails_post(33, "T1")]))
+    s.threads.items[0].replies = []
+    s.threads.items[0].fresh = false
+    overlap_forget(mut s)
+    assert overlap_merge(mut s, overlap_room([tails_post(33, "T1")])) == ""
+    assert counts_thread(s) == 7 && !s.threads.items[0].fresh && sync_rec(s, "google").counted.is_empty()
+}
+
+test "another Google reply of the very same time is still news, whichever read brings it" {
+    for room in [false, true] {
+        let s = overlap_live()
+        let _ = overlap_merge(mut s, overlap_thread([tails_post(33, "T1")]))
+        overlap_forget(mut s)
+        let posts: Vec<Post> = [tails_post(33, "T1"), Post { ts: "$TAILS_ROOM/messages/twin", text: "twin", ..tails_post(33, "T1") }]
+        assert overlap_merge(mut s, if room { overlap_room(posts.clone()) } else { overlap_thread(posts.clone()) }) == "$PREVIEW_T1:twin;"
+        assert counts_thread(s) == 8
+        overlap_forget(mut s)
+        if !room { assert overlap_merge(mut s, overlap_room(move posts)) == "" && counts_thread(s) == 8 }
+    }
+}
+
+test "a Google thread read takes nothing that belongs elsewhere" {
+    let s = overlap_live()
+    let page = overlap_thread([tails_post(33, "T1"), tails_post(41, "T9", false), tails_post(42, "T2")])
+    assert overlap_merge(mut s, page) == "$PREVIEW_T1:text 33;"
+    assert s.threads.items.len() == 1 && counts_thread(s) == 7 && counts_room(s, "T2") == 6
+    let rec = sync_rec(s, "google")
+    assert rec.ahead.len() == 1 && rec.ahead[0].high == "2026-12-29T09:33:00Z"
+    // The room still brings both.
+    assert overlap_merge(mut s, overlap_room([tails_post(33, "T1"), tails_post(41, "T9", false), tails_post(42, "T2")])) == ":text 41;$TAILS_ROOM/threads/T2:text 42;"
+}
+
+test "a Google thread with more to read goes on from its own end and asks nothing of the room" {
+    let s = overlap_live()
+    let key = "$TAILS_ROOM/$PREVIEW_T1"
+    assert overlap_merge(mut s, overlap_thread([tails_post(33, "T1")], true)) == "$PREVIEW_T1:text 33;"
+    assert sync_marked(s, key, "google").after == "2026-12-29T09:33:00Z" && !sync_marked(s, key, "google").rest
+    assert overlap_floor(s) == OVERLAP_START && !sync_behind(sync_rec(s, "google")) && !s.threads.items[0].loaded
+    // One single time filled the page, so the helper returned nothing of it.
+    assert overlap_merge(mut s, overlap_thread([], true)) == "" && sync_marked(s, key, "google").after == "2026-12-29T09:33:00Z"
+}
+
+test "without a place to remember a Google thread read, the room's page announces it" {
+    let s = overlap_live()
+    let _ = s.sync.slots.modify("google", { mut rec =>
+        for i in 0..SYNC_SPANS { rec.ahead.push(SyncSpan { room: "spaces/X$i", low: "2026-12-29T09:00:01Z", high: "2026-12-29T09:00:02Z" }) }
+    })
+    assert overlap_merge(mut s, overlap_thread([tails_post(33, "T1")])) == "" && counts_thread(s) == 7
+    assert overlap_merge(mut s, overlap_room([tails_post(33, "T1")])) == "$PREVIEW_T1:text 33;" && counts_thread(s) == 7
+}
+
+test "a read of one Google room keeps the time of its last known activity" {
+    let s = overlap_live()
+    let page = overlap_room([tails_post(33, "T1")])
+    page.active = "2026-12-29T09:36:00Z"
+    let _ = overlap_merge(mut s, page)
+    let _ = overlap_merge(mut s, overlap_room([]))
+    assert sync_marked(s, TAILS_ROOM, "google").active == "2026-12-29T09:36:00Z"
+    let _ = overlap_merge(mut s, overlap_room([tails_post(37, "T1")], true))
+    assert sync_marked(s, TAILS_ROOM, "google").active.is_empty()
+}
+
+test "the thread on screen reports replies that are no alert" {
+    for shown in [false, true] {
+        let s = overlap_live()
+        s.rooms[0].group = false
+        s.threads.items[0].following = false
+        let news = overlap_merge(mut s, overlap_thread([tails_post(33, "T1")]), if shown { "$TAILS_ROOM/$PREVIEW_T1" } else { "" })
+        assert news == (if shown { "$PREVIEW_T1:text 33;" } else { "" }) && counts_thread(s) == 7
+        assert !sync_wanted(s.threads, s.rooms[0], PREVIEW_T1, tails_post(33, "T1"))
+    }
+}
+
+test "a room answer from before a Google thread read cannot lower that thread's count" {
+    let s = overlap_live()
+    s.work = [Request { helper: "", verb: "history", id: TAILS_ROOM, body: "", account: s.account.clone(), slot: "google", started: true }]
+    let page = overlap_thread([tails_post(33, "T1")])
+    sync_landed(mut s, [page.clone()])
+    let _ = overlap_merge(mut s, page)
+    assert s.work[0].landed.len() == 1
+    let reply = tails_page()
+    sync_rejoin(s, s.work[0], mut reply)
+    assert reply.messages[0].replies == 7 && reply.messages[1].replies == 6 && reply.messages.len() == 3
+}

@@ -15,6 +15,7 @@ private let emojiNameCharacters = CharacterSet.alphanumerics.union(CharacterSet(
 
 enum Limit {
     static let messages = 40
+    static let restrictedMessages = 15  // the most Slack returns per page to unlisted distributed apps
     static let historyPages = 3
     static let contextMessages = 20  // on each side of a message
     static let replies = 200  // the root plus the newest replies
@@ -112,8 +113,17 @@ struct MethodLimit: Encodable, Equatable, Sendable {
     let retryAfter: Int?  // seconds, when Slack said
 }
 
+/// How often one command called a Web API method, including calls that failed or were refused.
+struct MethodAttempts: Encodable, Equatable, Sendable {
+    let method: String
+    let count: Int
+}
+
 struct Output: Encodable, Sendable {
     var error = ""
+    var attempts: [MethodAttempts]?  // every request sent to Slack; left out when there was none
+    var slackEligible: Bool?  // true after one ordinary page of messages that a restricted app could not get
+    var fastUnavailable: Bool?  // only from a fast `sync`: nothing was asked, because ordinary sync has to go first
     var limits: [MethodLimit]?  // only from reads: every method that was limited, even if `error` names another problem
     var roomsTruncated: Bool?  // only from `list`: it worked, but there are more conversations. `error` says so too
     var rooms: [Room] = []
@@ -124,8 +134,10 @@ struct Output: Encodable, Sendable {
     var account: String?  // from `list` and account-bound message reads
     var readRoom: String?  // the conversation read with --account, for callers that check both
     var accountName: String?  // only from `list`: the workspace, to tell several sign-ins apart
-    var slackTeam: String?  // only from `list`: the workspace's ID, from auth.test
-    var slackClient: String?  // only from `list` with a saved session: the public ID of the app that signed it in
+    // The workspace's ID, from auth.test, and the public ID of the app that signed in. Signed-in commands give both
+    // or neither: together they name the quota that `attempts` used. With SLACK_TOKEN, `list` gives only the first.
+    var slackTeam: String?
+    var slackClient: String?
     var needsApproval: Bool?
     var accountChanged: Bool?
     var signInSeen: String?  // only from an unbound `list` or `unlock` that failed, or a `list` without rooms: see SeenSession
@@ -882,9 +894,61 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// The methods that were limited during one command.
+/// The app and workspace that share Slack's quotas, once both are confirmed for one sign-in.
+struct QuotaPair: Equatable, Sendable {
+    let client: String
+    let team: String
+
+    /// The identity comes from an ordinary file, so it only counts if it matches the account in the session.
+    init?(client: String?, account: String?, identity: Identity?) {
+        guard let client, OAuth.isClientID(client), let account, let identity, accountKey(identity) == account,
+              let team = identity.team_id, OAuth.isTeamID(team) else { return nil }
+        self.client = client
+        self.team = team
+    }
+
+    /// Neither ID can contain the separator.
+    var key: String {
+        SHA256.hash(data: Data("\(client):\(team)".utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// What one command cost, across all of its clients. Child tasks inherit it.
+final class QuotaLog: Sendable {
+    private struct Record {
+        var counts: [String: Int] = [:]
+        var pair: QuotaPair?
+    }
+
+    @TaskLocal static var current: QuotaLog?
+    private let record = Mutex(Record())
+
+    func sent(_ method: String) { record.withLock { $0.counts[method, default: 0] += 1 } }
+    func belongs(to pair: QuotaPair?) { record.withLock { $0.pair = pair } }
+
+    func describe(_ output: inout Output) {
+        let (counts, pair) = record.withLock { ($0.counts, $0.pair) }
+        if !counts.isEmpty {
+            output.attempts = counts.map { MethodAttempts(method: $0.key, count: $0.value) }.sorted { $0.method < $1.method }
+        }
+        if let pair, output.accountChanged != true {
+            output.slackTeam = pair.team
+            output.slackClient = pair.client
+        }
+    }
+}
+
+/// The methods that were limited during one command, and whether Slack gave it a large page.
 private final class LimitLog: Sendable {
     private let found = Mutex<[String: Int?]>([:])
+    private let large = Mutex(false)
+
+    /// Before anything is merged or filtered. Several small pages prove nothing.
+    func read(_ page: HistoryPage) {
+        if page.messages.count > Limit.restrictedMessages { large.withLock { $0 = true } }
+    }
+
+    var sawLargePage: Bool { large.withLock { $0 } }
 
     func add(_ method: String, _ seconds: Int?) {
         found.withLock { found in
@@ -906,12 +970,25 @@ struct Client: Sendable {
     private let log = LimitLog()
 
     /// For the commands of one sign-in, which wait together when Slack limits a method.
-    init(_ access: Access) { self.init(token: access.token, cooldowns: Cooldowns(key: access.cacheKey)) }
+    init(_ access: Access) {
+        self.init(token: access.token, cooldowns: Cooldowns(key: access.cacheKey, shared: access.quota?.key))
+    }
 
     /// Every method that was limited so far, or nil.
     var limits: [MethodLimit]? {
         let limits = log.limits
         return limits.isEmpty ? nil : limits
+    }
+
+    /// Whether one page of messages was larger than a restricted app can get.
+    var sawLargePage: Bool { log.sawLargePage }
+
+    /// Throws if any read method has to wait, not only the next one. Call right before a read that can be skipped.
+    func checkHolds() throws {
+        let holds = cooldowns?.active ?? []
+        for hold in holds { log.add(hold.method, hold.retryAfter) }
+        guard let longest = holds.max(by: { ($0.retryAfter ?? 0) < ($1.retryAfter ?? 0) }) else { return }
+        throw SlackError.rateLimited(method: longest.method, retryAfter: longest.retryAfter)
     }
 
     /// Pass nil only for the OAuth token exchange, which is unauthenticated.
@@ -986,6 +1063,8 @@ struct Client: Sendable {
 
         let data: Data
         let http: HTTPURLResponse
+        // Slack may count a request even when no answer arrives.
+        QuotaLog.current?.sent(method)
         do {
             let (body, response) = try await loader.data(for: request, limit: Limit.responseBytes)
             guard let response = response as? HTTPURLResponse else { throw SlackError.badResponse(method: method) }
@@ -1017,6 +1096,7 @@ struct Client: Sendable {
         }
         guard http.statusCode == 200 else { throw SlackError.http(method: method, status: http.statusCode) }
         guard let reply = envelope?.reply else { throw SlackError.badResponse(method: method) }
+        if let page = reply as? HistoryPage { log.read(page) }
         return reply
     }
 
@@ -1129,19 +1209,45 @@ struct Cache: Sendable {
     }
 
     fileprivate static var folder: CacheFolder? { directory.map { CacheFolder(directory: $0) } }
+
+    /// For waits that several slots share. Holds only hashes, methods and times. Signing out leaves it
+    /// alone, because Slack still holds the other sign-ins to the same app and workspace to the wait.
+    fileprivate static var sharedFolder: CacheFolder? {
+        #if SLACK_TESTS
+        return CacheFolder(directory: TestHooks.quota)
+        #else
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            .map { CacheFolder(directory: $0.appendingPathComponent("splack.slack-cli.quota", isDirectory: true)) }
+        #endif
+    }
 }
 
-/// How long Slack asked each method to wait, on disk, because every command is its own process. One
-/// small file per method, so helpers that are limited at the same time never undo each other's note.
-/// It belongs to one sign-in: a limit in one account says nothing about another.
+/// How long Slack asked each method to wait, on disk, because every command is its own process.
+/// Slack counts per app and workspace, so confirmed sign-ins to the same pair wait together, in one small
+/// file for all pairs. Until the pair is known, a wait belongs to one sign-in and has its own file in that
+/// slot's cache, as in earlier versions. Signing in or out removes those.
 struct Cooldowns: Sendable {
     private struct Pause: Codable {
         var from: Date
         var until: Date
+
+        /// Can never hold anything again. One that starts a little later stays, in case the clock was only corrected.
+        func isOver(at now: Date) -> Bool {
+            let longest = Double(Cooldowns.longest)
+            return until <= now || until.timeIntervalSince(from) > longest || from.timeIntervalSince(now) > longest
+        }
     }
 
     static let longest = 86_400
+    static let sharedFile = "holds.json"
+    static let sharedHolds = 256  // far more than eight sign-ins can have at once
+    /// Every method that waits. A sign-in has one file for each at most, so a fast read need not list its folder.
+    private static let methods = [
+        "auth.test", "conversations.history", "conversations.replies", "emoji.list", "search.messages", "users.conversations",
+        "users.getPresence", "users.info", "users.list", "users.profile.get",
+    ]
     let key: String
+    var shared: String? = nil  // from `QuotaPair.key`
 
     /// Slack also limits messages per conversation, so a refused message says nothing about the next one.
     /// Whatever someone sends, edits or shares is always tried.
@@ -1151,10 +1257,31 @@ struct Cooldowns: Sendable {
 
     private func file(_ method: String) -> String { "\(key).\(method).pause.json" }
 
+    private func savedHolds() -> [String: Pause] {
+        guard shared != nil else { return [:] }
+        return Cache.sharedFolder?.read(Self.sharedFile) ?? [:]
+    }
+
+    /// Reads both places: this sign-in may have been limited before its workspace was known.
+    private func remaining(_ method: String, in holds: [String: Pause], at now: Date) -> Int? {
+        let own = Self.left(Cache.folder?.read(file(method)), at: now)
+        let pair = shared.flatMap { Self.left(holds["\($0).\(method)"], at: now) }
+        return [own, pair].compactMap { $0 }.max()
+    }
+
     /// Whole seconds left, rounded up, or nil. A clock that was set back must not prolong a pause.
     func remaining(_ method: String) -> Int? {
         guard Self.isShared(method) else { return nil }
-        return Self.left(Cache.folder?.read(file(method)), at: Date())
+        return remaining(method, in: savedHolds(), at: Date())
+    }
+
+    /// Every method that still has to wait.
+    var active: [MethodLimit] {
+        let holds = savedHolds()
+        let now = Date()
+        return Self.methods.compactMap { method in
+            remaining(method, in: holds, at: now).map { MethodLimit(method: method, retryAfter: $0) }
+        }
     }
 
     private static func left(_ pause: Pause?, at now: Date) -> Int? {
@@ -1163,15 +1290,38 @@ struct Cooldowns: Sendable {
         return Int(pause.until.timeIntervalSince(now).rounded(.up))
     }
 
+    /// A new pause, unless another helper has noted one that is at least as long since.
+    private static func longer(than saved: Pause?, seconds: Int, at now: Date) -> Pause? {
+        guard seconds > left(saved, at: now) ?? 0 else { return nil }
+        return Pause(from: now, until: now.addingTimeInterval(Double(min(seconds, longest))))
+    }
+
     /// Without a time from Slack there is nothing to share, and the app chooses its own.
     func start(_ method: String, seconds: Int?) {
-        guard Self.isShared(method), let seconds, seconds > 0, seconds > remaining(method) ?? 0 else { return }
-        Cache.folder?.update(file(method)) { (saved: Pause?) -> Pause? in
-            // Another helper may have noted a longer wait since.
+        guard Self.isShared(method), let seconds, seconds > 0 else { return }
+        // Share it even if this sign-in alone already waits longer: the others do not know that.
+        if let shared, share("\(shared).\(method)", seconds: seconds) { return }
+        guard seconds > remaining(method) ?? 0 else { return }
+        Cache.folder?.update(file(method)) { (saved: Pause?) in Self.longer(than: saved, seconds: seconds, at: Date()) }
+    }
+
+    /// Notes a wait for every sign-in to the pair and drops those that are over. A full file keeps the waits
+    /// it has. False if this one could not be saved, so that at least this sign-in can remember it.
+    private func share(_ name: String, seconds: Int) -> Bool {
+        if seconds <= Self.left(savedHolds()[name], at: Date()) ?? 0 { return true }
+        Cache.sharedFolder?.update(Self.sharedFile) { (saved: [String: Pause]?) -> [String: Pause]? in
             let now = Date()
-            guard seconds > Self.left(saved, at: now) ?? 0 else { return nil }
-            return Pause(from: now, until: now.addingTimeInterval(Double(min(seconds, Self.longest))))
+            var holds = (saved ?? [:]).filter { !$0.value.isOver(at: now) }
+            if let pause = Self.longer(than: holds[name], seconds: seconds, at: now),
+               holds[name] != nil || holds.count < Self.sharedHolds {
+                holds[name] = pause
+            }
+            return holds
         }
+        // The update itself may fail, for example if another helper keeps the folder locked.
+        guard let noted = Self.left(savedHolds()[name], at: Date()) else { return false }
+        // Saving may have taken as long as the wait for the lock.
+        return Double(noted) >= Double(min(seconds, Self.longest)) - CacheFolder.lockWait - 1
     }
 }
 
@@ -1207,9 +1357,12 @@ struct Names: Sendable {
 }
 
 /// Best effort: unresolved users are simply absent from `byID`. An expired name beats none.
-func resolveNames(_ ids: Set<String>, client: Client, cache: inout Cache, maxAge: TimeInterval, refresh: Bool = false) async -> Names {
+/// Without `lookUp`, only saved names are used.
+func resolveNames(
+    _ ids: Set<String>, client: Client, cache: inout Cache, maxAge: TimeInterval, refresh: Bool = false, lookUp: Bool = true
+) async -> Names {
     var missing = ids.filter { cache.name($0, maxAge: maxAge) == nil }
-    let error = missing.isEmpty ? nil : await fetchNames(&missing, client: client, cache: &cache, refresh: refresh)
+    let error = missing.isEmpty || !lookUp ? nil : await fetchNames(&missing, client: client, cache: &cache, refresh: refresh)
     var names = Names(error: error)
     for id in ids {
         if let text = cache.people.names[id]?.text, !text.isEmpty { names.byID[id] = text }
@@ -1597,7 +1750,8 @@ func replies(channel: String, thread: String, from: String? = nil, client: Clien
 
 /// Turns Slack's messages into output, resolving names and what concerns the signed-in user.
 func present(
-    _ messages: [RawMessage], error: String, code: ErrorCode? = nil, identity: Result<Identity, SlackError>, client: Client, cache: Cache
+    _ messages: [RawMessage], error: String, code: ErrorCode? = nil, identity: Result<Identity, SlackError>, client: Client, cache: Cache,
+    lookUpNames: Bool = true
 ) async -> Output {
     var output = Output(error: error, errorCode: code)
     var cache = cache
@@ -1615,7 +1769,7 @@ func present(
         if let user = message.user { people.insert(user) }
         people.formUnion(mentionedUsers(in: message.text ?? ""))
     }
-    let names = await resolveNames(people, client: client, cache: &cache, maxAge: 7 * Cache.day)
+    let names = await resolveNames(people, client: client, cache: &cache, maxAge: 7 * Cache.day, lookUp: lookUpNames)
     cache.save()
     output.report(names.problem)
     // Blocks and forwarded messages name more people. They get names already saved, but cost no requests.
@@ -2202,6 +2356,9 @@ struct Access: Sendable {
 
     /// The cache that confirmed the account, if one did, rather than reading the same file again.
     var cache: Cache { loaded ?? Cache(key: cacheKey) }
+
+    /// Whose quota this sign-in uses. Nil with SLACK_TOKEN, and until `keeping` has a cache with a matching identity.
+    var quota: QuotaPair? { QuotaPair(client: clientID, account: account, identity: loaded?.people.identity) }
 
     init(token: String, cacheID: String? = nil) {
         self.token = token
@@ -2844,6 +3001,7 @@ enum TestHooks {
     static let cache = FileManager.default.temporaryDirectory
         .appendingPathComponent("slack-tests-\(UUID().uuidString)", isDirectory: true)
     static var folder: URL { cache.deletingLastPathComponent().appendingPathComponent(AccountSlot.name(cache.lastPathComponent), isDirectory: true) }
+    static let quota = cache.appendingPathExtension("quota")  // shared by every slot
     static let lock = cache.path + ".lock"
     static let support = cache.appendingPathExtension("support")  // must exist before anything is saved
 }
@@ -3011,8 +3169,29 @@ enum Command {
 
 extension AccountCommand {
     func access() async throws -> Access {
+        let access = try await confirmedAccess()
+        QuotaLog.current?.belongs(to: access.quota)
+        return access
+    }
+
+    /// For a read that may make no other request. Nil if the token must be refreshed or the account confirmed first.
+    func savedAccess() throws -> Access? {
+        guard environmentToken() == nil else { return nil }
+        guard let session = try Keychain.load() else { throw SlackError.known("not signed in; run `slack login`", .signedOut) }
+        let access = Access(session)
+        guard let owner = access.account else { return nil }
+        try check(owner)
+        let saved = access.keeping(access.cache)
+        guard !needsRefresh(session), let quota = saved.quota else { return nil }
+        QuotaLog.current?.belongs(to: quota)
+        return saved
+    }
+
+    private func confirmedAccess() async throws -> Access {
         let access = try await currentAccess()
-        guard account != nil || arguments.first == "list" && (access.needsAccount || access.account != nil) else { return access }
+        guard account != nil || arguments.first == "list" && (access.needsAccount || access.account != nil) else {
+            return access.keeping(access.cache)
+        }
         if let owner = access.account { try check(owner) }
         var cache = access.cache
         let known = cache.people.identity
@@ -3047,7 +3226,12 @@ func run(_ input: [String]) async -> Output {
         return Output(error: AccountSlot.Invalid.message)
     }
     return await AccountSlot.$number.withValue(slot) {
-        await SignInSlot.watching(arguments) { await runInSlot(arguments) }
+        let log = QuotaLog()
+        var output = await QuotaLog.$current.withValue(log) {
+            await SignInSlot.watching(arguments) { await runInSlot(arguments) }
+        }
+        log.describe(&output)
+        return output
     }
 }
 
@@ -3104,18 +3288,29 @@ func runSignedIn(_ command: Command, request: AccountCommand) async throws -> Ou
         guard let request = SyncRequest.read(),
               request.isValid(room: { isSlackID($0, kinds: "CDG") }, thread: { isTimestamp($1) }, time: isTimestamp, gap: isEarlier)
         else { throw SlackError.usage("sync takes its plan as JSON on stdin") }
+        guard !request.fast || request.isSingleRead else {
+            throw SlackError.usage("a fast sync takes one conversation or thread with the time of its newest known message")
+        }
         plan = request
     case .send(_, let mentions), .reply(_, _, let mentions, _): text = try readMessage(mentions: mentions)
     case .edit(_, _, let parts): text = try readEdit(parts: parts)
     default: break
     }
+    if plan.fast {
+        guard let access = try request.savedAccess() else { return Output(fastUnavailable: true) }
+        let client = Client(access)
+        var output = await fastRead(plan, client: client, cache: access.cache)
+        output.limits = client.limits
+        return output
+    }
     let access = try await request.access()
     let client = Client(access)
 
-    /// The methods to leave alone, besides whatever the command itself reports.
+    /// The methods to leave alone, besides whatever the command itself reports, and what the reads say about the quota.
     func noting(_ output: Output) -> Output {
         var output = output
         output.limits = client.limits
+        if client.sawLargePage && access.quota != nil { output.slackEligible = true }
         return output
     }
 

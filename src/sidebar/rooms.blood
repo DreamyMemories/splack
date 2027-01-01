@@ -35,6 +35,11 @@ priv struct NavMenu { room: str = "", section: Option<RoomSection> = .None, at: 
 
 priv struct NavItem { label: str, hint: str = "", checked: Option<bool> = .None, msg: NavMsg }
 
+/// One hide, show, pin or unpin that can be taken back. It names a room of the open account and never
+/// leaves memory. `at` is where the room was in the list before, or nothing if it wasn't there.
+/// The rest says what the composer held then, so that later typing is undone first.
+priv struct NavUndo { room: str, hide: bool, at: Option<u64>, key: str, edit_id: u64 }
+
 priv struct RoomNav {
     prefs: RoomPrefs = RoomPrefs {}
     /// Goes up whenever the user changes `prefs`.
@@ -62,6 +67,8 @@ priv struct RoomNav {
     pressed: bool = false
     /// Goes up whenever the rows were built again.
     arranged: u64 = 0
+    /// The latest changes to `prefs` that Undo can take back, oldest first. Another account starts without any.
+    undone: Vec<NavUndo> = []
 }
 
 priv enum NavMsg {
@@ -78,6 +85,8 @@ priv enum NavMsg {
     /// The pin shortcut, or the hide one when `hide`. `follow` keeps keyboard focus in the list; without it, focus stays
     /// where it is, such as in the composer.
     Shortcut { room: str, hide: bool, follow: bool, view: f32 }
+    /// Take back the last hide, show, pin or unpin. `follow` is as for a shortcut.
+    Undo { follow: bool, view: f32 }
     /// Move a room one place within its section.
     Move { room: str, down: bool, view: f32 }
     /// Move keyboard focus to the next or previous room.
@@ -104,6 +113,7 @@ priv const NAV_HEAD: f32 = 28.0
 priv const NAV_END: f32 = 8.0
 priv const NAV_OVER: f32 = 96.0
 priv const NAV_SLOP: f32 = 6.0
+priv const NAV_UNDO: u64 = 32
 
 priv fn nav_key(section: RoomSection) -> str {
     match section { .Pinned => "pinned", .Channels => "channels", .Groups => "groups", .Direct => "direct", .Hidden => "hidden" }
@@ -575,11 +585,39 @@ priv fn nav_ready(s: State) -> bool {
         !emoji_open(s) && s.profile.is_none() && !actions_visible(s) && s.nav.drag.is_none()
 }
 
+/// The newest change that still applies. One whose room is gone, or that something else reversed, is passed over.
+priv fn nav_undo_at(s: State, nav: RoomNav) -> Option<u64> {
+    let n = nav.undone.len()
+    for k in 0..n {
+        let i = n - k - 1
+        let last = nav.undone[i]
+        let listed = if last.hide { nav.prefs.hidden.contains(last.room) } else { nav.prefs.pins.contains(last.room) }
+        if listed == last.at.is_none() && nav_find(s, last.room).is_some() { return .Some(i) }
+    }
+    .None
+}
+
+/// The image editor and the formatting panel keep ⌘Z for themselves.
+priv fn nav_undo_ready(s: State) -> bool {
+    !s.nav.undone.is_empty() && nav_ready(s) && s.shots.editor.is_none() && !format_open(s) && nav_undo_at(s, s.nav).is_some()
+}
+
+/// Whether Undo in a composer belongs to the sidebar: `f` has nothing to undo, or its text is as it was
+/// at that change, either untouched or after undoing what was typed since.
+priv fn nav_undo_leads(s: State, f: DraftField) -> bool {
+    if !nav_undo_ready(s) { return false }
+    let .Some(i) = nav_undo_at(s, s.nav) else { return false }
+    let last = s.nav.undone[i]
+    if s.composer.key != last.key { return f.past.entries.is_empty() }
+    f.edit_id == last.edit_id
+}
+
 /// A conversation shortcut applies to the focused row, even if another room is open.
 priv fn nav_row_keys(s: State, mut v: ui.View<Msg>, room: str, view: f32) {
     if !nav_ready(s) { return }
     key_on(s, mut v, .Pin, .Nav(.Shortcut { room: room.clone(), hide: false, follow: true, view }))
     key_on(s, mut v, .Hide, .Nav(.Shortcut { room: room.clone(), hide: true, follow: true, view }))
+    if !s.nav.undone.is_empty() { key_on(s, mut v, .Undo, .Nav(.Undo { follow: true, view })) }
     if !s.keys.prefs.is_empty() {
         key_on(s, mut v, .Mute, .Nav(.Mute(room.clone())))
         if key_find(s.keys, .Read).chord.is_some() && nav_find(s, room) is .Some(i) {
@@ -593,6 +631,8 @@ priv fn nav_keys(s: State, mut v: ui.View<Msg>, room: str, follow: bool, view: f
     if room.is_empty() || !nav_ready(s) { return }
     key_bind(s, mut v, .Pin, .Nav(.Shortcut { room: room.clone(), hide: false, follow, view }))
     key_bind(s, mut v, .Hide, .Nav(.Shortcut { room: room.clone(), hide: true, follow, view }))
+    // A focused text field takes its own Undo before the window does.
+    if !follow && nav_undo_ready(s) { key_bind(s, mut v, .Undo, .Nav(.Undo { follow, view })) }
     if follow && !s.keys.prefs.is_empty() && nav_find(s, room) is .Some(i) {
         key_bind(s, mut v, .Mute, .Nav(.Mute(room.clone())))
         key_bind(s, mut v, .Read, .Nav(.Mark { room: room.clone(), unread: !s.rooms[i].unread }))
@@ -603,7 +643,27 @@ priv fn nav_toggle(mut list: Vec<str>, id: str) {
     if list.contains(id) { list.retain { x => x != id } } else { list.push(id.clone()) }
 }
 
+/// Hide or show a room, or pin or unpin it, and remember how to take that back.
+priv fn nav_flip(s: State, mut nav: RoomNav, room: str, hide: bool) {
+    let at = if hide { nav.prefs.hidden.find_index({ x => x == room }) } else { nav.prefs.pins.find_index({ x => x == room }) }
+    if nav.undone.len() >= NAV_UNDO { let _ = nav.undone.try_remove(0) }
+    nav.undone.push(NavUndo {
+        room: room.clone(), hide, at, key: s.composer.key.clone()
+        edit_id: s.composer.field.edit_id
+    })
+    if hide { nav_toggle(mut nav.prefs.hidden, room) } else { nav_toggle(mut nav.prefs.pins, room) }
+}
+
+/// Put the room back where it was in the list, or take it out again.
+priv fn nav_restore(mut list: Vec<str>, last: NavUndo) {
+    if last.at is .Some(at) {
+        list.insert(std.num.min(at, list.len()), last.room.clone()) catch { std.NotFound { .. } => return }
+    } else { list.retain { x => x != last.room } }
+}
+
 priv fn room_nav_update(mut s: State, move action: NavMsg) {
+    // Even rapid typing on either side of a sidebar change is two edits.
+    if action is .Hide(_) || action is .Pin(_) || action is .Shortcut { .. } { s.composer.field.group = .Separate }
     if action is .ToggleRail {
         s.layout.expanded = !s.layout.expanded
         s.nav.focus = .Some(ui.Id.none())
@@ -669,7 +729,7 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
         .Pin(id) => {
             nav.menu = .None
             let .Some(i) = nav_find(s, id) else { return .None }
-            nav_toggle(mut nav.prefs.pins, id)
+            nav_flip(s, mut nav, id, false)
             nav_changed(s, mut nav, id)
             if nav.spots[i] != NAV_NONE { nav.focus = .Some(nav_row_id(id)) }
         }
@@ -677,7 +737,7 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
             // Hiding the open room does not close it: the composer keeps sending where it says.
             nav.menu = .None
             let .Some(i) = nav_find(s, id) else { return .None }
-            nav_toggle(mut nav.prefs.hidden, id)
+            nav_flip(s, mut nav, id, true)
             nav_changed(s, mut nav, id)
             if nav.spots[i] != NAV_NONE { nav.focus = .Some(nav_row_id(id)) }
         }
@@ -688,7 +748,7 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
             if !hide && nav.prefs.hidden.contains(room) { return .None }
             let next = nav_beside(nav, nav.spots[i])
             nav.menu = .None
-            if hide { nav_toggle(mut nav.prefs.hidden, room) } else { nav_toggle(mut nav.prefs.pins, room) }
+            nav_flip(s, mut nav, room, hide)
             nav_changed(s, mut nav, room)
             if !follow { return .None }
             // A room that went into a closed section leaves focus on its neighbor.
@@ -696,6 +756,23 @@ priv fn nav_apply(s: State, mut nav: RoomNav, move action: NavMsg) -> Option<u64
             if at is .Some(to) && nav.spots[to] != NAV_NONE {
                 nav_show(mut nav, nav.spots[to], view)
                 nav.focus = .Some(nav_row_id(s.rooms[to].id))
+            }
+        }
+        .Undo { follow, view } => {
+            nav_settle(s, mut nav, view)
+            let .Some(at) = nav_undo_at(s, nav) else { nav.undone = []; return .None }
+            let last = nav.undone[at].clone()
+            nav.undone.truncate(at)
+            let .Some(i) = nav_find(s, last.room) else { return .None }
+            let next = nav_beside(nav, nav.spots[i])
+            nav.menu = .None
+            if last.hide { nav_restore(mut nav.prefs.hidden, last) } else { nav_restore(mut nav.prefs.pins, last) }
+            nav_changed(s, mut nav, last.room)
+            // The open conversation stays open. The list only scrolls to the room that came back.
+            let to: Option<u64> = if nav.spots[i] != NAV_NONE { .Some(i) } else if follow { next } else { .None }
+            if to is .Some(row) && nav.spots[row] != NAV_NONE {
+                if view > 0.0 { nav_show(mut nav, nav.spots[row], view) }
+                if follow { nav.focus = .Some(nav_row_id(s.rooms[row].id)) }
             }
         }
         .Move { room, down, view } => {

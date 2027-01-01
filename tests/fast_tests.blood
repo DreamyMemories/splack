@@ -1,0 +1,289 @@
+namespace splack
+
+priv fn exchange_ready() -> State {
+    let s = sync_two()
+    s.fast.seed = 123
+    s.history.insert("spaces/A", [sync_google(1)])
+    let r = Request { helper: "", verb: "history", id: "spaces/A", body: "", account: SYNC_OTHER }
+    let news = sync_note(mut s, r, Reply { messages: [sync_google(1)] }, T0 + 12 * SYNC_SECOND)
+    sync_announce(mut s, "google", SYNC_OTHER, move news, T0 + 12 * SYNC_SECOND)
+    move s
+}
+
+priv fn exchange_start(mut s: State, at: u64) -> SyncAsk {
+    assert fast_scan(mut s, at) == 0
+    assert s.work.len() == 1 && s.work[0].fast && s.work[0].verb == "sync"
+    assert next_work(s, 0) == .Some(0) && dispatch_work(mut s, 0, at)
+    std.json.decode<SyncAsk>(s.work[0].body) catch { std.json.Bad { .. } => { assert false; return SyncAsk { epoch: "" } } }
+}
+
+test "the periodic full read waits for a matching incremental worker and keeps its turn" {
+    let s = exchange_ready()
+    let due = s.fast.due
+    let _ = exchange_start(mut s, due)
+    queue_do(mut s, .Sync(s.generation))
+    assert s.work.len() == 2 && s.work[1].verb == "history" && next_work(s, 1).is_none()
+    let _ = sync_answer(mut s, "google", due, Reply { account: SYNC_OTHER, pages: [SyncPage { room: "spaces/A" }] })
+    assert next_work(s, 0) == .Some(0) && s.work[0].verb == "history"
+}
+
+test "a slow pass in another account and an upload cannot starve the focused target" {
+    let s = exchange_ready()
+    s.work.push(Request { helper: "", verb: "sync", slot: "slack", id: "", body: "", account: SYNC_ME, started: true, background: true })
+    s.work.push(Request { helper: "", verb: "upload", slot: "google", id: "spaces/D", body: "", account: SYNC_OTHER, started: true })
+    let due = s.fast.due
+    assert fast_scan(mut s, due) == 0 && next_work(s, 2) == .Some(2) && next_work(s, 3).is_none()
+    assert fast_dispatch(mut s, 2, due)
+}
+
+test "a worker slot opening after a full refresh drops only the redundant check" {
+    let s = exchange_ready()
+    let due = s.fast.due
+    assert fast_scan(mut s, due) == 0 && s.work.len() == 1
+    let r = Request { helper: "", verb: "history", id: "spaces/A", body: "", account: SYNC_OTHER }
+    let _ = sync_note(mut s, r, Reply { messages: [sync_google(1)] }, due)
+    assert !fast_dispatch(mut s, 0, due) && s.work.is_empty() && s.fast.due > due
+    let next = s.fast.due
+    assert fast_scan(mut s, next) == 0
+    s.work.push(r.clone())
+    assert !fast_dispatch(mut s, 0, next) && s.work.len() == 1 && s.fast.due == next
+}
+
+test "a Google hold arriving behind a queued automatic read delays dispatch until expiry" {
+    let s = sync_two()
+    let now = T0 + 14 * SYNC_SECOND
+    s.pending = "history"
+    s.background_sync = true
+    capture_request(mut s)
+    assert next_work(s, 0) == .Some(0)
+    google_hold_reads(mut s, "google", SYNC_OTHER, now, 90)
+    s.sync.now = now + 90 * SYNC_SECOND - 1
+    assert next_work(s, 0).is_none()
+    s.sync.now += 1
+    assert next_work(s, 0) == .Some(0)
+}
+
+test "one focused exchange samples each deadline once, then tapers without moving ordinary sync" {
+    let s = exchange_ready()
+    let ordinary = sync_rec(s, "google")
+    let at = T0 + 12 * SYNC_SECOND
+    for seconds in [3u64, 5u64, 8u64, 12u64] {
+        let due = s.fast.due
+        assert due >= at + seconds * 850_000_000 && due <= at + seconds * 1_150_000_000
+        assert fast_scan(mut s, due - 1) == due && s.work.is_empty()
+        let ask = exchange_start(mut s, due)
+        assert ask.fast && ask.take == 1 && ask.rooms.len() == 1 && ask.threads.is_empty()
+        assert !ask.discover && !ask.hints && ask.rooms[0].id == "spaces/A"
+        assert fast_scan(mut s, due + SYNC_SECOND) == 0 && s.work.len() == 1
+        let _ = sync_answer(mut s, "google", due, Reply { account: SYNC_OTHER, pages: [SyncPage { room: "spaces/A" }] })
+        let rec = sync_rec(s, "google")
+        assert rec.due == ordinary.due && rec.clean == ordinary.clean && rec.quiet == ordinary.quiet
+        assert sync_turn(rec, "spaces/A").checked == sync_turn(ordinary, "spaces/A").checked
+        at = due
+    }
+    assert fast_scan(mut s, at + 50 * SYNC_SECOND) == 0 && s.work.is_empty() && s.fast.room.is_empty()
+}
+
+test "an ordinary read at the fast deadline covers that check only if it reached the target" {
+    let s = exchange_ready()
+    let due = s.fast.due
+    s.pending = "history"
+    s.background_sync = true
+    capture_request(mut s)
+    assert fast_scan(mut s, due) == 0 && s.work.len() == 1 && !s.work[0].fast
+    receive(mut s, s.work[0].serial, Reply { account: SYNC_OTHER, messages: [sync_google(1)] }, due)
+    let next = fast_scan(mut s, due)
+    assert next >= due + 4_250_000_000 && s.work.find_index(|r| r.fast).is_none()
+    s.work = []
+    s.work.push(Request { helper: "", verb: "sync", id: "", body: "", account: SYNC_OTHER, slot: "google", serial: 101, background: true })
+    assert fast_scan(mut s, next) == 0 && s.work.len() == 1
+    receive(mut s, 101, Reply { account: SYNC_OTHER, pages: [SyncPage { room: "spaces/D" }] }, next)
+    assert fast_scan(mut s, next) == 0 && s.work.len() == 1 && s.work[0].fast
+}
+
+test "a skipped fast check cannot clear a reconnect warning or change the schedule" {
+    let s = exchange_ready()
+    let at = s.fast.due
+    let _ = exchange_start(mut s, at)
+    let _ = s.sync.slots.modify("google", { mut rec => rec.missed = SYNC_UNREACHABLE })
+    let before = sync_rec(s, "google")
+    let _ = sync_answer(mut s, "google", at, Reply { fastUnavailable: true })
+    assert sync_unreachable(s, "google") && sync_rec(s, "google").due == before.due && s.fast.due == 0
+}
+
+test "one Slack exchange binds six panes and rechecks a shared 429 at dispatch" {
+    let s = quota_ready()
+    quota_second(mut s)
+    quota_earn(mut s, T0)
+    s.panes.items = [Pane { id: i + 1, slot: "slack", account: SYNC_ME, room: "C1" } for i in 0..6u64]
+    s.panes.active = 1
+    s.fast.seed = 7
+    let at = T0 + 12 * SYNC_SECOND
+    fast_activity(mut s, "slack", SYNC_ME, at, "C1", "")
+    let due = s.fast.due
+    assert due > at && fast_scan(mut s, due - 1) == due && s.work.is_empty()
+    assert fast_scan(mut s, due) == 0 && s.work.len() == 1 && s.work[0].fast
+    let serial = quota_put(mut s, "slack:2", "history")
+    assert quota_go(mut s, serial, due)
+    quota_answer(mut s, serial, Reply { limits: [MethodLimit { method: QUOTA_HISTORY, retryAfter: 90 }], ..quota_reply(1) }, due)
+    assert !dispatch_work(mut s, 0, due) && s.work.is_empty() && s.fast.due == 0
+    let _ = quota_put(mut s, "slack", "history")
+    assert !dispatch_work(mut s, 0, due + 89 * SYNC_SECOND)
+    assert s.work.is_empty() && s.retry.limited
+}
+
+test "a Slack thread poll uses one replies request and a repeated parent needs no redraw" {
+    let s = quota_ready()
+    quota_earn(mut s, T0)
+    let root = sync_post("99.000001", "root")
+    s.threads.items.push(Thread { id: root.ts.clone(), room: "C1", root: root.clone(), loaded: true })
+    s.threads.selected = .Some(0)
+    s.editor = .Reply
+    fast_activity(mut s, "slack", SYNC_ME, T0 + 13 * SYNC_SECOND, "C1", root.ts)
+    let due = s.fast.due
+    let ask = exchange_start(mut s, due)
+    assert ask.threads.len() == 1 && ask.threads[0].after == "100.000000" && ask.takeThreads == 1 && ask.rooms.is_empty()
+    let result = Reply { account: SYNC_ME, pages: [SyncPage { room: "C1", thread: root.ts.clone(), messages: [root] }], ..quota_reply(0, 1) }
+    assert !receive_work(mut s, s.work[0].serial, WorkerResult { reply: move result }, due)
+    assert quota_extra(s.quota, QUOTA_KEY, due) == 1
+    let next = s.fast.due
+    let _ = exchange_start(mut s, next)
+    receive(mut s, s.work[0].serial, Reply { fastUnavailable: true }, next)
+    assert quota_extra(s.quota, QUOTA_KEY, next) == 1 && s.fast.due == 0
+}
+
+test "only new messages extend the focused exchange, without postponing an earlier check" {
+    let s = exchange_ready()
+    let at = s.fast.due
+    fast_activity(mut s, "google", SYNC_OTHER, at - 1, "spaces/A", "")
+    assert s.fast.due == at
+    let _ = exchange_start(mut s, at)
+    let _ = sync_answer(mut s, "google", at, Reply { account: SYNC_OTHER, pages: [
+        SyncPage { room: "spaces/A", messages: [sync_google(1), Post { mine: true, ..sync_google(2) }] }
+    ] })
+    assert s.fast.step == 1
+    let next = s.fast.due
+    let ask = exchange_start(mut s, next)
+    assert ask.rooms[0].after == sync_google(2).createTime
+    let _ = sync_answer(mut s, "google", next, Reply { account: SYNC_OTHER, pages: [
+        SyncPage { room: "spaces/A", messages: [sync_google(3)] }
+    ] })
+    assert s.fast.step == 0 && s.fast.due >= next + 4_250_000_000 && s.fast.due <= next + 5_750_000_000
+    assert s.history.get_view("spaces/A") is .Some(posts) && posts.len() == 3 && posts[2].ts == sync_google(3).ts
+}
+
+test "a confirmed focused receipt starts polling, a rejected send and other accounts do not" {
+    let s = exchange_ready()
+    fast_cancel(mut s)
+    let at = T0 + 14 * SYNC_SECOND
+    fast_activity(mut s, "slack", SYNC_ME, at, "C1", "")
+    fast_activity(mut s, "google", SYNC_OTHER, at, "spaces/D", "")
+    let r = Request { helper: "", verb: "send", id: "spaces/A", body: "hello", account: SYNC_OTHER, serial: 91 }
+    s.work.push(r.clone())
+    receive(mut s, 91, Reply { error: "could not confirm" }, at)
+    assert s.fast.due == 0
+    s.work.push(move r)
+    receive(mut s, 91, Reply { sent: .Some(Receipt {
+        room: "spaces/A", ts: "spaces/A/messages/2", thread: "spaces/A/threads/2", user: "users/self", date: "", time: ""
+    }) }, at)
+    assert s.fast.due >= at + 2_550_000_000 && s.fast.due <= at + 3_450_000_000
+}
+
+test "pane navigation, focus loss and provider waits cancel queued fast work" {
+    for mode in 0..4u64 {
+        let s = exchange_ready()
+        s.panes.items = [Pane { id: i + 1, slot: "google", account: SYNC_OTHER, room: "spaces/A" } for i in 0..6u64]
+        s.panes.active = 1
+        fast_activity(mut s, "google", SYNC_OTHER, T0 + 14 * SYNC_SECOND, "spaces/A", "")
+        let due = s.fast.due
+        assert fast_scan(mut s, due) == 0 && s.work.len() == 1
+        if mode == 0 { s.panes.active = 2 }
+        if mode == 1 { s.sync.focus = .Inactive }
+        if mode == 2 { google_hold_reads(mut s, "google", SYNC_OTHER, due, 90) }
+        if mode == 3 { s.active = 1 }
+        assert fast_scan(mut s, due) == 0 && s.fast.room.is_empty() && s.work.is_empty()
+    }
+}
+
+test "a rejected Google combined filter keeps both cursors and never broadens the request" {
+    let s = exchange_ready()
+    let root = sync_google(1)
+    s.threads.items.push(Thread { id: root.thread.clone(), room: "spaces/A", root: root.clone(), loaded: true })
+    s.threads.selected = .Some(0)
+    s.editor = .Reply
+    fast_activity(mut s, "google", SYNC_OTHER, T0 + 13 * SYNC_SECOND, "spaces/A", root.thread)
+    let key = "spaces/A/${root.thread}"
+    let before = sync_rec(s, "google")
+    let due = s.fast.due
+    let ask = exchange_start(mut s, due)
+    assert ask.rooms.is_empty() && ask.takeThreads == 1 && ask.threads.len() == 1 && ask.threads[0].id == root.thread
+    let _ = sync_answer(mut s, "google", due, Reply { account: SYNC_OTHER, error: "INVALID_ARGUMENT" })
+    let after = sync_rec(s, "google")
+    assert sync_floor(before, key) == sync_floor(after, key) && sync_floor(before, "spaces/A") == sync_floor(after, "spaces/A")
+    assert before.due == after.due && after.failures == 0 && s.work.is_empty() && s.fast.due == 0
+}
+
+test "only a complete Google room delta covers the focused thread check" {
+    for delta in [false, true] {
+        let s = exchange_ready()
+        let root = sync_google(1)
+        s.threads.items.push(Thread { id: root.thread.clone(), room: "spaces/A", root: root.clone(), loaded: true })
+        s.threads.selected = .Some(0)
+        s.editor = .Reply
+        fast_activity(mut s, "google", SYNC_OTHER, T0 + 13 * SYNC_SECOND, "spaces/A", root.thread)
+        let due = s.fast.due
+        if delta { let _ = sync_apply(mut s, [SyncPage { room: "spaces/A", messages: [sync_google(2)] }], due - 1) }
+        else {
+            let r = Request { helper: "", verb: "history", id: "spaces/A", body: "", account: SYNC_OTHER }
+            let _ = sync_note(mut s, r, Reply { messages: [sync_google(2)] }, due - 1)
+        }
+        let wake = fast_scan(mut s, due)
+        if delta { assert wake > due && s.work.is_empty() }
+        else { assert wake == 0 && s.work.len() == 1 && s.work[0].thread == root.thread }
+    }
+}
+
+test "a malformed Google space leaves the other spaces on their usual schedule" {
+    let s = sync_two()
+    let now = T0 + 35 * SYNC_SECOND
+    let _ = sync_look(mut s, now)
+    let before = sync_rec(s, "google")
+    let _ = sync_answer(mut s, "google", now, Reply {
+        account: SYNC_OTHER, partial: true, error: "unexpected response", hasMore: true
+        pages: [SyncPage { room: "spaces/A", more: true }, SyncPage { room: "spaces/D" }]
+    })
+    let after = sync_rec(s, "google")
+    assert after.due == now + SYNC_INTERVAL && after.failures == 0 && after.clean == before.clean + 1
+    assert sync_floor(after, "spaces/A") == sync_floor(before, "spaces/A")
+}
+
+test "an unfocused window spends fewer history reads while retry and thread clocks keep ticking" {
+    let s = sync_ready()
+    s.sync.focus = .Inactive
+    s.threads.limited = 9
+    for quiet in [1u64, 16u64, 46u64] {
+        let _ = s.sync.slots.modify("slack", { mut rec => rec.quiet = quiet })
+        let ticks = if quiet == 1 { 2u64 } else if quiet == 16 { 4u64 } else { 6u64 }
+        for _ in 1..ticks {
+            queue_do(mut s, .Sync(s.generation))
+            assert !waiting(s, "history", "C1")
+        }
+        queue_do(mut s, .Sync(s.generation))
+        assert waiting(s, "history", "C1")
+        queue_answer(mut s, "history", "C1", Reply {})
+    }
+    assert s.threads.limited == 0
+}
+
+test "a late fast page cannot follow the selection or restart the old exchange" {
+    let s = exchange_ready()
+    let at = s.fast.due
+    let _ = exchange_start(mut s, at)
+    s.active = 1
+    assert fast_scan(mut s, at) == 0
+    let _ = sync_answer(mut s, "google", at, Reply { account: SYNC_OTHER, pages: [
+        SyncPage { room: "spaces/A", messages: [sync_google(2)] }
+    ] })
+    assert current(s) == "spaces/D" && s.fast.due == 0 && !s.history.contains("spaces/D")
+    assert s.history.get_view("spaces/A") is .Some(posts) && posts.len() == 2
+}

@@ -1,0 +1,631 @@
+namespace splack
+
+// Slack limits each method per app and workspace, so sign-ins to the same pair share one budget. A
+// request reserves the most calls its helper could make, and its answer says how many it made. Only
+// counts, waits and public IDs are shared: no messages, cursors or credentials.
+
+/// How often a helper called one Slack method, also when the call failed.
+@derive(Eq, std.Json)
+priv struct MethodAttempts { method: str, count: u64 = 0 }
+
+/// The public Client ID and workspace that share Slack's limits.
+@derive(Eq, std.Json)
+priv struct SlackApp { client: str, team: str }
+
+@derive(std.Json)
+priv struct QuotaBook { version: u64, items: Vec<SlackApp> = [] }
+
+priv struct QuotaCall { method: str, at: u64, count: u64, fast: bool = false }
+priv struct QuotaHold { method: str, until: u64 }
+
+/// What one pair used. Before the helper confirms the pair, a sign-in has a pool of its own.
+priv struct QuotaPool { key: str, calls: Vec<QuotaCall> = [], holds: Vec<QuotaHold> = [] }
+
+/// The calls reserved for one request that is running.
+priv struct QuotaTicket {
+    serial: u64, slot: str, account: str, pool: str
+    app: Option<SlackApp> = .None
+    calls: Vec<MethodAttempts> = []
+    fast: bool = false
+    /// The sign-in that started this has ended, so its answer proves nothing about the next one.
+    ended: bool = false
+}
+
+/// The pair last confirmed in a slot. It outlives a new sign-in, to notice that an ID was replaced.
+priv struct QuotaSeen { slot: str, app: SlackApp }
+
+priv struct SlackQuota {
+    pools: Vec<QuotaPool> = []
+    tickets: Vec<QuotaTicket> = []
+    seen: Vec<QuotaSeen> = []
+    /// Pairs that returned more messages in one page than a restricted app gets. The only part that is saved.
+    eligible: Vec<SlackApp> = []
+    changed: bool = false
+    /// Failed saves in a row, and when to try again on the clock of `sync_scan`.
+    failed: u64 = 0
+    retry: u64 = 0
+    /// Slots whose helper had to ask Slack who signed in, and was told to wait.
+    nameless: Vec<str> = []
+}
+
+priv const QUOTA_HISTORY: str = "conversations.history"
+priv const QUOTA_REPLIES: str = "conversations.replies"
+priv const QUOTA_SEARCH: str = "search.messages"
+priv const QUOTA_LIST: str = "users.conversations"
+/// Who signed in. Helpers save the answer, so most reads never ask.
+priv const QUOTA_IDENTITY: str = "auth.test"
+priv const QUOTA_MINUTE: u64 = 60_000_000_000
+/// Calls in any minute, for history and for replies separately.
+priv const QUOTA_TARGET: u64 = 40
+/// Extra reads in any minute, for both together.
+priv const QUOTA_FAST: u64 = 12
+/// The most conversations and threads, together, that one search adds to a pass.
+priv const QUOTA_HINTS: u64 = 4
+/// The most pages that one history read can take.
+priv const QUOTA_PAGES: u64 = 3
+/// The same for one thread.
+priv const QUOTA_THREAD: u64 = 5
+priv const QUOTA_SAVED: u64 = 8
+
+// Who shares a budget
+
+priv fn quota_slot(s: State, r: Request) -> str { if r.slot.is_empty() { s.host.clone() } else { r.slot.clone() } }
+
+/// The pair that the helper confirmed for this account since it signed in.
+priv fn quota_app(s: State, slot: str, account: str) -> Option<SlackApp> {
+    for share in s.book.shares {
+        if share.slot == slot && (account.is_empty() || share.account == account) {
+            return .Some(SlackApp { client: share.client.clone(), team: share.team.clone() })
+        }
+    }
+    .None
+}
+
+/// Neither ID can contain the separator, and no Client ID looks like a slot.
+priv fn quota_pair(app: SlackApp) -> str { "${app.client} ${app.team}" }
+
+priv fn quota_key(s: State, slot: str, account: str) -> str {
+    if quota_app(s, slot, account) is .Some(app) { quota_pair(app) } else { "$slot/$account" }
+}
+
+priv fn quota_pool(mut quota: SlackQuota, key: str) -> u64 {
+    if quota.pools.find_index(|pool| pool.key == key) is .Some(i) { return i }
+    quota.pools.push(QuotaPool { key: key.clone() })
+    quota.pools.len() - 1
+}
+
+// What was used
+
+priv fn quota_talks(method: str) -> bool { method == QUOTA_HISTORY || method == QUOTA_REPLIES }
+
+/// Calls in the last minute, with everything that running requests could still make.
+priv fn quota_used(quota: SlackQuota, key: str, method: str, now: u64) -> u64 {
+    let n: u64 = 0
+    for pool in quota.pools {
+        if pool.key != key { continue }
+        for call in pool.calls { if call.method == method && call.at + QUOTA_MINUTE > now { n += call.count } }
+    }
+    for ticket in quota.tickets {
+        if ticket.pool != key { continue }
+        for call in ticket.calls { if call.method == method { n += call.count } }
+    }
+    n
+}
+
+priv fn quota_left(quota: SlackQuota, key: str, method: str, now: u64) -> u64 {
+    QUOTA_TARGET - std.num.min(QUOTA_TARGET, quota_used(quota, key, method, now))
+}
+
+priv fn quota_extra(quota: SlackQuota, key: str, now: u64) -> u64 {
+    let n: u64 = 0
+    for pool in quota.pools {
+        if pool.key != key { continue }
+        for call in pool.calls { if call.fast && quota_talks(call.method) && call.at + QUOTA_MINUTE > now { n += call.count } }
+    }
+    for ticket in quota.tickets { if ticket.fast && ticket.pool == key { n += 1 } }
+    n
+}
+
+/// When Slack's wait for a method ends, or 0.
+priv fn quota_held(quota: SlackQuota, key: str, method: str, now: u64) -> u64 {
+    for pool in quota.pools {
+        if pool.key != key { continue }
+        for hold in pool.holds { if hold.method == method && hold.until > now { return hold.until } }
+    }
+    0
+}
+
+priv fn quota_hold(mut quota: SlackQuota, key: str, method: str, until: u64) {
+    if method.is_empty() { return }
+    let at = quota_pool(mut quota, key)
+    if quota.pools[at].holds.find_index(|hold| hold.method == method) is .Some(i) {
+        // Waits are whole seconds, rounded up. Hearing of the same one again must not stretch it.
+        if until > quota.pools[at].holds[i].until + SYNC_SECOND { quota.pools[at].holds[i].until = until }
+        return
+    }
+    quota.pools[at].holds.push(QuotaHold { method: method.clone(), until })
+}
+
+priv fn quota_charge(mut quota: SlackQuota, key: str, calls: Vec<MethodAttempts>, fast: bool, now: u64) {
+    let at = quota_pool(mut quota, key)
+    for call in calls {
+        if call.count == 0 || call.method.is_empty() { continue }
+        quota.pools[at].calls.push(QuotaCall { method: call.method.clone(), at: now, count: std.num.min(call.count, 1000u64), fast })
+    }
+}
+
+/// A request that was dropped while it ran never says what it used, so all of its reservation counts
+/// from now on. Then forget what is older than a minute.
+priv fn quota_settle(mut s: State, now: u64) {
+    let i: u64 = 0
+    while i < s.quota.tickets.len() {
+        let serial = s.quota.tickets[i].serial
+        if s.work.find_index(|r| r.serial == serial).is_some() { i += 1; continue }
+        let .Some(ticket) = s.quota.tickets.try_remove(i) else { break }
+        quota_charge(mut s.quota, ticket.pool, ticket.calls, ticket.fast, now)
+    }
+    let running: Vec<str> = []
+    for ticket in s.quota.tickets { running.push(ticket.pool.clone()) }
+    for j in 0..s.quota.pools.len() {
+        s.quota.pools[j].calls.retain { call => call.at + QUOTA_MINUTE > now }
+        s.quota.pools[j].holds.retain { hold => hold.until > now }
+    }
+    s.quota.pools.retain { pool => !pool.calls.is_empty() || !pool.holds.is_empty() || running.contains(pool.key) }
+}
+
+// What a request can use
+
+priv fn quota_add(mut calls: Vec<MethodAttempts>, method: str, count: u64) {
+    if count > 0 { calls.push(MethodAttempts { method: method.clone(), count }) }
+}
+
+/// The most calls the helper makes for a pass, without identity and names.
+priv fn quota_pass(ask: SyncAsk) -> Vec<MethodAttempts> {
+    let calls: Vec<MethodAttempts> = []
+    if ask.epoch.is_empty() { return move calls }
+    let adds = ask.hints || ask.discover
+    // Without a cap, new conversations and hints come on top of the planned ones.
+    let history = if ask.take == 0 && !adds { 0u64 } else if ask.historyReads > 0 { ask.historyReads }
+        else { ask.take + (if ask.hints { QUOTA_HINTS } else { 0u64 }) + (if ask.discover { 10u64 } else { 0u64 }) }
+    quota_add(mut calls, QUOTA_HISTORY, history)
+    if !ask.skipThreads { quota_add(mut calls, QUOTA_REPLIES, ask.takeThreads + (if ask.hints { QUOTA_HINTS } else { 0u64 })) }
+    if ask.hints { quota_add(mut calls, QUOTA_SEARCH, 2) }
+    if ask.discover { quota_add(mut calls, QUOTA_LIST, 5) }
+    move calls
+}
+
+/// See the limits in the helper's `Limit`, `FeatureLimit` and `SyncLimit`. Anything not listed here,
+/// such as a write, still counts once its answer arrives.
+priv fn quota_calls(r: Request) -> Vec<MethodAttempts> {
+    let calls: Vec<MethodAttempts> = []
+    if r.fast {
+        quota_add(mut calls, if r.thread.is_empty() { QUOTA_HISTORY } else { QUOTA_REPLIES }, 1)
+        return move calls
+    }
+    let names: u64 = 60
+    let directory: u64 = 5
+    match r.verb {
+        "sync" => {
+            if (try std.json.decode<SyncAsk>(r.body)) is .Ok(ask) { calls = quota_pass(ask) }
+            names = 70
+        }
+        "history" | "earlier" => quota_add(mut calls, QUOTA_HISTORY, QUOTA_PAGES)
+        // Three pages before the message, and up to five attempts to find what follows it.
+        "around" => quota_add(mut calls, QUOTA_HISTORY, 8)
+        "replies" => quota_add(mut calls, QUOTA_REPLIES, QUOTA_THREAD)
+        "list" | "roster" | "sync-list" | "resume-slot" => quota_add(mut calls, QUOTA_LIST, 10)
+        "search" => { quota_add(mut calls, QUOTA_SEARCH, 1); names = 120; directory = 10 }
+        "art" => { names = 8 }
+        "profile" => {
+            quota_add(mut calls, "users.profile.get", 1)
+            if r.argument != "--no-presence" { quota_add(mut calls, "users.getPresence", 1) }
+            names = 0
+            directory = 0
+        }
+        "presence" => { quota_add(mut calls, "users.getPresence", r.id.split(",").len()); names = 0; directory = 0 }
+        "emoji" => { quota_add(mut calls, "emoji.list", 1); names = 0; directory = 0 }
+        _ => return move calls
+    }
+    quota_add(mut calls, QUOTA_IDENTITY, 2)
+    quota_add(mut calls, "users.info", names)
+    quota_add(mut calls, "users.list", directory)
+    move calls
+}
+
+/// The method without which a read has nothing to show. A limit on names never stops messages.
+priv fn quota_method(r: Request) -> str {
+    match r.verb {
+        "history" | "earlier" | "around" => QUOTA_HISTORY.clone()
+        "replies" => QUOTA_REPLIES.clone()
+        "search" => QUOTA_SEARCH.clone()
+        "roster" | "sync-list" | "resume-slot" => QUOTA_LIST.clone()
+        "presence" => "users.getPresence"
+        _ => ""
+    }
+}
+
+/// Reads that first need to know who signed in. A list for a sign-in is left out: a person waits for it,
+/// and it is how the pair gets confirmed.
+priv fn quota_reads(verb: str) -> bool {
+    match verb {
+        "sync" | "history" | "earlier" | "around" | "replies" | "search" | "roster" | "sync-list" | "resume-slot" | "presence" | "profile" | "emoji" | "art" => true
+        _ => false
+    }
+}
+
+/// Whether the helper may have to ask Slack who signed in. A confirmed pair means that it saved the answer.
+priv fn quota_asks(s: State, slot: str, account: str) -> bool {
+    quota_app(s, slot, account).is_none() || s.quota.nameless.contains(slot)
+}
+
+/// The wait that stops a request now: its method and end, or 0.
+priv fn quota_stop(s: State, r: Request, slot: str, key: str, now: u64) -> (str, u64) {
+    if quota_reads(r.verb) && quota_asks(s, slot, r.account) {
+        let until = quota_held(s.quota, key, QUOTA_IDENTITY, now)
+        if until > 0 { return (QUOTA_IDENTITY.clone(), until) }
+    }
+    let method = quota_method(r)
+    let until = quota_held(s.quota, key, method, now)
+    (move method, until)
+}
+
+// Before a request starts
+
+/// Whether this sign-in may check more often now: its app is known not to be restricted, and nobody who
+/// shares its limits is waiting or recovering. `quota_dispatch` also checks the budget, which can be
+/// used up for a moment without ending the exchange.
+priv fn quota_fast(s: State, slot: str, thread: bool, now: u64) -> bool {
+    let account = sync_account(s, slot)
+    if slot_host(slot) != "slack" || account.is_empty() { return false }
+    let .Some(app) = quota_app(s, slot, account) else { return false }
+    if !s.quota.eligible.contains(app) { return false }
+    let key = quota_pair(app)
+    // Any wait ends the exchange, even one for names.
+    for pool in s.quota.pools {
+        if pool.key == key && pool.holds.find_index(|hold| hold.until > now).is_some() { return false }
+    }
+    for share in s.book.shares {
+        if share.client != app.client || share.team != app.team { continue }
+        // A sign-in that stopped makes no passes, so nothing would ever clear its penalty.
+        if sync_account(s, share.slot) != share.account { continue }
+        if s.sync.slots.get_view(share.slot) is .Some(rec) && rec.account == share.account &&
+           (rec.penalty > 0 || rec.limited > now || rec.threads > now) { return false }
+        if sync_active(s, share.slot) {
+            if s.retry.limited || (thread && s.threads.limited > 0) { return false }
+        } else if s.accounts.get_view(share.slot) is .Some(a) {
+            if a.retry.limited && (a.retry.until == 0 || a.retry.until > now) { return false }
+        }
+    }
+    true
+}
+
+/// Whether one more read fits beside everything else that needs the budget soon.
+priv fn quota_spare(s: State, key: str, method: str, now: u64) -> bool {
+    if quota_extra(s.quota, key, now) >= QUOTA_FAST { return false }
+    let needed = quota_used(s.quota, key, method, now) + 1
+    let syncing: Vec<str> = []
+    for r in s.work {
+        if r.fast { continue }
+        let slot = quota_slot(s, r)
+        if slot_host(slot) != "slack" || quota_key(s, slot, r.account) != key { continue }
+        if sync_work(r) { syncing.push(slot.clone()) }
+        if r.started { continue }
+        for call in quota_calls(r) { if call.method == method { needed += call.count } }
+    }
+    for share in s.book.shares {
+        if syncing.contains(share.slot) || sync_account(s, share.slot) != share.account || quota_key(s, share.slot, share.account) != key { continue }
+        if s.sync.slots.get_view(share.slot) is .Some(rec) && rec.account == share.account && rec.due <= now + SYNC_SLACK && rec.limited <= now {
+            needed += if method == QUOTA_HISTORY { SYNC_ROOMS >> rec.penalty } else { SYNC_THREADS + QUOTA_HINTS }
+        }
+    }
+    needed <= QUOTA_TARGET
+}
+
+/// The open account makes three passes a minute. A parked account
+/// normally gets just one, so give its less frequent pass a full share.
+priv fn quota_turn(s: State, slot: str, key: str) -> u64 {
+    let others: u64 = 0
+    for share in s.book.shares {
+        if share.slot != slot && quota_key(s, share.slot, share.account) == key && sync_account(s, share.slot) == share.account { others += 1 }
+    }
+    if others == 0 { return SYNC_ROOMS }
+    let parked = std.num.min(SYNC_ROOMS, (3 * SYNC_ROOMS) / (others + 2))
+    if sync_active(s, slot) { std.num.max(SYNC_ROOMS_BUSY, (3 * SYNC_ROOMS - others * parked) / 3) } else { parked }
+}
+
+/// Reserve what `s.work[i]` can use, right before it starts. A pass that is too large gets smaller.
+/// False means that it must not start: see `quota_refusal`.
+priv fn quota_dispatch(mut s: State, i: u64, now: u64) -> bool {
+    if i >= s.work.len() { return false }
+    let slot = quota_slot(s, s.work[i])
+    if slot_host(slot) != "slack" { return true }
+    quota_settle(mut s, now)
+    let account = s.work[i].account.clone()
+    let key = quota_key(s, slot, account)
+    let fast = s.work[i].fast
+    if fast {
+        let thread = !s.work[i].thread.is_empty()
+        if !quota_fast(s, slot, thread, now) || !quota_spare(s, key, if thread { QUOTA_REPLIES } else { QUOTA_HISTORY }, now) { return false }
+    } else if s.work[i].verb == "sync" {
+        if !quota_fit(mut s, i, slot, key, now) { return false }
+    } else if !quota_allows(s, s.work[i], slot, key, now) {
+        quota_recheck(mut s, i, slot)
+        return false
+    }
+    let calls = quota_calls(s.work[i])
+    let app = quota_app(s, slot, account)
+    let serial = s.work[i].serial
+    s.quota.tickets.push(QuotaTicket { serial, slot, account, pool: key, app, calls, fast })
+    true
+}
+
+/// What a person asked for only waits for Slack. Guesses and repeated refreshes also keep to the budget.
+priv fn quota_allows(s: State, r: Request, slot: str, key: str, now: u64) -> bool {
+    let (_, until) = quota_stop(s, r, slot, key, now)
+    if until > 0 { return false }
+    if r.verb == "history" && (r.prefetch || (r.background && s.history.contains(r.id))) {
+        return quota_left(s.quota, key, QUOTA_HISTORY, now) >= QUOTA_PAGES
+    }
+    // A thread that is still loading has someone waiting for it.
+    if r.verb == "replies" && r.background && slot == active_slot(s) && thread_find(s, r.id, r.thread) is .Some(i) && s.threads.items[i].loaded {
+        return quota_left(s.quota, key, QUOTA_REPLIES, now) >= QUOTA_THREAD
+    }
+    true
+}
+
+/// A thread's check is not going to start, so let it be asked for again.
+priv fn quota_recheck(mut s: State, at: u64, slot: str) {
+    if s.work[at].verb != "replies" || slot != active_slot(s) || s.work[at].account != s.account { return }
+    if thread_find(s, s.work[at].id, s.work[at].thread) is .Some(i) && s.threads.items[i].loaded {
+        s.threads.items[i].asked = false
+        // The budget can have room again long before the next regular check.
+        if s.threads.selected == .Some(i) { s.threads.recheck = 1 }
+    }
+}
+
+/// Take out of a pass what Slack or the budget does not allow now. False if nothing is left of it.
+priv fn quota_fit(mut s: State, i: u64, slot: str, key: str, now: u64) -> bool {
+    let .Ok(ask) = (try std.json.decode<SyncAsk>(s.work[i].body)) else { return true }
+    let account = s.work[i].account.clone()
+    // The first pass only asks for the time, with the same method that says who signed in.
+    let identity = if ask.epoch.is_empty() || quota_asks(s, slot, account) { quota_held(s.quota, key, QUOTA_IDENTITY, now) } else { 0u64 }
+    if identity > 0 {
+        let _ = s.sync.slots.modify(slot, { mut rec => if rec.account == account { rec.limited = std.num.max(rec.limited, identity) } })
+        return false
+    }
+    if ask.epoch.is_empty() { return true }
+    let history = quota_held(s.quota, key, QUOTA_HISTORY, now)
+    let replies = quota_held(s.quota, key, QUOTA_REPLIES, now)
+    let search = quota_held(s.quota, key, QUOTA_SEARCH, now)
+    let listing = quota_held(s.quota, key, QUOTA_LIST, now)
+    let hints = ask.hints
+    let discover = ask.discover
+    let planned = ask.take > 0 || ask.takeThreads > 0 || hints || discover
+
+    if search > 0 { ask.hints = false }
+    if listing > 0 { ask.discover = false }
+    // When fast calls are consuming the budget, leave enough room for
+    // a three-page refresh. Preserve the ordinary plan when quiet.
+    let left = quota_left(s.quota, key, QUOTA_HISTORY, now)
+    let spare = if left > QUOTA_PAGES && quota_extra(s.quota, key, now) > 0 { std.num.max(QUOTA_PAGES, left - QUOTA_PAGES) } else { left }
+    let room = if history > 0 { 0u64 } else { std.num.min(quota_turn(s, slot, key), spare) }
+    let cap = if ask.historyReads > 0 { ask.historyReads } else { std.num.max(ask.take, SYNC_ROOMS) }
+    // 0 would mean no cap at all, so a pass without history also has nothing that could add some.
+    ask.historyReads = std.num.max(1u64, std.num.min(cap, room))
+    if room == 0 { ask.take = 0; ask.hints = false; ask.discover = false }
+    else { ask.take = std.num.min(ask.take, ask.historyReads) }
+
+    let free = if replies > 0 { 0u64 } else { quota_left(s.quota, key, QUOTA_REPLIES, now) }
+    if !ask.skipThreads {
+        if free == 0 { ask.skipThreads = true }
+        else if ask.hints && ask.takeThreads + QUOTA_HINTS > free {
+            // Planned threads go first. A later search finds the others again.
+            if free > QUOTA_HINTS { ask.takeThreads = free - QUOTA_HINTS }
+            else if ask.takeThreads > 0 { ask.hints = false; ask.takeThreads = std.num.min(ask.takeThreads, free) }
+            else { ask.skipThreads = true }
+        } else { ask.takeThreads = std.num.min(ask.takeThreads, free) }
+    }
+    if ask.skipThreads { ask.takeThreads = 0 }
+
+    let nothing = planned && ask.take == 0 && ask.takeThreads == 0 && !ask.hints && !ask.discover
+    let searching = ask.hints
+    let looking = ask.discover
+    let _ = s.sync.slots.modify(slot, { mut rec =>
+        if rec.account == account {
+            // What was left out is asked for as soon as it is possible, not a whole interval later.
+            if hints && !searching { rec.hints = std.num.max(now, std.num.max(search, history)) }
+            if discover && !looking { rec.discover = std.num.max(now, std.num.max(listing, history)) }
+            rec.threads = std.num.max(rec.threads, replies)
+            if nothing { rec.limited = std.num.max(rec.limited, history) }
+        }
+    })
+    if nothing { return false }
+    s.work[i].body = std.json.encode(ask)
+    true
+}
+
+/// The answer for a request that `quota_dispatch` stopped because Slack asked another sign-in to wait,
+/// in the words the helper would use. Without one, drop the request: it comes back by itself.
+priv fn quota_refusal(s: State, r: Request, now: u64) -> Option<Reply> {
+    if r.fast || r.prefetch || r.verb == "sync" { return .None }
+    let slot = quota_slot(s, r)
+    if slot_host(slot) != "slack" { return .None }
+    let (method, until) = quota_stop(s, r, slot, quota_key(s, slot, r.account), now)
+    if until <= now { return .None }
+    let seconds = (until - now + SYNC_SECOND - 1) / SYNC_SECOND
+    .Some(Reply {
+        error: "rate limited by Slack ($method); retry after ${seconds}s"
+        limits: [MethodLimit { method: method.clone(), retryAfter: seconds }]
+    })
+}
+
+// After it
+
+/// The method in an error such as "rate limited by Slack (users.info); retry later", or "".
+priv fn quota_limited(error: str) -> str {
+    let mark = "rate limited by Slack ("
+    if !error.starts_with(mark) { return "" }
+    let rest = error[mark.len()..error.len()].clone()
+    let end = rest.find(")") ?? 0
+    rest[0..end].clone()
+}
+
+/// Replace the reservation with what was used, share any wait, and learn whether the app is restricted.
+/// Call it for every answer, before anything in the answer changes.
+priv fn quota_receive(mut s: State, r: Request, reply: Reply, now: u64) {
+    let serial = r.serial
+    let key = ""
+    let method = quota_limited(reply.error)
+    if s.quota.tickets.find_index(|ticket| ticket.serial == serial) is .Some(i) {
+        let .Some(ticket) = s.quota.tickets.try_remove(i) else { return }
+        key = ticket.pool.clone()
+        // The helper leaves out `attempts` when it made none. Then it still names the pair, or the wait
+        // that kept it from asking.
+        if reply.attempts.is_empty() && reply.slackTeam.is_empty() && method.is_empty() && !reply.fastUnavailable { quota_charge(mut s.quota, key, ticket.calls, ticket.fast, now) }
+        else { quota_charge(mut s.quota, key, reply.attempts, ticket.fast, now) }
+        if !ticket.ended {
+            if !reply.slackTeam.is_empty() { s.quota.nameless.retain { slot => slot != ticket.slot } }
+            else if method == QUOTA_IDENTITY && !s.quota.nameless.contains(ticket.slot) { s.quota.nameless.push(ticket.slot.clone()) }
+        }
+        if quota_proves(s, r, ticket, reply) && ticket.app is .Some(app) { quota_learn(mut s.quota, app) }
+    } else {
+        // Without a reservation, for example after a refusal, only a wait can be news.
+        let slot = quota_slot(s, r)
+        if slot_host(slot) != "slack" || r.account.is_empty() || sync_account(s, slot) != r.account { return }
+        key = quota_key(s, slot, r.account)
+    }
+    for limit in reply.limits {
+        let seconds = if limit.retryAfter > 0 { std.num.min(limit.retryAfter, 86_400u64) } else { 60u64 }
+        quota_hold(mut s.quota, key, limit.method, now + seconds * SYNC_SECOND)
+    }
+    if !method.is_empty() && reply.limits.find_index(|limit| limit.method == method).is_none() {
+        quota_hold(mut s.quota, key, method, now + sync_retry(reply.error) * SYNC_SECOND)
+    }
+    quota_settle(mut s, now)
+}
+
+/// Whether an answer may mark its app as unrestricted: an ordinary read of messages, by the sign-in that
+/// is still there, for the very pair that was confirmed when it started.
+priv fn quota_proves(s: State, r: Request, ticket: QuotaTicket, reply: Reply) -> bool {
+    if !reply.slackEligible || ticket.ended || ticket.fast { return false }
+    if r.verb != "sync" && r.verb != "history" && r.verb != "earlier" && r.verb != "around" && r.verb != "replies" { return false }
+    if reply.needsApproval || reply.accountChanged || signed_out(reply.error) { return false }
+    if ticket.account.is_empty() || (!reply.account.is_empty() && reply.account != ticket.account) { return false }
+    let .Some(app) = ticket.app else { return false }
+    if reply.slackTeam != app.team || reply.slackClient != app.client { return false }
+    if quota_app(s, ticket.slot, ticket.account) is .Some(open) { open == app } else { false }
+}
+
+priv fn quota_learn(mut quota: SlackQuota, app: SlackApp) {
+    if quota.eligible.contains(app) { return }
+    if quota.eligible.len() >= QUOTA_SAVED { let _ = quota.eligible.try_remove(0) }
+    quota.eligible.push(app.clone())
+    quota.changed = true
+}
+
+// Signing in and out
+
+/// The helper confirmed the pair for a slot. Move what was counted before that, and forget a pair that
+/// this one replaced.
+priv fn quota_bind(mut s: State, slot: str) {
+    let .Some(app) = quota_app(s, slot, "") else { return }
+    let account = ""
+    for share in s.book.shares { if share.slot == slot { account = share.account.clone() } }
+    if s.quota.seen.find_index(|old| old.slot == slot) is .Some(i) {
+        if s.quota.seen[i].app != app {
+            let old = s.quota.seen[i].app.clone()
+            quota_unlearn(mut s.quota, old)
+            s.quota.seen[i].app = app.clone()
+        }
+    } else { s.quota.seen.push(QuotaSeen { slot: slot.clone(), app: app.clone() }) }
+
+    let key = quota_pair(app)
+    for old in ["$slot/", "$slot/$account"] {
+        if s.quota.pools.find_index(|pool| pool.key == old) is .Some(i) && s.quota.pools.try_remove(i) is .Some(pool) {
+            let at = quota_pool(mut s.quota, key)
+            for call in pool.calls { s.quota.pools[at].calls.push(call.clone()) }
+            for hold in pool.holds { quota_hold(mut s.quota, key, hold.method, hold.until) }
+        }
+        for j in 0..s.quota.tickets.len() { if s.quota.tickets[j].pool == old { s.quota.tickets[j].pool = key.clone() } }
+    }
+    quota_prune(mut s)
+}
+
+/// Once every Slack sign-in is confirmed, a saved pair that none of them uses belongs to an old one.
+priv fn quota_prune(mut s: State) {
+    let used: Vec<SlackApp> = []
+    for slot in known_slots(s) {
+        if slot_host(slot) != "slack" { continue }
+        let .Some(app) = quota_app(s, slot, "") else { return }
+        used.push(move app)
+    }
+    let before = s.quota.eligible.len()
+    s.quota.eligible.retain { app => used.contains(app) }
+    if s.quota.eligible.len() != before { s.quota.changed = true }
+}
+
+priv fn quota_unlearn(mut quota: SlackQuota, app: SlackApp) {
+    let before = quota.eligible.len()
+    quota.eligible.retain { old => old != app }
+    if quota.eligible.len() != before { quota.changed = true }
+}
+
+/// The session in a slot ended or is being replaced. What its requests used still counts.
+priv fn quota_unbind(mut s: State, slot: str) {
+    for i in 0..s.quota.tickets.len() { if s.quota.tickets[i].slot == slot { s.quota.tickets[i].ended = true } }
+    s.quota.nameless.retain { old => old != slot }
+}
+
+/// The sign-in is gone from this Mac. Call it while the slot's Client ID is still known. With `repeated`,
+/// the session belonged to another slot's account, so only a pair confirmed here before can be old.
+priv fn quota_forget(mut s: State, slot: str, repeated: bool = false) {
+    if slot_host(slot) != "slack" { return }
+    quota_unbind(mut s, slot)
+    if s.quota.seen.find_index(|old| old.slot == slot) is .Some(i) {
+        let app = s.quota.seen[i].app.clone()
+        let _ = s.quota.seen.try_remove(i)
+        quota_unlearn(mut s.quota, app)
+        return
+    }
+    if repeated { return }
+    // Not confirmed since launch. Its Client ID narrows it down. Without one, keep what other sign-ins
+    // confirmed. Any other pair this clears is learned again.
+    let client = if slot_number(slot) == 1 { s.slack_client.trim() } else if saved_account(s, slot) is .Some(i) { s.book.items[i].client.clone() } else { "" }
+    let others: Vec<SlackApp> = []
+    for share in s.book.shares { if share.slot != slot { others.push(SlackApp { client: share.client.clone(), team: share.team.clone() }) } }
+    let before = s.quota.eligible.len()
+    s.quota.eligible.retain { app => if client.is_empty() { others.contains(app) } else { app.client != client } }
+    if s.quota.eligible.len() != before { s.quota.changed = true }
+}
+
+// Between launches
+
+/// A saved pair is only a hint until the helper confirms the same pair again. See `quota_fast`.
+priv fn quota_load(mut s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() { return }
+    let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow("${s.prefs}.slack-quota", 4096)) else { return }
+    let .Ok(json) = (try data.to_str()) else { return }
+    let .Ok(book) = (try std.json.decode<QuotaBook>(json)) else { return }
+    if book.version != 1 { return }
+    for app in book.items {
+        if s.quota.eligible.len() >= QUOTA_SAVED { break }
+        if !slack_client_id(app.client) || app.client != app.client.trim() || !slack_team_id(app.team) || s.quota.eligible.contains(app) { continue }
+        s.quota.eligible.push(app.clone())
+    }
+}
+
+/// Runs every turn of the event loop. After a failure it waits longer each time, up to five minutes, and
+/// never wakes the loop for it. A cleared flag must not stay on disk, so it does not give up. `now` skips the wait.
+priv fn quota_save(mut s: State, now: bool = false) needs { std.sys.Fs } {
+    if !s.quota.changed || s.prefs.is_empty() || (!now && s.sync.now < s.quota.retry) { return }
+    let json = std.json.encode(QuotaBook { version: 1, items: s.quota.eligible.clone() })
+    std.sys.Fs.write_atomic("${s.prefs}.slack-quota", json) catch { std.sys.IoError { .. } => {
+        if s.quota.failed == 0 { s.error = "Couldn’t save Slack’s sync settings." }
+        s.quota.failed = std.num.min(s.quota.failed + 1, 6u64)
+        s.quota.retry = s.sync.now + std.num.min(SYNC_BACKOFF, (5 * SYNC_SECOND) << s.quota.failed)
+        return
+    } }
+    s.quota.changed = false
+    s.quota.failed = 0
+    s.quota.retry = 0
+}

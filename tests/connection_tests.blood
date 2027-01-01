@@ -134,3 +134,133 @@ test "launching without a connection offers another try instead of a new sign-in
         }
     }
 }
+
+test "a saved account that starts offline opens its conversation as soon as a retry succeeds" {
+    for (host, reply) in [("slack", false), ("slack", true), ("google", false), ("google", true)] {
+        let slot = "$host:2"
+        let draft = if reply { "draft\nreply" } else { "unsent" }
+        let first = storage_live()
+        first.host = host.clone()
+        first.slot = 2
+        first.active = 1
+        first.history.insert("C2", [queue_post("1", "kept")])
+        queue_do(mut first, .Edit("unsent"))
+        if reply {
+            queue_do(mut first, .Thread(.Open(0)))
+            queue_do(mut first, .Thread(.Edit(draft.clone())))
+        }
+        let files = storage_read(mut first)
+
+        // A configured client makes an accidental sign-in observable in the request queue.
+        let s = State { prefs: "/prefs/theme", helper: "/helpers/slack", google_client: "123-abc.apps.googleusercontent.com" }
+        s.book.items = [SavedAccount { slot: slot.clone(), account: ACCOUNT_A, client: if host == "slack" { "1.2" } else { "" } }]
+        s.recent.insert(slot.clone(), "C2")
+        start_account(mut s, Place { host: slot.clone(), room: "C2" }, "")
+        s.setup.page = .Restoring
+        capture_request(mut s)
+        let b = nav_bench(move s, 1100.0, 760.0)
+        // The launch and two retries fail.
+        for _ in 0..3u64 {
+            assert b.s.work.len() == 1 && waiting(b.s, "list", "") && b.s.work[0].slot == slot && b.s.work[0].restore
+            queue_answer(mut b.s, "list", "", Reply { error: "network error (list): offline" })
+            assert b.s.setup.page == .Problem && !b.s.live && b.s.work.is_empty() && b.s.pending.is_empty()
+            assert b.s.rooms.is_empty() && b.s.history.len() == 0 && b.s.drafts.is_empty()
+            nav_frame(mut b)
+            let page = shortcut_page().child("onboarding").child(setup_heading(b.s).0)
+            editor_input(mut b, .Focus { id: page.child("problem").child("retry") })
+            map_key(mut b, ui.engine.HOST_KEY_ENTER)
+            capture_request(mut b.s)
+        }
+        assert b.s.work.len() == 1 && waiting(b.s, "list", "") && b.s.work[0].slot == slot && b.s.work[0].restore
+        let restored = local_decode(ACCOUNT_A, move files)
+        let serial = b.s.serial
+        receive(mut b.s, serial, slot_reply(ACCOUNT_A, "Acme"), 0, .None, .Some(move restored))
+
+        assert b.s.live && !setup_visible(b.s) && !b.s.settings && b.s.error.is_empty()
+        assert active_slot(b.s) == slot && b.s.account == ACCOUNT_A && current(b.s) == "C2"
+        assert queue_text(b.s, "C2") == "kept;" && drafted(b.s, false) == "unsent"
+        assert !b.s.storage.drafts.changed && b.s.storage.drafts.revision == TEST_REVISION
+        assert waiting(b.s, "history", "C2") && !waiting(b.s, "login", "") && !writes_pending(b.s)
+        queue_answer(mut b.s, "history", "C2", Reply { messages: [queue_post("1", "kept"), queue_post("2", "fresh")] })
+        assert queue_text(b.s, "C2") == "kept;fresh;"
+
+        // Focus the editor the window chooses on restore.
+        nav_frame(mut b)
+        let field = initial_focus(b.s)
+        assert field == (if reply { thread_focus(b.s) } else { main_focus(b.s) })
+        editor_input(mut b, .Focus { id: field })
+        assert b.scene.focused() == field
+        provide { ui.WindowHost, ui.desktop.Host.Memory } {
+            // Return held down on Try again must not send the newly focused draft.
+            draft_event(mut b, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+            assert !writes_pending(b.s) && drafted(b.s, reply) == draft
+            // A key that confirms a composition also belongs to the input method.
+            editor_input(mut b, .Preedit { text: "にほ", cursor_start: 0, cursor_end: 6 })
+            draft_event(mut b, ui.engine.HOST_KEY_ENTER, 0)
+            assert !writes_pending(b.s) && drafted(b.s, reply) == draft
+            editor_input(mut b, .Commit { text: "日本", composed: true })
+            assert drafted(b.s, reply) == "${draft}日本" && !writes_pending(b.s)
+            draft_event(mut b, ui.engine.HOST_KEY_ENTER, 0)
+            assert waiting(b.s, if reply { "reply" } else { "send" }, "C2")
+        }
+    }
+}
+
+test "a saved account without a last room resumes when its empty list fills in" {
+    let s = State {}
+    let slot = accounts_restore(mut s, AccountBook { version: 1, active: "slack:2", items: [
+        SavedAccount { slot: "slack:2", account: ACCOUNT_A }
+    ] })
+    let .Some(place) = saved_place(s, slot, .None) else { assert false; return }
+    start_account(mut s, place, "")
+    s.setup.page = .Restoring
+    capture_request(mut s)
+    queue_answer(mut s, "list", "", Reply { account: ACCOUNT_A })
+    assert s.setup.page == .Problem && !s.live && s.work.is_empty()
+    queue_do(mut s, .Setup(.Retry))
+    queue_answer(mut s, "list", "", account_reply())
+    assert s.live && !setup_visible(s) && !s.settings && waiting(s, "history", "D1")
+}
+
+test "a first sign-in still offers preferences when its list only arrives after retries" {
+    for host in ["slack", "google"] {
+        let s = setup_fixture(host)
+        s.slack_client = "1.2"
+        s.google_client = "123-abc.apps.googleusercontent.com"
+        queue_answer(mut s, "list", "", Reply { error: "not signed in" })
+        queue_answer(mut s, "login", if host == "slack" { "1.2" } else { "--client-id-stdin" }, Reply {})
+        for _ in 0..2u64 {
+            queue_answer(mut s, "list", "", Reply { error: "network error (list): offline" })
+            assert s.setup.page == .Problem && !s.live && s.work.is_empty()
+            queue_do(mut s, .Setup(.Retry))
+            assert s.work.len() == 1 && waiting(s, "list", "")
+        }
+        queue_answer(mut s, "list", "", account_reply())
+        assert s.live && s.setup.page == .Ready && setup_personalizing(s) && s.work.is_empty()
+        queue_do(mut s, .Setup(.Continue))
+        assert !setup_visible(s) && !s.settings && waiting(s, "history", "D1")
+    }
+}
+
+test "a command-line draft for a saved account still waits for confirmation after offline retries" {
+    for slot in ["slack:2", "google:2"] {
+        let s = State { helper: "/helpers/slack" }
+        s.book.items = [SavedAccount { slot: slot.clone(), account: ACCOUNT_A }]
+        s.recent.insert(slot.clone(), "C1")
+        start_account(mut s, Place { host: slot.clone(), room: "C2" }, "only for A")
+        s.setup.page = .Restoring
+        capture_request(mut s)
+        // Two failures, then another account's list.
+        for answer in [Reply { error: "network error (list): offline" }, Reply { error: "network error (list): offline" }, slot_reply(ACCOUNT_B, "Beta")] {
+            assert s.work.len() == 1 && slot_list(helper_args(s.work[0])) == "--slot=$slot --account=$ACCOUNT_A list"
+            queue_answer(mut s, "list", "", answer.clone())
+            assert s.setup.page == .Problem && !s.live && s.drafts.is_empty() && s.prefill == "only for A" && s.work.is_empty()
+            queue_do(mut s, .Setup(.Retry))
+        }
+        queue_answer(mut s, "list", "", slot_reply(ACCOUNT_A, "Acme"))
+        assert s.live && s.setup.page == .Ready && current(s) == "C2" && s.work.is_empty()
+        assert s.drafts.lookup("C2") == .Some("only for A") && s.prefill.is_empty()
+        queue_do(mut s, .Setup(.Continue))
+        assert !setup_visible(s) && waiting(s, "history", "C2") && !writes_pending(s)
+    }
+}

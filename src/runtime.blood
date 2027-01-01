@@ -94,7 +94,7 @@ priv fn helper_args(r: Request) -> Vec<str> {
 priv fn exchange(r: Request, cancelled: std.sync.Channel<bool>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(r.helper)
     for arg in helper_args(r) { std.sys.arg(mut cmd, arg) }
-    let seconds: u64 = if !r.files.is_empty() && (r.verb == "send" || r.verb == "reply") { 3700 }
+    let seconds: u64 = if r.fast { 8 } else if !r.files.is_empty() && (r.verb == "send" || r.verb == "reply") { 3700 }
         else { match r.verb { "login" | "unlock" => 360, "upload" | "download" | "automatic" => 3700, "state-load" | "state-save" => 4, "card" => 30, _ => 75 } }
     std.sys.timeout(mut cmd, seconds * 1_000_000_000)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
@@ -282,6 +282,8 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
         if s.locked || s.expired { private_controls_clear(mut s) }
     }
     let WorkerResult { reply, picture, png, restored, shots, hidden, art } = move result
+    quota_receive(mut s, r, reply, now)
+    recovery_receive(mut s, r, reply, now)
     // Older Slack helpers report a name lookup limit in the page's error. The messages
     // themselves arrived, and a retry delay for names must not pause history or threads.
     if !reply.messages.is_empty() && (r.verb == "history" || r.verb == "earlier" || r.verb == "around" || r.verb == "replies" || r.verb == "search") &&
@@ -293,7 +295,7 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     google_read_delay(mut s, r, reply, now)
     if r.verb == "shots" { shot_receive(mut s, r, move reply, move shots); return true }
     if r.verb == "resume-slot" { resume_received(mut s, r, move reply, move restored, move hidden, now); return true }
-    if inline_write(r.verb) { inline_received(mut s, move r, move reply); return true }
+    if inline_write(r.verb) { inline_received(mut s, move r, move reply, now); return true }
     if sync_work(r) { return sync_receive(mut s, r, move reply, now) }
     if r.slot != request_slot(s) && r.slot != active_slot(s) {
         if r.verb == "thumbnail" { return pane_preview_receive(mut s, r, reply, move picture, now) }
@@ -312,7 +314,7 @@ priv fn receive_work(mut s: State, serial: u64, move result: WorkerResult, now: 
     // The inbox and the Dock only count accounts that can be read.
     if stopped != (s.locked || s.expired) { inbox_index(mut s) }
     if news.is_empty() { return !quiet }
-    sync_announce(mut s, slot, account, move news)
+    sync_announce(mut s, slot, account, move news, now)
     true
 }
 
@@ -480,6 +482,9 @@ priv fn receive_reply(mut s: State, move r: Request, move reply: Reply, now: u64
         }
         if here == r.id && !s.context.is_empty() { leave_context(mut s); s.found = .None }
         let shown = if reply.sent is .Some(sent) { delivery_show(mut s, r, sent) } else { false }
+        if shown && r.account == s.account && (reply.account.is_empty() || reply.account == r.account) {
+            fast_activity(mut s, active_slot(s), r.account, now, r.id, r.thread)
+        }
         if r.verb == "upload" && !thread.is_empty() && here == r.id && s.threads.selected is .Some(i) &&
            s.threads.items[i].room == r.id && s.threads.items[i].id == thread {
             s.threads.reveal = .Some(ThreadReveal { key: thread_draft_key(s.threads.items[i]), wait: true })
@@ -621,7 +626,7 @@ priv fn worker_request(mut r: Request) -> Request {
     Request {
         helper: r.helper.clone(), verb: r.verb.clone(), id: r.id.clone(), body: r.body.clone()
         argument: r.argument.clone(), extra: r.extra.clone(), account: r.account.clone(), slot: r.slot.clone()
-        wire: r.wire.clone(), serial: r.serial, background: r.background, thread: r.thread.clone()
+        wire: r.wire.clone(), serial: r.serial, background: r.background, thread: r.thread.clone(), fast: r.fast
         broadcast: r.broadcast, prefetch: r.prefetch, restore: r.restore, nav: r.nav.clone(), files: r.files.clone(), blob: move blob, small: r.small
     }
 }
@@ -661,20 +666,52 @@ priv fn enqueue(jobs: std.sync.Channel<Worker>, move worker: Worker) {
     }
 }
 
+/// A Google response may have installed a hold while another automatic
+/// read waited for a worker. Explicit opens retain their existing behavior.
+priv fn work_deferred(s: State, r: Request) -> bool {
+    if recovery_defers(s, r) { return true }
+    if (!r.background && !r.prefetch) || r.account.is_empty() || r.fast { return false }
+    if !sync_work(r) && r.verb != "history" && r.verb != "replies" && r.verb != "roster" { return false }
+    let slot = if r.slot.is_empty() { s.host.clone() } else { r.slot.clone() }
+    slot_host(slot) == "google" && s.sync.slots.get_view(slot) is .Some(rec) && rec.account == r.account && rec.limited > s.sync.now
+}
+
 /// Both the worker launcher and the sleep decision must agree on what's
 /// runnable. Neither a prefetch nor a sync pass occupies the last foreground
-/// slot, and accounts sync one after the other.
+/// slot. Ordinary passes run one at a time. A focused read can run
+/// alongside another account's pass.
 priv fn next_work(s: State, count: u64) -> Option<u64> {
     if count >= MAX_WORKERS { return .None }
-    let first = s.work.find_index(|r| !r.started && !r.background)
+    let first = s.work.find_index(|r| !r.started && !r.background && !r.prefetch && !fast_overlaps(s, r))
     if first.is_some() { return first }
-    let normal = s.work.find_index(|r| !r.started && !r.prefetch && !sync_work(r))
+    let normal = s.work.find_index(|r| !r.started && !r.prefetch && !sync_work(r) && !fast_overlaps(s, r) && !work_deferred(s, r))
     if normal.is_some() || count >= MAX_WORKERS - 1 { return normal }
-    let syncing = s.work.find_index(|r| r.started && sync_work(r)).is_some()
-    s.work.find_index(|r| !r.started && !(syncing && sync_work(r)))
+    let syncing = s.work.find_index(|r| r.started && sync_work(r) && !r.fast).is_some()
+    s.work.find_index(|r| !r.started && (r.prefetch || r.fast || (!syncing && sync_work(r))) && !fast_overlaps(s, r) && !work_deferred(s, r))
 }
 
 priv fn sync_work(r: Request) -> bool { r.verb == "sync" || r.verb == "sync-list" }
+
+/// Reserve calls only when there is a worker. A refusal must still settle
+/// any UI waiting for the read, particularly a thread's `asked` flag.
+priv fn dispatch_work(mut s: State, i: u64, now: u64) -> bool {
+    if s.work[i].fast && !fast_dispatch(mut s, i, now) { return false }
+    if !quota_dispatch(mut s, i, now) {
+        if !s.work[i].fast { let r = s.work[i].clone(); recovery_retry(mut s, r, now) }
+        if s.work[i].fast {
+            if fast_current(s, now) { let _ = s.work.try_remove(i); fast_next(mut s.fast, now) }
+            else { fast_cancel(mut s) }
+        } else if quota_refusal(s, s.work[i], now) is .Some(answer) {
+            let serial = s.work[i].serial
+            receive(mut s, serial, move answer, now)
+        } else { let _ = s.work.try_remove(i) }
+        return false
+    }
+    if s.work[i].fast { fast_next(mut s.fast, now) }
+    s.work[i].started = true
+    history_spend(mut s, s.work[i], now)
+    true
+}
 
 priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, now: u64) -> bool needs { std.sys.Threads, std.sys.Process, std.sys.Fs, WindowInbox } {
     let dirty = false
@@ -696,8 +733,8 @@ priv fn advance_work(mut s: State, jobs: std.sync.Channel<Worker>, host: u64, no
     }
     while jobs.len() < MAX_WORKERS {
         let .Some(i) = next_work(s, jobs.len()) else { break }
-        s.work[i].started = true
-        history_spend(mut s, s.work[i], now)
+        let visible = !s.work[i].fast && !s.work[i].prefetch
+        if !dispatch_work(mut s, i, now) { if visible { dirty = true }; continue }
         if start_worker(mut s.work[i], host) is .Some(job) { enqueue(jobs, move job) }
         else {
             receive(mut s, s.work[i].serial, Reply { error: "Couldn’t start the account worker." }, now)
@@ -812,6 +849,8 @@ priv fn draft_clipboard(window: ui.Window, mut scene: ui.Scene<Msg>, mut s: Stat
 /// Use the same step driver as Window.poll_inputs_with. In particular a burst
 /// of keys can change focus before the paste, all in one native event batch.
 priv fn window_route(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: ui.Scene<Msg>, mut s: State) -> bool needs { ui.WindowHost, ui.desktop.Host } {
+    // Return held through a focus change, or used to confirm marked text, must not send a draft.
+    let keep_draft = ev.kind == ui.engine.EV_KEY && ((ev.mods & ui.engine.MOD_REPEAT) != 0u32 || scene.eph.preedit.is_some())
     let (driver, pump) = ui.engine.RouteDriver.begin_step(mut window, ev, mut scene)
     let done = false
     defer { if !done { driver.abort(mut scene) } }
@@ -829,7 +868,10 @@ priv fn window_route(mut window: ui.Window, ev: ui.engine.HostEvent, mut scene: 
                 msg = original_paste(move msg, scene.clipboard)
                 msg = shot_paste(window, scene.clipboard, mut s, move msg)
                 let composing = scene.eph.preedit.is_some() && (msg is .Compose(.Recall { .. }) || msg is .Actions(.Line { .. }))
-                if !composing && draft_clipboard(window, mut scene, mut s, msg) {
+                let blocked_send = keep_draft && (msg is .Send || msg is .Thread(.Send))
+                // Nor may ⌘Z held to undo typing, or meant for marked text, go on to change the sidebar.
+                let blocked_undo = keep_draft && msg is .Nav(.Undo { .. })
+                if !blocked_send && !blocked_undo && !composing && draft_clipboard(window, mut scene, mut s, msg) {
                     let sink = ui.dispatch_prepare(mut scene)
                     let next = on(mut s, move msg, move sink)
                     ui.dispatch_enqueue(mut scene, move next)
@@ -861,7 +903,7 @@ priv fn today_sync(mut s: State, now: u64) needs { std.sys.Clock } {
 
 /// Let macOS block until input arrives. Network deadlines never keep the display
 /// link running; only motion requests another frame.
-priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { ui.WindowHost, WindowInbox, NotifySys, DropHost, MotionHost, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { ui.WindowHost, WindowInbox, NotifySys, DropHost, MotionHost, RecoveryHost, ui.desktop.Host, std.sys.Threads, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     NotifySys.window(window.host_handle())
     let scene = ui.Scene.open<Msg>(256, 1100.0, 760.0)
     let reduced = MotionHost.reduced() != 0
@@ -900,6 +942,9 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
     let arranged: u64 = 0
     let drops = DropHost.attach(window.host_handle(), ui.engine.EV_TICK.to_u64()) == 1
     defer DropHost.close()
+    // Without it, only the clocks tell that the Mac slept.
+    let _ = RecoveryHost.start(window.host_handle(), ui.engine.EV_TICK.to_u64())
+    defer RecoveryHost.stop()
     capture_request(mut s)
     loop {
         let now = std.sys.Clock.now()
@@ -910,8 +955,15 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
             scene.invalidate()
         }
         today_sync(mut s, now)
+        // Before anything is queued or started.
+        let path = s.recovery.path
+        recovery_listen(mut s, now)
+        if path != s.recovery.path || s.recovery.fresh { scene.invalidate() }
+        let wall = std.sys.Clock.wall().ns
+        if sync_slept(s, now, wall) { recovery_wake(mut s, now) }
         if now >= next {
             next = now + SYNC_INTERVAL
+            if now >= s.recovery.asked + SYNC_INTERVAL { s.recovery.asked = 0 }
             s.art.scan = true
             if presence_expire(mut s.art.presence, now) { scene.invalidate() }
             update(mut s, .Sync(s.generation))
@@ -937,7 +989,9 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         cards_save(mut s)
         if notification_pump(mut s) { scene.invalidate() }
         if notification_advance(mut s) { scene.invalidate() }
-        let sync = sync_scan(mut s, now, std.sys.Clock.wall().ns, caret.window)
+        let sync = sync_scan(mut s, now, wall, caret.window)
+        // After the ordinary passes, which go first.
+        let fast = fast_scan(mut s, now)
         if restoring && !setup_visible(s) && s.live { first = true }
         if s.setup.team.paste {
             if s.setup.page == .Join && invite_allowed(s) { team_pasted(mut s, window.clipboard_read() ?? ""); scene.invalidate() }
@@ -1057,6 +1111,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
         let wait = if next > time { (next - time + 999_999) / 1_000_000 } else { 0u64 }
         if prefetch > 0 { wait = std.num.min(wait, if prefetch > time { (prefetch - time + 999_999) / 1_000_000 } else { 0 }) }
         if sync > 0 { wait = std.num.min(wait, if sync > time { (sync - time + 999_999) / 1_000_000 } else { 0 }) }
+        if fast > 0 { wait = std.num.min(wait, if fast > time { (fast - time + 999_999) / 1_000_000 } else { 0 }) }
         if previews_queued(s) || next_work(s, jobs.len()).is_some() { wait = 0 }
         else if animating || !s.art.queue.is_empty() || !s.art.ready.is_empty() { wait = std.num.min(wait, 16u64) }
         else if s.art.scan && s.art.next_scan > now {
@@ -1091,6 +1146,7 @@ priv fn run_window(mut window: ui.Window, mut s: State, resources: str) needs { 
     cards_save(mut s)
     pane_save(mut s)
     save_prefs(mut s, theme, layout, connected, room, provider)
+    quota_save(mut s, true)
     accounts_sync(mut s)
     notification_finish(mut s)
     local_finish(mut s, writer)

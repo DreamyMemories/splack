@@ -29,13 +29,17 @@ priv struct Arrivals {
     failures: Vec<NoticeFailure> = []
     resume_at: u64 = 0
     retry: Map<str, u64> = Map.new()
+    /// Slots in `retry` that only had no connection. They need not wait once it is back.
+    offline: Vec<str> = []
 }
 
 /// A new session invalidates outstanding notification actions, even for the
 /// same person. What they already typed, and how far this account was read, stays until
 /// `notice_forget`: signing in again is how an expired session is repaired.
 priv fn forget_arrivals(mut s: State) {
+    fast_cancel(mut s)
     let slot = active_slot(s)
+    recovery_forget(mut s, slot)
     let gone: Vec<u64> = [t.id for t in s.notify.targets if t.at.slot == slot]
     notify_retire(mut s.notify, gone)
     s.notify.queue.retain { n => !gone.contains(n.id) }
@@ -48,6 +52,7 @@ priv fn forget_arrivals(mut s: State) {
 /// The person in this slot signed out or was replaced. Nothing they left may reach the next one,
 /// or keep Splack from restarting where nobody can dismiss it.
 priv fn notice_forget(mut s: State, slot: str) {
+    recovery_forget(mut s, slot)
     s.arrivals.failures.retain { f => f.slot != slot }
     s.notify.retired.retain { t => t.at.slot != slot }
     let _ = s.sync.slots.remove(slot)
@@ -240,7 +245,7 @@ priv fn notice_tell(mut s: State, title: str, body: str) {
     notify_enqueue(mut s.notify, NotifyNote { id, group: id, title: title.clone(), body: body.clone() })
 }
 
-priv fn inline_received(mut s: State, move r: Request, move reply: Reply) {
+priv fn inline_received(mut s: State, move r: Request, move reply: Reply, now: u64 = 0) {
     let active = r.slot == active_slot(s)
     // An empty list closes the account but keeps its owner, who may need the text back.
     if !notice_owned(s, r.slot, r.account) { return }
@@ -277,7 +282,9 @@ priv fn inline_received(mut s: State, move r: Request, move reply: Reply) {
     s.work.retain { old => old.slot != slot || old.id != r.id || (old.verb != "history" &&
         (old.verb != "replies" || old.thread != r.thread)) }
     r.verb = if r.thread.is_empty() { "send" } else { "reply" }
-    if reply.sent is .Some(receipt) { let _ = delivery_show(mut s, r, receipt) }
+    if reply.sent is .Some(receipt) && delivery_show(mut s, r, receipt) && reply.error.is_empty() {
+        fast_activity(mut s, r.slot, r.account, now, r.id, r.thread)
+    }
     if !r.thread.is_empty() && thread_find(s, r.id, r.thread) is .Some(i) {
         s.threads.items[i].asked = false
         s.threads.items[i].loaded = false
@@ -302,6 +309,7 @@ priv fn notice_failure_view(s: State, mut v: ui.View<Msg>, p: Palette) {
     let slot = active_slot(s)
     for f in s.arrivals.failures {
         if f.slot != slot || f.account != s.account { continue }
+        main_gap(mut v, "notice")
         v.row("notice-error", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             v.text_box("reason", if f.misplaced { "Notification reply sent outside its thread. Don’t send it again." } else if f.refused { "Notification reply not sent." } else { "Notification reply unconfirmed. Check before retrying." }, .Fill, .Hug, type_style(mut v, 12.0, p.text, false))
             if !f.misplaced { control(mut v, p, "Copy reply", false, .NoticeProblem { serial: f.serial, copy: true }) }

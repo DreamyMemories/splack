@@ -119,27 +119,10 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
 
     var pages: [(page: SyncPage, messages: [RawMessage])] = []
     func read(_ method: String, _ page: SyncPage, after: String) async -> Bool {
-        var query: KeyValuePairs = [
-            "channel": page.room, "oldest": after, "limit": String(SyncLimit.messages),
-        ]
-        if let before = page.before {
-            // The newest of the gap come first, so the next page ends where this one starts.
-            query = [
-                "channel": page.room, "oldest": after, "latest": before, "inclusive": "false", "limit": String(SyncLimit.messages),
-            ]
-        }
-        if !page.thread.isEmpty {
-            query = ["channel": page.room, "ts": page.thread, "oldest": after, "limit": String(SyncLimit.messages)]
-        }
         var page = page
         do {
-            let found: HistoryPage = try await client.get(method, query)
-            // Slack always includes the first message of a thread. It is not news, but its reply count is.
-            let messages = found.messages.filter { message in
-                guard let ts = message.ts, isTimestamp(ts) else { return false }
-                if let before = page.before, !isEarlier(ts, before) { return false }
-                return isEarlier(after, ts) || !page.thread.isEmpty && ts == page.thread
-            }.sorted { isEarlier($0.ts ?? "", $1.ts ?? "") }
+            let found: HistoryPage = try await client.get(method, query(for: page, after: after))
+            let messages = news(in: found, for: page, after: after)
             page.more = found.isPartial
             pages.append((page, messages))
         } catch SlackError.api(_, let code, _) where isGone(code) {
@@ -188,6 +171,72 @@ func sync(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
         return page
     }
     return output
+}
+
+extension SyncRequest {
+    /// Whether a fast plan names exactly one conversation or thread, with a message to go on from, and nothing else.
+    var isSingleRead: Bool {
+        guard !discover, !hints, rooms.count + threads.count == 1 else { return false }
+        if let room = rooms.first {
+            return take == 1 && takeThreads == 0 && historyReads <= 1 && room.gapEnd == nil && microseconds(room.after) != nil
+        }
+        return take == 0 && takeThreads == 1 && !skipThreads && threads.allSatisfy { microseconds($0.after) != nil }
+    }
+}
+
+/// One request for the conversation or thread in use. Names and the identity come from the cache. Whatever goes
+/// wrong, there is no page, so the app keeps its cursor and ordinary sync settles it.
+func fastRead(_ plan: SyncRequest, client: Client, cache: Cache) async -> Output {
+    var output = Output()
+    guard let me = cache.people.identity else {
+        output.fastUnavailable = true
+        return output
+    }
+    output.account = accountKey(me)
+    let method: String
+    var page: SyncPage
+    let after: String
+    if let room = plan.rooms.first {
+        (method, page, after) = ("conversations.history", SyncPage(room: room.id), room.after)
+    } else if let thread = plan.threads.first {
+        (method, page, after) = ("conversations.replies", SyncPage(room: thread.room, thread: thread.id), thread.after)
+    } else {
+        output.fastUnavailable = true
+        return output
+    }
+    do {
+        // Another helper may have been limited since the app planned this. A limit on any read ends the burst.
+        try client.checkHolds()
+        let found: HistoryPage = try await client.get(method, query(for: page, after: after))
+        let shown = await present(
+            news(in: found, for: page, after: after), error: "", identity: .success(me), client: client, cache: cache, lookUpNames: false)
+        page.messages = shown.messages
+        page.more = found.isPartial
+        output.pages = [page]
+    } catch {
+        output.fail(error)
+    }
+    return output
+}
+
+private func query(for page: SyncPage, after: String) -> KeyValuePairs<String, String> {
+    let limit = String(SyncLimit.messages)
+    if !page.thread.isEmpty { return ["channel": page.room, "ts": page.thread, "oldest": after, "limit": limit] }
+    // The newest of a gap come first, so its next page ends where this one starts.
+    if let before = page.before {
+        return ["channel": page.room, "oldest": after, "latest": before, "inclusive": "false", "limit": limit]
+    }
+    return ["channel": page.room, "oldest": after, "limit": limit]
+}
+
+/// What follows the cursor, oldest first. Slack always includes the first message of a thread. It is not news,
+/// but its reply count is.
+private func news(in found: HistoryPage, for page: SyncPage, after: String) -> [RawMessage] {
+    found.messages.filter { message in
+        guard let ts = message.ts, isTimestamp(ts) else { return false }
+        if let before = page.before, !isEarlier(ts, before) { return false }
+        return isEarlier(after, ts) || !page.thread.isEmpty && ts == page.thread
+    }.sorted { isEarlier($0.ts ?? "", $1.ts ?? "") }
 }
 
 /// Only this conversation is affected, so carry on with the others.

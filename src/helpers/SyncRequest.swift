@@ -35,8 +35,10 @@ struct SyncRequest: Decodable, Sendable {
     var discover = false
     /// Search for mentions and direct messages on Slack, or unread messages on Google Chat.
     var hints = false
+    /// Exactly one incremental page for the active conversation or thread.
+    var fast = false
 
-    private enum Key: CodingKey { case epoch, rooms, take, historyReads, threads, takeThreads, skipThreads, discover, hints }
+    private enum Key: CodingKey { case epoch, rooms, take, historyReads, threads, takeThreads, skipThreads, discover, hints, fast }
 
     init() {}
     /// Whatever the app leaves out keeps its default. A value of the wrong type is still an error.
@@ -51,6 +53,7 @@ struct SyncRequest: Decodable, Sendable {
         skipThreads = try values.decodeIfPresent(Bool.self, forKey: .skipThreads) ?? skipThreads
         discover = try values.decodeIfPresent(Bool.self, forKey: .discover) ?? discover
         hints = try values.decodeIfPresent(Bool.self, forKey: .hints) ?? hints
+        fast = try values.decodeIfPresent(Bool.self, forKey: .fast) ?? fast
     }
 
     static let bytes = 1024 * 1024

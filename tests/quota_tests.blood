@@ -1,0 +1,536 @@
+namespace splack
+
+priv const QUOTA_TEAM: str = "T1"
+priv const QUOTA_CLIENT: str = "1.2"
+priv const QUOTA_KEY: str = "1.2 T1"
+
+/// The helper confirms which app and workspace a slot belongs to.
+priv fn quota_confirm(mut s: State, slot: str, account: str, team: str = "T1", client: str = "1.2") {
+    account_record(mut s, slot, account, "Acme")
+    share_note(mut s, SlackShare { slot: slot.clone(), account: account.clone(), team: team.clone(), client: client.clone() })
+}
+
+priv fn quota_ready() -> State {
+    let s = sync_ready()
+    quota_confirm(mut s, "slack", SYNC_ME)
+    move s
+}
+
+/// Another person's sign-in, connected behind the open one.
+priv fn quota_second(mut s: State, team: str = "T1") {
+    let other = queue_live()
+    other.account = SYNC_OTHER.clone()
+    other.slot = 2
+    s.accounts.insert("slack:2", park_account(mut other))
+    s.sync.slots.insert("slack:2", SyncSlot { account: SYNC_OTHER.clone(), epoch: "100.000000", due: T0 + 3600 * SYNC_SECOND })
+    quota_confirm(mut s, "slack:2", SYNC_OTHER, team)
+}
+
+priv fn quota_put(mut s: State, slot: str, verb: str, body: str = "") -> u64 {
+    s.serial += 1
+    let account = if slot == "slack:2" { SYNC_OTHER.clone() } else { SYNC_ME.clone() }
+    s.work.push(Request { helper: "", slot: slot.clone(), account, verb: verb.clone(), id: if verb == "sync" { "" } else { "C1" }, body: body.clone(), serial: s.serial })
+    s.serial
+}
+
+priv fn quota_at(s: State, serial: u64) -> u64 { s.work.find_index(|r| r.serial == serial) ?? s.work.len() }
+
+priv fn quota_go(mut s: State, serial: u64, now: u64) -> bool {
+    let i = quota_at(s, serial)
+    if !quota_dispatch(mut s, i, now) { return false }
+    s.work[i].started = true
+    true
+}
+
+priv fn quota_answer(mut s: State, serial: u64, reply: Reply, now: u64) {
+    let i = quota_at(s, serial)
+    let .Some(r) = s.work.try_remove(i) else { assert false; return }
+    quota_receive(mut s, r, reply, now)
+}
+
+/// An answer from the confirmed helper, with the calls it made.
+priv fn quota_reply(history: u64, replies: u64 = 0, eligible: bool = false) -> Reply {
+    let reply = Reply { slackTeam: QUOTA_TEAM.clone(), slackClient: QUOTA_CLIENT.clone(), slackEligible: eligible }
+    if history > 0 { reply.attempts.push(MethodAttempts { method: QUOTA_HISTORY.clone(), count: history }) }
+    if replies > 0 { reply.attempts.push(MethodAttempts { method: QUOTA_REPLIES.clone(), count: replies }) }
+    move reply
+}
+
+priv fn quota_full() -> SyncAsk {
+    SyncAsk { epoch: "100.000000", take: 8, historyReads: 8, takeThreads: 3, hints: true }
+}
+
+/// Queue a pass, and return what is left of it when it starts.
+priv fn quota_start(mut s: State, slot: str, ask: SyncAsk, now: u64) -> Option<(u64, SyncAsk)> {
+    let serial = quota_put(mut s, slot, "sync", std.json.encode(ask))
+    if !quota_go(mut s, serial, now) { let i = quota_at(s, serial); let _ = s.work.try_remove(i); return .None }
+    let i = quota_at(s, serial)
+    let .Ok(sent) = (try std.json.decode<SyncAsk>(s.work[i].body)) else { return .None }
+    .Some((serial, move sent))
+}
+
+/// Use up part of the budget with one finished read.
+priv fn quota_burn(mut s: State, history: u64, replies: u64, now: u64) {
+    let serial = quota_put(mut s, "slack", "history")
+    assert quota_go(mut s, serial, now)
+    quota_answer(mut s, serial, quota_reply(history, replies), now)
+}
+
+/// One ordinary read that a restricted app could not have made.
+priv fn quota_earn(mut s: State, now: u64) {
+    let serial = quota_put(mut s, "slack", "history")
+    assert quota_go(mut s, serial, now)
+    quota_answer(mut s, serial, quota_reply(0, 0, true), now)
+}
+
+priv fn quota_poll(mut s: State, thread: bool, now: u64) -> bool {
+    let ask = SyncAsk { epoch: "100.000000", fast: true }
+    if thread { ask.takeThreads = 1; ask.threads.push(SyncAskThread { room: "C1", id: "9.0", after: "100.0" }) }
+    else { ask.take = 1; ask.historyReads = 1; ask.rooms.push(SyncAskRoom { id: "C1", after: "100.0", active: "" }) }
+    let serial = quota_put(mut s, "slack", "sync", std.json.encode(ask))
+    let i = quota_at(s, serial)
+    s.work[i].fast = true
+    if thread { s.work[i].thread = "9.0" }
+    if !quota_go(mut s, serial, now) { let _ = s.work.try_remove(i); return false }
+    quota_answer(mut s, serial, if thread { quota_reply(0, 1) } else { quota_reply(1) }, now)
+    true
+}
+
+test "a pass reserves what its helper can use for rooms, threads and searches, then returns the rest" {
+    let s = quota_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    // Rooms planned, threads planned, hints, threads skipped. Then history, replies and searches.
+    for (take, threads, hints, skip, history, replies, search) in [
+        (8u64, 3u64, true, false, 8u64, 7u64, 2u64), (3, 3, true, false, 8, 7, 2), (8, 0, true, false, 8, 4, 2),
+        (8, 0, true, true, 8, 0, 2), (8, 3, false, false, 8, 3, 0), (0, 2, false, false, 0, 2, 0)
+    ] {
+        let ask = SyncAsk { take, takeThreads: threads, hints, skipThreads: skip, ..quota_full() }
+        let .Some((serial, _)) = quota_start(mut s, "slack", ask, now) else { assert false; return }
+        assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == history
+        assert quota_used(s.quota, QUOTA_KEY, QUOTA_REPLIES, now) == replies
+        assert quota_used(s.quota, QUOTA_KEY, QUOTA_SEARCH, now) == search
+        // The helper names the pair even when it asked for nothing.
+        quota_answer(mut s, serial, quota_reply(0), now)
+        assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == 0 && quota_used(s.quota, QUOTA_KEY, QUOTA_REPLIES, now) == 0
+    }
+    let .Some((serial, _)) = quota_start(mut s, "slack", quota_full(), now) else { assert false; return }
+    quota_answer(mut s, serial, quota_reply(5, 1), now)
+    assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == 5 && quota_used(s.quota, QUOTA_KEY, QUOTA_REPLIES, now) == 1
+    assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now + QUOTA_MINUTE) == 0
+    // Without a cap the helper adds four hints to eight rooms. The app always sends one.
+    let open = SyncAsk { historyReads: 0, ..quota_full() }
+    assert quota_pass(open)[0].count == 12
+    let .Some((_, sent)) = quota_start(mut s, "slack", open, now) else { assert false; return }
+    assert sent.historyReads == SYNC_ROOMS
+}
+
+test "sign-ins to one app and workspace share a budget, and a pass shrinks to what is left" {
+    let s = quota_ready()
+    quota_second(mut s)
+    let now = T0 + 10 * SYNC_SECOND
+    quota_burn(mut s, 37, 35, now)
+    let .Some((serial, sent)) = quota_start(mut s, "slack:2", quota_full(), now) else { assert false; return }
+    assert sent.take == 3 && sent.historyReads == 3 && sent.hints && sent.takeThreads == 1 && !sent.skipThreads
+    assert quota_left(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == 0 && quota_left(s.quota, QUOTA_KEY, QUOTA_REPLIES, now) == 0
+    quota_answer(mut s, serial, quota_reply(3, 3), now)
+    // Nothing may add a room now, and the cap is never 0. Threads have a budget of their own.
+    let .Some((_, threads)) = quota_start(mut s, "slack:2", quota_full(), now) else { assert false; return }
+    assert threads.take == 0 && threads.historyReads == 1 && !threads.hints && !threads.discover && threads.takeThreads == 2
+    assert sync_rec(s, "slack:2").hints == now
+    assert quota_start(mut s, "slack", quota_full(), now).is_none()
+    assert quota_start(mut s, "slack", quota_full(), now + QUOTA_MINUTE).is_some()
+}
+
+test "another workspace or app has a budget of its own" {
+    let s = quota_ready()
+    quota_second(mut s, "T2")
+    let now = T0 + 10 * SYNC_SECOND
+    quota_burn(mut s, 40, 40, now)
+    let .Some((_, sent)) = quota_start(mut s, "slack:2", quota_full(), now) else { assert false; return }
+    assert sent.take == 8 && sent.takeThreads == 3 && sent.hints
+}
+
+test "a shared workspace leaves a full pass for a less frequent parked sign-in" {
+    let s = quota_ready()
+    quota_second(mut s)
+    let now = T0 + 10 * SYNC_SECOND
+    let .Some((_, open)) = quota_start(mut s, "slack", quota_full(), now) else { assert false; return }
+    let .Some((_, parked)) = quota_start(mut s, "slack:2", quota_full(), now) else { assert false; return }
+    assert open.take == 5 && open.historyReads == 5 && parked.take == 8 && parked.historyReads == 8
+    assert 3 * open.historyReads + parked.historyReads <= 3 * SYNC_ROOMS
+}
+
+test "the fast budget does not change the scope or cadence of a quiet Slack pass" {
+    let s = quota_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    quota_burn(mut s, 30, 0, now)
+    let .Some((_, plan)) = quota_start(mut s, "slack", quota_full(), now) else { assert false; return }
+    assert plan.take == SYNC_ROOMS && plan.historyReads == SYNC_ROOMS
+}
+
+test "a click goes over the target, but a guess and a repeated refresh do not" {
+    let s = quota_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    quota_burn(mut s, 38, 0, now)
+    let guess = quota_put(mut s, "slack", "history")
+    let guessed = quota_at(s, guess)
+    s.work[guessed].prefetch = true
+    assert !quota_go(mut s, guess, now)
+    s.history.insert("C1", [queue_post("1", "shown")])
+    let refresh = quota_put(mut s, "slack", "history")
+    let again = quota_at(s, refresh)
+    s.work[again].background = true
+    assert !quota_go(mut s, refresh, now) && quota_refusal(s, s.work[again], now).is_none()
+    let click = quota_put(mut s, "slack", "history")
+    assert quota_go(mut s, click, now)
+}
+
+test "a request dropped while it runs keeps its whole reservation for a minute" {
+    let s = quota_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    assert quota_start(mut s, "slack", quota_full(), now).is_some()
+    s.work = []
+    let later = now + 30 * SYNC_SECOND
+    quota_settle(mut s, later)
+    assert s.quota.tickets.is_empty() && quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, later + 59 * SYNC_SECOND) == 8
+    assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, later + QUOTA_MINUTE) == 0
+    // So does one whose helper never said.
+    let serial = quota_put(mut s, "slack", "history")
+    assert quota_go(mut s, serial, later)
+    quota_answer(mut s, serial, Reply { error: "The account helper didn’t respond. Try refreshing." }, later)
+    assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, later) == 8 + QUOTA_PAGES
+}
+
+test "calls made before the workspace is confirmed move to its shared budget" {
+    let s = sync_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    quota_burn(mut s, 6, 0, now)
+    assert quota_start(mut s, "slack", quota_full(), now).is_some()
+    assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == 0
+    quota_confirm(mut s, "slack", SYNC_ME)
+    assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == 14
+}
+
+test "twelve extra reads a minute cover rooms and threads together" {
+    let s = quota_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    assert !quota_fast(s, "slack", false, now) && !quota_poll(mut s, false, now)
+    quota_earn(mut s, now)
+    for i in 0..12u64 { assert quota_poll(mut s, i % 2 == 1, now + i * SYNC_SECOND) }
+    let full = now + 12 * SYNC_SECOND
+    // The exchange may go on, only not with a read now.
+    assert quota_extra(s.quota, QUOTA_KEY, full) == 12 && quota_fast(s, "slack", false, full)
+    assert !quota_poll(mut s, false, full) && !quota_poll(mut s, true, full)
+    assert quota_poll(mut s, false, now + QUOTA_MINUTE) && !quota_poll(mut s, false, now + QUOTA_MINUTE)
+}
+
+test "an extra read gives way to ordinary work that needs the budget" {
+    let s = quota_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    quota_earn(mut s, now)
+    quota_burn(mut s, 32, 0, now)
+    let pass = quota_put(mut s, "slack", "sync", std.json.encode(quota_full()))
+    assert !quota_poll(mut s, false, now)
+    let queued = quota_at(s, pass)
+    let _ = s.work.try_remove(queued)
+    assert quota_poll(mut s, false, now)
+    // A pass that is about to be queued counts as well.
+    let _ = s.sync.slots.modify("slack", { mut rec => rec.due = now })
+    assert !quota_poll(mut s, false, now)
+}
+
+test "a limit that arrives before a read starts stops everyone who shares it, and nobody else" {
+    for (team, shared) in [("T1", true), ("T2", false)] {
+        let s = quota_ready()
+        quota_second(mut s, team)
+        let now = T0 + 10 * SYNC_SECOND
+        quota_earn(mut s, now)
+        let plan = SyncAsk { takeThreads: 0, ..quota_full() }
+        let pass = quota_put(mut s, "slack:2", "sync", std.json.encode(plan))
+        let click = quota_put(mut s, "slack:2", "history")
+        let first = quota_put(mut s, "slack", "history")
+        assert quota_go(mut s, first, now)
+        let limited = quota_reply(1)
+        limited.limits = [MethodLimit { method: QUOTA_HISTORY.clone(), retryAfter: 90 }]
+        quota_answer(mut s, first, limited, now)
+        assert !quota_fast(s, "slack", false, now) && !quota_poll(mut s, true, now)
+        assert quota_go(mut s, pass, now) != shared && quota_go(mut s, click, now) != shared
+        let late = now + 90 * SYNC_SECOND
+        if shared {
+            assert sync_rec(s, "slack:2").limited == late && sync_rec(s, "slack:2").penalty == 0
+            let .Some(answer) = quota_refusal(s, s.work[quota_at(s, click)], now + 500_000_000) else { assert false; return }
+            assert answer.error == "rate limited by Slack (conversations.history); retry after 90s" && retry_delay(answer.error) == .Some(90)
+            assert quota_refusal(s, s.work[quota_at(s, pass)], now).is_none()
+            // Hearing of the rounded wait again does not stretch it.
+            quota_answer(mut s, click, answer, now + 500_000_000)
+            assert quota_held(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == late
+            assert !quota_go(mut s, pass, late - 1) && quota_go(mut s, pass, late)
+        }
+        assert quota_fast(s, "slack", false, late)
+    }
+}
+
+test "a limit on threads, searches or names leaves the other reads alone" {
+    for method in [QUOTA_REPLIES, QUOTA_SEARCH, "users.info"] {
+        let s = quota_ready()
+        quota_second(mut s)
+        let now = T0 + 10 * SYNC_SECOND
+        quota_earn(mut s, now)
+        let first = quota_put(mut s, "slack", "history")
+        assert quota_go(mut s, first, now)
+        // Only the error names it.
+        let reply = quota_reply(1)
+        reply.error = "rate limited by Slack ($method); retry after 30s"
+        quota_answer(mut s, first, reply, now)
+        assert !quota_fast(s, "slack", false, now) && quota_fast(s, "slack", false, now + 30 * SYNC_SECOND)
+        let .Some((_, sent)) = quota_start(mut s, "slack:2", quota_full(), now) else { assert false; return }
+        assert sent.take == 8 && sent.historyReads == 8 && sent.skipThreads == (method == QUOTA_REPLIES) && sent.hints == (method != QUOTA_SEARCH)
+        if method == QUOTA_SEARCH { assert sync_rec(s, "slack:2").hints == now + 30 * SYNC_SECOND }
+        let click = quota_put(mut s, "slack:2", "history")
+        assert quota_go(mut s, click, now)
+    }
+}
+
+test "a penalty on either sign-in stops extra reads until it is cleared" {
+    let s = quota_ready()
+    quota_second(mut s)
+    let now = T0 + 10 * SYNC_SECOND
+    quota_earn(mut s, now)
+    assert quota_fast(s, "slack", false, now)
+    let _ = s.sync.slots.modify("slack:2", { mut rec => rec.penalty = 1 })
+    assert !quota_fast(s, "slack", false, now + 600 * SYNC_SECOND)
+    let _ = s.sync.slots.modify("slack:2", { mut rec => rec.penalty = 0 })
+    assert quota_fast(s, "slack", false, now)
+    s.expired = true
+    assert !quota_fast(s, "slack", false, now)
+}
+
+test "only one large ordinary page from the confirmed pair allows extra reads" {
+    let now = T0 + 10 * SYNC_SECOND
+    for mode in 0..7u64 {
+        let s = quota_ready()
+        let serial = quota_put(mut s, "slack", if mode == 1 { "search" } else { "history" })
+        assert quota_go(mut s, serial, now)
+        let reply = quota_reply(2, 0, mode != 0)
+        if mode == 2 { reply.accountChanged = true }
+        if mode == 3 { reply.account = SYNC_OTHER.clone() }
+        if mode == 4 { reply.slackTeam = "T2" }
+        if mode == 5 { reply.slackClient = "1.3" }
+        quota_answer(mut s, serial, reply, now)
+        assert quota_fast(s, "slack", false, now) == (mode == 6) && s.quota.changed == (mode == 6)
+    }
+}
+
+test "signing out clears the flag, and a late answer cannot bring it back" {
+    let s = quota_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    quota_earn(mut s, now)
+    assert quota_fast(s, "slack", false, now)
+    let serial = quota_put(mut s, "slack", "history")
+    assert quota_go(mut s, serial, now)
+    account_drop(mut s, "slack")
+    assert s.quota.eligible.is_empty() && !quota_fast(s, "slack", false, now)
+    // The same person is back in the same workspace before the old answer arrives.
+    quota_confirm(mut s, "slack", SYNC_ME)
+    quota_answer(mut s, serial, quota_reply(1, 0, true), now)
+    assert s.quota.eligible.is_empty() && !quota_fast(s, "slack", false, now)
+    // What it used still counts.
+    assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == 1
+    quota_earn(mut s, now)
+    assert quota_fast(s, "slack", false, now)
+}
+
+test "a new sign-in keeps the flag only for the same app and workspace" {
+    let now = T0 + 10 * SYNC_SECOND
+    for (team, client, kept) in [("T1", "1.2", true), ("T2", "1.2", false), ("T1", "1.3", false)] {
+        let s = quota_ready()
+        quota_earn(mut s, now)
+        share_drop(mut s, "slack")
+        // Nobody knows yet whose session this is.
+        assert !quota_fast(s, "slack", false, now)
+        quota_confirm(mut s, "slack", SYNC_ME, team, client)
+        assert quota_fast(s, "slack", false, now) == kept && s.quota.eligible.is_empty() != kept
+        // Going back does not find the old flag.
+        quota_confirm(mut s, "slack", SYNC_ME)
+        assert quota_fast(s, "slack", false, now) == kept
+    }
+}
+
+test "the flag survives a restart without a probe, but works only once the pair is confirmed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        let now = T0 + 10 * SYNC_SECOND
+        let first = quota_ready()
+        first.prefs = "/prefs/theme"
+        quota_earn(mut first, now)
+        quota_save(mut first)
+        let json: str = std.sys.Fs.read_text("/prefs/theme.slack-quota")?
+        assert !first.quota.changed && json.contains("1.2") && json.contains("T1") && !json.contains(SYNC_ME) && !json.contains("slack")
+
+        for (team, client, kept) in [("T1", "1.2", true), ("T2", "1.2", false), ("T1", "1.3", false)] {
+            let next = sync_ready()
+            next.prefs = "/prefs/theme"
+            quota_load(mut next)
+            assert next.quota.eligible.len() == 1 && !quota_fast(next, "slack", false, now)
+            quota_confirm(mut next, "slack", SYNC_ME, team, client)
+            assert quota_fast(next, "slack", false, now) == kept && next.work.is_empty()
+            // A wait still comes first.
+            quota_hold(mut next.quota, QUOTA_KEY, QUOTA_HISTORY, now + SYNC_SECOND)
+            assert !quota_fast(next, "slack", false, now)
+        }
+
+        // Removing an account that was not opened since launch.
+        let removed = sync_ready()
+        removed.prefs = "/prefs/theme"
+        removed.slack_client = "1.2"
+        quota_load(mut removed)
+        account_drop(mut removed, "slack")
+        quota_save(mut removed)
+        let after = State { prefs: "/prefs/theme" }
+        quota_load(mut after)
+        assert after.quota.eligible.is_empty()
+    }
+}
+
+test "missing, damaged and invalid saved flags are ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prefs")?
+        for json in ["", "{broken", r#"{"version":2,"items":[{"client":"1.2","team":"T1"}]}"#, r#"{"version":1,"items":[{"client":"nope","team":"T1"},{"client":"1.2","team":"x"},{"client":" 1.2","team":"T1"}]}"#] {
+            if !json.is_empty() { std.sys.write_text("/prefs/theme.slack-quota", json)? }
+            let s = State { prefs: "/prefs/theme" }
+            quota_load(mut s)
+            assert s.quota.eligible.is_empty() && !s.quota.changed && s.error.is_empty()
+        }
+        let s = State { prefs: "/prefs/theme" }
+        for i in 0..QUOTA_SAVED + 3 { quota_learn(mut s.quota, SlackApp { client: "1.$i", team: "T1" }) }
+        assert s.quota.eligible.len() == QUOTA_SAVED && s.quota.eligible[QUOTA_SAVED - 1].client == "1.${QUOTA_SAVED + 2}"
+    }
+}
+
+test "a locked or expired sign-in cannot hold up its teammates, but Slack's wait still does" {
+    for locked in [true, false] {
+        let s = quota_ready()
+        quota_second(mut s)
+        let now = T0 + 10 * SYNC_SECOND
+        quota_earn(mut s, now)
+        quota_burn(mut s, 35, 0, now)
+        let _ = s.sync.slots.modify("slack:2", { mut rec => rec.penalty = 2; rec.limited = now + 900 * SYNC_SECOND })
+        assert !quota_fast(s, "slack", false, now)
+        let _ = s.accounts.modify("slack:2", { mut a => if locked { a.locked = true } else { a.expired = true } })
+        assert quota_fast(s, "slack", false, now)
+        // It makes no passes, so none of the budget is kept for one.
+        let _ = s.sync.slots.modify("slack:2", { mut rec => rec.penalty = 0; rec.limited = 0; rec.due = now })
+        assert quota_poll(mut s, false, now)
+        quota_hold(mut s.quota, QUOTA_KEY, QUOTA_HISTORY, now + SYNC_SECOND)
+        assert !quota_fast(s, "slack", false, now)
+    }
+}
+
+test "a repeated thread check needs all five calls, and a thread someone waits for does not" {
+    for (used, loaded, background, starts) in [(35u64, true, true, true), (36, true, true, false), (36, false, true, true), (36, true, false, true)] {
+        let s = quota_ready()
+        let now = T0 + 10 * SYNC_SECOND
+        quota_burn(mut s, 0, used, now)
+        s.threads.items.push(Thread { id: "9.0", room: "C1", root: queue_post("9.0", "root"), loaded, asked: true })
+        s.threads.selected = .Some(0)
+        s.threads.recheck = 3
+        let serial = quota_put(mut s, "slack", "replies")
+        let i = quota_at(s, serial)
+        s.work[i].thread = "9.0"
+        s.work[i].background = background
+        assert quota_go(mut s, serial, now) == starts && s.threads.items[0].asked == starts
+        assert s.threads.recheck == (if starts { 3u64 } else { 1u64 })
+        assert quota_used(s.quota, QUOTA_KEY, QUOTA_REPLIES, now) == used + (if starts { QUOTA_THREAD } else { 0u64 })
+        if !starts { assert quota_refusal(s, s.work[i], now).is_none() }
+    }
+}
+
+test "a repeated sign-in clears no flag of the account it repeats" {
+    let now = T0 + 10 * SYNC_SECOND
+    for removed in [true, false] {
+        let s = quota_ready()
+        quota_earn(mut s, now)
+        quota_learn(mut s.quota, SlackApp { client: "3.4", team: "T9" })
+        // The new slot was never confirmed and has no Client ID.
+        quota_forget(mut s, "slack:3", true)
+        assert s.quota.eligible.len() == 2
+        // The open slot had a pair of its own. It only goes with its session.
+        account_forgotten(mut s, removed)
+        assert s.quota.eligible.len() == (if removed { 1u64 } else { 2u64 })
+    }
+    // Signing out without a known Client ID keeps what another sign-in confirmed.
+    let s = quota_ready()
+    quota_earn(mut s, now)
+    quota_learn(mut s.quota, SlackApp { client: "3.4", team: "T9" })
+    account_drop(mut s, "slack:2")
+    assert s.quota.eligible == [SlackApp { client: "1.2", team: "T1" }]
+}
+
+test "a failed save is tried again later, less and less often" {
+    provide { std.sys.MemFs } {
+        let s = quota_ready()
+        s.prefs = "/later/theme"
+        let now = s.sync.now
+        quota_learn(mut s.quota, SlackApp { client: "1.2", team: "T1" })
+        quota_save(mut s)
+        assert s.quota.changed && !s.error.is_empty() && s.quota.failed == 1 && s.quota.retry == now + 10 * SYNC_SECOND
+        // Neither another turn of the loop nor a dismissed error brings it forward.
+        s.error = ""
+        quota_save(mut s)
+        assert s.quota.failed == 1
+        s.sync.now = s.quota.retry
+        quota_save(mut s)
+        assert s.quota.failed == 2 && s.error.is_empty() && s.quota.retry == s.sync.now + 20 * SYNC_SECOND
+        for _ in 0..8u64 { s.sync.now = s.quota.retry; quota_save(mut s) }
+        assert s.quota.changed && s.quota.retry == s.sync.now + SYNC_BACKOFF
+        std.sys.Fs.make_dir_all("/later")?
+        quota_save(mut s)
+        assert s.quota.changed
+        // Quitting does not wait.
+        quota_save(mut s, true)
+        assert !s.quota.changed && s.quota.failed == 0 && std.sys.Fs.read_text("/later/theme.slack-quota")?.contains("1.2")
+    }
+}
+
+test "a wait for who signed in stops only reads that have to ask" {
+    let s = quota_ready()
+    quota_second(mut s)
+    let now = T0 + 10 * SYNC_SECOND
+    let until = now + 30 * SYNC_SECOND
+    let waiting_reads = quota_put(mut s, "slack", "history")
+    let profile = quota_put(mut s, "slack", "profile")
+    let first = quota_put(mut s, "slack", "history")
+    assert quota_go(mut s, first, now)
+    // The helper lost its saved identity. It fails before the read, so the answer names no pair.
+    quota_answer(mut s, first, Reply { error: "rate limited by Slack (auth.test); retry after 30s", attempts: [MethodAttempts { method: "auth.test", count: 1 }] }, now)
+    assert quota_held(s.quota, QUOTA_KEY, QUOTA_IDENTITY, now) == until && quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == 0
+    for serial in [waiting_reads, profile] {
+        assert !quota_go(mut s, serial, now)
+        let i = quota_at(s, serial)
+        let .Some(answer) = quota_refusal(s, s.work[i], now) else { assert false; return }
+        assert answer.error == "rate limited by Slack (auth.test); retry after 30s"
+    }
+    assert quota_start(mut s, "slack", quota_full(), now).is_none() && sync_rec(s).limited == until
+    // A teammate's helper knows who it is. Only its very first pass asks with this method.
+    let other = quota_put(mut s, "slack:2", "history")
+    assert quota_go(mut s, other, now)
+    assert quota_start(mut s, "slack:2", SyncAsk { epoch: "" }, now).is_none() && sync_rec(s, "slack:2").limited == until
+    // An answer with the pair shows that the identity is back.
+    assert quota_go(mut s, waiting_reads, until)
+    quota_answer(mut s, waiting_reads, quota_reply(1), until)
+    quota_hold(mut s.quota, QUOTA_KEY, QUOTA_IDENTITY, until + 30 * SYNC_SECOND)
+    let again = quota_put(mut s, "slack", "history")
+    assert quota_go(mut s, again, until)
+}
+
+test "a helper that only found a wait made no calls" {
+    let s = quota_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    for reply in [Reply { error: "rate limited by Slack (auth.test); retry after 5s" }, Reply { fastUnavailable: true }] {
+        let serial = quota_put(mut s, "slack", "history")
+        assert quota_go(mut s, serial, now)
+        quota_answer(mut s, serial, reply, now)
+        assert quota_used(s.quota, QUOTA_KEY, QUOTA_HISTORY, now) == 0
+        s.quota = SlackQuota {}
+    }
+}

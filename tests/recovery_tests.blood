@@ -1,0 +1,362 @@
+namespace splack
+
+// Paths as `recovery_mac.m` reports them.
+priv const PATH_NONE: u64 = 16
+priv const PATH_JOINING: u64 = 272
+priv const PATH_WIFI: u64 = 273
+priv const PATH_CABLE: u64 = 785
+priv const TENTH: u64 = 100_000_000
+
+/// One turn of the window loop: what macOS reported, then the look at the clocks.
+priv fn recovery_turn(mut s: State, at: u64, event: u64 = 0, focus: WindowFocus = .Active) -> u64 {
+    recovery_event(mut s, event, at)
+    sync_look(mut s, at, focus)
+}
+
+/// An account that is up to date, on Wi-Fi. Its next pass is due at T0 + 25 s.
+priv fn recovery_ready_state() -> State {
+    let s = sync_ready()
+    let _ = recovery_turn(mut s, T0 + 10 * SYNC_SECOND, PATH_WIFI)
+    assert s.recovery.path == .Up && !s.recovery.pending && s.work.is_empty() && !recovery_blocked(s, T0 + 10 * SYNC_SECOND)
+    move s
+}
+
+/// Start the pass of a slot, as a worker would.
+priv fn recovery_run(mut s: State, slot: str = "slack") {
+    let .Some(i) = s.work.find_index(|r| r.verb == "sync" && r.slot == slot) else { assert false; return }
+    s.work[i].started = true
+}
+
+test "waking, losing Wi-Fi and finding it again is one catch-up, two seconds after the last change" {
+    let s = recovery_ready_state()
+    let base = T0 + 15 * SYNC_SECOND
+    assert recovery_turn(mut s, base, RECOVERY_WAKE) == base + 20 * TENTH
+    assert recovery_turn(mut s, base + 4 * TENTH, PATH_NONE) == 0
+    let _ = recovery_turn(mut s, base + 13 * TENTH, PATH_JOINING)
+    assert recovery_turn(mut s, base + 26 * TENTH, PATH_WIFI) == base + 46 * TENTH
+    // The same report again, and a look for any other reason, move nothing.
+    assert recovery_turn(mut s, base + 40 * TENTH, PATH_WIFI) == base + 46 * TENTH
+    assert recovery_turn(mut s, base + 46 * TENTH - 1) == base + 46 * TENTH && s.work.is_empty() && recovery_blocked(s, base + 46 * TENTH - 1)
+    let _ = recovery_turn(mut s, base + 46 * TENTH)
+    // The conversation in front goes first, then the pass.
+    assert s.work.len() == 2 && s.work[0].verb == "history" && s.work[0].id == "C1" && s.work[0].background && s.work[1].verb == "sync"
+    assert !recovery_blocked(s, base + 46 * TENTH) && s.recovery.asked == base + 46 * TENTH
+    let done = base + 50 * TENTH
+    queue_answer(mut s, "history", "C1", Reply {})
+    let _ = sync_answer(mut s, "slack", done, Reply { account: SYNC_ME })
+    for i in 1..14u64 { let _ = recovery_turn(mut s, done + i * SYNC_SECOND, PATH_WIFI) }
+    assert s.work.is_empty()
+}
+
+test "after wake the next ordinary pass checks rooms the first pass could not fit" {
+    let s = recovery_ready_state()
+    for i in 0..SYNC_ROOMS { s.rooms.push(Room { id: "D$i", name: "recent", dm: true }) }
+    let now = T0 + 15 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now, RECOVERY_WAKE)
+    let due = now + RECOVERY_WAIT
+    let _ = recovery_turn(mut s, due)
+    let pages: Vec<SyncPage> = []
+    for i in 0..SYNC_ROOMS { pages.push(SyncPage { room: "D$i" }) }
+    queue_answer(mut s, "history", "C1", Reply {})
+    let first = sync_answer(mut s, "slack", due, Reply { account: SYNC_ME, pages })
+    assert first.take == SYNC_ROOMS && first.rooms[0].id == "D0"
+    let rec = sync_rec(s)
+    assert rec.due == due + SYNC_INTERVAL
+    let next = sync_plan(s, "slack", rec, rec.due)
+    assert next.take == first.take && next.rooms[0].id == "C2" && next.rooms[1].id == "C3"
+    let visible = sync_choose("slack", rec, s.rooms, s.threads, ["D1"], "C1", RoomPrefs {}, rec.due)
+    assert visible.rooms[0].id == "D1" && visible.rooms[1].id == "C2"
+    let later = sync_choose("slack", rec, s.rooms, s.threads, [], "", RoomPrefs {}, due + SYNC_BACKGROUND)
+    assert later.rooms[0].id == "D0"
+}
+
+test "the first path is only a baseline, and another network is a change" {
+    let s = recovery_ready_state()
+    let _ = recovery_turn(mut s, T0 + 12 * SYNC_SECOND, PATH_WIFI)
+    assert !s.recovery.pending
+    let _ = recovery_turn(mut s, T0 + 13 * SYNC_SECOND, PATH_CABLE)
+    assert s.recovery.pending && s.recovery.due == T0 + 15 * SYNC_SECOND
+}
+
+test "a provider's limit outlasts a catch-up" {
+    let s = recovery_ready_state()
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now)
+    let _ = sync_answer(mut s, "slack", now, Reply { account: SYNC_ME, error: "rate limited by Slack (conversations.history); retry after 90s" })
+    let skip = s.retry.skip
+    let _ = recovery_turn(mut s, now + 5 * SYNC_SECOND, RECOVERY_WAKE)
+    for after in [7u64, 30, 60, 89] {
+        let _ = recovery_turn(mut s, now + after * SYNC_SECOND)
+        assert s.work.is_empty() && s.retry.limited && s.paused && s.retry.skip == skip
+    }
+    let _ = recovery_turn(mut s, now + 90 * SYNC_SECOND)
+    assert sync_count(s) == 1 && sync_rec(s).penalty == 1 && !waiting(s, "history", "C1")
+}
+
+test "only waits that the connection caused end early" {
+    for (error, ends) in [("network error (conversations.history): offline", true), ("Slack returned HTTP 503 (conversations.history); retry after 200s", false)] {
+        let s = recovery_ready_state()
+        s.history_error = error.clone()
+        for _ in 0..4u64 { s.retry = history_retry(error, s.retry) }
+        s.paused = true
+        let skip = s.retry.skip
+        let now = T0 + 15 * SYNC_SECOND
+        let _ = recovery_turn(mut s, now, RECOVERY_WAKE)
+        let _ = recovery_turn(mut s, now + RECOVERY_WAIT)
+        assert waiting(s, "history", "C1") == ends && s.paused != ends && s.retry.skip == (if ends { 0u64 } else { skip })
+        // The pass is another kind of read and goes on either way.
+        assert sync_count(s) == 1
+    }
+}
+
+test "a pass that was already running is used if it works, and repeated once if it does not" {
+    for works in [true, false] {
+        let s = recovery_ready_state()
+        let now = T0 + 30 * SYNC_SECOND
+        let _ = recovery_turn(mut s, now)
+        recovery_run(mut s)
+        let _ = recovery_turn(mut s, now + SYNC_SECOND, RECOVERY_WAKE)
+        let fire = now + SYNC_SECOND + RECOVERY_WAIT
+        let _ = recovery_turn(mut s, fire)
+        assert sync_count(s) == 1 && waiting(s, "history", "C1")
+        let _ = sync_answer(mut s, "slack", fire + SYNC_SECOND, if works { Reply { account: SYNC_ME } } else { Reply { error: "network error (conversations.history): offline" } })
+        let _ = recovery_turn(mut s, fire + SYNC_SECOND)
+        assert (sync_count(s) == 0) == works
+        if works { continue }
+        // The second failure is an ordinary one.
+        let _ = sync_answer(mut s, "slack", fire + 2 * SYNC_SECOND, Reply { error: "network error (conversations.history): offline" })
+        let _ = recovery_turn(mut s, fire + 3 * SYNC_SECOND)
+        assert sync_count(s) == 0 && sync_rec(s).failures == 1
+    }
+}
+
+test "a pass that ends before the deadline does not replace the catch-up" {
+    let s = recovery_ready_state()
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now)
+    recovery_run(mut s)
+    let _ = recovery_turn(mut s, now + SYNC_SECOND, RECOVERY_WAKE)
+    let _ = sync_answer(mut s, "slack", now + 2 * SYNC_SECOND, Reply { account: SYNC_ME })
+    let _ = recovery_turn(mut s, now + 3 * SYNC_SECOND)
+    assert sync_count(s) == 1
+}
+
+test "coming back to the window joins a catch-up that is still to come" {
+    let s = recovery_ready_state()
+    let now = T0 + 15 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now, 0, .Inactive)
+    let _ = recovery_turn(mut s, now + SYNC_SECOND, RECOVERY_WAKE, .Inactive)
+    assert recovery_turn(mut s, now + 15 * TENTH) == now + 3 * SYNC_SECOND && s.work.is_empty()
+    let _ = recovery_turn(mut s, now + 3 * SYNC_SECOND)
+    assert sync_count(s) == 1
+    let _ = sync_answer(mut s, "slack", now + 4 * SYNC_SECOND, Reply { account: SYNC_ME })
+    for i in 5..20u64 { let _ = recovery_turn(mut s, now + i * SYNC_SECOND); assert sync_count(s) == 0 }
+}
+
+test "every account that can be read catches up once, the open one first" {
+    for expired in [false, true] {
+        let s = sync_two()
+        let now = T0 + 15 * SYNC_SECOND
+        s.accounts.modify("slack", { mut a => a.expired = expired })
+        let _ = recovery_turn(mut s, now, RECOVERY_WAKE)
+        let _ = recovery_turn(mut s, now + RECOVERY_WAIT)
+        assert s.work[0].verb == "history" && s.work[0].id == "spaces/A" && s.work[1].verb == "sync" && s.work[1].slot == "google"
+        assert sync_count(s, "google") == 1 && sync_count(s, "slack") == (if expired { 0u64 } else { 1u64 })
+    }
+}
+
+test "without a connection automatic reads wait even after a minute" {
+    let s = sync_ready()
+    let now = T0 + 10 * SYNC_SECOND
+    // Even the first report counts when it says that there is none.
+    assert !sync_unreachable(s, "slack") && retry_notice(s).is_empty()
+    assert recovery_turn(mut s, now, PATH_NONE) == 0 && recovery_blocked(s, now)
+    assert sync_unreachable(s, "slack") && retry_notice(s) == NET_AGAIN
+    for after in [20u64, 40, 59] { let _ = recovery_turn(mut s, now + after * SYNC_SECOND); assert s.work.is_empty() }
+    for i in 0..2u64 {
+        let at = now + (i + 1) * SYNC_BACKGROUND
+        let _ = recovery_turn(mut s, at)
+        queue_do(mut s, .Sync(s.generation))
+        assert sync_count(s) == 0 && !waiting(s, "history", "C1") && recovery_blocked(s, at)
+    }
+    // What is shown stays until the provider answers.
+    assert sync_unreachable(s, "slack")
+    let back = now + 130 * SYNC_SECOND
+    let _ = recovery_turn(mut s, back, PATH_WIFI)
+    assert retry_notice(s) == "Reconnecting…"
+    let _ = recovery_turn(mut s, back + RECOVERY_WAIT)
+    assert sync_count(s) == 1 && sync_unreachable(s, "slack")
+    let _ = sync_answer(mut s, "slack", back + 3 * SYNC_SECOND, Reply { account: SYNC_ME })
+    assert !sync_unreachable(s, "slack") && retry_notice(s).is_empty()
+}
+
+test "a connection that returns never signs in or opens a saved account" {
+    let s = State { helper: "/helpers/slack" }
+    let _ = recovery_turn(mut s, T0, PATH_NONE)
+    let _ = recovery_turn(mut s, T0 + 10 * SYNC_SECOND, PATH_WIFI)
+    let _ = recovery_turn(mut s, T0 + 12 * SYNC_SECOND)
+    assert s.work.is_empty() && s.pending.is_empty() && !s.recovery.pending
+}
+
+test "queued automatic reads wait for the deadline, and a person's reads do not" {
+    let s = recovery_ready_state()
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now)
+    let _ = recovery_turn(mut s, now + SYNC_SECOND, RECOVERY_WAKE)
+    let .Some(i) = s.work.find_index(|r| r.verb == "sync") else { assert false; return }
+    assert recovery_defers(s, s.work[i])
+    let read = Request { helper: "", verb: "history", id: "C1", body: "" }
+    assert !recovery_defers(s, read)
+    read.background = true
+    assert recovery_defers(s, read)
+    let _ = recovery_turn(mut s, now + 3 * SYNC_SECOND)
+    // The queued pass is the catch-up.
+    assert sync_count(s) == 1 && !recovery_defers(s, s.work[i]) && !recovery_defers(s, read)
+}
+
+test "waking, sleeping, losing the connection and leaving the window end a burst of fast reads" {
+    for event in [RECOVERY_WAKE, RECOVERY_SLEEP, PATH_NONE, 0] {
+        let s = recovery_ready_state()
+        s.fast = FastPoll { slot: "slack", account: SYNC_ME, room: "C1", run: 1, due: T0 + 60 * SYNC_SECOND }
+        s.work.push(Request { helper: "", verb: "sync", id: "", body: "", slot: "slack", account: SYNC_ME, background: true, fast: true, fastRun: 1 })
+        let _ = recovery_turn(mut s, T0 + 15 * SYNC_SECOND, event, if event == 0 { .Inactive } else { .Active })
+        assert s.fast.room.is_empty() && s.work.is_empty()
+    }
+}
+
+/// Stop a queued request the way `dispatch_work` does when the budget has no place for it.
+priv fn recovery_refuse(mut s: State, verb: str, now: u64) {
+    let .Some(i) = s.work.find_index(|r| r.verb == verb) else { assert false; return }
+    assert !dispatch_work(mut s, i, now)
+}
+
+test "coming back just after a catch-up does not repeat it" {
+    let s = recovery_ready_state()
+    let now = T0 + 15 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now, RECOVERY_WAKE, .Inactive)
+    let _ = recovery_turn(mut s, now + RECOVERY_WAIT, 0, .Inactive)
+    let done = now + 3 * SYNC_SECOND
+    let _ = sync_answer(mut s, "slack", done, Reply { account: SYNC_ME })
+    let _ = recovery_turn(mut s, done + SYNC_SECOND, 0, .Inactive)
+    for i in 5..18u64 { let _ = recovery_turn(mut s, done + i * SYNC_SECOND); assert sync_count(s) == 0 }
+    // The usual time in an active window.
+    let _ = recovery_turn(mut s, done + SYNC_INTERVAL)
+    assert sync_count(s) == 1
+}
+
+test "a pass from before the deadline is repeated only when it got no answer" {
+    for (error, again) in [
+        ("The account helper didn’t respond. Try refreshing.", true), ("network error (conversations.history): timed out", true)
+        ("Slack returned HTTP 500 (conversations.history)", false), ("Slack returned HTTP 503 (conversations.history); retry after 60s", false)
+        ("rate limited by Slack (conversations.history); retry after 60s", false)
+    ] {
+        let s = recovery_ready_state()
+        let now = T0 + 30 * SYNC_SECOND
+        let _ = recovery_turn(mut s, now)
+        recovery_run(mut s)
+        let _ = recovery_turn(mut s, now + SYNC_SECOND, RECOVERY_WAKE)
+        let _ = recovery_turn(mut s, now + 3 * SYNC_SECOND)
+        let _ = sync_answer(mut s, "slack", now + 4 * SYNC_SECOND, Reply { account: SYNC_ME, error: error.clone() })
+        let _ = recovery_turn(mut s, now + 4 * SYNC_SECOND)
+        assert (sync_count(s) == 1) == again
+    }
+}
+
+test "the focused thread is read first, and the pass leaves it out" {
+    let s = recovery_ready_state()
+    let root = sync_post("9.0", "root")
+    root.replies = 1
+    s.threads.items = [Thread { id: "9.0", room: "C1", root, loaded: true, joined: true, count: 1, replies: [sync_post("10.0", "old", "9.0")] }]
+    s.threads.selected = .Some(0)
+    s.editor = .Reply
+    // The conversation's own page no longer has its first message.
+    s.history.insert("C1", [sync_post("50.0", "later")])
+    assert fast_thread(s) == "9.0"
+    let now = T0 + 15 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now, RECOVERY_WAKE)
+    let _ = recovery_turn(mut s, now + RECOVERY_WAIT)
+    assert s.work.len() == 3 && s.work[0].verb == "replies" && s.work[0].thread == "9.0" && s.work[0].id == "C1" && s.work[0].background
+    assert s.work[1].verb == "history" && s.work[2].verb == "sync"
+    let ask = std.json.decode<SyncAsk>(s.work[2].body) catch { std.json.Bad { .. } => { assert false; return } }
+    assert ask.threads.len() == 1 && ask.threads[0].id == "9.0" && ask.takeThreads == 0
+    for i in 3..8u64 { let _ = recovery_turn(mut s, now + i * SYNC_SECOND); assert s.work.len() == 3 }
+}
+
+test "what is in front waits for every limit of its account" {
+    let s = recovery_ready_state()
+    let now = T0 + 15 * SYNC_SECOND
+    let until = now + 30 * SYNC_SECOND
+    let _ = s.sync.slots.modify("slack", { mut rec => rec.limited = until })
+    let _ = recovery_turn(mut s, now, RECOVERY_WAKE)
+    for after in [2u64, 10, 29] { assert recovery_turn(mut s, now + after * SYNC_SECOND) == until && s.work.is_empty() }
+    let _ = recovery_turn(mut s, until)
+    assert s.work.len() == 2 && s.work[0].verb == "history" && s.work[1].verb == "sync"
+}
+
+test "a catch-up without budget is owed until there is some, and asked for once" {
+    let s = quota_ready()
+    let now = T0 + 15 * SYNC_SECOND
+    s.history.insert("C1", [sync_post("50.0", "kept")])
+    quota_charge(mut s.quota, QUOTA_KEY, [MethodAttempts { method: QUOTA_HISTORY.clone(), count: QUOTA_TARGET }], false, now)
+    let _ = recovery_turn(mut s, now, RECOVERY_WAKE)
+    let _ = recovery_turn(mut s, now + RECOVERY_WAIT)
+    recovery_refuse(mut s, "history", now + RECOVERY_WAIT)
+    recovery_refuse(mut s, "sync", now + RECOVERY_WAIT)
+    let free = now + QUOTA_MINUTE
+    for after in [3u64, 23, 43, 59] { assert recovery_turn(mut s, now + after * SYNC_SECOND) == free && s.work.is_empty() }
+    let _ = recovery_turn(mut s, free)
+    assert s.work.len() == 2 && s.work[0].verb == "history" && s.work[1].verb == "sync"
+    assert quota_dispatch(mut s, 0, free) && quota_dispatch(mut s, 1, free)
+}
+
+test "a refused read that belongs to no catch-up is not brought back" {
+    let s = quota_ready()
+    let now = T0 + 30 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now)
+    let .Some(i) = s.work.find_index(|r| r.verb == "sync") else { assert false; return }
+    let r = s.work[i].clone()
+    recovery_retry(mut s, r, now)
+    assert s.recovery.passes.len() == 0 && s.recovery.reads.is_empty()
+}
+
+test "a parked account catches up on messages before its list" {
+    let s = sync_two()
+    let _ = s.sync.slots.modify("slack", { mut rec => rec.list = 0 })
+    let now = T0 + 15 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now, RECOVERY_WAKE)
+    let _ = recovery_turn(mut s, now + RECOVERY_WAIT)
+    assert s.work.find_index(|r| r.slot == "slack" && r.verb == "sync").is_some() && s.work.find_index(|r| r.verb == "sync-list").is_none()
+}
+
+test "a new session cannot inherit the recovery work or refresh delay of a former one" {
+    let s = recovery_ready_state()
+    let now = T0 + 15 * SYNC_SECOND
+    let _ = recovery_turn(mut s, now, RECOVERY_WAKE)
+    let _ = recovery_turn(mut s, now + RECOVERY_WAIT)
+    assert !s.recovery.reads.is_empty() && s.recovery.passes.contains("slack")
+    forget_arrivals(mut s)
+    assert s.recovery.reads.is_empty() && s.recovery.asked == 0 && !s.recovery.passes.contains("slack")
+}
+
+test "a saved account that only had no connection is reopened after a catch-up" {
+    for (reply, again) in [
+        (Reply { error: "network error (spaces.list): offline" }, true)
+        (Reply { error: "rate limited by Google (members.list); retry after 3600s" }, false)
+        (Reply { needsApproval: true, error: "needs access" }, false)
+    ] {
+        let s = storage_live()
+        s.recent.insert("google", "spaces/B")
+        resume_workspaces(mut s, T0)
+        assert waiting(s, "resume-slot", "")
+        receive(mut s, s.serial, reply.clone(), T0 + SYNC_SECOND)
+        let wait = s.arrivals.retry.lookup("google") ?? 0
+        assert wait > T0 + 60 * SYNC_SECOND
+        let _ = recovery_turn(mut s, T0 + 10 * SYNC_SECOND, RECOVERY_WAKE)
+        let _ = recovery_turn(mut s, T0 + 12 * SYNC_SECOND)
+        s.work = []
+        s.pending = ""
+        resume_workspaces(mut s, T0 + 40 * SYNC_SECOND)
+        assert waiting(s, "resume-slot", "") == again && !waiting(s, "login", "") && !s.accounts.contains("google")
+        if !again { assert s.arrivals.retry.lookup("google") == .Some(wait) }
+    }
+}
