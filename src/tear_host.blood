@@ -8,6 +8,7 @@ priv const TEAR_ACC_GOOGLE: str = "88887777666655554444333322221111"
 pub fn tear_host_run() -> u8 needs { std.sys.Stdio } {
     let s = demo()
     let plant_bug = false
+    let clock: u64 = 10_000_000_000
     let buf = std.bytes.Bytes.new()
     let pending: Vec<u8> = []
     loop {
@@ -21,7 +22,7 @@ pub fn tear_host_run() -> u8 needs { std.sys.Stdio } {
                 if text is .Some(raw) {
                     let line = raw.trim()
                     if !line.is_empty() {
-                        let reply = tear_step(mut s, mut plant_bug, line)
+                        let reply = tear_step(mut s, mut plant_bug, mut clock, line)
                         std.sys.Stdio.write_out("$reply\n") catch { std.sys.IoError { .. } => return 1 }
                     }
                 }
@@ -90,7 +91,7 @@ priv fn tear_open_live() -> State {
     move s
 }
 
-priv fn tear_deliver(mut s: State, idx: u64, mode: str) {
+priv fn tear_deliver(mut s: State, idx: u64, mode: str, now: u64) {
     if idx >= s.work.len() { return }
     let r = s.work[idx]
     let serial = r.serial
@@ -120,137 +121,158 @@ priv fn tear_deliver(mut s: State, idx: u64, mode: str) {
     } else {
         Reply { account: r.account.clone() }
     }
-    receive(mut s, serial, move reply, 1_000_000_000)
+    receive(mut s, serial, move reply, now)
     capture_request(mut s)
 }
 
-priv fn tear_step(mut s: State, mut plant_bug: bool, line: str) -> str {
+priv fn tear_step(mut s: State, mut plant_bug: bool, mut clock: u64, line: str) -> str {
     if line == "open" || line == "open bug" {
         s = demo()
         plant_bug = line == "open bug"
-        return tear_snapshot(s)
+        clock = 10_000_000_000
+        return tear_snapshot(s, clock)
     }
     if line == "open_live" {
         s = tear_open_live()
         plant_bug = false
-        return tear_snapshot(s)
+        clock = 10_000_000_000
+        return tear_snapshot(s, clock)
     }
-    if line == "observe" { return tear_snapshot(s) }
+    if line == "observe" { return tear_snapshot(s, clock) }
+    if line == "wake" {
+        recovery_wake(mut s, clock)
+        return tear_snapshot(s, clock)
+    }
+    if line == "net_down" {
+        recovery_path(mut s, 0, false, clock)
+        return tear_snapshot(s, clock)
+    }
+    if line.starts_with("net_up ") {
+        let route = std.text.parse_u64(line[7..line.len()]) ?? 1u64
+        recovery_path(mut s, route, true, clock)
+        return tear_snapshot(s, clock)
+    }
+    if line.starts_with("tick ") {
+        let ms = std.text.parse_u64(line[5..line.len()]) ?? 1000u64
+        clock += ms * 1_000_000
+        if recovery_ready(s, clock) { recovery_start(mut s); capture_request(mut s) }
+        return tear_snapshot(s, clock)
+    }
     if line == "split" || line == "split_right" {
         update(mut s, .Pane(.Split { down: false }))
         if s.switching { update(mut s, .Close) }
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "split_down" {
         update(mut s, .Pane(.Split { down: true }))
         if s.switching { update(mut s, .Close) }
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "next_pane" {
         update(mut s, .Pane(.Next(true)))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "close_pane" {
         update(mut s, .Pane(.Close(.None)))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "zoom_pane" {
         update(mut s, .Pane(.Zoom))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "new_tab" {
         update(mut s, .Pane(.NewTab))
         if s.switching { update(mut s, .Close) }
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "next_tab" {
         update(mut s, .Pane(.CycleTab(true)))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "open_thread" {
         update(mut s, .Thread(.Open(0)))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "close_thread" {
         update(mut s, .Thread(.Close))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "send" {
         update(mut s, .Send)
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "send_thread" {
         update(mut s, .Thread(.Send))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "sync_tick" {
         update(mut s, .Sync(s.generation))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "pin_room" {
         if !s.rooms.is_empty() { update(mut s, .Nav(.Pin(current(s)))) }
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "mute_room" {
         if !s.rooms.is_empty() { update(mut s, .Nav(.Mute(current(s)))) }
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "toggle_inbox" {
         update(mut s, .Inbox(.Toggle))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "open_search" {
         update(mut s, .Search(.Open))
         update(mut s, .Search(.Edit("hello")))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "close_overlay" {
         update(mut s, .Close)
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "start_edit" {
         update(mut s, .More(0))
         update(mut s, .Actions(.Edit))
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "save_edit" {
         update(mut s, .Actions(.Save))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "close_edit" {
         update(mut s, .Actions(.Close))
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line == "refresh" {
         update(mut s, .Refresh)
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line.starts_with("edit ") {
         let body = line[5..line.len()].clone()
         update(mut s, .Edit(body))
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line.starts_with("edit_thread ") {
         let body = line[12..line.len()].clone()
         update(mut s, .Thread(.Edit(body)))
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line.starts_with("room ") {
         let idx = std.text.parse_u64(line[5..line.len()]) ?? 0u64
@@ -260,27 +282,27 @@ priv fn tear_step(mut s: State, mut plant_bug: bool, line: str) -> str {
         }
         update(mut s, .Open(idx))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line.starts_with("provider ") {
         let slot = line[9..line.len()].clone()
         update(mut s, .Provider(slot))
         capture_request(mut s)
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     if line.starts_with("deliver ") {
         let rest = line[8..line.len()].clone()
         let parts = std.text.split(rest, " ")
         if parts.len() >= 2 {
             let idx = std.text.parse_u64(parts[0]) ?? 0u64
-            tear_deliver(mut s, idx, parts[1].clone())
+            tear_deliver(mut s, idx, parts[1].clone(), clock)
         }
-        return tear_snapshot(s)
+        return tear_snapshot(s, clock)
     }
     "{\"error\":${std.json.encode("unknown command")}}"
 }
 
-priv fn tear_snapshot(s: State) -> str {
+priv fn tear_snapshot(s: State, now: u64) -> str {
     let rooms = ""
     for i in 0..s.rooms.len() {
         if i > 0 { rooms = "$rooms," }
@@ -318,10 +340,25 @@ priv fn tear_snapshot(s: State) -> str {
             }
         }
     }
+    let workVerbs = ""
+    for i in 0..s.work.len() {
+        if i > 0 { workVerbs = "$workVerbs," }
+        workVerbs = "$workVerbs${std.json.encode(s.work[i].verb)}"
+    }
+    let failKeys = ""
+    let ffirst = true
+    for k in s.failures.keys_view() {
+        if !ffirst { failKeys = "$failKeys," }
+        ffirst = false
+        failKeys = "$failKeys${std.json.encode(k)}"
+    }
     let key = compose_key(s, false)
     let text = s.drafts.lookup(key) ?? ""
     let panes = s.panes.items.len()
     let threadOpen = thread_open(s)
     let threadRoom = if threadOpen && s.threads.selected is .Some(i) && i < s.threads.items.len() { s.threads.items[i].room.clone() } else { "" }
-    "{\"host\":${std.json.encode(s.host)},\"account\":${std.json.encode(s.account)},\"live\":${s.live},\"expired\":${s.expired},\"paused\":${s.paused},\"active\":${s.active},\"room\":${std.json.encode(current(s))},\"pane\":${s.panes.active},\"paneCount\":$panes,\"paneIds\":[$paneIds],\"tabCount\":${s.panes.tabs.len()},\"threadOpen\":$threadOpen,\"threadRoom\":${std.json.encode(threadRoom)},\"inboxOpen\":${s.inbox.open},\"searchOpen\":${s.search.open},\"keptEdits\":${s.actions.kept.len()},\"failureCount\":${s.failures.len()},\"workCount\":${s.work.len()},\"workSerials\":[$workSerials],\"draftKey\":${std.json.encode(key)},\"draft\":${std.json.encode(text)},\"error\":${std.json.encode(s.error)},\"rooms\":[$rooms],\"drafts\":{$drafts},\"parkedDrafts\":{$parkedDrafts}}"
+    let recHeld = recovery_held(s, now)
+    let recReady = recovery_ready(s, now)
+    let recDown = s.recovery.path == .Down
+    "{\"host\":${std.json.encode(s.host)},\"account\":${std.json.encode(s.account)},\"live\":${s.live},\"expired\":${s.expired},\"paused\":${s.paused},\"active\":${s.active},\"room\":${std.json.encode(current(s))},\"pane\":${s.panes.active},\"paneCount\":$panes,\"paneIds\":[$paneIds],\"tabCount\":${s.panes.tabs.len()},\"threadOpen\":$threadOpen,\"threadRoom\":${std.json.encode(threadRoom)},\"inboxOpen\":${s.inbox.open},\"searchOpen\":${s.search.open},\"keptEdits\":${s.actions.kept.len()},\"failureCount\":${s.failures.len()},\"failKeys\":[$failKeys],\"workCount\":${s.work.len()},\"workSerials\":[$workSerials],\"workVerbs\":[$workVerbs],\"recoveryHeld\":$recHeld,\"recoveryReady\":$recReady,\"recoveryDown\":$recDown,\"draftKey\":${std.json.encode(key)},\"draft\":${std.json.encode(text)},\"error\":${std.json.encode(s.error)},\"rooms\":[$rooms],\"drafts\":{$drafts},\"parkedDrafts\":{$parkedDrafts}}"
 }
